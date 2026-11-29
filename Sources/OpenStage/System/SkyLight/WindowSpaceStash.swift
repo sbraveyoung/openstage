@@ -1,0 +1,505 @@
+import OpenStagePersistence
+import Foundation
+import os
+
+public struct StashWindowRequest: Sendable, Equatable {
+    public let windowID: WindowID
+    public let pid: Int32
+    public let bundleIdentifier: String?
+    public let stageID: StageID?
+    public let displayUUID: String?
+    public let originalFrame: PersistedRect?
+
+    public init(
+        windowID: WindowID,
+        pid: Int32,
+        bundleIdentifier: String? = nil,
+        stageID: StageID? = nil,
+        displayUUID: String? = nil,
+        originalFrame: PersistedRect? = nil
+    ) {
+        self.windowID = windowID
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.stageID = stageID
+        self.displayUUID = displayUUID
+        self.originalFrame = originalFrame
+    }
+}
+
+public struct StashExecutionResult: Sendable, Equatable {
+    public let records: [StashedWindowRecord]
+    public let methodUsed: StashMethod
+    public let degradationReason: StashDegradationReason?
+    public let stashSpaceID: CGSSpaceID?
+
+    public init(
+        records: [StashedWindowRecord],
+        methodUsed: StashMethod,
+        degradationReason: StashDegradationReason? = nil,
+        stashSpaceID: CGSSpaceID? = nil
+    ) {
+        self.records = records
+        self.methodUsed = methodUsed
+        self.degradationReason = degradationReason
+        self.stashSpaceID = stashSpaceID
+    }
+}
+
+public struct RestoreExecutionResult: Sendable, Equatable {
+    public let restoredWindowIDs: [WindowID]
+    public let failedWindowIDs: [WindowID]
+
+    public init(restoredWindowIDs: [WindowID], failedWindowIDs: [WindowID]) {
+        self.restoredWindowIDs = restoredWindowIDs
+        self.failedWindowIDs = failedWindowIDs
+    }
+}
+
+public enum WindowSpaceStashError: Error, Sendable, Equatable, LocalizedError {
+    case leaseAcquisitionFailed
+    case allDegradationMethodsFailed(StashDegradationReason?)
+
+    public var errorDescription: String? {
+        switch self {
+        case .leaseAcquisitionFailed:
+            return "Unable to acquire exclusive WindowStashJournal lock lease."
+        case let .allDegradationMethodsFailed(reason):
+            return "All window stash strategies failed (last reason: \(reason?.rawValue ?? "unknown"))."
+        }
+    }
+}
+
+/// High-level protocol for stashing and restoring Stage windows with batch compositor freeze.
+public protocol WindowSpaceStashing: Sendable {
+    var activeDegradationMode: StashMethod { get }
+    var lastDegradationReason: StashDegradationReason? { get }
+
+    func stashWindows(_ requests: [StashWindowRequest]) throws -> StashExecutionResult
+    func restoreWindows(_ windowIDs: [WindowID], fallbackTargetSpaceID: CGSSpaceID?) throws -> RestoreExecutionResult
+    func restoreAllStashedWindows(fallbackTargetSpaceID: CGSSpaceID?) throws -> RestoreExecutionResult
+}
+
+/// Coordinates Red Line 3 batch compositor freeze, SkyLight private-space window stashing,
+/// automatic `StashDegradation` fallback, write-ahead `WindowStashJournal` persistence,
+/// and `WindowStashWatchdog` crash-rescue arming.
+public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
+    private struct State {
+        var activeDegradationMode: StashMethod
+        var lastDegradationReason: StashDegradationReason?
+    }
+
+    public let spaceBridge: WindowSpaceBridge
+    public let journal: WindowStashJournal
+    public let watchdog: WindowStashWatchdog?
+    public let miniaturizer: (any WindowMiniaturizing)?
+    public let frameParker: (any WindowFrameParking)?
+    public var visibilityContextUpdater: (any WindowVisibilityContextUpdating)? {
+        miniaturizer as? any WindowVisibilityContextUpdating
+    }
+    private let now: @Sendable () -> Date
+    private let stateLock: OSAllocatedUnfairLock<State>
+
+    public init(
+        spaceBridge: WindowSpaceBridge,
+        journal: WindowStashJournal,
+        watchdog: WindowStashWatchdog? = nil,
+        miniaturizer: (any WindowMiniaturizing)? = nil,
+        frameParker: (any WindowFrameParking)? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.spaceBridge = spaceBridge
+        self.journal = journal
+        self.watchdog = watchdog
+        self.miniaturizer = miniaturizer
+        self.frameParker = frameParker
+        self.now = now
+
+        let initialPlan = StashDegradationPolicy.plan(for: spaceBridge.capabilities)
+        self.stateLock = OSAllocatedUnfairLock(
+            initialState: State(
+                activeDegradationMode: initialPlan.method,
+                lastDegradationReason: initialPlan.reason
+            )
+        )
+    }
+
+    public var activeDegradationMode: StashMethod {
+        stateLock.withLock { $0.activeDegradationMode }
+    }
+
+    public var lastDegradationReason: StashDegradationReason? {
+        stateLock.withLock { $0.lastDegradationReason }
+    }
+
+    public func stashWindows(_ requests: [StashWindowRequest]) throws -> StashExecutionResult {
+        guard !requests.isEmpty else {
+            return StashExecutionResult(
+                records: [],
+                methodUsed: activeDegradationMode,
+                degradationReason: lastDegradationReason,
+                stashSpaceID: spaceBridge.ownedStashSpaceID
+            )
+        }
+
+        return try Signpost.measure(.stageSwitch, name: "StashWindows") {
+            guard try journal.acquireLease() else {
+                throw WindowSpaceStashError.leaseAcquisitionFailed
+            }
+
+            if let watchdog {
+                do {
+                    _ = try watchdog.armIfNeeded(
+                        parentPID: journal.ownerPID,
+                        journalURL: journal.journalURL,
+                        lockURL: journal.lockURL
+                    )
+                } catch {
+                    OpenStageLog.skylight.warning("Watchdog arming failed (continuing stash): \(error.localizedDescription)")
+                }
+            }
+
+            let timestamp = now()
+            let initialPlan = StashDegradationPolicy.plan(for: spaceBridge.capabilities)
+
+            let snapshotRecords: [StashedWindowRecord] = requests.map { req in
+                let originalSpaceID = spaceBridge.spacesForWindows([req.windowID], mask: .userAndManaged).first
+                    ?? spaceBridge.activeUserSpaceID(forDisplayUUID: req.displayUUID)
+                let rawAlpha = spaceBridge.getWindowAlpha(for: req.windowID) ?? 1.0
+                let safeAlpha: Float = rawAlpha > 0.01 ? rawAlpha : 1.0
+                let frame = req.originalFrame ?? frameParker?.readFrame(of: req.windowID)
+
+                return StashedWindowRecord(
+                    windowID: req.windowID,
+                    pid: req.pid,
+                    bundleIdentifier: req.bundleIdentifier,
+                    stageID: req.stageID,
+                    stashMethod: initialPlan.method,
+                    stashSpaceID: nil,
+                    originalSpaceID: originalSpaceID,
+                    displayUUID: req.displayUUID,
+                    originalFrame: frame,
+                    originalAlpha: safeAlpha,
+                    wasMiniaturized: false,
+                    stashedAt: timestamp
+                )
+            }
+
+            // Write-ahead persistence BEFORE mutating any window spaces or alpha.
+            try journal.recordStashedWindows(
+                snapshotRecords,
+                stashSpaceID: nil,
+                method: initialPlan.method
+            )
+
+            let execution = try spaceBridge.withCompositorFrozen {
+                try executeStashWithFallback(
+                    records: snapshotRecords,
+                    initialPlan: initialPlan
+                )
+            }
+
+            // Update journal with finalized method and stash space ID.
+            try journal.recordStashedWindows(
+                execution.records,
+                stashSpaceID: execution.stashSpaceID,
+                method: execution.methodUsed
+            )
+
+            stateLock.withLock { state in
+                state.activeDegradationMode = execution.methodUsed
+                state.lastDegradationReason = execution.degradationReason
+            }
+
+            return execution
+        }
+    }
+
+    public func restoreWindows(
+        _ windowIDs: [WindowID],
+        fallbackTargetSpaceID: CGSSpaceID? = nil
+    ) throws -> RestoreExecutionResult {
+        guard !windowIDs.isEmpty else {
+            return RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: [])
+        }
+
+        return try Signpost.measure(.stageSwitch, name: "RestoreWindows") {
+            let journalRecord = try journal.readJournal()
+            let entriesByID = Dictionary(
+                uniqueKeysWithValues: (journalRecord?.entries ?? []).map { ($0.windowID, $0) }
+            )
+
+            let targetEntries = windowIDs.compactMap { entriesByID[$0] }
+            guard !targetEntries.isEmpty else {
+                return RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: [])
+            }
+
+            var restored: [WindowID] = []
+            var failed: [WindowID] = []
+
+            spaceBridge.withCompositorFrozen {
+                let displays = spaceBridge.managedDisplaySpaces()
+                for entry in targetEntries {
+                    let targetSpace = Self.resolveTargetUserSpace(
+                        for: entry,
+                        displays: displays,
+                        fallbackTargetSpaceID: fallbackTargetSpaceID
+                    )
+                    if restoreSingleEntry(entry, targetSpaceID: targetSpace) {
+                        restored.append(entry.windowID)
+                    } else {
+                        failed.append(entry.windowID)
+                    }
+                }
+            }
+
+            if !restored.isEmpty {
+                try journal.removeRestoredWindows(restored)
+                let remaining = try journal.pendingRescueEntries()
+                if remaining.isEmpty,
+                   let stashSID = journalRecord?.stashSpaceID ?? spaceBridge.ownedStashSpaceID {
+                    _ = spaceBridge.destroySpace(stashSID)
+                }
+            }
+
+            return RestoreExecutionResult(restoredWindowIDs: restored, failedWindowIDs: failed)
+        }
+    }
+
+    public func restoreAllStashedWindows(fallbackTargetSpaceID: CGSSpaceID? = nil) throws -> RestoreExecutionResult {
+        let entries = try journal.pendingRescueEntries()
+        let ids = entries.map(\.windowID)
+        return try restoreWindows(ids, fallbackTargetSpaceID: fallbackTargetSpaceID)
+    }
+
+    @discardableResult
+    public func pruneDeadStashedWindows(notIn liveWindowIDs: Set<WindowID>) throws -> [WindowID] {
+        guard !liveWindowIDs.isEmpty else { return [] }
+        let journalRecord = try journal.readJournal()
+        let entries = journalRecord?.entries ?? []
+        let deadIDs = entries.map(\.windowID).filter { !liveWindowIDs.contains($0) }
+        guard !deadIDs.isEmpty else { return [] }
+
+        try journal.removeRestoredWindows(deadIDs)
+        visibilityContextUpdater?.pruneTrackedWindows(deadIDs)
+
+        let remaining = try journal.pendingRescueEntries()
+        if remaining.isEmpty,
+           let stashSID = journalRecord?.stashSpaceID ?? spaceBridge.ownedStashSpaceID {
+            _ = spaceBridge.destroySpace(stashSID)
+        }
+        return deadIDs
+    }
+
+    public func shutdownCleanly() {
+        _ = try? restoreAllStashedWindows(fallbackTargetSpaceID: nil)
+        _ = spaceBridge.destroyPrivateStashSpaceIfOwned()
+        watchdog?.disarm()
+        journal.releaseLease()
+    }
+
+    /// Cleanly suspends stash monitoring/lease on app termination without restoring hidden windows
+    /// when the user opted for `.keepCurrentLayout` quit behavior.
+    public func suspendWithoutRestoring() {
+        watchdog?.disarm()
+        journal.releaseLease()
+    }
+
+    private func executeStashWithFallback(
+        records: [StashedWindowRecord],
+        initialPlan: StashPlan
+    ) throws -> StashExecutionResult {
+        var currentPlan: StashPlan? = initialPlan
+        var degradationReason = initialPlan.reason
+        let windowIDs = records.map(\.windowID)
+
+        while let plan = currentPlan {
+            switch plan.method {
+            case .privateSpace:
+                guard let stashSpaceID = spaceBridge.ensurePrivateStashSpace(level: 100) else {
+                    degradationReason = .privateSpaceCreateFailed
+                    currentPlan = StashDegradationPolicy.nextFallback(
+                        after: .privateSpace,
+                        capabilities: spaceBridge.capabilities,
+                        reason: .privateSpaceCreateFailed
+                    )
+                    continue
+                }
+                guard spaceBridge.moveWindowsToPrivateSpace(windowIDs, spaceID: stashSpaceID) else {
+                    degradationReason = .spaceMoveFailed
+                    currentPlan = StashDegradationPolicy.nextFallback(
+                        after: .privateSpace,
+                        capabilities: spaceBridge.capabilities,
+                        reason: .spaceMoveFailed
+                    )
+                    continue
+                }
+                let updated = records.map { rec in
+                    var copy = rec
+                    copy.stashMethod = .privateSpace
+                    copy.stashSpaceID = stashSpaceID
+                    return copy
+                }
+                return StashExecutionResult(
+                    records: updated,
+                    methodUsed: .privateSpace,
+                    degradationReason: degradationReason,
+                    stashSpaceID: stashSpaceID
+                )
+
+            case .alphaOffscreenHide:
+                var hiddenRecords: [StashedWindowRecord] = []
+                var parkedEntries: [(windowID: WindowID, originalFrame: PersistedRect)] = []
+                var alphaFailed = false
+                for record in records {
+                    if spaceBridge.setWindowAlpha(0.0, for: record.windowID) {
+                        hiddenRecords.append(record)
+                        if let frameParker,
+                           frameParker.parkOffscreen(windowID: record.windowID, originalFrame: record.originalFrame),
+                           let originalFrame = record.originalFrame {
+                            parkedEntries.append((record.windowID, originalFrame))
+                        }
+                    } else {
+                        alphaFailed = true
+                        break
+                    }
+                }
+                if alphaFailed {
+                    for (wid, originalFrame) in parkedEntries.reversed() {
+                        _ = frameParker?.restoreFrame(windowID: wid, originalFrame: originalFrame)
+                    }
+                    for rec in hiddenRecords {
+                        _ = spaceBridge.setWindowAlpha(rec.originalAlpha, for: rec.windowID)
+                    }
+                    degradationReason = .alphaSetFailed
+                    currentPlan = StashDegradationPolicy.nextFallback(
+                        after: .alphaOffscreenHide,
+                        capabilities: spaceBridge.capabilities,
+                        reason: .alphaSetFailed
+                    )
+                    continue
+                }
+                let updated = records.map { rec in
+                    var copy = rec
+                    copy.stashMethod = .alphaOffscreenHide
+                    copy.stashSpaceID = nil
+                    return copy
+                }
+                return StashExecutionResult(
+                    records: updated,
+                    methodUsed: .alphaOffscreenHide,
+                    degradationReason: degradationReason,
+                    stashSpaceID: nil
+                )
+
+            case .miniaturizeHide:
+                guard let miniaturizer else {
+                    try? journal.removeRestoredWindows(windowIDs)
+                    throw WindowSpaceStashError.allDegradationMethodsFailed(degradationReason)
+                }
+                var miniaturizedIDs: [WindowID] = []
+                var anyFailed = false
+                for record in records {
+                    if miniaturizer.miniaturize(windowID: record.windowID) {
+                        miniaturizedIDs.append(record.windowID)
+                    } else {
+                        anyFailed = true
+                        break
+                    }
+                }
+                if anyFailed {
+                    for wid in miniaturizedIDs {
+                        _ = miniaturizer.unminiaturize(windowID: wid)
+                    }
+                    try? journal.removeRestoredWindows(windowIDs)
+                    throw WindowSpaceStashError.allDegradationMethodsFailed(degradationReason)
+                }
+                let updated = records.map { rec in
+                    var copy = rec
+                    copy.stashMethod = .miniaturizeHide
+                    copy.stashSpaceID = nil
+                    copy.wasMiniaturized = true
+                    return copy
+                }
+                return StashExecutionResult(
+                    records: updated,
+                    methodUsed: .miniaturizeHide,
+                    degradationReason: degradationReason,
+                    stashSpaceID: nil
+                )
+            }
+        }
+
+        try? journal.removeRestoredWindows(windowIDs)
+        throw WindowSpaceStashError.allDegradationMethodsFailed(degradationReason)
+    }
+
+    private func restoreSingleEntry(
+        _ entry: StashedWindowRecord,
+        targetSpaceID: CGSSpaceID?
+    ) -> Bool {
+        let safeAlpha: Float = entry.originalAlpha > 0.01 ? entry.originalAlpha : 1.0
+
+        switch entry.stashMethod {
+        case .privateSpace:
+            guard let targetSpaceID else {
+                return false
+            }
+            let moved = spaceBridge.moveWindows([entry.windowID], toManagedSpace: targetSpaceID)
+            if spaceBridge.capabilities.windowAlpha {
+                _ = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+            }
+            return moved
+
+        case .alphaOffscreenHide:
+            if let originalFrame = entry.originalFrame {
+                _ = frameParker?.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
+            }
+            return spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+
+        case .miniaturizeHide:
+            if let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
+                return liveVisibility.unminiaturize(windowID: entry.windowID, fallbackOriginalFrame: entry.originalFrame)
+            }
+            return miniaturizer?.unminiaturize(windowID: entry.windowID) ?? false
+        }
+    }
+
+    static func resolveTargetUserSpace(
+        for entry: StashedWindowRecord,
+        displays: [ManagedDisplaySpacesSnapshot],
+        fallbackTargetSpaceID: CGSSpaceID?
+    ) -> CGSSpaceID? {
+        if let originalSpaceID = entry.originalSpaceID {
+            for display in displays {
+                if let space = display.spaces.first(where: { $0.spaceID == originalSpaceID }),
+                   space.type == .user {
+                    return originalSpaceID
+                }
+            }
+        }
+
+        if let displayUUID = entry.displayUUID,
+           let matchedDisplay = displays.first(where: { $0.displayIdentifier == displayUUID }) {
+            if let current = matchedDisplay.currentSpaceID,
+               matchedDisplay.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+            if let firstUser = matchedDisplay.spaces.first(where: { $0.type == .user }) {
+                return firstUser.spaceID
+            }
+        }
+
+        for display in displays {
+            if let current = display.currentSpaceID,
+               display.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+            if let firstUser = display.spaces.first(where: { $0.type == .user }) {
+                return firstUser.spaceID
+            }
+        }
+
+        return fallbackTargetSpaceID
+    }
+}

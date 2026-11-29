@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenStage v0.0.1 — 文档、快捷键预设与 28 家 BYO-Key AI 服务商</title>
+  <meta name="description" content="OpenStage (v0.0.1) 官方技术文档：TCC 权限与自签名恢复、Window Modes、TabStack / NativeStack、68 动作快捷键（Standard / European 预设）、38 种触控板手势、17 吸附热区、28 家 BYO-Key AI 服务商与 openstage:// 自动化路由。">
+  <link rel="icon" type="image/svg+xml" href="assets/openstage-logo.svg">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="i18n.js"></script>
+  <script defer src="docs.js"></script>
+  <script defer src="app.js"></script>
+  <style>
+    .docs-hero {
+      margin-top: 24px;
+      padding: clamp(22px, 3vw, 32px);
+      display: grid;
+      gap: 14px;
+    }
+    .docs-hero h1 {
+      margin: 0;
+      font-size: clamp(1.65rem, 3vw, 2.35rem);
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      line-height: 1.18;
+    }
+    .docs-hero p {
+      margin: 0;
+      color: var(--text-secondary);
+      max-width: 74ch;
+      font-size: 0.98rem;
+    }
+    .docs-hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .docs-section {
+      padding: 24px;
+      scroll-margin-top: 86px;
+    }
+    .docs-section.is-shortcut-flash {
+      animation: sectionPulse 700ms ease;
+    }
+    .docs-section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .docs-section-head h2 {
+      margin: 0;
+      font-size: 1.38rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .docs-section-lead {
+      margin: 6px 0 0;
+      color: var(--text-secondary);
+      font-size: 0.92rem;
+      max-width: 72ch;
+    }
+    .docs-subgrid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .docs-subgrid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .docs-mini-card {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--glass-border);
+      background: var(--glass-subtle);
+      display: grid;
+      gap: 6px;
+      align-content: start;
+    }
+    .docs-mini-card h3 {
+      margin: 0;
+      font-size: 0.96rem;
+      font-weight: 650;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .docs-mini-card p,
+    .docs-mini-card ul {
+      margin: 0;
+      font-size: 0.86rem;
+      color: var(--text-secondary);
+    }
+    .docs-mini-card ul {
+      padding-left: 18px;
+      display: grid;
+      gap: 4px;
+    }
+    .docs-callout {
+      margin-top: 14px;
+      padding: 12px 15px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--accent-ring);
+      background: var(--accent-soft);
+      font-size: 0.87rem;
+      color: var(--text-primary);
+    }
+    .docs-cat-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .docs-cat-btn {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-subtle);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .docs-cat-btn:hover {
+      border-color: var(--accent);
+    }
+    .docs-cat-btn.is-active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .docs-zones-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .zone-card {
+      padding: 11px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-subtle);
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+    .zone-preview {
+      width: 44px;
+      height: 30px;
+      border-radius: 6px;
+      border: 1px solid var(--glass-border-strong);
+      background: var(--kbd-bg);
+      position: relative;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    .zone-preview-fill {
+      position: absolute;
+      background: var(--accent);
+      opacity: 0.82;
+      border-radius: 3px;
+    }
+    .zone-meta {
+      display: grid;
+      gap: 3px;
+      min-width: 0;
+    }
+    .zone-title {
+      font-size: 0.83rem;
+      font-weight: 650;
+      line-height: 1.25;
+    }
+    .zone-sub {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.73rem;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+    }
+    .gestures-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .gesture-group-card {
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-subtle);
+      display: grid;
+      gap: 7px;
+      align-content: start;
+    }
+    .gesture-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.88rem;
+      font-weight: 650;
+    }
+    .gesture-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .gesture-chip {
+      font-size: 0.74rem;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--kbd-bg);
+      border: 1px solid var(--glass-border);
+      color: var(--text-secondary);
+    }
+    .gesture-chip.is-default {
+      background: var(--accent-soft);
+      border-color: var(--accent-ring);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .docs-empty-row td {
+      text-align: center;
+      padding: 22px 14px;
+      color: var(--text-secondary);
+    }
+    .mono-url {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--accent);
+      word-break: break-all;
+    }
+    @media (max-width: 900px) {
+      .docs-subgrid,
+      .docs-subgrid-3 {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body data-page-title-key="doc.title.docs">
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand-link" href="index.html#overview">
+        <img src="assets/openstage-logo.svg" alt="OpenStage Logo" width="28" height="28">
+        <span>OpenStage</span>
+        <span class="version-tag">v0.0.1</span>
+      </a>
+
+      <nav class="nav-pills" aria-label="Main navigation">
+        <a class="nav-pill" href="index.html#overview">
+          <span class="nav-label" data-i18n="nav.overview">概览</span>
+        </a>
+        <a class="nav-pill" href="index.html#stages">
+          <span class="nav-label" data-i18n="nav.stages">工作台</span>
+        </a>
+        <a class="nav-pill" href="index.html#layouts">
+          <span class="nav-label" data-i18n="nav.layouts">布局</span>
+        </a>
+        <a class="nav-pill" href="index.html#controls">
+          <span class="nav-label" data-i18n="nav.controls">轮盘与切换器</span>
+        </a>
+        <a class="nav-pill" href="index.html#compare">
+          <span class="nav-label" data-i18n="nav.compare">对比与隐私</span>
+        </a>
+        <a class="nav-pill" href="index.html#install">
+          <span class="nav-label" data-i18n="nav.install">开源与文档</span>
+        </a>
+        <a class="nav-pill is-active" href="docs.html" data-i18n="nav.docs_link">文档参考</a>
+      </nav>
+
+      <div class="header-controls">
+        <button id="theme-toggle" class="icon-btn" type="button" data-theme-state="auto" data-i18n-aria="nav.theme_aria" aria-label="切换明暗主题">
+          <span aria-hidden="true">◐</span>
+          <span id="theme-toggle-label" data-i18n="nav.theme_auto">跟随系统</span>
+        </button>
+        <button id="lang-toggle" class="icon-btn" type="button" data-i18n="nav.lang_btn" data-i18n-aria="nav.lang_aria" aria-label="Switch to English">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="glass-panel docs-hero">
+      <div class="docs-hero-badges">
+        <span class="badge badge-ok">GNU GPL-3.0 · v0.0.1</span>
+        <span class="badge badge-accent" data-docs-i18n="hero.badge_actions">68 动作快捷键 · 38 触控板手势</span>
+        <span class="badge" data-docs-i18n="hero.badge_zones">17 吸附热区 · 28 家 AI 预设</span>
+        <span class="badge" data-docs-i18n="hero.badge_sip">SIP 全程开启 · 零遥测</span>
+      </div>
+      <h1 data-i18n="docs.hero_title">OpenStage v0.0.1 技术文档与快捷键参考</h1>
+      <p data-i18n="docs.hero_lead">涵盖首启 TCC 权限与自签名恢复、Standard / European 双快捷键预设（68 个动作）、38 种触控板手势、窗口模式、17 个吸附热区、openstage:// URL 路由与 28 家 BYO-Key AI 服务商清单。</p>
+      <p class="hero-shortcut-bar" data-docs-i18n-html="hero.jump_hint">按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可在下方 6 个文档章节间快速跳转（在搜索框输入时自动避让）。</p>
+    </section>
+
+    <div class="docs-layout">
+      <aside class="glass-panel docs-sidebar" aria-label="Documentation sections">
+        <a class="docs-nav-link is-active" href="#getting-started" data-docs-nav="getting-started" data-i18n="docs.side_start">快速上手与 TCC</a>
+        <a class="docs-nav-link" href="#window-modes" data-docs-nav="window-modes" data-docs-i18n="side.modes">窗口模式与 TabStack</a>
+        <a class="docs-nav-link" href="#shortcuts" data-docs-nav="shortcuts" data-i18n="docs.side_shortcuts">快捷键预设 (68)</a>
+        <a class="docs-nav-link" href="#snap-zones" data-docs-nav="snap-zones" data-docs-i18n="side.snap">17 吸附热区</a>
+        <a class="docs-nav-link" href="#ai-staging" data-docs-nav="ai-staging" data-i18n="docs.side_ai">28 家 AI 服务商</a>
+        <a class="docs-nav-link" href="#url-diagnostics" data-docs-nav="url-diagnostics" data-docs-i18n="side.url">openstage:// 与诊断</a>
+      </aside>
+
+      <div class="docs-content">
+        <!-- Section 1: Getting Started & TCC Permissions -->
+        <section id="getting-started" class="glass-panel docs-section" data-section-index="1">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-i18n="docs.start_title">快速上手与 TCC 权限恢复</h2>
+              <p class="docs-section-lead" data-docs-i18n="start.lead">源码编译、打包 DMG、9 门禁 E2E 验证，以及 macOS 14.0+ 所需的系统 TCC 权限边界（无需关闭 SIP，零遥测）。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥1</kbd></span>
+          </div>
+
+          <div class="glass-card" style="padding: 16px;">
+            <div class="copy-row">
+              <strong style="font-size: 0.94rem;" data-docs-i18n="start.cmd_title">本地编译、测试、DMG 打包与 E2E 命令</strong>
+              <button class="btn btn-xs" type="button" data-copy-target="docs-build-commands" data-i18n="install.copy_btn">复制命令</button>
+            </div>
+            <pre id="docs-build-commands" class="code-block">swift test --disable-sandbox --no-parallel -j 2 -Xswiftc -warnings-as-errors
+./scripts/build_app.sh --configuration release --disable-sandbox
+codesign --verify --deep --strict build/OpenStage.app
+./scripts/package_dmg.sh --rebuild
+./scripts/verify_e2e.sh --strict-m8 --skip-build</pre>
+          </div>
+
+          <div class="docs-subgrid-3">
+            <article class="docs-mini-card">
+              <h3>
+                <span data-docs-i18n="start.tcc1_t">辅助功能 (Accessibility)</span>
+                <span class="badge badge-ok" data-docs-i18n="badge.required">必需</span>
+              </h3>
+              <p data-docs-i18n="start.tcc1_d">用于读取与调整窗口位置/尺寸，驱动 Stage 瞬切、17 吸附热区、TabStack 窗格与 NativeStack。切回 OpenStage 时自动通过 NSApplication.didBecomeActiveNotification 刷新授权状态。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3>
+                <span data-docs-i18n="start.tcc2_t">屏幕录制 (Screen Recording)</span>
+                <span class="badge" data-docs-i18n="badge.optional">可选</span>
+              </h3>
+              <p data-docs-i18n="start.tcc2_d">仅在打开 ⌘Tab 切换器或 Stages Bar 缩略图时，通过 ScreenCaptureKit 在内存中采集实时窗口预览。永不写盘、不录屏、不联网上传；未授权时自动回退为高清应用图标。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3>
+                <span data-docs-i18n="start.tcc3_t">自动化 (Automation)</span>
+                <span class="badge" data-docs-i18n="badge.optional">可选</span>
+              </h3>
+              <p data-docs-i18n="start.tcc3_d">仅在你使用 Saved Workspaces 保存/恢复 7 款浏览器标签页（Safari、Chrome、Arc、Brave、Edge、Vivaldi、Zen / Firefox）或终端动作时按应用请求。内置「Test Browser Automation」进度检测与拒绝引导。</p>
+            </article>
+          </div>
+
+          <div class="docs-subgrid">
+            <div class="docs-mini-card">
+              <h3 data-docs-i18n="start.adhoc_t">自签名重编后 TCC 失效恢复</h3>
+              <p data-docs-i18n-html="start.adhoc_d">从源码重新编译 ad-hoc 签名的 <code>build/OpenStage.app</code> 会更换二进制 CDHash。若系统仍勾选旧条目导致无响应，可在 Onboarding / Settings 点击「重置 TCC 辅助功能权限」或执行 <code>tccutil reset Accessibility com.openstage.macos</code> 后重新勾选。</p>
+            </div>
+            <div class="docs-mini-card">
+              <h3 data-docs-i18n="start.sip_t">零 SIP 降级 · 零输入监控 · 零遥测</h3>
+              <p data-docs-i18n="start.sip_d">建议在系统设置 → 桌面与程序坞关闭 macOS 自带「台前调度」。OpenStage 全程保持 SIP 开启，无需 Input Monitoring，不含任何账号、Analytics、Cookie 或商业授权校验。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 2: Window Modes & TabStack / NativeStack -->
+        <section id="window-modes" class="glass-panel docs-section" data-section-index="2">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-i18n="docs.modes_title">窗口模式与 TabStack / NativeStack 机制</h2>
+              <p class="docs-section-lead" data-i18n="docs.modes_body">OpenStage 为每个 Stage 的每块显示器独立记忆窗口模式：Enhanced Native（支持 NativeStack ⌥ 拖拽叠组与双标签 Split View）、TabStack（BSP/预设窗格树、四边标签栏、Icons Only 窄条、Auto-hide、Ghost Frame 像素预览）以及 Bento Box（经典网格预设）。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥2</kbd></span>
+          </div>
+
+          <div class="docs-subgrid">
+            <article class="docs-mini-card">
+              <h3>
+                <span data-docs-i18n="modes.m1_t">Enhanced Native 与 NativeStack</span>
+                <kbd>⌃⌥6</kbd>
+              </h3>
+              <ul>
+                <li data-docs-i18n="modes.m1_l1">保留自由浮动桌面语义，适合需要不规则重叠窗口的副屏或参考屏。</li>
+                <li data-docs-i18n="modes.m1_l2">按住 ⌥ 拖拽窗口（或悬停延迟）即可在原生窗口上原地叠组形成 NativeStack 浮动标签组。</li>
+                <li data-docs-i18n="modes.m1_l3">NativeStack 支持组内两标签页 Split View 并排对比与拖拽调整分割比例。</li>
+                <li data-docs-i18n="modes.m1_l4">支持 TabStack ↔ Native 无损双向转换：切回 Native 恢复各窗口自然 Frame，切入 TabStack 保留窗格分组。</li>
+              </ul>
+            </article>
+
+            <article class="docs-mini-card">
+              <h3>
+                <span data-docs-i18n="modes.m2_t">TabStack 多应用分屏标签</span>
+                <kbd>⌃⌥8</kbd>
+              </h3>
+              <ul>
+                <li data-docs-i18n="modes.m2_l1">标签栏支持 Top / Bottom / Left / Right 四边停靠；左右竖排支持 32–48pt Icons Only 窄条 + 悬停标题气泡，宽栏可滚动。</li>
+                <li data-docs-i18n="modes.m2_l2">真 Auto-hide 模式收起为微小边缘拉手，鼠标悬停即滑出完整不透明标签栏。</li>
+                <li data-docs-i18n="modes.m2_l3">提供 Compact / Comfortable / Custom 视觉样式（窗格与标签内边距、透明度、标签宽窄风格、对比文字色、大屏高度等比缩放）。</li>
+                <li data-docs-i18n="modes.m2_l4">内置新窗口落位规则（Active / Adjacent / Own Pane）、布局选择器线框预览与单布局快捷键。</li>
+              </ul>
+            </article>
+          </div>
+
+          <div class="docs-subgrid-3">
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="modes.c1_t">拖拽热区 · Ghost Frame · 空窗格</h3>
+              <p data-docs-i18n="modes.c1_d">拖入窗格显示双目标热区：Join as Tab、⌥ 虚线 Drop to Swap、四边 Split % 预览及底部 Source: Pane Closes 提示。拖动分割线实时显示应用图标、标题与 W × H 像素 Ghost Frame；空窗格展示全尺寸毛玻璃占位窗（Drag a window here + Launch app here）。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="modes.c2_t">Reflow as Grid · MRU · Raise Floats</h3>
+              <p data-docs-i18n-html="modes.c2_d">按 <kbd>⌘⌥G</kbd> 一键执行 Reflow as Grid 重排为均衡网格；支持 Raise Floats 提升浮动窗、各窗格独立 MRU 标签回退、拖文件悬停后台标签自动激活，以及绿灯缩放按钮悬停菜单（Move &amp; Resize / Fill &amp; Arrange / Zoom Pane）。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="modes.c3_t">安全关闭 · Helper 清理 · Bento Box</h3>
+              <p data-docs-i18n="modes.c3_d">右键标签提供安全 Quit App（按住 ⌥ 变为 Relaunch App），并主动清理 Claude / ChatGPT / Discord / WeChat 等后台 Helper 幽灵残留标签。Bento Box (⌃⌥7) 作为经典传统网格预设继续可选保留。</p>
+            </article>
+          </div>
+        </section>
+
+        <!-- Section 3: Interactive Keyboard / Mouse / Trackpad Shortcuts Reference -->
+        <section id="shortcuts" class="glass-panel docs-section" data-section-index="3">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-i18n="docs.sc_title">快捷键速查表（支持预设切换与实时过滤）</h2>
+              <p class="docs-section-lead" data-docs-i18n="sc.lead">OpenStage 采用「键盘 / 鼠标 / 触控板」三轨并行绑定（支持单键快捷键），完整列出全部 68 个动作，提供 Standard（⌥1–5 / ⌃⌥）与 European（⌃⌥1–5 / ⌘⌥ / ⌘&lt;）双预设，严格对齐 ShortcutPreset.swift 真实键位（Center 2/3 为 ⌃⌥Y，Almost Maximize 为 ⌃⌥R）。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥3</kbd></span>
+          </div>
+
+          <div class="docs-filter-row">
+            <input id="docs-shortcut-search" class="docs-search-input" type="search" data-i18n-placeholder="docs.sc_search_ph" placeholder="搜索动作名称、分类或键位（如 ⌃⌥Y、TabStack、Stage）…" aria-label="Search shortcuts">
+            <div class="seg-group" role="group" aria-label="Shortcut preset">
+              <button id="preset-btn-standard" class="seg-btn is-active" type="button" data-preset="standard" data-i18n="docs.sc_preset_std">Standard（默认 ⌥1–5 / ⌃⌥）</button>
+              <button id="preset-btn-european" class="seg-btn" type="button" data-preset="european" data-i18n="docs.sc_preset_eu">European（⌃⌥1–5 / ⌘⌥ / ⌘&lt;）</button>
+            </div>
+            <span id="docs-shortcut-count" class="badge badge-accent">68</span>
+          </div>
+
+          <div id="docs-category-tabs" class="docs-cat-bar" role="tablist" aria-label="Shortcut categories"></div>
+
+          <div class="table-scroll">
+            <table class="studio-table">
+              <thead>
+                <tr>
+                  <th data-docs-i18n="sc.th_cat">分类</th>
+                  <th data-docs-i18n="sc.th_action">动作 (Action)</th>
+                  <th data-docs-i18n="sc.th_key">键盘快捷键</th>
+                  <th data-docs-i18n="sc.th_alt">鼠标 / 触控板轨</th>
+                  <th data-docs-i18n="sc.th_note">说明</th>
+                </tr>
+              </thead>
+              <tbody id="docs-shortcut-tbody"></tbody>
+            </table>
+          </div>
+
+          <div style="margin-top: 20px;">
+            <div class="docs-section-head" style="margin-bottom: 10px;">
+              <div>
+                <h3 style="margin: 0; font-size: 1.08rem;" data-docs-i18n="gestures.title">38 种触控板多点手势总览（TrackpadGesture.swift）</h3>
+                <p class="docs-section-lead" style="font-size: 0.86rem;" data-docs-i18n="gestures.lead">底层通过 MultitouchSupport.framework 识别 7 大类共 38 种手势。默认仅启用「四指轻点 → 呼出 Snap Wheel」，绝不劫持系统三指切换空间或四指捏合启动台。</p>
+              </div>
+              <span class="badge badge-ok">38 Gestures</span>
+            </div>
+            <div id="docs-gestures-grid" class="gestures-grid"></div>
+          </div>
+        </section>
+
+        <!-- Section 4: 17 Snap Zones Visual Grid -->
+        <section id="snap-zones" class="glass-panel docs-section" data-section-index="4">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-docs-i18n="snap.title">17 个吸附热区几何图（SnapEngine）</h2>
+              <p class="docs-section-lead" data-docs-i18n="snap.lead">包含 4 个二分屏、4 个四分屏、3 个三分屏、3 个三分之二屏，以及 Maximize、Center（65% × 75%）和 Almost Maximize（90% × 90%），同时复用 6 枚原生矢量三分/三分之二 CustomSymbols。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥4</kbd></span>
+          </div>
+
+          <div class="snap-glyphs-grid">
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/third_left.svg" alt="Left Third glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_l3">左三分之一</div>
+                <div class="zone-sub">third_left.svg · <kbd>⌃⌥A</kbd></div>
+              </div>
+            </div>
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/third_center.svg" alt="Center Third glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_c3">中三分之一</div>
+                <div class="zone-sub">third_center.svg · <kbd>⌃⌥S</kbd></div>
+              </div>
+            </div>
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/third_right.svg" alt="Right Third glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_r3">右三分之一</div>
+                <div class="zone-sub">third_right.svg · <kbd>⌃⌥D</kbd></div>
+              </div>
+            </div>
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/two_thirds_left.svg" alt="Left Two-Thirds glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_l23">左三分之二</div>
+                <div class="zone-sub">two_thirds_left.svg · <kbd>⌃⌥Q</kbd></div>
+              </div>
+            </div>
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/center_two_thirds.svg" alt="Center Two-Thirds glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_c23">居中三分之二</div>
+                <div class="zone-sub">center_two_thirds.svg · <kbd>⌃⌥Y</kbd></div>
+              </div>
+            </div>
+            <div class="snap-glyph-card">
+              <img src="assets/snap-zones/two_thirds_right.svg" alt="Right Two-Thirds glyph" width="24" height="24">
+              <div>
+                <div class="zone-title" data-docs-i18n="snap.g_r23">右三分之二</div>
+                <div class="zone-sub">two_thirds_right.svg · <kbd>⌃⌥W</kbd></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="docs-snap-zones-grid" class="docs-zones-grid"></div>
+        </section>
+
+        <!-- Section 5: BYO-Key AI Staging & 28 Providers -->
+        <section id="ai-staging" class="glass-panel docs-section" data-section-index="5">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-i18n="docs.ai_title">28 家 BYO-Key AI 编排预设（含国内/国际端点与本地模型）</h2>
+              <p class="docs-section-lead" data-i18n="docs.ai_note">所有 API Key 仅保存于 macOS 钥匙串（KeychainSecretStore），绝不写入配置文件或日志；Ollama / LM Studio（127.0.0.1）免 Key 离线可用，且未填 Key 时也可使用 Prompt 预览与排除应用标题脱敏检查。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥5</kbd></span>
+          </div>
+
+          <div class="docs-subgrid-3" style="margin-top: 0; margin-bottom: 14px;">
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="ai.f1_t">国内 / 国际端点与钥匙串存储</h3>
+              <p data-docs-i18n="ai.f1_d">支持一键切换国内直连（DeepSeek、Moonshot Kimi、智谱 GLM、通义千问 DashScope、MiniMax、SiliconFlow）与国际/自定义 OpenAI 兼容端点。API Key 仅存 macOS Keychain，零托管服务端与订阅付费。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="ai.f2_t">免 Key Prompt 预览 & 脱敏自检</h3>
+              <p data-docs-i18n="ai.f2_d">未填写任何 API Key 也可按 ⌥Z 打开 AI 编排，查看完整 System/User Prompt 预览并核验 Excluded Apps 窗口标题脱敏结果；仅发送应用名、Bundle ID、未排除标题与屏幕尺寸，绝不传截图。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3 data-docs-i18n="ai.f3_t">Change Request 多轮审阅追问</h3>
+              <p data-docs-i18n="ai.f3_d">AI 生成 15 种原子布局动作草稿后进入审阅预览，可在底部输入 Change request 连续追问微调（如“把微信移到副屏右上角”），确认后再事务性应用，失败自动回滚。</p>
+            </article>
+          </div>
+
+          <div id="docs-provider-filters" class="docs-cat-bar" role="tablist" aria-label="AI provider region filter"></div>
+          <div id="docs-providers-grid" class="providers-grid"></div>
+        </section>
+
+        <!-- Section 6: openstage:// URL Scheme & Diagnostics -->
+        <section id="url-diagnostics" class="glass-panel docs-section" data-section-index="6">
+          <div class="docs-section-head">
+            <div>
+              <h2 data-i18n="docs.url_title">openstage:// URL Scheme 自动化路由与诊断恢复</h2>
+              <p class="docs-section-lead" data-docs-i18n="url.lead">可通过 Raycast、Alfred、macOS 快捷指令或终端 open 命令直接触发全部 23 条 OpenStageRoute 深度链接路由（下表按 20 组高频路由呈现），并借助菜单栏内置诊断工具安全排查问题。</p>
+            </div>
+            <span class="section-shortcut-hint"><kbd>⌥6</kbd></span>
+          </div>
+
+          <div class="table-scroll">
+            <table class="studio-table">
+              <thead>
+                <tr>
+                  <th data-docs-i18n="url.th_route">URL 路由示例</th>
+                  <th data-docs-i18n="url.th_scope">作用域</th>
+                  <th data-docs-i18n="url.th_desc">行为说明</th>
+                </tr>
+              </thead>
+              <tbody id="docs-url-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="docs-subgrid-3">
+            <article class="docs-mini-card">
+              <h3><code>Restart OpenStage</code></h3>
+              <p data-docs-i18n="diag.d1">菜单栏底部的快速重启入口：平滑释放 EventTap / 私有 Space 暂存引用后重新拉起实例，用于系统更新或显示器拓扑剧烈变化后的就地刷新。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3><code>Rescue Windows…</code></h3>
+              <p data-docs-i18n="diag.d2">窗口自救工具：扫描并立即拉回被误暂存、移出屏幕边界或因异常降级隐藏的窗口（与 WindowStashWatchdog 崩溃恢复协同）。</p>
+            </article>
+            <article class="docs-mini-card">
+              <h3><code>Reveal Diagnostic Log…</code></h3>
+              <p data-docs-i18n="diag.d3">在 Finder 中定位 10MB 滚动脱敏诊断日志；自动剥离 API Key、Token 与敏感窗口内容。菜单栏本身亦支持模块化勾选与拖拽排序。</p>
+            </article>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span data-i18n="footer.meta">OpenStage v0.0.1 · GNU GPL-3.0 开源软件 · 零遥测、零 Cookie、纯静态站点</span>
+      <div class="footer-links">
+        <a href="https://github.com/sbraveyoung/openstage" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">GitHub 仓库</a>
+        <a href="index.html" data-docs-i18n="footer.home">返回首页</a>
+        <a href="llms-zh.txt">llms-zh.txt</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://github.com/sbraveyoung/openstage/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.license">GPL-3.0 协议</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="hud-toast" class="hud-toast" role="status" aria-live="polite"></div>
+</body>
+</html>

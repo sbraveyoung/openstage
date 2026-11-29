@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>OpenStage</string>
+    <key>CFBundleExecutable</key>
+    <string>OpenStage</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.openstage.macos</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>OpenStage</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.1</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.openstage.macos.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>openstage</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>OpenStage uses Accessibility access to inspect, resize, move, and organize application windows into stages and layouts.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>OpenStage uses Screen Recording only to show live window previews in the Switcher and Stages Bar. Nothing is recorded, saved, or sent anywhere.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>OpenStage uses Automation access to save and restore browser tabs and execute user-configured application workflows.</string>
+</dict>
+</plist>

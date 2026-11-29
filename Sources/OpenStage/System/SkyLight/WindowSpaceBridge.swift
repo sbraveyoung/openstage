@@ -1,0 +1,264 @@
+import OpenStagePersistence
+import CoreGraphics
+import Foundation
+import os
+
+/// High-level coordinator over `SkyLightBridging` providing balanced compositor freeze/thaw
+/// (`CGSDisableUpdate` / `CGSReenableUpdate`) and private/managed space operations.
+public final class WindowSpaceBridge: @unchecked Sendable {
+    private struct SpaceState {
+        var cachedStashSpaceID: CGSSpaceID?
+    }
+
+    private struct FreezeState {
+        var freezeDepth: Int = 0
+        var freezeConnectionID: CGSConnectionID?
+    }
+
+    public let bridge: any SkyLightBridging
+    private let stateLock = OSAllocatedUnfairLock<SpaceState>(initialState: SpaceState())
+    private let stashSpaceLifecycleLock = NSLock()
+    private let freezeLock = NSLock()
+    private var freezeState = FreezeState()
+
+    public init(bridge: any SkyLightBridging = SkyLightBridge()) {
+        self.bridge = bridge
+    }
+
+    public var capabilities: SkyLightCapabilities {
+        bridge.capabilities
+    }
+
+    public var isCompositorFrozen: Bool {
+        freezeLock.withLock { freezeState.freezeDepth > 0 }
+    }
+
+    public var currentFreezeDepth: Int {
+        freezeLock.withLock { freezeState.freezeDepth }
+    }
+
+    public var ownedStashSpaceID: CGSSpaceID? {
+        stateLock.withLock { $0.cachedStashSpaceID }
+    }
+
+    @discardableResult
+    public func freezeCompositor() -> Bool {
+        freezeLock.withLock {
+            if freezeState.freezeDepth == 0 {
+                guard let cid = bridge.mainConnectionID() else { return false }
+                let status = bridge.disableUpdate(connectionID: cid)
+                if status != 0 {
+                    OpenStageLog.skylight.warning("CGSDisableUpdate returned non-zero status \(status)")
+                    return false
+                }
+                freezeState.freezeConnectionID = cid
+                freezeState.freezeDepth = 1
+                return true
+            }
+            freezeState.freezeDepth += 1
+            return true
+        }
+    }
+
+    @discardableResult
+    public func thawCompositor() -> Bool {
+        freezeLock.withLock {
+            guard freezeState.freezeDepth > 0 else { return true }
+            freezeState.freezeDepth -= 1
+            if freezeState.freezeDepth == 0 {
+                let cid = freezeState.freezeConnectionID
+                freezeState.freezeConnectionID = nil
+                if let cid {
+                    let status = bridge.reenableUpdate(connectionID: cid)
+                    if status != 0 {
+                        OpenStageLog.skylight.error("CGSReenableUpdate returned non-zero status \(status)")
+                    }
+                    return status == 0
+                }
+            }
+            return true
+        }
+    }
+
+    /// Executes `body` under a balanced compositor freeze, guaranteeing `thawCompositor()` even on throw.
+    public func withCompositorFrozen<T>(_ body: () throws -> T) rethrows -> T {
+        let acquired = freezeCompositor()
+        defer {
+            if acquired {
+                _ = thawCompositor()
+            }
+        }
+        return try body()
+    }
+
+    public func withCompositorFrozenAsync<T>(_ body: () async throws -> T) async rethrows -> T {
+        let acquired = freezeCompositor()
+        defer {
+            if acquired {
+                _ = thawCompositor()
+            }
+        }
+        return try await body()
+    }
+
+    public func forceThawIfNeeded() {
+        freezeLock.withLock {
+            guard freezeState.freezeDepth > 0 else { return }
+            freezeState.freezeDepth = 0
+            let cid = freezeState.freezeConnectionID
+            freezeState.freezeConnectionID = nil
+            if let cid {
+                _ = bridge.reenableUpdate(connectionID: cid)
+            }
+        }
+    }
+
+    public func managedDisplaySpaces() -> [ManagedDisplaySpacesSnapshot] {
+        guard let cid = bridge.mainConnectionID() else { return [] }
+        return bridge.copyManagedDisplaySpaces(connectionID: cid)
+    }
+
+    public func activeUserSpaceID(forDisplayUUID displayUUID: String? = nil) -> CGSSpaceID? {
+        let displays = managedDisplaySpaces()
+        if let displayUUID,
+           let matched = displays.first(where: { $0.displayIdentifier == displayUUID }) {
+            if let current = matched.currentSpaceID,
+               matched.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+            if let firstUser = matched.spaces.first(where: { $0.type == .user }) {
+                return firstUser.spaceID
+            }
+        }
+        for display in displays {
+            if let current = display.currentSpaceID,
+               display.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+            if let firstUser = display.spaces.first(where: { $0.type == .user }) {
+                return firstUser.spaceID
+            }
+        }
+        return nil
+    }
+
+    public func isValidManagedUserSpace(_ spaceID: CGSSpaceID) -> Bool {
+        let displays = managedDisplaySpaces()
+        for display in displays {
+            if let space = display.spaces.first(where: { $0.spaceID == spaceID }) {
+                return space.type == .user
+            }
+        }
+        return false
+    }
+
+    public func spacesForWindows(
+        _ windowIDs: [WindowID],
+        mask: CGSSpaceMask = .userAndManaged
+    ) -> [CGSSpaceID] {
+        guard let cid = bridge.mainConnectionID(), !windowIDs.isEmpty else { return [] }
+        return bridge.copySpacesForWindows(connectionID: cid, mask: mask, windowIDs: windowIDs)
+    }
+
+    /// Filters `candidateIDs` down to windows belonging to any display's currently active Space.
+    /// Returns `nil` when SkyLight space queries are unavailable so callers can fail-open.
+    public func visibleSpaceWindowIDs(from candidateIDs: [WindowID]) -> Set<WindowID>? {
+        guard capabilities.hasSpaceQueries else { return nil }
+        let displays = managedDisplaySpaces()
+        let activeSpaceIDs = Set(displays.compactMap(\.currentSpaceID))
+        guard !activeSpaceIDs.isEmpty else { return nil }
+        guard !candidateIDs.isEmpty else { return [] }
+
+        var visible = Set<WindowID>()
+        for wid in candidateIDs {
+            let winSpaces = spacesForWindows([wid], mask: .allSpaces)
+            if !Set(winSpaces).isDisjoint(with: activeSpaceIDs) {
+                visible.insert(wid)
+            }
+        }
+        return visible
+    }
+
+    public func ensurePrivateStashSpace(level: Int32 = 100) -> CGSSpaceID? {
+        stashSpaceLifecycleLock.lock()
+        defer { stashSpaceLifecycleLock.unlock() }
+        guard let cid = bridge.mainConnectionID() else { return nil }
+        if let existing = stateLock.withLock({ $0.cachedStashSpaceID }),
+           bridge.spaceGetType(connectionID: cid, spaceID: existing) == .privateSpace {
+            return existing
+        }
+
+        guard let created = bridge.spaceCreate(connectionID: cid, type: 1) else {
+            return nil
+        }
+        _ = bridge.spaceSetAbsoluteLevel(connectionID: cid, spaceID: created, level: level)
+        stateLock.withLock { $0.cachedStashSpaceID = created }
+        return created
+    }
+
+    @discardableResult
+    public func destroyPrivateStashSpaceIfOwned() -> Bool {
+        stashSpaceLifecycleLock.lock()
+        defer { stashSpaceLifecycleLock.unlock() }
+        let spaceID = stateLock.withLock { state -> CGSSpaceID? in
+            let sid = state.cachedStashSpaceID
+            state.cachedStashSpaceID = nil
+            return sid
+        }
+        guard let spaceID, let cid = bridge.mainConnectionID() else { return false }
+        return bridge.spaceDestroy(connectionID: cid, spaceID: spaceID) == 0
+    }
+
+    @discardableResult
+    public func destroySpace(_ spaceID: CGSSpaceID) -> Bool {
+        guard spaceID != 0, let cid = bridge.mainConnectionID() else { return false }
+        stateLock.withLock { state in
+            if state.cachedStashSpaceID == spaceID {
+                state.cachedStashSpaceID = nil
+            }
+        }
+        return bridge.spaceDestroy(connectionID: cid, spaceID: spaceID) == 0
+    }
+
+    @discardableResult
+    public func moveWindowsToPrivateSpace(_ windowIDs: [WindowID], spaceID: CGSSpaceID) -> Bool {
+        guard let cid = bridge.mainConnectionID(), !windowIDs.isEmpty, spaceID != 0 else { return false }
+        return bridge.spaceAddWindowsAndRemoveFromSpaces(
+            connectionID: cid,
+            spaceID: spaceID,
+            windowIDs: windowIDs,
+            mask: .userAndManaged
+        )
+    }
+
+    @discardableResult
+    public func moveWindows(_ windowIDs: [WindowID], toManagedSpace spaceID: CGSSpaceID) -> Bool {
+        guard let cid = bridge.mainConnectionID(), !windowIDs.isEmpty, spaceID != 0 else { return false }
+        return bridge.moveWindowsToManagedSpace(
+            connectionID: cid,
+            windowIDs: windowIDs,
+            spaceID: spaceID
+        )
+    }
+
+    @discardableResult
+    public func setWindowAlpha(_ alpha: Float, for windowID: WindowID) -> Bool {
+        guard let cid = bridge.mainConnectionID() else { return false }
+        return bridge.setWindowAlpha(connectionID: cid, windowID: windowID, alpha: alpha) == 0
+    }
+
+    public func getWindowAlpha(for windowID: WindowID) -> Float? {
+        guard let cid = bridge.mainConnectionID() else { return nil }
+        return bridge.getWindowAlpha(connectionID: cid, windowID: windowID)
+    }
+
+    @discardableResult
+    public func setActiveMenuBarDisplay(identifier: String) -> Bool {
+        guard let cid = bridge.mainConnectionID() else { return false }
+        return bridge.setActiveMenuBarDisplayIdentifier(connectionID: cid, identifier: identifier) == 0
+    }
+
+    public func displayIdentifier(for displayID: CGDirectDisplayID) -> String? {
+        bridge.displayIdentifier(for: displayID)
+    }
+}

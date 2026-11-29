@@ -1,0 +1,338 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+import OpenStageCore
+import OpenStageLayout
+import OpenStagePersistence
+import OpenStageSystem
+import OpenStageUI
+import os
+
+/// Domain coordinator managing coalesced live pointer monitors and fallback desktop window discovery (P3-5).
+extension AppContainer {
+    func installLivePointerMonitors() {
+        var monitors: [Any] = []
+        let moveDrainLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let schedulePointerMoveDrain: @Sendable () -> Void = { [weak self] in
+            let shouldSchedule = moveDrainLock.withLock { scheduled -> Bool in
+                if scheduled { return false }
+                scheduled = true
+                return true
+            }
+            guard shouldSchedule else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    moveDrainLock.withLock { $0 = false }
+                    guard let self else { return }
+                    let pt = NSEvent.mouseLocation
+                    self.stagesBarController.handleCursorMoved(toAppKitPoint: pt)
+                    if self.switcherController.isShowing {
+                        self.switcherController.handlePointerMoved(globalAppKitPoint: pt)
+                    }
+                    if self.presetPaneTabOverlayController.autoHideTabBar {
+                        self.presetPaneTabOverlayController.handleCursorMoved(
+                            toAppKitPoint: pt,
+                            isResizingDivider: self.bspResizeOverlayController.isResizingDivider,
+                            dividerFramesCG: self.bspResizeOverlayController.activeDividerCGFrames
+                        )
+                    }
+                    let isExposure = self.desktopExposureMonitor.isExposureActive
+                    let isDraggingLeft = (NSEvent.pressedMouseButtons & 1) != 0
+                    let hasFileDrag = !isExposure && isDraggingLeft && NSPasteboard(name: .drag).canReadObject(
+                        forClasses: [NSURL.self],
+                        options: [.urlReadingFileURLsOnly: true]
+                    )
+                    self.presetPaneTabOverlayController.handleFileDragHover(
+                        atAppKitPoint: hasFileDrag ? pt : nil,
+                        hasFileDragPayload: hasFileDrag
+                    )
+                }
+            }
+        }
+
+        if let localMove = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp],
+            handler: { event in
+                schedulePointerMoveDrain()
+                return event
+            }
+        ) {
+            monitors.append(localMove)
+        }
+        if let globalMove = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp],
+            handler: { _ in
+                schedulePointerMoveDrain()
+            }
+        ) {
+            monitors.append(globalMove)
+        }
+        // Fallback mouse-trigger capture only when CGEventTap is NOT running (e.g. before Accessibility grant);
+        // when CGEventTap IS running, EventTapThread intercepts and consumes mouse triggers directly.
+        if let localClick = NSEvent.addLocalMonitorForEvents(
+            matching: [.otherMouseDown, .rightMouseDown],
+            handler: { [weak self] event in
+                guard let self, !self.hotkeyRouter.isEventTapRunning else { return event }
+                let config = self.snapWheelConfigStore.configuration
+                let isMiddle = config.middleClickTriggerEnabled
+                    && event.type == .otherMouseDown
+                    && event.buttonNumber == 2
+                    && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                let isCtrlOptRight = config.ctrlOptRightClickTriggerEnabled
+                    && event.type == .rightMouseDown
+                    && event.modifierFlags.contains([.control, .option])
+                if isMiddle || isCtrlOptRight {
+                    _ = self.snapWheelController.toggle(
+                        atAppKitPoint: NSEvent.mouseLocation,
+                        holdSource: isMiddle ? .middleMouse : .rightMouse
+                    )
+                    return nil
+                }
+                return event
+            }
+        ) {
+            monitors.append(localClick)
+        }
+        if let globalClick = NSEvent.addGlobalMonitorForEvents(
+            matching: [.otherMouseDown, .rightMouseDown],
+            handler: { [weak self] event in
+                guard let self, !self.hotkeyRouter.isEventTapRunning else { return }
+                let isMiddleEvent = event.type == .otherMouseDown
+                    && event.buttonNumber == 2
+                    && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                let isCtrlOptRightEvent = event.type == .rightMouseDown
+                    && event.modifierFlags.contains([.control, .option])
+                guard isMiddleEvent || isCtrlOptRightEvent else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let config = self.snapWheelConfigStore.configuration
+                        if (isMiddleEvent && config.middleClickTriggerEnabled)
+                            || (isCtrlOptRightEvent && config.ctrlOptRightClickTriggerEnabled) {
+                            _ = self.snapWheelController.toggle(
+                                atAppKitPoint: NSEvent.mouseLocation,
+                                holdSource: isMiddleEvent ? .middleMouse : .rightMouse,
+                                verifyHoldStillActive: true
+                            )
+                        }
+                    }
+                }
+            }
+        ) {
+            monitors.append(globalClick)
+        }
+        // Option + scroll wheel Stage switching (P2-3 `stageOptionScrollEnabled`) with debounce cooldown
+        // so trackpad scroll inertia advances exactly one Stage per gesture.
+        let lastOptionScrollUptime = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+        let handleOptionScroll: @Sendable (NSEvent) -> Bool = { [weak self] event in
+            guard event.modifierFlags.contains(.option),
+                  !event.modifierFlags.contains(.command),
+                  !event.modifierFlags.contains(.control),
+                  event.momentumPhase.isEmpty else {
+                return false
+            }
+            let delta = abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
+                ? event.scrollingDeltaY
+                : event.scrollingDeltaX
+            guard abs(delta) >= 8.0 else { return false }
+            let now = ProcessInfo.processInfo.systemUptime
+            let allowed = lastOptionScrollUptime.withLock { prev -> Bool in
+                guard (now - prev) >= 0.45 else { return false }
+                prev = now
+                return true
+            }
+            guard allowed else { return false }
+            let goNext = delta < 0
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.isStarted,
+                          self.preferencesStore.stageOptionScrollEnabled,
+                          !self.desktopExposureMonitor.isExposureActive,
+                          !self.stageManager.isSwitching,
+                          (ProcessInfo.processInfo.systemUptime - self.stageManager.lastSwitchCompletedUptime) >= 0.45,
+                          self.stageManager.stages.count > 1 else {
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        if goNext {
+                            _ = try? await self?.stageManager.switchToNextStage(reason: .userAction)
+                        } else {
+                            _ = try? await self?.stageManager.switchToPreviousStage(reason: .userAction)
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        if let localScroll = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel],
+            handler: { [weak self] event in
+                guard let self, self.preferencesStore.stageOptionScrollEnabled else { return event }
+                return handleOptionScroll(event) ? nil : event
+            }
+        ) {
+            monitors.append(localScroll)
+        }
+        if let globalScroll = NSEvent.addGlobalMonitorForEvents(
+            matching: [.scrollWheel],
+            handler: { event in
+                _ = handleOptionScroll(event)
+            }
+        ) {
+            monitors.append(globalScroll)
+        }
+        resources.setPointerMonitors(monitors)
+    }
+
+    internal static func liveWindowIDs(
+        from windowInfoList: [[String: Any]],
+        stashedWindowIDs: Set<WindowID>
+    ) -> Set<WindowID> {
+        Set(windowInfoList.compactMap { info -> WindowID? in
+            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  number > 0 else {
+                return nil
+            }
+            let wid = WindowID(number)
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer != 0 {
+                return nil
+            }
+            let isStashed = stashedWindowIDs.contains(wid)
+            if !isStashed,
+               let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+               alpha < 0.02 {
+                return nil
+            }
+            if !isStashed,
+               let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: bounds),
+               rect.width < 80 || rect.height < 60 {
+                return nil
+            }
+            return wid
+        })
+    }
+
+    /// Removes Stage memberships and stale stash journal entries for windows WindowServer no longer knows about.
+    /// Uses `.optionAll` so windows of hidden apps and other Spaces (including stashed ones) stay alive.
+    func pruneDeadStageWindows() {
+        guard runtimeConfiguration.orderPanelsOnScreen else { return }
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return
+        }
+        _ = pruneDeadStageWindows(from: list)
+    }
+
+    @discardableResult
+    internal func pruneDeadStageWindows(from list: [[String: Any]]) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
+        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        let live = Self.liveWindowIDs(from: list, stashedWindowIDs: stashedIDs)
+        guard !live.isEmpty else { return (0, []) }
+        let removedFromStages = (try? stageManager.pruneWindows(notIn: live)) ?? 0
+        let removedFromStash = (try? windowSpaceStash.pruneDeadStashedWindows(notIn: live)) ?? []
+        if removedFromStages > 0 {
+            OpenStageLog.stage.info("Pruned \(removedFromStages) stale window membership(s) from Stages.")
+            stagesBarController.rebuildCards()
+            menuBarManager.refresh()
+        }
+        if !removedFromStash.isEmpty {
+            OpenStageLog.stage.info("Pruned \(removedFromStash.count) dead stashed window(s) from WindowStashJournal.")
+        }
+        return (removedFromStages, removedFromStash)
+    }
+
+    func ensureLiveDesktopWindowsTracked(pruneDeadWindows: Bool = true) async {
+        guard runtimeConfiguration.orderPanelsOnScreen else { return }
+        if permissionsManager.snapshot.accessibility == .granted && windowTracker.windows.isEmpty {
+            await windowTracker.refreshNow()
+        }
+        guard windowTracker.windows.isEmpty else {
+            if pruneDeadWindows {
+                pruneDeadStageWindows()
+            }
+            return
+        }
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return
+        }
+
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let nowDate = Date()
+        let monitors = monitorManager.connectedMonitors()
+        var discovered: [TrackedWindow] = []
+        var seenWindowIDs = Set<UInt32>()
+
+        for info in list {
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha >= 0.02,
+                  (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0,
+                  let widNum = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value, widNum > 0,
+                  let pidInt = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidInt > 0, pidInt != selfPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict),
+                  cgRect.width >= 80, cgRect.height >= 60,
+                  let app = NSRunningApplication(processIdentifier: pid_t(pidInt)),
+                  app.activationPolicy == .regular,
+                  !app.isHidden,
+                  !WindowBehaviorRules.isHelperOrBackgroundBundleID(app.bundleIdentifier),
+                  !popupApps.contains(bundleIdentifier: app.bundleIdentifier),
+                  !stageExcludedApps.contains(bundleIdentifier: app.bundleIdentifier) else {
+                continue
+            }
+
+            // Dedup strictly by CGWindowID so overlapping/tabbed windows at identical frames are preserved.
+            guard seenWindowIDs.insert(widNum).inserted else { continue }
+
+            let windowID = WindowID(widNum)
+            let pid = pid_t(pidInt)
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? app.localizedName
+            let title = (info[kCGWindowName as String] as? String) ?? ""
+            let monitor = monitors.first(where: { $0.frame.intersects(cgRect) }) ?? monitors.first(where: \.isMain) ?? monitors.first
+            let fingerprint = WindowFingerprint(
+                bundleIdentifier: app.bundleIdentifier,
+                processName: ownerName,
+                role: "AXWindow",
+                subrole: "AXStandardWindow",
+                axIdentifier: nil,
+                normalizedTitle: title,
+                approximateSize: cgRect.size
+            )
+            discovered.append(
+                TrackedWindow(
+                    windowID: windowID,
+                    pid: pid,
+                    bundleIdentifier: app.bundleIdentifier,
+                    appName: ownerName,
+                    title: title,
+                    frame: cgRect,
+                    displayStableKey: monitor?.stableKey,
+                    displayID: monitor?.displayID,
+                    isMinimized: false,
+                    isFocused: app.isActive,
+                    isMain: true,
+                    isFullscreen: false,
+                    isHiddenByApp: false,
+                    fingerprint: fingerprint,
+                    lastSeenAt: nowDate
+                )
+            )
+        }
+
+        if !discovered.isEmpty {
+            windowTracker.seedFallbackSnapshotIfEmpty(discovered)
+            stagesBarController.rebuildCards()
+            menuBarManager.refresh()
+        }
+        if pruneDeadWindows {
+            pruneDeadStageWindows()
+        }
+    }
+}

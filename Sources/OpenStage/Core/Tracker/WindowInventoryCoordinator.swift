@@ -1,0 +1,804 @@
+import AppKit
+import OpenStagePersistence
+import OpenStageSystem
+import CoreGraphics
+import Foundation
+
+/// Lightweight `Sendable` descriptor of a running application from `NSWorkspace`.
+public struct RunningApplicationDescriptor: Sendable, Equatable {
+    public let pid: pid_t
+    public let bundleIdentifier: String?
+    public let localizedName: String?
+    public let isRegularActivationPolicy: Bool
+    public let isHidden: Bool
+    public let isActive: Bool
+
+    public init(
+        pid: pid_t,
+        bundleIdentifier: String?,
+        localizedName: String?,
+        isRegularActivationPolicy: Bool = true,
+        isHidden: Bool = false,
+        isActive: Bool = false
+    ) {
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.localizedName = localizedName
+        self.isRegularActivationPolicy = isRegularActivationPolicy
+        self.isHidden = isHidden
+        self.isActive = isActive
+    }
+}
+
+/// Abstracts running application discovery (`NSWorkspace.shared.runningApplications`).
+public protocol RunningApplicationProviding: Sendable {
+    func runningApplications() -> [RunningApplicationDescriptor]
+    func application(for pid: pid_t) -> RunningApplicationDescriptor?
+}
+
+/// Live `NSWorkspace` implementation of `RunningApplicationProviding`.
+public struct LiveRunningApplicationProvider: RunningApplicationProviding, Sendable {
+    public init() {}
+
+    public func runningApplications() -> [RunningApplicationDescriptor] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !Self.isSelfApplication(app) else { return nil }
+            return Self.describe(app)
+        }
+    }
+
+    public func application(for pid: pid_t) -> RunningApplicationDescriptor? {
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              !Self.isSelfApplication(app) else {
+            return nil
+        }
+        return Self.describe(app)
+    }
+
+    private static func isSelfApplication(_ app: NSRunningApplication) -> Bool {
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return true
+        }
+        return app.bundleIdentifier?.lowercased() == "com.openstage.macos"
+    }
+
+    private static func describe(_ app: NSRunningApplication) -> RunningApplicationDescriptor {
+        RunningApplicationDescriptor(
+            pid: app.processIdentifier,
+            bundleIdentifier: app.bundleIdentifier,
+            localizedName: app.localizedName,
+            isRegularActivationPolicy: app.activationPolicy == .regular,
+            isHidden: app.isHidden,
+            isActive: app.isActive
+        )
+    }
+}
+
+/// Abstracts CoreGraphics WindowServer window existence checks for close confirmation.
+public protocol WindowCloseVerifying: Sendable {
+    func isWindowPresentInWindowServer(windowID: WindowID, pid: pid_t) -> Bool
+}
+
+/// Live WindowServer existence verifier backed by `CGWindowListCopyWindowInfo`.
+public struct LiveWindowCloseVerifier: WindowCloseVerifying, Sendable {
+    private let stashedWindowIDsProvider: @Sendable () -> Set<WindowID>
+
+    public init(stashedWindowIDsProvider: @escaping @Sendable () -> Set<WindowID> = { [] }) {
+        self.stashedWindowIDsProvider = stashedWindowIDsProvider
+    }
+
+    public func isWindowPresentInWindowServer(windowID: WindowID, pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionAll],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        let stashed = stashedWindowIDsProvider()
+        return Self.isWindowPresent(windowID: windowID, pid: pid, in: list, stashedWindowIDs: stashed)
+    }
+
+    internal static func isWindowPresent(
+        windowID: WindowID,
+        pid: pid_t,
+        in windowInfoList: [[String: Any]],
+        stashedWindowIDs: Set<WindowID> = []
+    ) -> Bool {
+        for info in windowInfoList {
+            guard let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num == windowID.rawValue else {
+                continue
+            }
+            if let ownerPID = info[kCGWindowOwnerPID as String] as? NSNumber,
+               pid_t(ownerPID.int32Value) != pid {
+                return false
+            }
+            let isStashed = stashedWindowIDs.contains(windowID)
+            if !isStashed {
+                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+                if layer != 0 {
+                    return false
+                }
+                if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue,
+                   alpha < 0.02 {
+                    return false
+                }
+                if let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                   let rect = CGRect(dictionaryRepresentation: bounds),
+                   rect.width < 80 || rect.height < 60 {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+}
+
+/// Tracked window domain model produced by `WindowInventoryCoordinator` and published by `WindowTracker`.
+public struct TrackedWindow: Identifiable, Sendable, Equatable {
+    public var id: WindowID { windowID }
+    public let windowID: WindowID
+    public let pid: pid_t
+    public let bundleIdentifier: String?
+    public let appName: String?
+    public let title: String
+    public let frame: CGRect
+    public let displayStableKey: String?
+    public let displayID: CGDirectDisplayID?
+    public let isMinimized: Bool
+    public let isFocused: Bool
+    public let isMain: Bool
+    public let isFullscreen: Bool
+    public let isHiddenByApp: Bool
+    public let fingerprint: WindowFingerprint
+    public let lastSeenAt: Date
+    public let documentURL: String?
+
+    public init(
+        windowID: WindowID,
+        pid: pid_t,
+        bundleIdentifier: String?,
+        appName: String?,
+        title: String,
+        frame: CGRect,
+        displayStableKey: String?,
+        displayID: CGDirectDisplayID?,
+        isMinimized: Bool,
+        isFocused: Bool,
+        isMain: Bool,
+        isFullscreen: Bool,
+        isHiddenByApp: Bool,
+        fingerprint: WindowFingerprint,
+        lastSeenAt: Date,
+        documentURL: String? = nil
+    ) {
+        self.windowID = windowID
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.appName = appName
+        self.title = title
+        self.frame = frame
+        self.displayStableKey = displayStableKey
+        self.displayID = displayID
+        self.isMinimized = isMinimized
+        self.isFocused = isFocused
+        self.isMain = isMain
+        self.isFullscreen = isFullscreen
+        self.isHiddenByApp = isHiddenByApp
+        self.fingerprint = fingerprint
+        self.lastSeenAt = lastSeenAt
+        self.documentURL = documentURL
+    }
+}
+
+/// Delta and snapshot events emitted by `WindowInventoryCoordinator`.
+public enum WindowInventoryEvent: Sendable, Equatable {
+    case snapshotUpdated([TrackedWindow])
+    case windowAdded(TrackedWindow)
+    case windowUpdated(TrackedWindow)
+    case windowClosed(TrackedWindow)
+    case focusedWindowChanged(WindowID?)
+}
+
+/// Actor coordinating window inventory discovery, AX event coalescing, read-budget awareness,
+/// display mapping, and two-step close confirmation (AX + WindowServer).
+public actor WindowInventoryCoordinator {
+    private let axClient: any AXClientProviding
+    private let scheduler: any AppAXThreadScheduling
+    private let readBudget: AXReadBudget
+    private let topologyProvider: any DisplayTopologyProviding
+    private let appProvider: any RunningApplicationProviding
+    private let closeVerifier: any WindowCloseVerifying
+    private let coalesceInterval: Duration
+    private let closeConfirmationDelay: Duration
+    private let now: @Sendable () -> Date
+    private let sleep: @Sendable (Duration) async throws -> Void
+
+    private var windowsByID: [WindowID: TrackedWindow] = [:]
+    private var focusedWindowIDValue: WindowID?
+    private var dirtyPIDs: Set<pid_t> = []
+    private var pendingCloses: [WindowID: TrackedWindow] = [:]
+    private var coalesceTask: Task<Void, Never>?
+    private var closeConfirmationTask: Task<Void, Never>?
+    private var eventSequence: UInt64 = 0
+    private var continuations: [UUID: AsyncStream<WindowInventoryEvent>.Continuation] = [:]
+    private var sequencedContinuations: [UUID: AsyncStream<(UInt64, WindowInventoryEvent)>.Continuation] = [:]
+
+    public init(
+        axClient: any AXClientProviding,
+        scheduler: any AppAXThreadScheduling,
+        readBudget: AXReadBudget = AXReadBudget(),
+        topologyProvider: any DisplayTopologyProviding,
+        appProvider: any RunningApplicationProviding = LiveRunningApplicationProvider(),
+        closeVerifier: any WindowCloseVerifying = LiveWindowCloseVerifier(),
+        coalesceInterval: Duration = .milliseconds(40),
+        closeConfirmationDelay: Duration = .milliseconds(120),
+        now: @escaping @Sendable () -> Date = { Date() },
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
+        self.axClient = axClient
+        self.scheduler = scheduler
+        self.readBudget = readBudget
+        self.topologyProvider = topologyProvider
+        self.appProvider = appProvider
+        self.closeVerifier = closeVerifier
+        self.coalesceInterval = coalesceInterval
+        self.closeConfirmationDelay = closeConfirmationDelay
+        self.now = now
+        self.sleep = sleep
+    }
+
+    deinit {
+        coalesceTask?.cancel()
+        closeConfirmationTask?.cancel()
+        for continuation in continuations.values {
+            continuation.finish()
+        }
+        for continuation in sequencedContinuations.values {
+            continuation.finish()
+        }
+    }
+
+    public func subscribeEvents() -> AsyncStream<WindowInventoryEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id: id) }
+            }
+        }
+    }
+
+    internal func subscribeSequencedEvents() -> AsyncStream<(UInt64, WindowInventoryEvent)> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.sequencedContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeSequencedContinuation(id: id) }
+            }
+        }
+    }
+
+    internal func refreshAllWithSequence() async -> (windows: [TrackedWindow], sequence: UInt64) {
+        let snapshot = await refreshAll()
+        return (snapshot, eventSequence)
+    }
+
+    internal func refreshWithSequence(pid: pid_t) async -> (windows: [TrackedWindow], sequence: UInt64) {
+        await refresh(pid: pid)
+        return (currentWindows(), eventSequence)
+    }
+
+    internal func refreshDisplayAssignmentsWithSequence() async -> (windows: [TrackedWindow], sequence: UInt64) {
+        await refreshDisplayAssignments()
+        return (currentWindows(), eventSequence)
+    }
+
+    public func currentWindows() -> [TrackedWindow] {
+        Self.sortedWindows(Array(windowsByID.values))
+    }
+
+    public func focusedWindowID() -> WindowID? {
+        focusedWindowIDValue
+    }
+
+    public func pendingCloseWindowIDs() -> Set<WindowID> {
+        Set(pendingCloses.keys)
+    }
+
+    @discardableResult
+    public func refreshAll() async -> [TrackedWindow] {
+        let apps = appProvider.runningApplications().filter(\.isRegularActivationPolicy)
+        let runningPIDs = Set(apps.map(\.pid))
+
+        // Immediately close any windows whose owning process exited.
+        let terminatedWindows = windowsByID.values.filter { !runningPIDs.contains($0.pid) }
+        for window in terminatedWindows {
+            pendingCloses.removeValue(forKey: window.windowID)
+            windowsByID.removeValue(forKey: window.windowID)
+            emit(.windowClosed(window))
+        }
+
+        for app in apps {
+            await refreshPIDInternal(app: app, enforceBudget: false)
+        }
+
+        recomputeFocusedWindow()
+        let snapshot = currentWindows()
+        emit(.snapshotUpdated(snapshot))
+        return snapshot
+    }
+
+    public func refresh(pid: pid_t) async {
+        guard let app = appProvider.application(for: pid),
+              app.isRegularActivationPolicy else {
+            let stale = Self.sortedWindows(windowsByID.values.filter { $0.pid == pid })
+            for window in stale {
+                pendingCloses.removeValue(forKey: window.windowID)
+                windowsByID.removeValue(forKey: window.windowID)
+                emit(.windowClosed(window))
+            }
+            recomputeFocusedWindow()
+            emit(.snapshotUpdated(currentWindows()))
+            return
+        }
+
+        await refreshPIDInternal(app: app, enforceBudget: false)
+        recomputeFocusedWindow()
+        emit(.snapshotUpdated(currentWindows()))
+    }
+
+    public func refreshDisplayAssignments() async {
+        var didChange = false
+        for (windowID, window) in windowsByID {
+            let monitor = topologyProvider.monitor(containingCGRect: window.frame)
+            if monitor?.displayID != window.displayID || monitor?.stableKey != window.displayStableKey {
+                windowsByID[windowID] = TrackedWindow(
+                    windowID: window.windowID,
+                    pid: window.pid,
+                    bundleIdentifier: window.bundleIdentifier,
+                    appName: window.appName,
+                    title: window.title,
+                    frame: window.frame,
+                    displayStableKey: monitor?.stableKey,
+                    displayID: monitor?.displayID,
+                    isMinimized: window.isMinimized,
+                    isFocused: window.isFocused,
+                    isMain: window.isMain,
+                    isFullscreen: window.isFullscreen,
+                    isHiddenByApp: window.isHiddenByApp,
+                    fingerprint: window.fingerprint,
+                    lastSeenAt: window.lastSeenAt,
+                    documentURL: window.documentURL
+                )
+                didChange = true
+            }
+        }
+        if didChange {
+            emit(.snapshotUpdated(currentWindows()))
+        }
+    }
+
+    public func handleAXEvent(_ event: AXObserverNotificationEvent) {
+        switch event.kind {
+        case .windowDestroyed:
+            if let windowID = event.windowID, let existing = windowsByID[windowID] {
+                scheduleCloseConfirmation(for: existing)
+            } else {
+                dirtyPIDs.insert(event.pid)
+                scheduleCoalesceFlush(delay: coalesceInterval)
+            }
+
+        case .focusedWindowChanged:
+            if let windowID = event.windowID,
+               pendingCloses[windowID] == nil,
+               let tracked = windowsByID[windowID],
+               tracked.pid == event.pid,
+               let app = appProvider.application(for: event.pid),
+               app.isRegularActivationPolicy && app.isActive {
+                updateFocusSelection(to: windowID)
+            }
+            dirtyPIDs.insert(event.pid)
+            scheduleCoalesceFlush(delay: coalesceInterval)
+
+        case .windowCreated, .windowMoved, .windowResized, .windowMiniaturized,
+             .windowDeminiaturized, .titleChanged, .mainWindowChanged,
+             .applicationActivated, .applicationDeactivated,
+             .applicationHidden, .applicationShown:
+            dirtyPIDs.insert(event.pid)
+            scheduleCoalesceFlush(delay: coalesceInterval)
+        }
+    }
+
+    public func flushCoalescedEventsNow() async {
+        let pidsToFlush = Array(dirtyPIDs).sorted()
+        dirtyPIDs.removeAll()
+        guard !pidsToFlush.isEmpty else { return }
+
+        var deferredRetryDelay: TimeInterval?
+        var anyUpdated = false
+
+        for pid in pidsToFlush {
+            guard let app = appProvider.application(for: pid),
+                  app.isRegularActivationPolicy else {
+                let stale = Self.sortedWindows(windowsByID.values.filter { $0.pid == pid })
+                for window in stale {
+                    pendingCloses.removeValue(forKey: window.windowID)
+                    windowsByID.removeValue(forKey: window.windowID)
+                    emit(.windowClosed(window))
+                    anyUpdated = true
+                }
+                continue
+            }
+
+            switch readBudget.tryConsume(pid: pid) {
+            case .allowed:
+                await refreshPIDInternal(app: app, enforceBudget: false)
+                anyUpdated = true
+            case let .exhausted(retryAfter):
+                dirtyPIDs.insert(pid)
+                deferredRetryDelay = min(deferredRetryDelay ?? retryAfter, retryAfter)
+            }
+        }
+
+        if anyUpdated {
+            recomputeFocusedWindow()
+            emit(.snapshotUpdated(currentWindows()))
+        }
+
+        if let retryDelay = deferredRetryDelay, !dirtyPIDs.isEmpty {
+            let millis = max(1, Int((retryDelay * 1000.0).rounded(.up)))
+            scheduleCoalesceFlush(delay: .milliseconds(millis))
+        }
+    }
+
+    public func processPendingCloseConfirmationsNow() async {
+        let ids = Set(pendingCloses.keys)
+        await confirmPendingCloses(ids: ids)
+    }
+
+    public func resetForPermissionLoss() {
+        coalesceTask?.cancel()
+        coalesceTask = nil
+        closeConfirmationTask?.cancel()
+        closeConfirmationTask = nil
+        dirtyPIDs.removeAll()
+        pendingCloses.removeAll()
+    }
+
+    private func scheduleCoalesceFlush(delay: Duration) {
+        guard coalesceTask == nil else { return }
+        let sleepFn = self.sleep
+        coalesceTask = Task { [weak self] in
+            do {
+                try await sleepFn(delay)
+            } catch {
+                await self?.clearCoalesceTask()
+                return
+            }
+            guard !Task.isCancelled else {
+                await self?.clearCoalesceTask()
+                return
+            }
+            await self?.runCoalesceTaskBody()
+        }
+    }
+
+    private func clearCoalesceTask() {
+        coalesceTask = nil
+    }
+
+    private func runCoalesceTaskBody() async {
+        coalesceTask = nil
+        await flushCoalescedEventsNow()
+    }
+
+    private func scheduleCloseConfirmation(for window: TrackedWindow) {
+        if appProvider.application(for: window.pid) == nil {
+            pendingCloses.removeValue(forKey: window.windowID)
+            windowsByID.removeValue(forKey: window.windowID)
+            recomputeFocusedWindow()
+            emit(.windowClosed(window))
+            emit(.snapshotUpdated(currentWindows()))
+            return
+        }
+
+        pendingCloses[window.windowID] = window
+        if focusedWindowIDValue == window.windowID {
+            recomputeFocusedWindow()
+        }
+        guard closeConfirmationTask == nil else { return }
+
+        let delay = closeConfirmationDelay
+        let sleepFn = self.sleep
+        closeConfirmationTask = Task { [weak self] in
+            await self?.runCloseConfirmationLoop(delay: delay, sleepFn: sleepFn)
+        }
+    }
+
+    private func runCloseConfirmationLoop(
+        delay: Duration,
+        sleepFn: @escaping @Sendable (Duration) async throws -> Void
+    ) async {
+        while !Task.isCancelled && !pendingCloses.isEmpty {
+            let batchIDs = Set(pendingCloses.keys)
+            do {
+                try await sleepFn(delay)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            await confirmPendingCloses(ids: batchIDs)
+        }
+        closeConfirmationTask = nil
+    }
+
+    private func confirmPendingCloses(ids: Set<WindowID>) async {
+        guard !ids.isEmpty else { return }
+        var didModifyInventory = false
+
+        for windowID in ids.sorted(by: { $0.rawValue < $1.rawValue }) {
+            guard let candidate = pendingCloses.removeValue(forKey: windowID) else {
+                continue
+            }
+
+            // If process terminated or is no longer regular policy, confirm close immediately.
+            guard let app = appProvider.application(for: candidate.pid),
+                  app.isRegularActivationPolicy else {
+                windowsByID.removeValue(forKey: windowID)
+                emit(.windowClosed(candidate))
+                didModifyInventory = true
+                continue
+            }
+
+            // Step 1: Re-check via AX on the PID's dedicated thread.
+            let client = self.axClient
+            let axSnapshot: AXWindowSnapshot? = try? await scheduler.schedule(for: candidate.pid) {
+                try client.readWindowSnapshot(pid: candidate.pid, windowID: windowID)
+            }
+
+            if let axSnapshot {
+                let tracked = makeTrackedWindow(from: axSnapshot, app: app)
+                let previous = windowsByID[windowID]
+                windowsByID[windowID] = tracked
+                if previous != tracked {
+                    emit(.windowUpdated(tracked))
+                    didModifyInventory = true
+                }
+                continue
+            }
+
+            // Step 2: Double-check WindowServer before confirming close.
+            if closeVerifier.isWindowPresentInWindowServer(windowID: windowID, pid: candidate.pid) {
+                OpenStageLog.accessibility.debug(
+                    "Window \(windowID.rawValue) absent in AX but still present in WindowServer; suppressing close."
+                )
+                continue
+            }
+
+            windowsByID.removeValue(forKey: windowID)
+            emit(.windowClosed(candidate))
+            didModifyInventory = true
+        }
+
+        if didModifyInventory {
+            recomputeFocusedWindow()
+            emit(.snapshotUpdated(currentWindows()))
+        }
+    }
+
+    private func refreshPIDInternal(app: RunningApplicationDescriptor, enforceBudget: Bool) async {
+        guard app.isRegularActivationPolicy else { return }
+        if enforceBudget {
+            if case .exhausted = readBudget.tryConsume(pid: app.pid) {
+                dirtyPIDs.insert(app.pid)
+                return
+            }
+        }
+
+        let client = self.axClient
+        let snapshots: [AXWindowSnapshot]
+        do {
+            snapshots = try await scheduler.schedule(for: app.pid) {
+                try client.enumerateWindows(pid: app.pid)
+            }
+        } catch {
+            OpenStageLog.accessibility.debug(
+                "AX enumerateWindows failed for PID \(app.pid): \(error.localizedDescription)"
+            )
+            return
+        }
+
+        let seenIDs = Set(snapshots.map(\.windowID))
+        for snapshot in snapshots {
+            pendingCloses.removeValue(forKey: snapshot.windowID)
+            let tracked = makeTrackedWindow(from: snapshot, app: app)
+            let previous = windowsByID[snapshot.windowID]
+            windowsByID[snapshot.windowID] = tracked
+
+            if previous == nil {
+                emit(.windowAdded(tracked))
+            } else if previous != tracked {
+                emit(.windowUpdated(tracked))
+            }
+        }
+
+        // Hidden macOS apps (Electron/Chrome/WeChat) frequently return [] from kAXWindowsAttribute while hidden;
+        // preserve their existing tracked windows and mark them hidden instead of scheduling close confirmation.
+        if app.isHidden && snapshots.isEmpty {
+            for (wid, existing) in windowsByID where existing.pid == app.pid {
+                pendingCloses.removeValue(forKey: wid)
+                if !existing.isHiddenByApp {
+                    let updated = Self.copyWindow(existing, isHiddenByApp: true)
+                    windowsByID[wid] = updated
+                    emit(.windowUpdated(updated))
+                }
+            }
+            return
+        }
+
+        // Any previously tracked window for this PID not in `snapshots` enters close confirmation.
+        let disappeared = windowsByID.values.filter { $0.pid == app.pid && !seenIDs.contains($0.windowID) }
+        for window in disappeared {
+            scheduleCloseConfirmation(for: window)
+        }
+    }
+
+    public func markApplicationsUnhidden(pids: Set<pid_t>) {
+        guard !pids.isEmpty else { return }
+        var didChange = false
+        for (wid, existing) in windowsByID where pids.contains(existing.pid) && existing.isHiddenByApp {
+            let updated = Self.copyWindow(existing, isHiddenByApp: false)
+            windowsByID[wid] = updated
+            emit(.windowUpdated(updated))
+            didChange = true
+        }
+        if didChange {
+            emit(.snapshotUpdated(Self.sortedWindows(Array(windowsByID.values))))
+        }
+    }
+
+    public func recordAppliedFrame(_ frame: CGRect, for windowID: WindowID) {
+        guard let existing = windowsByID[windowID], existing.frame != frame else { return }
+        let updated = Self.copyWindow(existing, frame: frame)
+        windowsByID[windowID] = updated
+        emit(.windowUpdated(updated))
+        emit(.snapshotUpdated(Self.sortedWindows(Array(windowsByID.values))))
+    }
+
+    private func makeTrackedWindow(
+        from snapshot: AXWindowSnapshot,
+        app: RunningApplicationDescriptor
+    ) -> TrackedWindow {
+        let monitor = topologyProvider.monitor(containingCGRect: snapshot.frame)
+        let fingerprint = WindowFingerprint(
+            snapshot: snapshot,
+            bundleIdentifier: app.bundleIdentifier,
+            processName: app.localizedName
+        )
+        return TrackedWindow(
+            windowID: snapshot.windowID,
+            pid: snapshot.pid,
+            bundleIdentifier: app.bundleIdentifier,
+            appName: app.localizedName,
+            title: snapshot.title ?? "",
+            frame: snapshot.frame,
+            displayStableKey: monitor?.stableKey,
+            displayID: monitor?.displayID,
+            isMinimized: snapshot.isMinimized,
+            isFocused: app.isActive && snapshot.isFocused,
+            isMain: snapshot.isMain,
+            isFullscreen: snapshot.isFullscreen,
+            isHiddenByApp: app.isHidden,
+            fingerprint: fingerprint,
+            lastSeenAt: now(),
+            documentURL: snapshot.documentURL
+        )
+    }
+
+    private func updateFocusSelection(to windowID: WindowID) {
+        if focusedWindowIDValue != windowID {
+            focusedWindowIDValue = windowID
+            for (id, win) in windowsByID {
+                let shouldBeFocused = (id == windowID)
+                if win.isFocused != shouldBeFocused {
+                    windowsByID[id] = Self.copyWindow(win, isFocused: shouldBeFocused)
+                }
+            }
+            emit(.focusedWindowChanged(windowID))
+        }
+    }
+
+    private func recomputeFocusedWindow() {
+        let activePIDs = Set(
+            appProvider.runningApplications()
+                .filter { $0.isRegularActivationPolicy && $0.isActive }
+                .map(\.pid)
+        )
+
+        var focusedCandidates: [TrackedWindow] = []
+        for (id, win) in windowsByID {
+            let effectiveFocused = activePIDs.contains(win.pid)
+                && pendingCloses[id] == nil
+                && win.isFocused
+            if win.isFocused != effectiveFocused {
+                let updated = Self.copyWindow(win, isFocused: effectiveFocused)
+                windowsByID[id] = updated
+                emit(.windowUpdated(updated))
+            }
+            if effectiveFocused, let current = windowsByID[id] {
+                focusedCandidates.append(current)
+            }
+        }
+
+        let chosen = Self.sortedWindows(focusedCandidates).first
+        if let chosen {
+            for win in focusedCandidates where win.windowID != chosen.windowID {
+                let updated = Self.copyWindow(win, isFocused: false)
+                windowsByID[win.windowID] = updated
+                emit(.windowUpdated(updated))
+            }
+        }
+
+        let nextFocused = chosen?.windowID
+        if nextFocused != focusedWindowIDValue {
+            focusedWindowIDValue = nextFocused
+            emit(.focusedWindowChanged(nextFocused))
+        }
+    }
+
+    private static func copyWindow(
+        _ win: TrackedWindow,
+        frame: CGRect? = nil,
+        isFocused: Bool? = nil,
+        isHiddenByApp: Bool? = nil
+    ) -> TrackedWindow {
+        TrackedWindow(
+            windowID: win.windowID,
+            pid: win.pid,
+            bundleIdentifier: win.bundleIdentifier,
+            appName: win.appName,
+            title: win.title,
+            frame: frame ?? win.frame,
+            displayStableKey: win.displayStableKey,
+            displayID: win.displayID,
+            isMinimized: win.isMinimized,
+            isFocused: isFocused ?? win.isFocused,
+            isMain: win.isMain,
+            isFullscreen: win.isFullscreen,
+            isHiddenByApp: isHiddenByApp ?? win.isHiddenByApp,
+            fingerprint: win.fingerprint,
+            lastSeenAt: win.lastSeenAt,
+            documentURL: win.documentURL
+        )
+    }
+
+    private func emit(_ event: WindowInventoryEvent) {
+        eventSequence &+= 1
+        let seq = eventSequence
+        for continuation in continuations.values {
+            continuation.yield(event)
+        }
+        for continuation in sequencedContinuations.values {
+            continuation.yield((seq, event))
+        }
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    private func removeSequencedContinuation(id: UUID) {
+        sequencedContinuations.removeValue(forKey: id)
+    }
+
+    private static func sortedWindows(_ windows: [TrackedWindow]) -> [TrackedWindow] {
+        windows.sorted { lhs, rhs in
+            if lhs.pid != rhs.pid {
+                return lhs.pid < rhs.pid
+            }
+            return lhs.windowID.rawValue < rhs.windowID.rawValue
+        }
+    }
+}

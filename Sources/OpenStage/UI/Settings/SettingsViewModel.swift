@@ -1,0 +1,1966 @@
+import AppKit
+import OpenStageCore
+import OpenStageLayout
+import OpenStagePersistence
+import OpenStageSystem
+import Foundation
+import Observation
+
+/// Unified `@MainActor @Observable` view model driving all 12 Settings panels
+/// directly from live M0–M7 stores and M8 `SettingsPreferencesStore` / `SettingsBackupCoordinator`.
+@MainActor
+@Observable
+public final class SettingsViewModel {
+    public var selectedPanel: SettingsPanelID
+    public var selectedAppsTab: AppsSettingsTab = .routing
+    public var isWindowPinnedOnTop: Bool = false
+    public var searchText: String = ""
+    public var statusMessage: String?
+    public var errorMessage: String?
+    public var diagnosticsSnapshot: RuntimeDiagnosticsSnapshot
+
+    // MARK: - Live Subsystem References
+    @ObservationIgnored
+    public let preferencesStore: SettingsPreferencesStore
+    @ObservationIgnored
+    public let backupCoordinator: SettingsBackupCoordinator
+    @ObservationIgnored
+    public let permissionsManager: PermissionsManager
+    @ObservationIgnored
+    public let launchAtLogin: any LaunchAtLoginControlling
+    @ObservationIgnored
+    public let stageManager: StageManager
+    @ObservationIgnored
+    public let windowTracker: any WindowTrackingProviding
+    @ObservationIgnored
+    public let monitorManager: MonitorManager
+    @ObservationIgnored
+    public let monitorNicknameStore: MonitorNicknameStore
+    @ObservationIgnored
+    public let displaySpacingConfig: DisplaySpacingConfiguration
+    @ObservationIgnored
+    public let savedSetupLibrary: SavedSetupLibrary
+    @ObservationIgnored
+    public let workspaceRestoreEngine: WorkspaceRestoreEngine
+    @ObservationIgnored
+    public let continuityCoordinator: WorkspaceContinuityCoordinator
+    @ObservationIgnored
+    public let snapWheelConfigStore: SnapWheelConfigStore
+    @ObservationIgnored
+    public private(set) var snapWheelEditorViewModel: SnapWheelEditorViewModel
+    @ObservationIgnored
+    public let snapWheelEditorPresenter: SnapWheelLayoutEditorPresenter
+    @ObservationIgnored
+    public let switcherController: SwitcherController
+    @ObservationIgnored
+    public let tabbedPresetStore: TabbedLayoutPresetStore
+    @ObservationIgnored
+    public let aiStagingManager: AIStagingManager
+    @ObservationIgnored
+    public let aiPromptLibrary: AIPromptLibrary
+    @ObservationIgnored
+    public let byoAITransport: BYOAIStagingTransport
+    @ObservationIgnored
+    public let userActionLibrary: UserActionLibrary
+    @ObservationIgnored
+    public let userActionRunner: UserActionRunner
+    @ObservationIgnored
+    public let appRoutingRuleStore: AppRoutingRuleStore
+    @ObservationIgnored
+    public let popupApps: PopupApps
+    @ObservationIgnored
+    public let stageExcludedApps: StageExcludedApps
+    @ObservationIgnored
+    public let tileIgnoredApps: TileIgnoredApps
+    @ObservationIgnored
+    public let windowBehaviorRules: WindowBehaviorRules
+    @ObservationIgnored
+    public let stageWindowPolicy: RuleBackedStageWindowPolicy
+    @ObservationIgnored
+    public let shortcutPresetStore: ShortcutPresetStore
+    @ObservationIgnored
+    public let hotkeyRouter: HotkeyRouter
+    @ObservationIgnored
+    public let symbolicHotKeyGuard: any SymbolicHotKeyGuarding
+    @ObservationIgnored
+    public let trackpadMonitor: RawTrackpadGestureMonitor
+    @ObservationIgnored
+    public let multitouchWatcher: any MultitouchDeviceWatching
+    @ObservationIgnored
+    public let symbolLoader: CustomSymbolLoader
+    @ObservationIgnored
+    public let magicKeyManager: MagicKeyManager?
+    @ObservationIgnored
+    public let callbacks: SettingsCallbacks
+    @ObservationIgnored
+    public var onLanguageChanged: ((AppLanguage) -> Void)?
+
+    // MARK: - UI Observable Mirrors / Drafts
+    public var launchAtLoginEnabled: Bool = false
+    public var apiKeyInput: String = ""
+    public private(set) var hasStoredAPIKey: Bool = false
+    public private(set) var activeAIProvider: AIProviderKind = .openAI
+    public var aiEndpointURLInput: String = ""
+    public var aiModelInput: String = "gpt-4o"
+    public private(set) var isTestingAIConnection: Bool = false
+    public private(set) var aiConnectionTestMessage: String?
+    public private(set) var aiConnectionTestSucceeded: Bool = false
+
+    public private(set) var activeShortcutPreset: ShortcutPreset
+    public private(set) var customShortcutPresets: [ShortcutPreset] = []
+    public private(set) var magicKeyConfiguration: MagicKeyConfiguration
+    public private(set) var trackpadConnectedCount: Int = 0
+    public private(set) var deniedBrowserAutomationBundleIDs: [String] = []
+    public private(set) var lastDeniedWorkspaceSetupID: UUID?
+
+    // Revision ticker so non-@Observable stores trigger clean SwiftUI refreshes after mutations
+    public private(set) var storeRevision: UInt64 = 0
+
+    public init(
+        initialPanel: SettingsPanelID = .general,
+        preferencesStore: SettingsPreferencesStore,
+        backupCoordinator: SettingsBackupCoordinator,
+        permissionsManager: PermissionsManager,
+        launchAtLogin: any LaunchAtLoginControlling,
+        stageManager: StageManager,
+        windowTracker: any WindowTrackingProviding,
+        monitorManager: MonitorManager,
+        monitorNicknameStore: MonitorNicknameStore,
+        displaySpacingConfig: DisplaySpacingConfiguration,
+        savedSetupLibrary: SavedSetupLibrary,
+        workspaceRestoreEngine: WorkspaceRestoreEngine,
+        continuityCoordinator: WorkspaceContinuityCoordinator,
+        snapWheelConfigStore: SnapWheelConfigStore,
+        snapWheelEditorViewModel: SnapWheelEditorViewModel? = nil,
+        snapWheelEditorPresenter: SnapWheelLayoutEditorPresenter,
+        switcherController: SwitcherController,
+        tabbedPresetStore: TabbedLayoutPresetStore,
+        aiStagingManager: AIStagingManager,
+        aiPromptLibrary: AIPromptLibrary,
+        byoAITransport: BYOAIStagingTransport,
+        userActionLibrary: UserActionLibrary,
+        userActionRunner: UserActionRunner,
+        appRoutingRuleStore: AppRoutingRuleStore,
+        popupApps: PopupApps,
+        stageExcludedApps: StageExcludedApps,
+        tileIgnoredApps: TileIgnoredApps,
+        windowBehaviorRules: WindowBehaviorRules,
+        stageWindowPolicy: RuleBackedStageWindowPolicy,
+        shortcutPresetStore: ShortcutPresetStore,
+        hotkeyRouter: HotkeyRouter,
+        symbolicHotKeyGuard: any SymbolicHotKeyGuarding,
+        trackpadMonitor: RawTrackpadGestureMonitor,
+        multitouchWatcher: any MultitouchDeviceWatching,
+        symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        callbacks: SettingsCallbacks = SettingsCallbacks(),
+        magicKeyManager: MagicKeyManager? = nil
+    ) {
+        self.selectedPanel = initialPanel
+        self.preferencesStore = preferencesStore
+        self.backupCoordinator = backupCoordinator
+        self.permissionsManager = permissionsManager
+        self.launchAtLogin = launchAtLogin
+        self.stageManager = stageManager
+        self.windowTracker = windowTracker
+        self.monitorManager = monitorManager
+        self.monitorNicknameStore = monitorNicknameStore
+        self.displaySpacingConfig = displaySpacingConfig
+        self.savedSetupLibrary = savedSetupLibrary
+        self.workspaceRestoreEngine = workspaceRestoreEngine
+        self.continuityCoordinator = continuityCoordinator
+        self.snapWheelConfigStore = snapWheelConfigStore
+        self.snapWheelEditorViewModel = snapWheelEditorViewModel ?? SnapWheelEditorViewModel(
+            configStore: snapWheelConfigStore,
+            presetStore: tabbedPresetStore,
+            symbolLoader: symbolLoader
+        )
+        self.snapWheelEditorPresenter = snapWheelEditorPresenter
+        self.switcherController = switcherController
+        self.tabbedPresetStore = tabbedPresetStore
+        self.aiStagingManager = aiStagingManager
+        self.aiPromptLibrary = aiPromptLibrary
+        self.byoAITransport = byoAITransport
+        self.userActionLibrary = userActionLibrary
+        self.userActionRunner = userActionRunner
+        self.appRoutingRuleStore = appRoutingRuleStore
+        self.popupApps = popupApps
+        self.stageExcludedApps = stageExcludedApps
+        self.tileIgnoredApps = tileIgnoredApps
+        self.windowBehaviorRules = windowBehaviorRules
+        self.stageWindowPolicy = stageWindowPolicy
+        self.shortcutPresetStore = shortcutPresetStore
+        self.hotkeyRouter = hotkeyRouter
+        self.symbolicHotKeyGuard = symbolicHotKeyGuard
+        self.trackpadMonitor = trackpadMonitor
+        self.multitouchWatcher = multitouchWatcher
+        self.symbolLoader = symbolLoader
+        self.magicKeyManager = magicKeyManager
+        self.callbacks = callbacks
+        self.activeShortcutPreset = hotkeyRouter.currentPreset
+        self.magicKeyConfiguration = magicKeyManager?.configuration ?? preferencesStore.magicKeyConfiguration
+        self.diagnosticsSnapshot = callbacks.onDiagnosticsRequested?() ?? RuntimeDiagnosticsSnapshot()
+
+        syncFromLiveStores()
+    }
+
+    public func syncFromLiveStores() {
+        launchAtLogin.refresh()
+        launchAtLoginEnabled = launchAtLogin.isEnabled
+
+        let provider = aiPromptLibrary.providerSettings()
+        activeAIProvider = provider.provider
+        aiEndpointURLInput = provider.endpointURLString ?? ""
+        aiModelInput = provider.modelIdentifier
+        hasStoredAPIKey = byoAITransport.hasAPIKey(for: provider.provider)
+        aiStagingManager.privacyOptions = preferencesStore.aiPrivacyOptions
+
+        activeShortcutPreset = hotkeyRouter.currentPreset
+        customShortcutPresets = shortcutPresetStore.loadCustomPresets()
+        magicKeyConfiguration = magicKeyManager?.configuration ?? preferencesStore.magicKeyConfiguration
+        trackpadConnectedCount = multitouchWatcher.connectedDeviceCount
+        diagnosticsSnapshot = callbacks.onDiagnosticsRequested?() ?? diagnosticsSnapshot
+        callbacks.onExcludedAppsChanged?()
+        storeRevision &+= 1
+        onLanguageChanged?(preferencesStore.languageOverride)
+    }
+
+    // MARK: - Panel 1: General & Backup
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try launchAtLogin.setEnabled(enabled)
+            launchAtLoginEnabled = launchAtLogin.isEnabled
+            errorMessage = nil
+        } catch {
+            launchAtLoginEnabled = launchAtLogin.isEnabled
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setShowMenuBarIcon(_ visible: Bool) {
+        preferencesStore.showMenuBarIcon = visible
+        callbacks.onMenuBarVisibilityChanged?(visible)
+    }
+
+    @discardableResult
+    public func setMenuBarModuleEnabled(_ module: MenuBarModuleKind, enabled: Bool) -> Bool {
+        var config = preferencesStore.menuBarConfiguration
+        guard config.setModuleEnabled(module, enabled: enabled) else {
+            return false
+        }
+        preferencesStore.menuBarConfiguration = config
+        callbacks.onMenuBarConfigurationChanged?(config)
+        storeRevision &+= 1
+        return true
+    }
+
+    public func moveMenuBarModule(_ source: MenuBarModuleKind, to target: MenuBarModuleKind) {
+        var config = preferencesStore.menuBarConfiguration
+        config.moveModule(source, beforeOrAt: target)
+        preferencesStore.menuBarConfiguration = config
+        callbacks.onMenuBarConfigurationChanged?(config)
+        storeRevision &+= 1
+    }
+
+    public func moveMenuBarModules(fromOffsets source: IndexSet, toOffset destination: Int) {
+        var config = preferencesStore.menuBarConfiguration
+        config.moveModules(fromOffsets: source, toOffset: destination)
+        preferencesStore.menuBarConfiguration = config
+        callbacks.onMenuBarConfigurationChanged?(config)
+        storeRevision &+= 1
+    }
+
+    public func setMenuBarStageIndexStyle(_ style: MenuBarStageIndexStyle) {
+        var config = preferencesStore.menuBarConfiguration
+        config.stageIndexStyle = style
+        preferencesStore.menuBarConfiguration = config
+        callbacks.onMenuBarConfigurationChanged?(config)
+        storeRevision &+= 1
+    }
+
+    private func performFactoryReset() throws {
+        try backupCoordinator.resetAllSettingsToDefaults()
+        preferencesStore.excludedDisplayKeys = []
+        preferencesStore.pinnedDisplayKeys = []
+        monitorManager.setExcludedAndPinnedKeys(excluded: [], pinned: [])
+        restoreRecommendedExclusions()
+        magicKeyManager?.configuration = preferencesStore.magicKeyConfiguration
+        syncFromLiveStores()
+        statusMessage = L10n.string(
+            "settings.general.factory_reset_done",
+            language: preferencesStore.languageOverride,
+            fallback: "Settings restored to defaults."
+        )
+        errorMessage = nil
+        storeRevision &+= 1
+    }
+
+    public func resetAllSettingsToDefaults() {
+        do {
+            try performFactoryReset()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setLanguageOverride(_ language: AppLanguage) {
+        preferencesStore.languageOverride = language
+        storeRevision &+= 1
+        onLanguageChanged?(language)
+    }
+
+    @discardableResult
+    public func exportBackup(to url: URL) -> Bool {
+        do {
+            _ = try backupCoordinator.exportBackup(to: url)
+            statusMessage = L10n.string("backup.export_success", language: preferencesStore.languageOverride)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func importBackup(from url: URL) -> Bool {
+        do {
+            _ = try backupCoordinator.importBackup(from: url)
+            magicKeyManager?.configuration = preferencesStore.magicKeyConfiguration
+            syncFromLiveStores()
+            statusMessage = L10n.string("backup.import_success", language: preferencesStore.languageOverride)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - Panel 2: Stages
+
+    public func setDefaultWindowMode(_ mode: DefaultWindowMode) {
+        preferencesStore.defaultWindowMode = mode
+        windowBehaviorRules.setDefaultMode(mode)
+        storeRevision &+= 1
+    }
+
+    public func updateStagesBarConfiguration(_ config: StagesBarConfiguration) {
+        preferencesStore.stagesBarConfiguration = config
+        callbacks.onStagesBarConfigurationChanged?(config)
+        storeRevision &+= 1
+    }
+
+    public func setStagesBarPreviewStyle(_ style: StagesBarPreviewStyle) {
+        style.save()
+        callbacks.onStagesBarPreviewStyleChanged?(style)
+        storeRevision &+= 1
+    }
+
+    public func setStagesBarFlashOnSwitch(_ enabled: Bool) {
+        preferencesStore.stagesBarFlashOnSwitch = enabled
+        callbacks.onStagesBarFlashOnSwitchChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func reorderStages(_ orderedIDs: [StageID]) {
+        do {
+            try stageManager.reorderStages(orderedIDs)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func moveStage(id: StageID, delta: Int) {
+        let current = stageManager.stages
+        guard let index = current.firstIndex(where: { $0.id == id }) else { return }
+        let targetIndex = index + delta
+        guard targetIndex >= 0, targetIndex < current.count, targetIndex != index else { return }
+        var ids = current.map(\.id)
+        let moved = ids.remove(at: index)
+        ids.insert(moved, at: targetIndex)
+        reorderStages(ids)
+    }
+
+    public func createStage(name: String, mode: DefaultWindowMode = .native) async {
+        do {
+            _ = try await stageManager.createStage(name: name, mode: mode, switchToNewStage: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func renameStage(id: StageID, name: String) {
+        do {
+            try stageManager.renameStage(id: id, name: name)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setStageMode(id: StageID, mode: DefaultWindowMode) {
+        do {
+            try stageManager.setStageMode(id: id, mode: mode)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteStage(id: StageID) async {
+        do {
+            try await stageManager.deleteStage(id: id)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func switchToStage(id: StageID) async {
+        do {
+            _ = try await stageManager.switchToStage(id, reason: .userAction)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Panel 3: Workspaces
+
+    @discardableResult
+    public func captureWorkspace(name: String) async -> SavedSetupRecord? {
+        do {
+            if let customCapture = callbacks.onCaptureWorkspaceRequested {
+                if let captured = await customCapture(name) {
+                    errorMessage = nil
+                    callbacks.onSavedWorkspaceHotkeysChanged?()
+                    storeRevision &+= 1
+                    return captured
+                }
+                return nil
+            }
+            var capturedDenied: [String] = []
+            let record = try await savedSetupLibrary.captureCurrentSetup(
+                name: name,
+                stageCoordinator: stageManager,
+                topologyProvider: monitorManager,
+                windowTracker: windowTracker,
+                browserScripting: workspaceRestoreEngine.browserScripting,
+                missingDisplayPolicy: preferencesStore.workspaceDefaultMissingDisplayPolicy,
+                includeBrowserTabs: preferencesStore.workspaceRestoreBrowserTabs,
+                onCaptureBrowserOutcomes: { outcomes in
+                    capturedDenied = WorkspaceRestoreEngine.deniedAutomationBundleIDs(from: outcomes)
+                }
+            )
+            deniedBrowserAutomationBundleIDs = capturedDenied
+            lastDeniedWorkspaceSetupID = capturedDenied.isEmpty ? nil : record.id
+            errorMessage = nil
+            callbacks.onSavedWorkspaceHotkeysChanged?()
+            storeRevision &+= 1
+            return record
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func restoreWorkspace(id: UUID) async {
+        guard let setup = savedSetupLibrary.setup(id: id) else {
+            errorMessage = SavedSetupLibraryError.setupNotFound(id).localizedDescription
+            return
+        }
+        do {
+            let result: WorkspaceRestoreResult
+            if let customRestore = callbacks.onRestoreWorkspaceRequested,
+               let delegated = await customRestore(id) {
+                result = delegated
+            } else {
+                result = try await workspaceRestoreEngine.restore(
+                    setup,
+                    missingDisplayPolicyOverride: setup.missingDisplayPolicy
+                )
+            }
+            let denied = WorkspaceRestoreEngine.deniedAutomationBundleIDs(from: result.browserRestoreOutcomes)
+            deniedBrowserAutomationBundleIDs = denied
+            lastDeniedWorkspaceSetupID = denied.isEmpty ? nil : id
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func renameWorkspace(id: UUID, to newName: String) {
+        do {
+            _ = try savedSetupLibrary.rename(id: id, to: newName)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateWorkspaceMissingDisplayPolicy(id: UUID, policy: MissingDisplayPolicy) {
+        do {
+            _ = try savedSetupLibrary.updateMissingDisplayPolicy(id: id, policy: policy)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateWorkspaceHotkey(_ combo: ShortcutKeyCombo?, id: UUID) {
+        do {
+            _ = try savedSetupLibrary.updateHotkey(id: id, hotkey: combo)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onSavedWorkspaceHotkeysChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func conflictDescriptionForSavedWorkspace(
+        _ combo: ShortcutKeyCombo,
+        excludingWorkspaceID: UUID
+    ) -> String? {
+        hotkeyRouter.conflictDescription(
+            for: combo,
+            excluding: nil,
+            excludingPresetID: nil,
+            excludingWorkspaceID: excludingWorkspaceID
+        )
+    }
+
+    public func deleteWorkspace(id: UUID) {
+        do {
+            try savedSetupLibrary.delete(id: id)
+            if lastDeniedWorkspaceSetupID == id {
+                lastDeniedWorkspaceSetupID = nil
+                deniedBrowserAutomationBundleIDs = []
+            }
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onSavedWorkspaceHotkeysChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setDeniedBrowserAutomationBundleIDs(_ bundleIDs: [String], setupID: UUID? = nil) {
+        deniedBrowserAutomationBundleIDs = bundleIDs
+        lastDeniedWorkspaceSetupID = bundleIDs.isEmpty ? nil : setupID
+        storeRevision &+= 1
+    }
+
+    public func dismissDeniedAutomationBanner() {
+        deniedBrowserAutomationBundleIDs = []
+        lastDeniedWorkspaceSetupID = nil
+        storeRevision &+= 1
+    }
+
+    public func openAutomationSystemSettings() {
+        if let onOpenAutomationSettings = callbacks.onOpenAutomationSettings {
+            onOpenAutomationSettings()
+        } else {
+            permissionsManager.openSystemSettings(for: .automation)
+        }
+    }
+
+    public func retryDeniedBrowserAutomation() async {
+        let targets = deniedBrowserAutomationBundleIDs
+        guard !targets.isEmpty else { return }
+        if let setupID = lastDeniedWorkspaceSetupID,
+           let setup = savedSetupLibrary.setup(id: setupID) {
+            let outcomes = await workspaceRestoreEngine.retryBrowserTabs(for: setup, bundleIDs: targets)
+            let stillDenied = WorkspaceRestoreEngine.deniedAutomationBundleIDs(from: outcomes)
+            deniedBrowserAutomationBundleIDs = stillDenied
+            if stillDenied.isEmpty {
+                lastDeniedWorkspaceSetupID = nil
+            }
+            storeRevision &+= 1
+        } else if let scripting = workspaceRestoreEngine.browserScripting {
+            let outcomes = await scripting.captureTabsSafely(forBundleIDs: targets)
+            let stillDenied = WorkspaceRestoreEngine.deniedAutomationBundleIDs(from: outcomes)
+            deniedBrowserAutomationBundleIDs = stillDenied
+            if stillDenied.isEmpty {
+                lastDeniedWorkspaceSetupID = nil
+            }
+            storeRevision &+= 1
+        }
+    }
+
+    // MARK: - Panel 4: SnapWheel
+
+    public func updateSnapWheelSettings(
+        enableHaptics: Bool? = nil,
+        hapticStrength: SnapWheelHapticStrength? = nil,
+        stylePreset: SnapWheelStylePreset? = nil,
+        middleClickEnabled: Bool? = nil,
+        ctrlOptRightClickEnabled: Bool? = nil,
+        deadZoneRadius: CGFloat? = nil,
+        innerRingRadius: CGFloat? = nil,
+        outerRingRadius: CGFloat? = nil,
+        submenuBandWidth: CGFloat? = nil,
+        antiMisfireDwellMs: Int? = nil,
+        triggerMode: SnapWheelTriggerMode? = nil,
+        outerSectors: [SnapWheelSector]? = nil,
+        customPalette: SnapWheelCustomPalette? = nil,
+        clearCustomPalette: Bool = false,
+        triggers: [SnapWheelTriggerSpec]? = nil
+    ) {
+        var config = snapWheelConfigStore.configuration
+        if let enableHaptics { config.enableHaptics = enableHaptics }
+        if let hapticStrength { config.hapticStrength = hapticStrength }
+        if let stylePreset { config.stylePreset = stylePreset }
+        if let middleClickEnabled { config.middleClickTriggerEnabled = middleClickEnabled }
+        if let ctrlOptRightClickEnabled { config.ctrlOptRightClickTriggerEnabled = ctrlOptRightClickEnabled }
+        if let deadZoneRadius { config.deadZoneRadius = deadZoneRadius }
+        if let innerRingRadius { config.innerRingRadius = innerRingRadius }
+        if let outerRingRadius { config.outerRingRadius = outerRingRadius }
+        if let submenuBandWidth { config.submenuBandWidth = submenuBandWidth }
+        if let antiMisfireDwellMs { config.antiMisfireDwellMilliseconds = antiMisfireDwellMs }
+        if let triggerMode { config.triggerMode = triggerMode }
+        if clearCustomPalette {
+            config.customPalette = nil
+        } else if let customPalette {
+            config.customPalette = customPalette
+        }
+        if let triggers {
+            config.triggers = triggers
+        }
+        if let outerSectors {
+            config.outerSectors = outerSectors.enumerated().map { idx, sector in
+                var updated = sector
+                updated.orderIndex = idx
+                return updated
+            }
+        }
+
+        do {
+            try snapWheelConfigStore.update(config, persist: true)
+            refreshSnapWheelEditor()
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func isTrackpadGestureSnapWheelEnabled(_ gesture: TrackpadGesture) -> Bool {
+        activeShortcutPreset.gestureBindings.contains {
+            $0.gesture == gesture && $0.isEnabled && $0.action == .showSnapWheel
+        }
+    }
+
+    public func setTrackpadGestureSnapWheel(_ gesture: TrackpadGesture, enabled: Bool) {
+        if enabled {
+            setGestureBinding(gesture: gesture, action: .showSnapWheel, isEnabled: true)
+        } else {
+            setGestureBinding(gesture: gesture, action: nil, isEnabled: false)
+        }
+    }
+
+    public func refreshSnapWheelEditor() {
+        snapWheelEditorViewModel = SnapWheelEditorViewModel(
+            configStore: snapWheelConfigStore,
+            presetStore: tabbedPresetStore,
+            symbolLoader: symbolLoader
+        )
+    }
+
+    // MARK: - Panel 5: Switcher
+
+    public func setSwitcherLayoutMode(_ mode: SwitcherLayoutMode) {
+        preferencesStore.switcherLayoutMode = mode
+        switcherController.setLayoutMode(mode)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherGroupingMode(_ mode: SwitcherGroupingMode) {
+        preferencesStore.switcherGroupingMode = mode
+        switcherController.setGroupingMode(mode)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherSortOrder(_ order: SwitcherSortOrder) {
+        preferencesStore.switcherSortOrder = order
+        switcherController.setSortOrder(order)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherGridColumns(_ columns: Int) {
+        preferencesStore.switcherGridColumns = columns
+        switcherController.setGridColumns(preferencesStore.switcherGridColumns)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherIncludeMinimized(_ enabled: Bool) {
+        preferencesStore.switcherIncludeMinimized = enabled
+        switcherController.setIncludeMinimizedWindows(enabled)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherCurrentDisplayOnly(_ enabled: Bool) {
+        preferencesStore.switcherCurrentDisplayOnly = enabled
+        switcherController.setCurrentDisplayOnly(enabled)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherVisibleSpacesOnly(_ enabled: Bool) {
+        preferencesStore.switcherVisibleSpacesOnly = enabled
+        switcherController.setVisibleSpacesOnly(enabled)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherBackgroundTint(_ tint: Double) {
+        preferencesStore.switcherBackgroundTint = tint
+        switcherController.setBackgroundTint(preferencesStore.switcherBackgroundTint)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherKeepOpenAfterRelease(_ enabled: Bool) {
+        preferencesStore.switcherKeepOpenAfterRelease = enabled
+        switcherController.keepOpenAfterRelease = enabled
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherEnableLiveThumbnails(_ enabled: Bool) {
+        preferencesStore.switcherEnableLiveThumbnails = enabled
+        switcherController.setEnableLiveThumbnails(enabled)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setSwitcherInterceptionEnabled(_ enabled: Bool) {
+        preferencesStore.switcherInterceptionEnabled = enabled
+        if let onSwitcherPreferencesChanged = callbacks.onSwitcherPreferencesChanged {
+            onSwitcherPreferencesChanged()
+        } else {
+            hotkeyRouter.setSwitcherInterceptionEnabled(enabled)
+        }
+        storeRevision &+= 1
+    }
+
+    public func shortcutBinding(for action: ShortcutAction) -> ShortcutKeyCombo? {
+        let binding = activeShortcutPreset.binding(for: action)
+        guard binding?.isEnabled == true else { return nil }
+        return binding?.combo
+    }
+
+    public func applySwitcherTriggerPreset(_ combo: ShortcutKeyCombo) {
+        let isSystemCmdTab = combo.keyCode == 48 && combo.modifiers.intersection([.command, .option, .control]) == [.command]
+        if isSystemCmdTab && !preferencesStore.switcherInterceptionEnabled {
+            preferencesStore.switcherInterceptionEnabled = true
+        }
+        setShortcutBinding(combo, for: .showSwitcher)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
+    public func setRecordingSwitcherShortcut(_ isRecording: Bool) {
+        hotkeyRouter.isRecordingShortcut = isRecording
+        if isRecording {
+            _ = symbolicHotKeyGuard.suppress([.commandTabForward, .commandTabBackward])
+        } else {
+            hotkeyRouter.syncSymbolicHotKeyGuard()
+        }
+        storeRevision &+= 1
+    }
+
+    // MARK: - Panel 6: Bento Box
+
+    public func createCustomBentoPreset(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let language = preferencesStore.languageOverride
+        let preset = BentoPreset(
+            id: UUID(),
+            name: trimmed,
+            isBuiltIn: false,
+            isLockedStructure: false,
+            rootNode: .split(
+                axis: .horizontal,
+                ratio: 0.5,
+                first: .pane(
+                    id: UUID(),
+                    title: L10n.string("settings.bento_box.default_left_pane", language: language, fallback: "Left"),
+                    pinnedBundleIDs: [],
+                    activeTabIndex: 0
+                ),
+                second: .pane(
+                    id: UUID(),
+                    title: L10n.string("settings.bento_box.default_right_pane", language: language, fallback: "Right"),
+                    pinnedBundleIDs: [],
+                    activeTabIndex: 0
+                )
+            )
+        )
+        do {
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setBentoPresetLocked(_ isLocked: Bool, presetID: UUID) {
+        do {
+            try tabbedPresetStore.setLockedStructure(isLocked, forPresetID: presetID, persist: true)
+            errorMessage = nil
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func assignBentoPresetToActiveStage(_ presetID: UUID) {
+        guard let activeStageID = stageManager.activeStageID else { return }
+        do {
+            try tabbedPresetStore.assignPreset(presetID, to: activeStageID, persist: true)
+            try stageManager.setStageMode(id: activeStageID, mode: .tabbedLayout)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteBentoPreset(id: UUID) {
+        do {
+            try tabbedPresetStore.deletePreset(id: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onBentoPresetHotkeysChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func duplicateBentoPreset(id: UUID, newName: String? = nil) -> BentoPreset? {
+        guard let source = tabbedPresetStore.preset(id: id) else { return nil }
+        let trimmed = newName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let copyName = (trimmed?.isEmpty == false
+            ? trimmed!
+            : String(
+                format: L10n.string("settings.bento_box.copy_name_format", language: preferencesStore.languageOverride),
+                source.name
+            ))
+        let clonedRoot = Self.cloneBentoNodeWithFreshIDs(source.rootNode)
+        let duplicate = BentoPreset(
+            id: UUID(),
+            name: copyName,
+            isBuiltIn: false,
+            isLockedStructure: false,
+            rootNode: clonedRoot,
+            canvasBounds: source.canvasBounds
+        )
+        do {
+            try tabbedPresetStore.upsertPreset(duplicate, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            return duplicate
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func splitBentoPane(presetID: UUID, paneID: UUID, axis: BentoSplitAxisRecord) -> UUID? {
+        guard var preset = tabbedPresetStore.preset(id: presetID) else { return nil }
+        let solver = BentoLayoutSolver()
+        var paneStates: [UUID: BentoPaneRuntimeState] = [:]
+        do {
+            let newPaneID = try solver.splitPane(
+                targetPaneID: paneID,
+                axis: axis,
+                ratio: 0.5,
+                newPaneTitle: String(
+                    format: L10n.string("settings.bento_box.default_pane_name", language: preferencesStore.languageOverride),
+                    preset.rootNode.paneCount + 1
+                ),
+                in: &preset,
+                paneStates: &paneStates
+            )
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            notifyTilingSettingsChanged()
+            return newPaneID
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func removeBentoPane(presetID: UUID, paneID: UUID) {
+        guard var preset = tabbedPresetStore.preset(id: presetID) else { return }
+        let solver = BentoLayoutSolver()
+        var paneStates: [UUID: BentoPaneRuntimeState] = [:]
+        do {
+            try solver.removePane(paneID, from: &preset, paneStates: &paneStates)
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateBentoSplitRatio(presetID: UUID, splitID: UUID, ratio: Double) {
+        guard var preset = tabbedPresetStore.preset(id: presetID) else { return }
+        let solver = BentoLayoutSolver()
+        do {
+            _ = try solver.resizeSplit(splitID: splitID, newRatio: ratio, in: &preset)
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateBentoCanvasBounds(presetID: UUID, canvasBounds: PersistedRect) {
+        guard var preset = tabbedPresetStore.preset(id: presetID),
+              !preset.isLockedStructure else {
+            return
+        }
+        preset.canvasBounds = BentoPreset.clampCanvasBounds(canvasBounds)
+        do {
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onBentoCanvasBoundsChanged?(presetID)
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateBentoPresetHotkey(_ combo: ShortcutKeyCombo?, presetID: UUID) {
+        guard var preset = tabbedPresetStore.preset(id: presetID) else { return }
+        preset.hotkey = combo
+        do {
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onBentoPresetHotkeysChanged?()
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func conflictDescriptionForBentoPreset(
+        _ combo: ShortcutKeyCombo,
+        excludingPresetID: UUID
+    ) -> String? {
+        hotkeyRouter.conflictDescription(
+            for: combo,
+            excluding: nil,
+            excludingPresetID: excludingPresetID
+        )
+    }
+
+    public func applyBentoAppearanceStyle(_ style: BentoAppearanceStyle) {
+        preferencesStore.applyBentoAppearanceStyle(style)
+        notifyTilingSettingsChanged()
+    }
+
+    public func resetBentoAppearanceToDefaults() {
+        preferencesStore.resetBentoAppearanceToDefaults()
+        notifyTilingSettingsChanged()
+    }
+
+    public func updateBentoPaneMetadata(
+        presetID: UUID,
+        paneID: UUID,
+        title: String?,
+        pinnedBundleIDs: [String]
+    ) {
+        guard var preset = tabbedPresetStore.preset(id: presetID) else { return }
+        let normalizedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = (normalizedTitle?.isEmpty == false) ? normalizedTitle : nil
+        let normalizedBundles = AppRoutingRuleStore.normalizeBundleIDList(pinnedBundleIDs)
+        preset.rootNode = Self.updatingPaneMetadata(
+            in: preset.rootNode,
+            paneID: paneID,
+            title: finalTitle,
+            pinnedBundleIDs: normalizedBundles
+        )
+        do {
+            try tabbedPresetStore.upsertPreset(preset, persist: true)
+            errorMessage = nil
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func cloneBentoNodeWithFreshIDs(_ node: BentoPresetNode) -> BentoPresetNode {
+        switch node {
+        case let .pane(_, title, pinnedBundleIDs, activeTabIndex):
+            return .pane(id: UUID(), title: title, pinnedBundleIDs: pinnedBundleIDs, activeTabIndex: activeTabIndex)
+        case let .split(_, axis, ratio, first, second):
+            return .split(
+                id: UUID(),
+                axis: axis,
+                ratio: ratio,
+                first: cloneBentoNodeWithFreshIDs(first),
+                second: cloneBentoNodeWithFreshIDs(second)
+            )
+        }
+    }
+
+    private static func updatingPaneMetadata(
+        in node: BentoPresetNode,
+        paneID: UUID,
+        title: String?,
+        pinnedBundleIDs: [String]
+    ) -> BentoPresetNode {
+        switch node {
+        case let .pane(id, _, _, activeTabIndex):
+            guard id == paneID else { return node }
+            return .pane(id: id, title: title, pinnedBundleIDs: pinnedBundleIDs, activeTabIndex: activeTabIndex)
+        case let .split(splitID, axis, ratio, first, second):
+            return .split(
+                id: splitID,
+                axis: axis,
+                ratio: ratio,
+                first: updatingPaneMetadata(in: first, paneID: paneID, title: title, pinnedBundleIDs: pinnedBundleIDs),
+                second: updatingPaneMetadata(in: second, paneID: paneID, title: title, pinnedBundleIDs: pinnedBundleIDs)
+            )
+        }
+    }
+
+    // MARK: - Panel 7: Tiling & Animation
+
+    public func notifyTilingSettingsChanged() {
+        callbacks.onTilingPreferencesChanged?()
+        storeRevision &+= 1
+    }
+
+    // MARK: - Panel 8: AI Staging
+
+    public func selectAIEndpointRegion(_ region: AIEndpointRegionPreset) {
+        preferencesStore.aiEndpointRegion = region
+        if let matched = ModelsDevCatalog.descriptorMatchingEndpoint(aiEndpointURLInput),
+           matched.hasDistinctRegionalEndpoints {
+            aiEndpointURLInput = matched.baseURL(for: region)
+            saveAIProviderConfig()
+        } else {
+            storeRevision &+= 1
+        }
+        callbacks.onAIEndpointRegionChanged?(region)
+    }
+
+    public func applyCatalogProvider(_ descriptor: ModelsDevProviderDescriptor) {
+        switch descriptor.id {
+        case "openai":
+            activeAIProvider = .openAI
+        case "anthropic":
+            activeAIProvider = .anthropic
+        default:
+            activeAIProvider = .openAICompatible
+        }
+        aiEndpointURLInput = descriptor.baseURL(for: preferencesStore.aiEndpointRegion)
+        aiModelInput = descriptor.defaultModel
+        hasStoredAPIKey = byoAITransport.hasAPIKey(for: activeAIProvider)
+        saveAIProviderConfig()
+    }
+
+    public func buildOfflinePromptPreview(
+        prompt: String = "",
+        systemPrompt: String? = nil
+    ) throws -> AIStagingPromptPreview {
+        try aiStagingManager.buildPromptPreview(
+            prompt: prompt,
+            systemPrompt: systemPrompt
+        )
+    }
+
+    public func selectAIProvider(_ provider: AIProviderKind) {
+        activeAIProvider = provider
+        if aiModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || AIProviderMetadata.supportedProviders.contains(where: { AIProviderMetadata.defaultModel(for: $0) == aiModelInput }) {
+            aiModelInput = AIProviderMetadata.defaultModel(for: provider)
+        }
+        hasStoredAPIKey = byoAITransport.hasAPIKey(for: provider)
+        saveAIProviderConfig()
+    }
+
+    public func saveAIProviderConfig() {
+        do {
+            try aiPromptLibrary.updateProviderSettings(
+                provider: activeAIProvider,
+                endpointURLString: aiEndpointURLInput,
+                modelIdentifier: aiModelInput,
+                persist: true
+            )
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveAIAPIKey(_ key: String) {
+        do {
+            try byoAITransport.saveAPIKey(key, for: activeAIProvider)
+            hasStoredAPIKey = byoAITransport.hasAPIKey(for: activeAIProvider)
+            apiKeyInput = ""
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteAIAPIKey() {
+        do {
+            try byoAITransport.deleteAPIKey(for: activeAIProvider)
+            hasStoredAPIKey = false
+            apiKeyInput = ""
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func syncAIPrivacyOptions() {
+        aiStagingManager.privacyOptions = preferencesStore.aiPrivacyOptions
+        storeRevision &+= 1
+    }
+
+    public func setAIExcludeHiddenWindows(_ excluded: Bool) {
+        preferencesStore.aiExcludeHiddenWindows = excluded
+        syncAIPrivacyOptions()
+    }
+
+    public func setAIOnlyActiveStage(_ onlyActive: Bool) {
+        preferencesStore.aiOnlyActiveStage = onlyActive
+        syncAIPrivacyOptions()
+    }
+
+    @discardableResult
+    public func testAIConnection() async -> Bool {
+        let language = preferencesStore.languageOverride
+        isTestingAIConnection = true
+        aiConnectionTestMessage = nil
+        aiConnectionTestSucceeded = false
+        defer { isTestingAIConnection = false }
+
+        let model = aiModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            aiConnectionTestMessage = L10n.string("settings.ai_staging.test_missing_model", language: language)
+            return false
+        }
+
+        let endpointURL: URL
+        do {
+            endpointURL = try Self.resolveAITestEndpointURL(
+                provider: activeAIProvider,
+                endpointURLString: aiEndpointURLInput
+            )
+        } catch {
+            aiConnectionTestMessage = error.localizedDescription
+            return false
+        }
+
+        let apiKey: String?
+        do {
+            apiKey = try byoAITransport.loadAPIKey(for: activeAIProvider)
+        } catch {
+            aiConnectionTestMessage = error.localizedDescription
+            return false
+        }
+
+        if apiKey == nil {
+            let isLoopbackLocal = activeAIProvider == .openAICompatible
+                && byoAITransport.allowUnauthenticatedLocalEndpoint
+                && BYOAIStagingTransport.isLoopbackHost(endpointURL.host)
+            if !isLoopbackLocal {
+                aiConnectionTestMessage = L10n.string("settings.ai_staging.test_missing_key", language: language)
+                return false
+            }
+        }
+
+        var urlRequest = URLRequest(url: endpointURL)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = min(15.0, byoAITransport.requestTimeoutSeconds)
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let payload: [String: Any]
+        switch activeAIProvider {
+        case .openAI, .openAICompatible:
+            if let apiKey {
+                urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            if BYOAIStagingTransport.isResponsesEndpoint(endpointURL) {
+                payload = ["model": model, "input": "ping", "max_output_tokens": 1]
+            } else {
+                payload = [
+                    "model": model,
+                    "max_tokens": 1,
+                    "messages": [["role": "user", "content": "ping"]]
+                ]
+            }
+        case .anthropic:
+            if let apiKey {
+                urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+            urlRequest.setValue(BYOAIStagingTransport.defaultAnthropicVersion, forHTTPHeaderField: "anthropic-version")
+            payload = [
+                "model": model,
+                "max_tokens": 1,
+                "messages": [["role": "user", "content": "ping"]]
+            ]
+        }
+
+        do {
+            urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let (_, response) = try await byoAITransport.httpTransport.data(for: urlRequest)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                aiConnectionTestMessage = L10n.string("settings.ai_staging.test_invalid_response", language: language)
+                return false
+            }
+            if (200..<300).contains(httpResponse.statusCode) {
+                aiConnectionTestSucceeded = true
+                aiConnectionTestMessage = String(
+                    format: L10n.string("settings.ai_staging.test_success", language: language),
+                    httpResponse.statusCode,
+                    model
+                )
+                return true
+            } else {
+                aiConnectionTestMessage = String(
+                    format: L10n.string("settings.ai_staging.test_http_error", language: language),
+                    httpResponse.statusCode
+                )
+                return false
+            }
+        } catch {
+            aiConnectionTestMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    internal static func resolveAITestEndpointURL(
+        provider: AIProviderKind,
+        endpointURLString: String?
+    ) throws -> URL {
+        try BYOAIStagingTransport.resolveEndpointURL(
+            provider: provider,
+            endpointURLString: endpointURLString
+        )
+    }
+
+    public func upsertAIPrompt(_ prompt: AIPromptTemplateRecord) {
+        do {
+            try aiPromptLibrary.upsertPrompt(prompt, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteAIPrompt(id: UUID) {
+        do {
+            try aiPromptLibrary.deletePrompt(id: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Panel 9 & 10: User Actions, Shared Apps, Exclusions
+
+    public func upsertUserAction(_ action: UserActionRecord) {
+        do {
+            try userActionLibrary.upsertAction(action, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteUserAction(id: UUID) {
+        do {
+            _ = try userActionLibrary.deleteAction(id: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setUserActionEnabled(_ enabled: Bool, id: UUID) {
+        do {
+            try userActionLibrary.setEnabled(enabled, forActionID: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func runUserAction(id: UUID) async -> UserActionExecutionResult? {
+        do {
+            let result = try await userActionRunner.run(id: id)
+            errorMessage = nil
+            storeRevision &+= 1
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func setSharedBundleIDs(_ bundleIDs: [String]) {
+        let normalized = AppRoutingRuleStore.normalizeBundleIDList(bundleIDs)
+        preferencesStore.sharedStageBundleIDs = normalized
+        stageWindowPolicy.setSharedBundleIDs(normalized)
+        storeRevision &+= 1
+    }
+
+    public func setFloatingBundleIDs(_ bundleIDs: [String]) {
+        do {
+            try appRoutingRuleStore.setFloatingBundleIDs(bundleIDs, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setCenteredBundleIDs(_ bundleIDs: [String]) {
+        do {
+            try appRoutingRuleStore.setCenteredBundleIDs(bundleIDs, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func restoreRecommendedExclusions() {
+        do {
+            try stageExcludedApps.restoreRecommendedDefaults(persist: false)
+            try tileIgnoredApps.restoreRecommendedDefaults(persist: false)
+            try popupApps.restoreRecommendedDefaults(persist: true)
+            appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
+            callbacks.onExcludedAppsChanged?()
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Panel 11: App Routing
+
+    public func isValidRegexPattern(_ pattern: String) -> Bool {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return (try? NSRegularExpression(pattern: trimmed)) != nil
+    }
+
+    public func upsertRoutingRule(_ rule: AppRoutingRule) {
+        do {
+            try appRoutingRuleStore.upsertRule(rule, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteRoutingRule(id: UUID) {
+        do {
+            _ = try appRoutingRuleStore.deleteRule(id: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setRoutingRuleEnabled(_ enabled: Bool, id: UUID) {
+        do {
+            try appRoutingRuleStore.setRuleEnabled(enabled, forRuleID: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Window Behavior Rules (#18)
+
+    public func windowBehaviorRulesList() -> [WindowBehaviorRuleRecord] {
+        appRoutingRuleStore.allWindowBehaviorRules()
+    }
+
+    public func runtimeWindowBehaviorOverrides() -> [(windowID: WindowID, mode: WindowBehaviorOverrideMode, title: String, appName: String?)] {
+        let overrides = windowBehaviorRules.allRuntimeWindowOverrides()
+        let trackedByID = Dictionary(windowTracker.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        return overrides
+            .sorted { $0.key.rawValue < $1.key.rawValue }
+            .map { wid, mode in
+                let tracked = trackedByID[wid]
+                let title = tracked?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedTitle = (title?.isEmpty == false)
+                    ? title!
+                    : String(format: L10n.string("common.window_number", language: preferencesStore.languageOverride), wid.rawValue)
+                return (windowID: wid, mode: mode, title: resolvedTitle, appName: tracked?.appName)
+            }
+    }
+
+    public func upsertWindowBehaviorRule(_ rule: WindowBehaviorRuleRecord) {
+        do {
+            try appRoutingRuleStore.upsertWindowBehaviorRule(rule, persist: true)
+            appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onWindowBehaviorRulesChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setWindowBehaviorRuleEnabled(_ enabled: Bool, id: UUID) {
+        do {
+            _ = try appRoutingRuleStore.setWindowBehaviorRuleEnabled(enabled, forRuleID: id, persist: true)
+            appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onWindowBehaviorRulesChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteWindowBehaviorRule(id: UUID) {
+        do {
+            _ = try appRoutingRuleStore.deleteWindowBehaviorRule(id: id, persist: true)
+            appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onWindowBehaviorRulesChanged?()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setSessionWindowBehaviorOverride(_ mode: WindowBehaviorModeRecord, for windowID: WindowID) {
+        windowBehaviorRules.setWindowBehaviorOverride(mode, for: windowID)
+        storeRevision &+= 1
+        callbacks.onWindowBehaviorRulesChanged?()
+    }
+
+    // MARK: - Panel 12: Monitors
+
+    public func setMonitorNickname(_ nickname: String?, forStableKey key: String) {
+        do {
+            try monitorNicknameStore.setNickname(nickname, forStableKey: key)
+            Task { @MainActor [monitorManager] in
+                _ = await monitorManager.notifyMetadataChanged()
+            }
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setDefaultDisplaySpacing(_ rule: DisplaySpacingRule) {
+        do {
+            try displaySpacingConfig.setDefaultRule(rule)
+            Task { @MainActor [monitorManager] in
+                _ = await monitorManager.notifyMetadataChanged()
+            }
+            callbacks.onDisplaySpacingChanged?(nil)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setDisplaySpacingOverride(_ rule: DisplaySpacingRule?, forStableKey key: String) {
+        do {
+            try displaySpacingConfig.setRule(rule, forStableKey: key)
+            Task { @MainActor [monitorManager] in
+                _ = await monitorManager.notifyMetadataChanged()
+            }
+            callbacks.onDisplaySpacingChanged?(key)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func forgetDisconnectedDisplay(displayKey: String) {
+        continuityCoordinator.forgetDisconnectedDisplay(displayKey: displayKey)
+        try? displaySpacingConfig.setRule(nil, forStableKey: displayKey)
+        try? monitorNicknameStore.setNickname(nil, forStableKey: displayKey)
+
+        var excluded = preferencesStore.excludedDisplayKeys
+        let didChangeExcluded = excluded.remove(displayKey) != nil
+        if didChangeExcluded {
+            preferencesStore.excludedDisplayKeys = excluded
+        }
+        var pinned = preferencesStore.pinnedDisplayKeys
+        let didChangePinned = pinned.remove(displayKey) != nil
+        if didChangePinned {
+            preferencesStore.pinnedDisplayKeys = pinned
+        }
+        if didChangeExcluded || didChangePinned {
+            monitorManager.setExcludedAndPinnedKeys(
+                excluded: preferencesStore.excludedDisplayKeys,
+                pinned: preferencesStore.pinnedDisplayKeys
+            )
+        }
+
+        var overrides = preferencesStore.displayModeOverrides
+        if overrides.removeValue(forKey: displayKey) != nil {
+            preferencesStore.displayModeOverrides = overrides
+        }
+        windowBehaviorRules.setDisplayModeOverride(nil, forDisplayStableKey: displayKey)
+        callbacks.onDisplayModeOverrideChanged?(displayKey, nil)
+        errorMessage = nil
+        storeRevision &+= 1
+    }
+
+    public func forgetAllDisconnectedDisplays() {
+        let keys = continuityCoordinator.disconnectedKnownDisplays().map(\.displayKey)
+        guard !keys.isEmpty else { return }
+        for key in keys {
+            try? displaySpacingConfig.setRule(nil, forStableKey: key)
+            try? monitorNicknameStore.setNickname(nil, forStableKey: key)
+            windowBehaviorRules.setDisplayModeOverride(nil, forDisplayStableKey: key)
+        }
+        var excluded = preferencesStore.excludedDisplayKeys
+        var pinned = preferencesStore.pinnedDisplayKeys
+        var modeOverrides = preferencesStore.displayModeOverrides
+        for key in keys {
+            excluded.remove(key)
+            pinned.remove(key)
+            modeOverrides.removeValue(forKey: key)
+        }
+        preferencesStore.excludedDisplayKeys = excluded
+        preferencesStore.pinnedDisplayKeys = pinned
+        preferencesStore.displayModeOverrides = modeOverrides
+        monitorManager.setExcludedAndPinnedKeys(excluded: excluded, pinned: pinned)
+        continuityCoordinator.forgetAllDisconnectedDisplays()
+        for key in keys {
+            callbacks.onDisplayModeOverrideChanged?(key, nil)
+        }
+        errorMessage = nil
+        storeRevision &+= 1
+    }
+
+    public func keepDisconnectedDisplayReminder(displayKeys: [String]) {
+        continuityCoordinator.keepDisconnectedDisplayReminder(displayKeys: displayKeys)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayModeOverride(_ mode: DefaultWindowMode?, forStableKey key: String) {
+        var overrides = preferencesStore.displayModeOverrides
+        if let mode {
+            overrides[key] = mode
+        } else {
+            overrides.removeValue(forKey: key)
+        }
+        preferencesStore.displayModeOverrides = overrides
+        windowBehaviorRules.setDisplayModeOverride(mode, forDisplayStableKey: key)
+        callbacks.onDisplayModeOverrideChanged?(key, mode)
+        storeRevision &+= 1
+    }
+
+    // MARK: - Panel 13: Shortcuts & Gestures
+
+    public func applyBuiltInShortcutPreset(_ kind: BuiltInShortcutPresetKind) {
+        do {
+            let preset = try shortcutPresetStore.resetToBuiltIn(
+                kind,
+                superkey: activeShortcutPreset.superkey,
+                keyboardFlavor: activeShortcutPreset.keyboardFlavor
+            )
+            hotkeyRouter.applyPreset(preset)
+            trackpadMonitor.applyBindings(preset.gestureBindings)
+            activeShortcutPreset = preset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setShortcutKeyboardFlavor(_ flavor: ShortcutKeyboardFlavor) {
+        let updated = activeShortcutPreset.applyingKeyboardFlavor(flavor)
+        do {
+            try shortcutPresetStore.saveActivePreset(updated)
+            hotkeyRouter.applyPreset(updated)
+            activeShortcutPreset = hotkeyRouter.currentPreset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setMouseButtonBinding(
+        buttonNumber: Int?,
+        modifiers: ShortcutModifiers = [],
+        for action: ShortcutAction
+    ) {
+        if let buttonNumber {
+            hotkeyRouter.bindMouseButton(buttonNumber: buttonNumber, modifiers: modifiers, to: action, replaceExistingConflict: true)
+        } else {
+            hotkeyRouter.unbindMouseButton(for: action)
+        }
+        let updated = hotkeyRouter.currentPreset
+        try? shortcutPresetStore.saveActivePreset(updated)
+        activeShortcutPreset = updated
+        storeRevision &+= 1
+    }
+
+    public func mouseConflictDescription(
+        buttonNumber: Int,
+        modifiers: ShortcutModifiers = [],
+        excluding action: ShortcutAction
+    ) -> String? {
+        if let routerConflict = hotkeyRouter.mouseConflictDescription(
+            buttonNumber: buttonNumber,
+            modifiers: modifiers,
+            excluding: action
+        ) {
+            return routerConflict
+        }
+        let config = snapWheelConfigStore.configuration
+        let triggers: [SnapWheelTriggerSpec] = config.triggers
+        let canonicalModifiers = modifiers.canonicalized
+        var hasSnapWheelConflict = false
+        for trigger in triggers where trigger.isEnabled {
+            switch trigger.kind {
+            case .middleMouse:
+                if buttonNumber == 2 && canonicalModifiers == trigger.modifiers.canonicalized {
+                    hasSnapWheelConflict = true
+                }
+            case .rightMouseWithModifiers:
+                if buttonNumber == 1 && canonicalModifiers == trigger.modifiers.canonicalized {
+                    hasSnapWheelConflict = true
+                }
+            case .extraMouseButton:
+                if trigger.buttonNumber == buttonNumber && canonicalModifiers == trigger.modifiers.canonicalized {
+                    hasSnapWheelConflict = true
+                }
+            case .keyboardShortcut:
+                break
+            }
+            if hasSnapWheelConflict { break }
+        }
+        if !hasSnapWheelConflict {
+            if config.middleClickTriggerEnabled && buttonNumber == 2 && canonicalModifiers.isEmpty {
+                hasSnapWheelConflict = true
+            } else if config.ctrlOptRightClickTriggerEnabled
+                && buttonNumber == 1
+                && canonicalModifiers == ShortcutModifiers([.control, .option]) {
+                hasSnapWheelConflict = true
+            }
+        }
+        if hasSnapWheelConflict {
+            let label = MouseButtonBinding(
+                buttonNumber: buttonNumber,
+                modifiers: canonicalModifiers,
+                action: action
+            ).displayTitle()
+            return String(
+                format: L10n.string(
+                    "settings.shortcuts.conflict_snapwheel",
+                    language: preferencesStore.languageOverride,
+                    fallback: "Conflicts with %@ (SnapWheel trigger)."
+                ),
+                label
+            )
+        }
+        return nil
+    }
+
+    public func trackpadGestureBinding(for action: ShortcutAction) -> TrackpadGesture? {
+        activeShortcutPreset.gestureBindings.first { $0.action == action && $0.isEnabled }?.gesture
+    }
+
+    public func setTrackpadGestureForAction(_ gesture: TrackpadGesture?, action: ShortcutAction) {
+        var updated = activeShortcutPreset
+        updated.gestureBindings.removeAll { $0.action == action }
+        if let gesture {
+            updated.gestureBindings.removeAll { $0.gesture == gesture }
+            updated.gestureBindings.append(
+                TrackpadGestureBinding(gesture: gesture, action: action, isEnabled: true)
+            )
+        }
+        do {
+            try shortcutPresetStore.saveActivePreset(updated)
+            hotkeyRouter.applyPreset(updated)
+            trackpadMonitor.applyBindings(updated.gestureBindings)
+            activeShortcutPreset = hotkeyRouter.currentPreset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveCurrentShortcutPresetAsCustom(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var custom = activeShortcutPreset
+        custom.id = "custom.\(UUID().uuidString)"
+        custom.name = trimmed
+        do {
+            try shortcutPresetStore.saveCustomPreset(custom)
+            customShortcutPresets = shortcutPresetStore.loadCustomPresets()
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func applyCustomShortcutPreset(id: String) {
+        guard let preset = customShortcutPresets.first(where: { $0.id == id }) else { return }
+        do {
+            try shortcutPresetStore.saveActivePreset(preset)
+            hotkeyRouter.applyPreset(preset)
+            trackpadMonitor.applyBindings(preset.gestureBindings)
+            activeShortcutPreset = hotkeyRouter.currentPreset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteCustomShortcutPreset(id: String) {
+        do {
+            try shortcutPresetStore.deleteCustomPreset(id: id)
+            customShortcutPresets = shortcutPresetStore.loadCustomPresets()
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateMagicKeyConfiguration(_ config: MagicKeyConfiguration) {
+        magicKeyConfiguration = config
+        preferencesStore.magicKeyConfiguration = config
+        magicKeyManager?.configuration = config
+        callbacks.onMagicKeyConfigurationChanged?(config)
+        storeRevision &+= 1
+    }
+
+    public func updateSuperkeyConfig(_ config: ShortcutSuperkeyConfig) {
+        var updated = activeShortcutPreset
+        updated.superkey = config
+        do {
+            try shortcutPresetStore.saveActivePreset(updated)
+            hotkeyRouter.applyPreset(updated)
+            activeShortcutPreset = hotkeyRouter.currentPreset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setShortcutBinding(_ combo: ShortcutKeyCombo?, for action: ShortcutAction) {
+        if let combo {
+            hotkeyRouter.bind(combo, to: action, replaceExistingConflict: true)
+        } else {
+            hotkeyRouter.unbind(action)
+        }
+        let updated = hotkeyRouter.currentPreset
+        try? shortcutPresetStore.saveActivePreset(updated)
+        activeShortcutPreset = updated
+        storeRevision &+= 1
+    }
+
+    public func cancelAllShortcutRecording() {
+        setRecordingShortcut(false, for: .showSwitcher)
+        setRecordingShortcut(false, for: .showAppWindowsSwitcher)
+    }
+
+    public func setRecordingShortcut(_ isRecording: Bool) {
+        hotkeyRouter.isRecordingShortcut = isRecording
+    }
+
+    public func setRecordingShortcut(_ isRecording: Bool, for action: ShortcutAction) {
+        switch action {
+        case .showSwitcher:
+            setRecordingSwitcherShortcut(isRecording)
+        case .showAppWindowsSwitcher:
+            hotkeyRouter.isRecordingShortcut = isRecording
+            if isRecording {
+                _ = symbolicHotKeyGuard.suppress([.commandBacktick])
+            } else {
+                hotkeyRouter.syncSymbolicHotKeyGuard()
+            }
+            storeRevision &+= 1
+        default:
+            setRecordingShortcut(isRecording)
+        }
+    }
+
+    public func setTrackpadGesturesEnabled(_ enabled: Bool) {
+        preferencesStore.trackpadGesturesEnabled = enabled
+        callbacks.onTrackpadGesturesEnabledChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func setGestureBinding(gesture: TrackpadGesture, action: ShortcutAction?, isEnabled: Bool) {
+        var updated = activeShortcutPreset
+        updated.gestureBindings.removeAll { $0.gesture == gesture }
+        if let action {
+            updated.gestureBindings.append(
+                TrackpadGestureBinding(gesture: gesture, action: action, isEnabled: isEnabled)
+            )
+        }
+        do {
+            try shortcutPresetStore.saveActivePreset(updated)
+            hotkeyRouter.applyPreset(updated)
+            trackpadMonitor.applyBindings(updated.gestureBindings)
+            activeShortcutPreset = hotkeyRouter.currentPreset
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Panel 14: Update & Support
+
+    public func refreshDiagnostics() {
+        diagnosticsSnapshot = callbacks.onDiagnosticsRequested?() ?? diagnosticsSnapshot
+        storeRevision &+= 1
+    }
+
+    public func exportDiagnosticsReport(to url: URL) -> Bool {
+        refreshDiagnostics()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            let data = try encoder.encode(diagnosticsSnapshot)
+            try data.write(to: url, options: .atomic)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func resetAllSettings() {
+        resetAllSettingsToDefaults()
+    }
+
+    public var isRunningOutsideApplications: Bool {
+        AppBundleInstaller.isRunningOutsideApplications
+    }
+
+    public func installAppToApplicationsFolder() {
+        let language = preferencesStore.languageOverride
+        Task { @MainActor [weak self] in
+            let outcome = await AppBundleInstaller.installToApplicationsFolder(language: language)
+            guard let self else { return }
+            if outcome.success {
+                self.statusMessage = outcome.message
+                self.errorMessage = nil
+            } else {
+                self.errorMessage = outcome.message
+            }
+        }
+    }
+}
+
+/// Shared helper to reveal the active `.app` bundle for Screen Recording drag-and-drop
+/// or install an ad-hoc build cleanly into `/Applications`.
+@MainActor
+public enum AppBundleInstaller {
+    public static var isRunningOutsideApplications: Bool {
+        let bundleURL = Bundle.main.bundleURL
+        return bundleURL.pathExtension == "app" && !bundleURL.path.hasPrefix("/Applications/")
+    }
+
+    public static func revealCurrentAppInFinder() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
+    }
+
+    public static func installToApplicationsFolder(language: AppLanguage) async -> (success: Bool, message: String) {
+        let sourceURL = Bundle.main.bundleURL
+        guard sourceURL.pathExtension == "app" else {
+            return (false, L10n.string("settings.permissions.install_applications_not_bundle", language: language))
+        }
+        let destinationURL = URL(fileURLWithPath: "/Applications/\(sourceURL.lastPathComponent)")
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.openstage.macos"
+
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.copyItem(at: sourceURL, to: destinationURL)
+
+                let xattr = Process()
+                xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+                xattr.arguments = ["-cr", destinationURL.path]
+                xattr.standardOutput = Pipe()
+                xattr.standardError = Pipe()
+                try? xattr.run()
+                xattr.waitUntilExit()
+
+                let tccReset = Process()
+                tccReset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                tccReset.arguments = ["reset", "ScreenCapture", bundleID]
+                tccReset.standardOutput = Pipe()
+                tccReset.standardError = Pipe()
+                try? tccReset.run()
+                tccReset.waitUntilExit()
+
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success:
+            NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
+            return (true, L10n.string("settings.permissions.install_applications_success", language: language))
+        case let .failure(error):
+            return (false, error.localizedDescription)
+        }
+    }
+}

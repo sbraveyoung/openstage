@@ -1,0 +1,338 @@
+import AppKit
+import CoreGraphics
+import Observation
+import OpenStageLayout
+import OpenStagePersistence
+import OpenStageSystem
+import os
+import SwiftUI
+
+/// Immutable view model for the TabStack dual-target drag-and-drop overlay (#2).
+public struct TabStackDropOverlayModel: Sendable, Equatable {
+    public let paneID: UUID
+    public let paneCGFrame: CGRect
+    public let paneAppKitFrame: CGRect
+    public let previewCGFrame: CGRect
+    public let resolution: TabStackDropResolution
+    public let language: AppLanguage
+
+    public init(
+        paneID: UUID,
+        paneCGFrame: CGRect,
+        paneAppKitFrame: CGRect,
+        previewCGFrame: CGRect,
+        resolution: TabStackDropResolution,
+        language: AppLanguage = .english
+    ) {
+        self.paneID = paneID
+        self.paneCGFrame = paneCGFrame
+        self.paneAppKitFrame = paneAppKitFrame
+        self.previewCGFrame = previewCGFrame
+        self.resolution = resolution
+        self.language = language
+    }
+
+    public var splitPreviewLocalRect: CGRect {
+        guard paneCGFrame.width > 0, paneCGFrame.height > 0 else {
+            return CGRect(origin: .zero, size: paneAppKitFrame.size)
+        }
+        let scaleX = paneAppKitFrame.width / paneCGFrame.width
+        let scaleY = paneAppKitFrame.height / paneCGFrame.height
+        return CGRect(
+            x: (previewCGFrame.minX - paneCGFrame.minX) * scaleX,
+            y: (previewCGFrame.minY - paneCGFrame.minY) * scaleY,
+            width: max(0, previewCGFrame.width * scaleX),
+            height: max(0, previewCGFrame.height * scaleY)
+        )
+    }
+}
+
+/// Dual-target TabStack drop overlay rendering Join as Tab, dashed Drop to Swap, live Split %, and Source: Pane Closes (#2).
+public struct TabStackDropOverlayView: View {
+    public let model: TabStackDropOverlayModel
+
+    public init(model: TabStackDropOverlayModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                )
+
+            if model.resolution.highlight == .split || model.resolution.highlight == .splitRejectedLocked {
+                let preview = model.splitPreviewLocalRect
+                let isLocked = (model.resolution.highlight == .splitRejectedLocked)
+                let tint: Color = isLocked ? .orange : .accentColor
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(tint.opacity(0.22))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            tint.opacity(0.9),
+                            style: StrokeStyle(lineWidth: 2.5, dash: [8, 5])
+                        )
+                    GlassCard(cornerRadius: 10, padding: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: isLocked ? "lock.fill" : splitSymbolName)
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(splitLabelText(isLocked: isLocked))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(isLocked ? Color.orange : Color.primary)
+                    }
+                }
+                .frame(width: max(40, preview.width), height: max(40, preview.height))
+                .offset(x: preview.minX, y: preview.minY)
+            }
+
+            VStack(spacing: 10) {
+                Spacer(minLength: 4)
+
+                // Primary center Join-as-Tab pill
+                HStack(spacing: 6) {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(L10n.string("overlay.tabstack_drop.join_as_tab", language: model.language))
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            model.resolution.highlight == .joinAsTab
+                                ? Color.accentColor.opacity(0.85)
+                                : Color.black.opacity(0.35)
+                        )
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            model.resolution.highlight == .joinAsTab
+                                ? Color.white.opacity(0.65)
+                                : Color.white.opacity(0.22),
+                            lineWidth: 1.2
+                        )
+                )
+                .foregroundStyle(.white)
+
+                // Dashed Drop-to-Swap target
+                if model.resolution.showSwapZone {
+                    let swapActive = (model.resolution.highlight == .swap)
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(L10n.string("overlay.tabstack_drop.drop_to_swap", language: model.language))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(swapActive ? Color.accentColor.opacity(0.28) : Color.black.opacity(0.22))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                swapActive ? Color.accentColor : Color.white.opacity(0.45),
+                                style: StrokeStyle(lineWidth: swapActive ? 2.0 : 1.5, dash: [6, 4])
+                            )
+                    )
+                    .foregroundStyle(.white)
+                }
+
+                Spacer(minLength: 4)
+
+                if model.resolution.sourcePaneWillClose {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.badge.minus")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(L10n.string("overlay.tabstack_drop.source_pane_closes", language: model.language))
+                            .font(.caption2.weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.orange.opacity(0.24))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.6), lineWidth: 1)
+                    )
+                    .foregroundStyle(.white)
+                    .padding(.bottom, 8)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(3)
+    }
+
+    private var splitSymbolName: String {
+        switch model.resolution.target {
+        case let .split(_, axis, slot, _, _):
+            switch (axis, slot) {
+            case (.horizontal, .first): return "rectangle.lefthalf.inset.filled"
+            case (.horizontal, .second): return "rectangle.righthalf.inset.filled"
+            case (.vertical, .first): return "rectangle.tophalf.inset.filled"
+            case (.vertical, .second): return "rectangle.bottomhalf.inset.filled"
+            }
+        default:
+            return "rectangle.split.2x1"
+        }
+    }
+
+    private func splitLabelText(isLocked: Bool) -> String {
+        if isLocked {
+            return L10n.string("overlay.tabstack_drop.structure_locked", language: model.language)
+        }
+        let pct = max(1, model.resolution.splitZonePercent)
+        if case let .split(_, _, _, _, zonePercent) = model.resolution.target {
+            return String(
+                format: L10n.string("overlay.tabstack_drop.split_percent_format", language: model.language),
+                max(1, zonePercent)
+            )
+        }
+        return String(
+            format: L10n.string("overlay.tabstack_drop.split_percent_format", language: model.language),
+            pct
+        )
+    }
+}
+
+private struct TabStackDropPanelBox: @unchecked Sendable {
+    let panel: LiquidGlassPanel
+}
+
+private final class TabStackDropTeardownResources: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<TabStackDropPanelBox?>(initialState: nil)
+
+    func setPanel(_ panel: LiquidGlassPanel?) {
+        lock.withLock { $0 = panel.map(TabStackDropPanelBox.init(panel:)) }
+    }
+
+    func takePanel() -> LiquidGlassPanel? {
+        lock.withLock {
+            let panel = $0?.panel
+            $0 = nil
+            return panel
+        }
+    }
+}
+
+/// Manages the non-activating floating TabStack dual-target drop preview overlay panel (#2).
+@MainActor
+@Observable
+public final class TabStackDropOverlayController {
+    public private(set) var activeModel: TabStackDropOverlayModel?
+    public private(set) var activePanel: LiquidGlassPanel?
+
+    @ObservationIgnored
+    private let forceVisualEffectFallback: Bool
+    @ObservationIgnored
+    private let orderPanelsOnScreen: Bool
+    @ObservationIgnored
+    private let resources = TabStackDropTeardownResources()
+    @ObservationIgnored
+    private weak var activeHostingView: NSHostingView<TabStackDropOverlayView>?
+
+    public init(
+        forceVisualEffectFallback: Bool = false,
+        orderPanelsOnScreen: Bool = true
+    ) {
+        self.forceVisualEffectFallback = forceVisualEffectFallback
+        self.orderPanelsOnScreen = orderPanelsOnScreen
+    }
+
+    deinit {
+        if let panel = resources.takePanel() {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    panel.detachContentAndClose()
+                    activePanel = nil
+                    activeHostingView = nil
+                    activeModel = nil
+                }
+            } else {
+                Task { @MainActor in
+                    panel.detachContentAndClose()
+                }
+            }
+        }
+    }
+
+    public func showDropPreview(
+        for resolution: TabStackDropResolution,
+        pane: BentoSolvedPane,
+        primaryDisplayHeight: CGFloat,
+        language: AppLanguage
+    ) {
+        let paneAppKit = SafeAreaCalculator.toAppKitCoordinates(
+            pane.frame,
+            primaryDisplayHeight: primaryDisplayHeight
+        )
+        let model = TabStackDropOverlayModel(
+            paneID: pane.id,
+            paneCGFrame: pane.frame,
+            paneAppKitFrame: paneAppKit,
+            previewCGFrame: resolution.previewCGFrame,
+            resolution: resolution,
+            language: language
+        )
+        activeModel = model
+
+        if let panel = activePanel {
+            panel.setFrame(paneAppKit, display: true)
+            if let hosting = activeHostingView {
+                hosting.rootView = TabStackDropOverlayView(model: model)
+            } else {
+                let hosting = NSHostingView(rootView: TabStackDropOverlayView(model: model))
+                hosting.sizingOptions = []
+                panel.setGlassContent(hosting)
+                activeHostingView = hosting
+            }
+            if orderPanelsOnScreen {
+                panel.orderFrontRegardless()
+            }
+            return
+        }
+
+        let panel = LiquidGlassPanel(
+            contentRect: paneAppKit,
+            cornerRadius: 12,
+            glassStyle: .clear,
+            forceVisualEffectFallback: forceVisualEffectFallback
+        )
+        panel.ignoresMouseEvents = true
+        panel.level = .popUpMenu
+        let hosting = NSHostingView(rootView: TabStackDropOverlayView(model: model))
+        hosting.sizingOptions = []
+        panel.setGlassContent(hosting)
+        activePanel = panel
+        activeHostingView = hosting
+        resources.setPanel(panel)
+        if orderPanelsOnScreen {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    public func dismiss() {
+        activeModel = nil
+        if let panel = activePanel {
+            panel.detachContentAndClose()
+        }
+        activePanel = nil
+        activeHostingView = nil
+        resources.setPanel(nil)
+    }
+
+    public func teardown() {
+        dismiss()
+    }
+}

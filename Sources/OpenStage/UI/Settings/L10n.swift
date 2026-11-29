@@ -1,0 +1,308 @@
+import Foundation
+import OpenStageLayout
+import OpenStageSystem
+import os
+
+/// Supported UI language overrides for OpenStage (`en` and `zh-Hans`).
+public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
+    case system
+    case english = "en"
+    case simplifiedChinese = "zh-Hans"
+
+    public var id: String { rawValue }
+
+    public var lprojDirectoryName: String? {
+        switch self {
+        case .system: return nil
+        case .english: return "en"
+        case .simplifiedChinese: return "zh-Hans"
+        }
+    }
+
+    public var localizationKey: String {
+        switch self {
+        case .system: return "language.system"
+        case .english: return "language.en"
+        case .simplifiedChinese: return "language.zh_hans"
+        }
+    }
+}
+
+/// Deterministic bilingual localization helper supporting explicit language override
+/// as well as bundle `.lproj` table inspection for UI and automated tests.
+public enum L10n: Sendable {
+    public static let languageDidChangeNotification = Notification.Name("com.openstage.l10n.languageDidChange")
+
+    private static let overrideLanguageLock = OSAllocatedUnfairLock<AppLanguage>(initialState: .system)
+
+    public static var activeLanguageOverride: AppLanguage {
+        get { overrideLanguageLock.withLock { $0 } }
+        set {
+            let changed = overrideLanguageLock.withLock { state -> Bool in
+                guard state != newValue else { return false }
+                state = newValue
+                return true
+            }
+            if changed {
+                if Thread.isMainThread {
+                    NotificationCenter.default.post(name: languageDidChangeNotification, object: nil)
+                } else {
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: languageDidChangeNotification, object: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    public static func string(
+        _ key: String,
+        language: AppLanguage? = nil,
+        bundle: Bundle = .main,
+        searchDirectories: [URL] = [],
+        fallback: String? = nil
+    ) -> String {
+        let resolvedLanguage = language ?? activeLanguageOverride
+        let sentinel = "__OPENSTAGE_MISSING_L10N_KEY__"
+        for localizedBundle in candidateLocalizationBundles(
+            for: resolvedLanguage,
+            baseBundle: bundle,
+            searchDirectories: searchDirectories
+        ) {
+            let value = localizedBundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
+            if value != sentinel, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return value
+            }
+        }
+
+        let mainValue = bundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
+        if mainValue != sentinel, !mainValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return mainValue
+        }
+
+        if let fallback, !fallback.isEmpty {
+            return fallback
+        }
+        return key
+    }
+
+    public static func localizationBundle(
+        for language: AppLanguage,
+        baseBundle: Bundle = .main,
+        searchDirectories: [URL] = []
+    ) -> Bundle? {
+        candidateLocalizationBundles(
+            for: language,
+            baseBundle: baseBundle,
+            searchDirectories: searchDirectories
+        ).first
+    }
+
+    private static func candidateLocalizationBundles(
+        for language: AppLanguage,
+        baseBundle: Bundle,
+        searchDirectories: [URL]
+    ) -> [Bundle] {
+        let preferredCode: String
+        if let explicit = language.lprojDirectoryName {
+            preferredCode = explicit
+        } else {
+            let systemPreferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+            preferredCode = systemPreferred.hasPrefix("zh") ? "zh-Hans" : "en"
+        }
+
+        var candidateBundles: [Bundle] = []
+        var seenPaths = Set<String>()
+
+        func appendIfValid(_ lprojURL: URL) {
+            let normalized = lprojURL.standardizedFileURL.path
+            guard seenPaths.insert(normalized).inserted else { return }
+            let stringsURL = lprojURL.appendingPathComponent("Localizable.strings", isDirectory: false)
+            guard FileManager.default.fileExists(atPath: stringsURL.path),
+                  let b = Bundle(url: lprojURL) else {
+                return
+            }
+            candidateBundles.append(b)
+        }
+
+        for directory in searchDirectories {
+            appendIfValid(directory.appendingPathComponent("\(preferredCode).lproj", isDirectory: true))
+            appendIfValid(
+                directory
+                    .appendingPathComponent("Localizations", isDirectory: true)
+                    .appendingPathComponent("\(preferredCode).lproj", isDirectory: true)
+            )
+        }
+
+        if let resourcePath = baseBundle.path(forResource: preferredCode, ofType: "lproj") {
+            appendIfValid(URL(fileURLWithPath: resourcePath, isDirectory: true))
+        }
+
+        if let resourceURL = baseBundle.resourceURL {
+            appendIfValid(resourceURL.appendingPathComponent("\(preferredCode).lproj", isDirectory: true))
+        }
+
+        for directory in fallbackSearchDirectories() {
+            appendIfValid(directory.appendingPathComponent("\(preferredCode).lproj", isDirectory: true))
+            appendIfValid(
+                directory
+                    .appendingPathComponent("Localizations", isDirectory: true)
+                    .appendingPathComponent("\(preferredCode).lproj", isDirectory: true)
+            )
+        }
+
+        return candidateBundles
+    }
+
+    public static func loadStringsTable(
+        for language: AppLanguage,
+        baseBundle: Bundle = .main,
+        searchDirectories: [URL] = []
+    ) -> [String: String]? {
+        let code = language.lprojDirectoryName ?? "en"
+        var candidates: [URL] = []
+        for directory in searchDirectories {
+            candidates.append(
+                directory
+                    .appendingPathComponent("\(code).lproj", isDirectory: true)
+                    .appendingPathComponent("Localizable.strings", isDirectory: false)
+            )
+            candidates.append(
+                directory
+                    .appendingPathComponent("Localizations", isDirectory: true)
+                    .appendingPathComponent("\(code).lproj", isDirectory: true)
+                    .appendingPathComponent("Localizable.strings", isDirectory: false)
+            )
+        }
+        if let resourceURL = baseBundle.resourceURL {
+            candidates.append(
+                resourceURL
+                    .appendingPathComponent("\(code).lproj", isDirectory: true)
+                    .appendingPathComponent("Localizable.strings", isDirectory: false)
+            )
+        }
+        for directory in fallbackSearchDirectories() {
+            candidates.append(
+                directory
+                    .appendingPathComponent("\(code).lproj", isDirectory: true)
+                    .appendingPathComponent("Localizable.strings", isDirectory: false)
+            )
+            candidates.append(
+                directory
+                    .appendingPathComponent("Localizations", isDirectory: true)
+                    .appendingPathComponent("\(code).lproj", isDirectory: true)
+                    .appendingPathComponent("Localizable.strings", isDirectory: false)
+            )
+        }
+
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            if let dict = NSDictionary(contentsOf: url) as? [String: String] {
+                return dict
+            }
+        }
+        return nil
+    }
+
+    private static func fallbackSearchDirectories(filePath: StaticString = #filePath) -> [URL] {
+        var directories: [URL] = []
+        var seen = Set<String>()
+
+        func appendIfExists(_ url: URL) {
+            let standardized = url.standardizedFileURL
+            if seen.insert(standardized.path).inserted,
+               FileManager.default.fileExists(atPath: standardized.path) {
+                directories.append(standardized)
+            }
+        }
+
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        appendIfExists(cwd.appendingPathComponent("Resources/Localizations", isDirectory: true))
+
+        var bundleAncestor = Bundle.main.bundleURL.standardizedFileURL
+        for _ in 0..<6 {
+            appendIfExists(bundleAncestor.appendingPathComponent("Resources/Localizations", isDirectory: true))
+            let parent = bundleAncestor.deletingLastPathComponent()
+            if parent.path == bundleAncestor.path { break }
+            bundleAncestor = parent
+        }
+
+        // Source-tree relative fallback: .../Sources/OpenStage/UI/Settings/L10n.swift -> repo root
+        let sourceRoot = URL(fileURLWithPath: "\(filePath)")
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        appendIfExists(sourceRoot.appendingPathComponent("Resources/Localizations", isDirectory: true))
+
+        return directories
+    }
+
+    // MARK: - Domain Display Title Helpers
+
+    public static func localizedTitle(for action: ShortcutAction, language: AppLanguage? = nil) -> String {
+        string("shortcut.action.\(action.rawValue)", language: language, fallback: action.displayTitle)
+    }
+
+    public static func localizedTitle(for gesture: TrackpadGesture, language: AppLanguage? = nil) -> String {
+        string("trackpad.gesture.\(gesture.rawValue)", language: language, fallback: gesture.displayTitle)
+    }
+
+    public static func localizedTitle(for zone: SnapZone, language: AppLanguage? = nil) -> String {
+        string("snap_zone.\(zone.rawValue)", language: language, fallback: zone.displayTitle)
+    }
+
+    public static func localizedTitle(for target: SnapWheelActionTarget, language: AppLanguage? = nil) -> String {
+        switch target {
+        case let .snapZone(zone):
+            return localizedTitle(for: zone, language: language)
+        case let .shortcut(action):
+            return localizedTitle(for: action, language: language)
+        case let .bentoPreset(_, label):
+            if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return string("snapwheel.target.bento_preset", language: language)
+        case let .moveToStage(_, label):
+            if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return string("snapwheel.target.move_to_stage", language: language)
+        case let .switchStage(_, label):
+            if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return string("snapwheel.target.switch_stage", language: language)
+        case let .userAction(_, label):
+            if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return string("snapwheel.target.user_action", language: language)
+        case let .moveToPane(direction):
+            let key: String = switch direction {
+            case .north: "snapwheel.direction.north"
+            case .northEast: "snapwheel.direction.north_east"
+            case .east: "snapwheel.direction.east"
+            case .southEast: "snapwheel.direction.south_east"
+            case .south: "snapwheel.direction.south"
+            case .southWest: "snapwheel.direction.south_west"
+            case .west: "snapwheel.direction.west"
+            case .northWest: "snapwheel.direction.north_west"
+            }
+            return string(key, language: language, fallback: target.displayTitle)
+        case .togglePaneZoom:
+            return string("snapwheel.action.zoom_pane", language: language, fallback: "Zoom Pane")
+        case let .moveToDisplay(_, label):
+            if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+            return string("snapwheel.target.move_to_display", language: language, fallback: "Move to Display")
+        case .openWindowBehaviorPopover:
+            return string("window_behavior.menu_item", language: language, fallback: "Window Behavior…")
+        case .openWindowStagesPicker:
+            return string("window_stages.menu_item", language: language)
+        case .submenuOnly:
+            return string("snapwheel.target.submenu", language: language)
+        }
+    }
+}

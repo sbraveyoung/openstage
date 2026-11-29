@@ -1,0 +1,1095 @@
+import AppKit
+import ApplicationServices
+import OpenStagePersistence
+import CoreGraphics
+import Darwin
+import Foundation
+import os
+
+/// Pure `Sendable` abstraction over macOS Accessibility (`AXUIElement` / `AXObserver`).
+/// Zero non-`Sendable` CF types (`AXUIElement`, `AXObserver`, `CFRunLoop`) cross this boundary.
+public protocol AXClientProviding: Sendable {
+    func isProcessTrusted() -> Bool
+    func enumerateWindows(pid: pid_t) throws -> [AXWindowSnapshot]
+    func readWindowSnapshot(pid: pid_t, windowID: WindowID) throws -> AXWindowSnapshot?
+    func readFocusedWindowID(pid: pid_t) throws -> WindowID?
+    func setWindowFrame(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect
+    func raiseWindow(pid: pid_t, windowID: WindowID) throws
+    func focusWindow(pid: pid_t, windowID: WindowID) throws
+    func closeWindow(pid: pid_t, windowID: WindowID) throws
+    func setMinimized(_ minimized: Bool, pid: pid_t, windowID: WindowID) throws
+    func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws
+    func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws
+    func setApplicationFrontmost(pid: pid_t) throws
+    func isEnhancedUserInterfaceEnabled(pid: pid_t) throws -> Bool
+    func setEnhancedUserInterfaceEnabled(_ enabled: Bool, pid: pid_t) throws
+    func attachObserver(pid: pid_t, onEvent: @escaping @Sendable (AXObserverNotificationEvent) -> Void) throws
+    func detachObserver(pid: pid_t) throws
+    func resolveWindowIDFromRemoteToken(_ token: Data) -> WindowID?
+}
+
+public extension AXClientProviding {
+    func setMinimized(_ minimized: Bool, pid: pid_t, windowID: WindowID) throws {}
+    func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws {}
+    func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws {}
+    func setApplicationFrontmost(pid: pid_t) throws {}
+}
+
+private struct AXElementBox: @unchecked Sendable {
+    let element: AXUIElement
+}
+
+private struct CFRunLoopBox: @unchecked Sendable {
+    let runLoop: CFRunLoop
+}
+
+private struct CFRunLoopSourceBox: @unchecked Sendable {
+    let source: CFRunLoopSource
+}
+
+private struct ContextPtrBox: @unchecked Sendable {
+    let rawValue: UnsafeMutableRawPointer
+}
+
+private struct AXObserverBox: @unchecked Sendable {
+    let observer: AXObserver
+    let source: CFRunLoopSourceBox
+    let runLoop: CFRunLoopBox
+    let callbackContextPtr: ContextPtrBox
+}
+
+private final class ObserverCallbackContext: @unchecked Sendable {
+    weak var client: LiveAXClient?
+    let pid: pid_t
+
+    init(client: LiveAXClient, pid: pid_t) {
+        self.client = client
+        self.pid = pid
+    }
+}
+
+private struct AXPrivateSymbols: @unchecked Sendable {
+    typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    typealias CreateWithRemoteTokenFn = @convention(c) (CFData) -> Unmanaged<AXUIElement>?
+    typealias MainConnectionIDFn = @convention(c) () -> Int32
+    typealias CopySpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    let getWindow: GetWindowFn?
+    let createWithRemoteToken: CreateWithRemoteTokenFn?
+    let mainConnectionID: MainConnectionIDFn?
+    let copySpacesForWindows: CopySpacesForWindowsFn?
+
+    static let shared = AXPrivateSymbols()
+
+    private init() {
+        let path = "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices"
+        if let handle = dlopen(path, RTLD_LAZY) {
+            if let sym = dlsym(handle, "_AXUIElementGetWindow") {
+                self.getWindow = unsafeBitCast(sym, to: GetWindowFn.self)
+            } else {
+                self.getWindow = nil
+            }
+            if let sym = dlsym(handle, "_AXUIElementCreateWithRemoteToken") {
+                self.createWithRemoteToken = unsafeBitCast(sym, to: CreateWithRemoteTokenFn.self)
+            } else {
+                self.createWithRemoteToken = nil
+            }
+        } else {
+            self.getWindow = nil
+            self.createWithRemoteToken = nil
+        }
+
+        let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        if let slHandle = dlopen(skyLightPath, RTLD_LAZY | RTLD_LOCAL) {
+            if let mc = dlsym(slHandle, "CGSMainConnectionID") ?? dlsym(slHandle, "SLSMainConnectionID") {
+                self.mainConnectionID = unsafeBitCast(mc, to: MainConnectionIDFn.self)
+            } else {
+                self.mainConnectionID = nil
+            }
+            if let cs = dlsym(slHandle, "SLSCopySpacesForWindows") ?? dlsym(slHandle, "CGSCopySpacesForWindows") {
+                self.copySpacesForWindows = unsafeBitCast(cs, to: CopySpacesForWindowsFn.self)
+            } else {
+                self.copySpacesForWindows = nil
+            }
+        } else {
+            self.mainConnectionID = nil
+            self.copySpacesForWindows = nil
+        }
+    }
+
+    func hasAnyUserOrManagedSpace(windowID: WindowID) -> Bool? {
+        guard let mainConnectionID, let copySpacesForWindows else { return nil }
+        let cid = mainConnectionID()
+        guard cid != 0 else { return nil }
+        let cfWindows = [NSNumber(value: windowID.rawValue)] as CFArray
+        guard let unmanaged = copySpacesForWindows(cid, 0x7, cfWindows) else { return nil }
+        let arr = unmanaged.takeRetainedValue() as NSArray
+        return arr.count > 0
+    }
+}
+
+private let axObserverCallback: AXObserverCallback = { _, element, notification, refcon in
+    guard let refcon else { return }
+    let context = Unmanaged<ObserverCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
+    context.client?.handleObserverNotification(
+        pid: context.pid,
+        element: element,
+        notification: notification as String
+    )
+}
+
+/// Live `AXUIElement` & `AXObserver` implementation using `dlsym` private SPIs (`_AXUIElementGetWindow`
+/// and `_AXUIElementCreateWithRemoteToken`), per-operation `AXUIElementSetMessagingTimeout`, and a
+/// per-PID element cache for `CFEqual` resolution of `AXUIElementDestroyed` notifications.
+public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
+    private struct PerPIDState: Sendable {
+        var windowsByID: [WindowID: AXElementBox] = [:]
+        var observer: AXObserverBox?
+        var onEvent: (@Sendable (AXObserverNotificationEvent) -> Void)?
+    }
+
+    private static let enhancedUIAttribute = "AXEnhancedUserInterface"
+    private static let fullScreenAttribute = "AXFullScreen"
+    private static let observedNotifications: [String] = [
+        kAXWindowCreatedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXWindowMovedNotification,
+        kAXWindowResizedNotification,
+        kAXWindowMiniaturizedNotification,
+        kAXWindowDeminiaturizedNotification,
+        kAXTitleChangedNotification,
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXApplicationActivatedNotification,
+        kAXApplicationDeactivatedNotification,
+        kAXApplicationHiddenNotification,
+        kAXApplicationShownNotification
+    ]
+
+    public static var isGetWindowSymbolAvailable: Bool {
+        AXPrivateSymbols.shared.getWindow != nil
+    }
+
+    public static var isRemoteTokenSymbolAvailable: Bool {
+        AXPrivateSymbols.shared.createWithRemoteToken != nil
+    }
+
+    public let messagingTimeoutSeconds: Float
+    private let now: @Sendable () -> Date
+    private let lock = OSAllocatedUnfairLock(initialState: [pid_t: PerPIDState]())
+    private let stashedIDsProviderLock = OSAllocatedUnfairLock<(@Sendable () -> Set<WindowID>)?>(initialState: nil)
+
+    public init(
+        messagingTimeoutSeconds: Float = 0.75,
+        stashedWindowIDsProvider: (@Sendable () -> Set<WindowID>)? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.messagingTimeoutSeconds = max(0.05, messagingTimeoutSeconds)
+        self.now = now
+        if let stashedWindowIDsProvider {
+            self.stashedIDsProviderLock.withLock { $0 = stashedWindowIDsProvider }
+        }
+    }
+
+    /// Registers a provider returning window IDs currently alpha-stashed in `WindowStashJournal`
+    /// so `enumerateWindows` exempts them from `meta.alpha < 0.02` ghost filtering.
+    public func setStashedWindowIDsProvider(_ provider: (@Sendable () -> Set<WindowID>)?) {
+        stashedIDsProviderLock.withLock { $0 = provider }
+    }
+
+    deinit {
+        let states = lock.withLock { map -> [PerPIDState] in
+            let all = Array(map.values)
+            map.removeAll()
+            return all
+        }
+        for state in states {
+            if let obs = state.observer {
+                CFRunLoopRemoveSource(obs.runLoop.runLoop, obs.source.source, .defaultMode)
+                CFRunLoopSourceInvalidate(obs.source.source)
+                Unmanaged<ObserverCallbackContext>.fromOpaque(obs.callbackContextPtr.rawValue).release()
+            }
+        }
+    }
+
+    public func isProcessTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    private static func isSelfPID(_ pid: pid_t) -> Bool {
+        pid <= 0 || pid == ProcessInfo.processInfo.processIdentifier
+    }
+
+    public func enumerateWindows(pid: pid_t) throws -> [AXWindowSnapshot] {
+        guard !Self.isSelfPID(pid) else { return [] }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let appElement = makeApplicationElement(pid: pid)
+        var rawWindows: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &rawWindows)
+        if err != .success {
+            if err == .noValue {
+                updateWindowCache(pid: pid, entries: [])
+                return []
+            }
+            throw Self.mapAXError(err, context: "enumerateWindows(\(pid))", pid: pid)
+        }
+
+        guard let windowElements = rawWindows as? [AXUIElement] else {
+            updateWindowCache(pid: pid, entries: [])
+            return []
+        }
+
+        let focusedWindowElement = readElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
+        let focusedWindowID = focusedWindowElement.flatMap(resolveWindowID(for:))
+        let cgWindowInfoByID = Self.captureCGWindowMetadata(forPID: pid)
+        let stashedWindowIDs = stashedIDsProviderLock.withLock { $0 }?() ?? []
+        let isAppHidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
+
+        struct AcceptedEntry {
+            var snapshot: AXWindowSnapshot
+            var element: AXUIElement
+        }
+        var accepted: [AcceptedEntry] = []
+        var acceptedIndexByWindowID: [WindowID: Int] = [:]
+
+        for windowElement in windowElements {
+            guard let windowID = resolveWindowID(for: windowElement) else {
+                continue
+            }
+            let meta = cgWindowInfoByID[windowID.rawValue]
+            if let meta {
+                if Self.shouldSkipCGWindow(
+                    windowID: windowID,
+                    layer: meta.layer,
+                    alpha: meta.alpha,
+                    stashedWindowIDs: stashedWindowIDs
+                ) {
+                    continue
+                }
+            }
+            let snapshot = readSnapshot(
+                for: windowElement,
+                windowID: windowID,
+                pid: pid,
+                focusedWindowID: focusedWindowID
+            )
+            guard Self.isUserManageableAXWindow(snapshot) else {
+                continue
+            }
+            if !isAppHidden,
+               !snapshot.isMinimized,
+               !snapshot.isFullscreen,
+               !stashedWindowIDs.contains(windowID),
+               meta?.isOnscreen == false,
+               AXPrivateSymbols.shared.hasAnyUserOrManagedSpace(windowID: windowID) == false {
+                continue
+            }
+            // Deduplicate strictly by CGWindowID so distinct windows stacked at identical bounds
+            // (e.g. TabStack / overlapping terminal or browser windows) are NEVER dropped.
+            if let existingIndex = acceptedIndexByWindowID[windowID] {
+                let existing = accepted[existingIndex].snapshot
+                let existingScore = Self.preferenceScore(for: existing)
+                let candidateScore = Self.preferenceScore(for: snapshot)
+                if candidateScore > existingScore {
+                    accepted[existingIndex] = AcceptedEntry(snapshot: snapshot, element: windowElement)
+                }
+                continue
+            }
+            acceptedIndexByWindowID[windowID] = accepted.count
+            accepted.append(AcceptedEntry(snapshot: snapshot, element: windowElement))
+        }
+
+        let snapshots = accepted.map(\.snapshot)
+        let cacheEntries = accepted.map { ($0.snapshot.windowID, AXElementBox(element: $0.element)) }
+        updateWindowCache(pid: pid, entries: cacheEntries)
+        return snapshots
+    }
+
+    /// Returns `true` if a WindowServer window entry should be filtered out during enumeration.
+    /// Alpha-hidden windows recorded in `WindowStashJournal` are explicitly exempt from the
+    /// `alpha < 0.02` ghost filter so stashed windows remain discoverable and restorable.
+    public static func shouldSkipCGWindow(
+        windowID: WindowID,
+        layer: Int,
+        alpha: Double,
+        stashedWindowIDs: Set<WindowID>
+    ) -> Bool {
+        if layer != 0 {
+            return true
+        }
+        if alpha < 0.02 && !stashedWindowIDs.contains(windowID) {
+            return true
+        }
+        return false
+    }
+
+    /// Deduplicates AX window snapshots strictly by `WindowID` (`CGWindowID`), keeping the
+    /// highest-scored snapshot per unique window ID without collapsing distinct windows that
+    /// share identical frames.
+    public static func deduplicateSnapshotsByWindowID(_ snapshots: [AXWindowSnapshot]) -> [AXWindowSnapshot] {
+        var accepted: [AXWindowSnapshot] = []
+        var indexByID: [WindowID: Int] = [:]
+        for snapshot in snapshots {
+            if let existingIndex = indexByID[snapshot.windowID] {
+                if preferenceScore(for: snapshot) > preferenceScore(for: accepted[existingIndex]) {
+                    accepted[existingIndex] = snapshot
+                }
+            } else {
+                indexByID[snapshot.windowID] = accepted.count
+                accepted.append(snapshot)
+            }
+        }
+        return accepted
+    }
+
+    private struct CGWindowMeta {
+        let layer: Int
+        let alpha: Double
+        let isOnscreen: Bool
+    }
+
+    private static func captureCGWindowMetadata(forPID pid: pid_t) -> [UInt32: CGWindowMeta] {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return [:]
+        }
+        var result: [UInt32: CGWindowMeta] = [:]
+        for info in list {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid,
+                  let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
+                continue
+            }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            result[wid] = CGWindowMeta(layer: layer, alpha: alpha, isOnscreen: isOnscreen)
+        }
+        return result
+    }
+
+    private static func isUserManageableAXWindow(_ snapshot: AXWindowSnapshot) -> Bool {
+        if let role = snapshot.role, role != "AXWindow" {
+            return false
+        }
+        if let subrole = snapshot.subrole {
+            let excludedSubroles: Set<String> = [
+                "AXUnknown",
+                "AXSystemDialog",
+                "AXFloatingWindow",
+                "AXSystemFloatingWindow",
+                "AXPopover",
+                "AXSheet",
+                "AXDrawer",
+                "AXHelpTag"
+            ]
+            if excludedSubroles.contains(subrole) {
+                return false
+            }
+        }
+        if !snapshot.isMinimized && !snapshot.isFullscreen {
+            if snapshot.frame.width < 80 || snapshot.frame.height < 60 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func preferenceScore(for snapshot: AXWindowSnapshot) -> Int {
+        var score = 0
+        if snapshot.isFocused { score += 100 }
+        if snapshot.isMain { score += 50 }
+        if snapshot.subrole == "AXStandardWindow" { score += 20 }
+        if let title = snapshot.title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            score += 10
+        }
+        return score
+    }
+
+    public func readWindowSnapshot(pid: pid_t, windowID: WindowID) throws -> AXWindowSnapshot? {
+        guard !Self.isSelfPID(pid) else { return nil }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let appElement = makeApplicationElement(pid: pid)
+        let focusedWindowElement = readElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
+        let focusedWindowID = focusedWindowElement.flatMap(resolveWindowID(for:))
+
+        if let cached = cachedElement(pid: pid, windowID: windowID) {
+            if let resolvedID = resolveWindowID(for: cached), resolvedID == windowID {
+                return readSnapshot(
+                    for: cached,
+                    windowID: windowID,
+                    pid: pid,
+                    focusedWindowID: focusedWindowID
+                )
+            }
+        }
+
+        let snapshots = try enumerateWindows(pid: pid)
+        return snapshots.first(where: { $0.windowID == windowID })
+    }
+
+    public func readFocusedWindowID(pid: pid_t) throws -> WindowID? {
+        guard !Self.isSelfPID(pid) else { return nil }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let appElement = makeApplicationElement(pid: pid)
+        var rawFocused: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &rawFocused)
+        if err == .noValue || err == .attributeUnsupported {
+            return nil
+        }
+        if err != .success {
+            throw Self.mapAXError(err, context: "readFocusedWindowID(\(pid))", pid: pid)
+        }
+        guard let rawFocused, CFGetTypeID(rawFocused) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let focusedElement = unsafeDowncast(rawFocused, to: AXUIElement.self)
+        return resolveWindowID(for: focusedElement)
+    }
+
+    public func setWindowFrame(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect {
+        guard !Self.isSelfPID(pid) else { return frame }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        let currentFrame = readFrame(for: windowElement)
+
+        if Self.framesApproximatelyEqual(currentFrame, frame, tolerance: 0.5) {
+            return currentFrame
+        }
+
+        // Size -> Position -> Size prevents cross-display constraint clamping.
+        try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size1")
+        try setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrame.position")
+        try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size2")
+
+        return readFrame(for: windowElement)
+    }
+
+    public func raiseWindow(pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        let err = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+        if err != .success && err != .actionUnsupported {
+            throw Self.mapAXError(err, context: "raiseWindow(\(windowID.rawValue))", pid: pid)
+        }
+    }
+
+    public func focusWindow(pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        Self.activateOwningApplication(pid: pid)
+
+        let appElement = makeApplicationElement(pid: pid)
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+
+        _ = AXUIElementSetAttributeValue(
+            windowElement,
+            kAXMinimizedAttribute as CFString,
+            kCFBooleanFalse
+        )
+        _ = AXUIElementSetAttributeValue(windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, windowElement)
+
+        let raiseErr = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+        if raiseErr != .success && raiseErr != .actionUnsupported {
+            throw Self.mapAXError(raiseErr, context: "focusWindow.raise(\(windowID.rawValue))", pid: pid)
+        }
+
+        let frontErr = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if frontErr != .success && frontErr != .attributeUnsupported {
+            throw Self.mapAXError(frontErr, context: "focusWindow.frontmost(\(pid))", pid: pid)
+        }
+
+        Self.reassertActivationIfNeeded(pid: pid)
+    }
+
+    public func setMinimized(_ minimized: Bool, pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        let err = AXUIElementSetAttributeValue(
+            windowElement,
+            kAXMinimizedAttribute as CFString,
+            minimized ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        if err != .success && err != .attributeUnsupported {
+            throw Self.mapAXError(err, context: "setMinimized(\(minimized), \(windowID.rawValue))", pid: pid)
+        }
+    }
+
+    public func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        let err = AXUIElementSetAttributeValue(
+            windowElement,
+            Self.fullScreenAttribute as CFString,
+            fullscreen ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        if err != .success && err != .attributeUnsupported {
+            throw Self.mapAXError(err, context: "setWindowFullscreen(\(fullscreen), \(windowID.rawValue))", pid: pid)
+        }
+    }
+
+    public func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let appElement = makeApplicationElement(pid: pid)
+        let err = AXUIElementSetAttributeValue(
+            appElement,
+            kAXHiddenAttribute as CFString,
+            hidden ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        if err != .success && err != .attributeUnsupported {
+            throw Self.mapAXError(err, context: "setApplicationHidden(\(hidden), \(pid))", pid: pid)
+        }
+    }
+
+    public func setApplicationFrontmost(pid: pid_t) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let appElement = makeApplicationElement(pid: pid)
+        _ = AXUIElementSetAttributeValue(appElement, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+        let err = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if err != .success && err != .attributeUnsupported {
+            throw Self.mapAXError(err, context: "setApplicationFrontmost(\(pid))", pid: pid)
+        }
+    }
+
+    private static func performOnMainAsync(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+            return
+        }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { work() }
+        }
+    }
+
+    private static func activateOwningApplication(pid: pid_t) {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        performOnMainAsync {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+            if app.isHidden {
+                app.unhide()
+            }
+            NSApp?.yieldActivation(to: app)
+            _ = app.activate(options: [.activateAllWindows])
+        }
+    }
+
+    private static func reassertActivationIfNeeded(pid: pid_t) {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        performOnMainAsync {
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  !app.isTerminated,
+                  !app.isActive else {
+                return
+            }
+            if app.isHidden {
+                app.unhide()
+            }
+            NSApp?.yieldActivation(to: app)
+            _ = app.activate(options: [.activateAllWindows])
+        }
+    }
+
+    public func closeWindow(pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        guard let closeButton = readElementAttribute(windowElement, attribute: kAXCloseButtonAttribute as CFString) else {
+            throw AXClientError.attributeUnsupported(kAXCloseButtonAttribute)
+        }
+        let err = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+        if err != .success {
+            throw Self.mapAXError(err, context: "closeWindow(\(windowID.rawValue))", pid: pid)
+        }
+    }
+
+    public func isEnhancedUserInterfaceEnabled(pid: pid_t) throws -> Bool {
+        guard !Self.isSelfPID(pid) else { return false }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let appElement = makeApplicationElement(pid: pid)
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, Self.enhancedUIAttribute as CFString, &value)
+        if err == .attributeUnsupported || err == .noValue {
+            return false
+        }
+        if err != .success {
+            throw Self.mapAXError(err, context: "isEnhancedUserInterfaceEnabled(\(pid))", pid: pid)
+        }
+        return (value as? Bool) ?? false
+    }
+
+    public func setEnhancedUserInterfaceEnabled(_ enabled: Bool, pid: pid_t) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let appElement = makeApplicationElement(pid: pid)
+        let err = AXUIElementSetAttributeValue(
+            appElement,
+            Self.enhancedUIAttribute as CFString,
+            enabled ? kCFBooleanTrue : kCFBooleanFalse
+        )
+        if err == .attributeUnsupported {
+            throw AXClientError.attributeUnsupported("AXEnhancedUserInterface")
+        }
+        if err != .success {
+            throw Self.mapAXError(err, context: "setEnhancedUserInterfaceEnabled(\(pid))", pid: pid)
+        }
+    }
+
+    public func attachObserver(
+        pid: pid_t,
+        onEvent: @escaping @Sendable (AXObserverNotificationEvent) -> Void
+    ) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        // Detach any prior observer for this PID cleanly first.
+        try detachObserver(pid: pid)
+
+        var observerRef: AXObserver?
+        let createErr = AXObserverCreate(pid, axObserverCallback, &observerRef)
+        guard createErr == .success, let observer = observerRef else {
+            throw Self.mapAXError(createErr, context: "AXObserverCreate(\(pid))", pid: pid)
+        }
+
+        let appElement = makeApplicationElement(pid: pid)
+        let callbackContext = ObserverCallbackContext(client: self, pid: pid)
+        let unmanagedContext = Unmanaged.passRetained(callbackContext)
+        let contextPtr = unmanagedContext.toOpaque()
+
+        var addedAny = false
+        for notification in Self.observedNotifications {
+            let addErr = AXObserverAddNotification(observer, appElement, notification as CFString, contextPtr)
+            if addErr == .success || addErr == .notificationAlreadyRegistered {
+                addedAny = true
+            }
+        }
+
+        if !addedAny {
+            unmanagedContext.release()
+            throw AXClientError.cannotComplete(pid)
+        }
+
+        let runLoop = CFRunLoopGetCurrent()!
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopAddSource(runLoop, source, .defaultMode)
+
+        let observerBox = AXObserverBox(
+            observer: observer,
+            source: CFRunLoopSourceBox(source: source),
+            runLoop: CFRunLoopBox(runLoop: runLoop),
+            callbackContextPtr: ContextPtrBox(rawValue: contextPtr)
+        )
+
+        lock.withLock { map in
+            var state = map[pid] ?? PerPIDState()
+            state.observer = observerBox
+            state.onEvent = onEvent
+            map[pid] = state
+        }
+    }
+
+    public func detachObserver(pid: pid_t) throws {
+        let removedBox: AXObserverBox? = lock.withLock { map in
+            guard let state = map.removeValue(forKey: pid) else { return nil }
+            return state.observer
+        }
+
+        guard let removedBox else { return }
+
+        let appElement = makeApplicationElement(pid: pid)
+        for notification in Self.observedNotifications {
+            _ = AXUIElementRemoveNotificationCompat(
+                observer: removedBox.observer,
+                element: appElement,
+                notification: notification as CFString
+            )
+        }
+        CFRunLoopRemoveSource(removedBox.runLoop.runLoop, removedBox.source.source, .defaultMode)
+        CFRunLoopSourceInvalidate(removedBox.source.source)
+        Unmanaged<ObserverCallbackContext>.fromOpaque(removedBox.callbackContextPtr.rawValue).release()
+    }
+
+    public func resolveWindowIDFromRemoteToken(_ token: Data) -> WindowID? {
+        guard let fn = AXPrivateSymbols.shared.createWithRemoteToken else {
+            return nil
+        }
+        guard let element = fn(token as CFData)?.takeRetainedValue() else {
+            return nil
+        }
+        return resolveWindowID(for: element)
+    }
+
+    // MARK: - Error Mapping & Helpers
+
+    public static func mapAXError(_ error: AXError, context: String, pid: pid_t = 0) -> AXClientError {
+        switch error {
+        case .invalidUIElement:
+            return .invalidElement
+        case .cannotComplete:
+            return .cannotComplete(pid)
+        case .attributeUnsupported:
+            return .attributeUnsupported(context)
+        case .actionUnsupported:
+            return .actionUnsupported(context)
+        case .apiDisabled:
+            return .apiDisabled
+        case .notImplemented:
+            return .symbolUnavailable(context)
+        default:
+            return .axError(error.rawValue, context: context)
+        }
+    }
+
+    fileprivate func handleObserverNotification(pid: pid_t, element: AXUIElement, notification: String) {
+        guard let kind = Self.mapNotificationKind(notification) else {
+            return
+        }
+
+        let resolvedWindowID: WindowID?
+        if kind == .windowDestroyed {
+            // Never perform AX IPC on a destroyed AXUIElement; resolve via CFEqual on our cache.
+            resolvedWindowID = resolveAndEvictDestroyedElement(pid: pid, destroyedElement: element)
+        } else if Self.isWindowLevelNotification(kind) {
+            let wid = resolveWindowID(for: element)
+            if let wid {
+                cacheWindowElement(pid: pid, windowID: wid, element: element)
+            }
+            resolvedWindowID = wid
+        } else {
+            resolvedWindowID = nil
+        }
+
+        let callback = lock.withLock { $0[pid]?.onEvent }
+        callback?(AXObserverNotificationEvent(pid: pid, windowID: resolvedWindowID, kind: kind, timestamp: now()))
+    }
+
+    private func AXUIElementRemoveNotificationCompat(
+        observer: AXObserver,
+        element: AXUIElement,
+        notification: CFString
+    ) -> AXError {
+        AXObserverRemoveNotification(observer, element, notification)
+    }
+
+    private func makeApplicationElement(pid: pid_t) -> AXUIElement {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+        return element
+    }
+
+    private func resolveWindowElement(pid: pid_t, windowID: WindowID) throws -> AXUIElement {
+        if let cached = cachedElement(pid: pid, windowID: windowID),
+           resolveWindowID(for: cached) == windowID {
+            return cached
+        }
+
+        let appElement = makeApplicationElement(pid: pid)
+        var rawWindows: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &rawWindows)
+        if err != .success {
+            throw Self.mapAXError(err, context: "resolveWindowElement(\(pid))", pid: pid)
+        }
+        guard let windowElements = rawWindows as? [AXUIElement] else {
+            throw AXClientError.invalidWindowID(windowID)
+        }
+
+        var entries: [(WindowID, AXElementBox)] = []
+        var matched: AXUIElement?
+        for element in windowElements {
+            if let resolvedID = resolveWindowID(for: element) {
+                entries.append((resolvedID, AXElementBox(element: element)))
+                if resolvedID == windowID {
+                    matched = element
+                }
+            }
+        }
+        updateWindowCache(pid: pid, entries: entries)
+
+        guard let matched else {
+            throw AXClientError.invalidWindowID(windowID)
+        }
+        return matched
+    }
+
+    private func resolveWindowID(for element: AXUIElement) -> WindowID? {
+        guard let getWindow = AXPrivateSymbols.shared.getWindow else {
+            return nil
+        }
+        var rawWindowID: CGWindowID = 0
+        let err = getWindow(element, &rawWindowID)
+        guard err == .success, rawWindowID != 0 else {
+            return nil
+        }
+        return WindowID(rawValue: rawWindowID)
+    }
+
+    private func readSnapshot(
+        for element: AXUIElement,
+        windowID: WindowID,
+        pid: pid_t,
+        focusedWindowID: WindowID?
+    ) -> AXWindowSnapshot {
+        let title = readStringAttribute(element, attribute: kAXTitleAttribute as CFString)
+        let role = readStringAttribute(element, attribute: kAXRoleAttribute as CFString)
+        let subrole = readStringAttribute(element, attribute: kAXSubroleAttribute as CFString)
+        let identifier = readStringAttribute(element, attribute: kAXIdentifierAttribute as CFString)
+        let documentURL = readDocumentURLAttribute(element)
+        let frame = readFrame(for: element)
+        let isMinimized = readBoolAttribute(element, attribute: kAXMinimizedAttribute as CFString) ?? false
+        let isMain = readBoolAttribute(element, attribute: kAXMainAttribute as CFString) ?? false
+        let isFullscreen = readBoolAttribute(element, attribute: Self.fullScreenAttribute as CFString) ?? false
+        let isFocused = (focusedWindowID == windowID)
+            || (readBoolAttribute(element, attribute: kAXFocusedAttribute as CFString) ?? false)
+
+        var sizeSettable = DarwinBoolean(false)
+        AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettable)
+        var posSettable = DarwinBoolean(false)
+        AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &posSettable)
+
+        return AXWindowSnapshot(
+            windowID: windowID,
+            pid: pid,
+            title: title,
+            role: role,
+            subrole: subrole,
+            identifier: identifier,
+            frame: frame,
+            isMinimized: isMinimized,
+            isMain: isMain,
+            isFocused: isFocused,
+            isFullscreen: isFullscreen,
+            isResizable: sizeSettable.boolValue,
+            isMovable: posSettable.boolValue,
+            documentURL: documentURL
+        )
+    }
+
+    public static func normalizeDocumentAttributeValue(_ value: Any?) -> String? {
+        let raw: String?
+        if let str = value as? String {
+            raw = str
+        } else if let url = value as? URL {
+            raw = url.absoluteString
+        } else {
+            raw = nil
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+            let expanded = NSString(string: trimmed).expandingTildeInPath
+            return URL(fileURLWithPath: expanded).absoluteString
+        }
+        return trimmed
+    }
+
+    private func readDocumentURLAttribute(_ element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXDocumentAttribute as CFString, &value) == .success else {
+            return nil
+        }
+        return Self.normalizeDocumentAttributeValue(value)
+    }
+
+    private func readFrame(for element: AXUIElement) -> CGRect {
+        let origin = readCGPointAttribute(element, attribute: kAXPositionAttribute as CFString) ?? .zero
+        let size = readCGSizeAttribute(element, attribute: kAXSizeAttribute as CFString) ?? .zero
+        return CGRect(origin: origin, size: size)
+    }
+
+    private func readStringAttribute(_ element: AXUIElement, attribute: CFString) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+
+    private func readBoolAttribute(_ element: AXUIElement, attribute: CFString) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
+            return nil
+        }
+        return value as? Bool
+    }
+
+    private func readElementAttribute(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let value,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    private func readCGPointAttribute(_ element: AXUIElement, attribute: CFString) -> CGPoint? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let value,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = unsafeDowncast(value, to: AXValue.self)
+        var point = CGPoint.zero
+        return AXValueGetValue(axValue, .cgPoint, &point) ? point : nil
+    }
+
+    private func readCGSizeAttribute(_ element: AXUIElement, attribute: CFString) -> CGSize? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let value,
+              CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = unsafeDowncast(value, to: AXValue.self)
+        var size = CGSize.zero
+        return AXValueGetValue(axValue, .cgSize, &size) ? size : nil
+    }
+
+    private func setCGPointAttribute(_ point: CGPoint, on element: AXUIElement, pid: pid_t, context: String) throws {
+        var mutablePoint = point
+        guard let value = AXValueCreate(.cgPoint, &mutablePoint) else {
+            throw AXClientError.invalidElement
+        }
+        let err = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+        if err != .success {
+            throw Self.mapAXError(err, context: context, pid: pid)
+        }
+    }
+
+    private func setCGSizeAttribute(_ size: CGSize, on element: AXUIElement, pid: pid_t, context: String) throws {
+        var mutableSize = size
+        guard let value = AXValueCreate(.cgSize, &mutableSize) else {
+            throw AXClientError.invalidElement
+        }
+        let err = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
+        if err != .success {
+            throw Self.mapAXError(err, context: context, pid: pid)
+        }
+    }
+
+    private func cachedElement(pid: pid_t, windowID: WindowID) -> AXUIElement? {
+        lock.withLock { $0[pid]?.windowsByID[windowID] }?.element
+    }
+
+    private func cacheWindowElement(pid: pid_t, windowID: WindowID, element: AXUIElement) {
+        let box = AXElementBox(element: element)
+        lock.withLock { map in
+            var state = map[pid] ?? PerPIDState()
+            state.windowsByID[windowID] = box
+            map[pid] = state
+        }
+    }
+
+    private func updateWindowCache(pid: pid_t, entries: [(WindowID, AXElementBox)]) {
+        lock.withLock { map in
+            var state = map[pid] ?? PerPIDState()
+            state.windowsByID = Dictionary(entries, uniquingKeysWith: { _, latest in latest })
+            map[pid] = state
+        }
+    }
+
+    private func resolveAndEvictDestroyedElement(pid: pid_t, destroyedElement: AXUIElement) -> WindowID? {
+        let destroyedBox = AXElementBox(element: destroyedElement)
+        return lock.withLock { map in
+            guard var state = map[pid] else { return nil }
+            for (windowID, box) in state.windowsByID {
+                if CFEqual(box.element, destroyedBox.element) {
+                    state.windowsByID.removeValue(forKey: windowID)
+                    map[pid] = state
+                    return windowID
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func framesApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
+    }
+
+    private static func mapNotificationKind(_ notification: String) -> AXObserverEventKind? {
+        switch notification {
+        case kAXWindowCreatedNotification:
+            return .windowCreated
+        case kAXUIElementDestroyedNotification:
+            return .windowDestroyed
+        case kAXWindowMovedNotification:
+            return .windowMoved
+        case kAXWindowResizedNotification:
+            return .windowResized
+        case kAXWindowMiniaturizedNotification:
+            return .windowMiniaturized
+        case kAXWindowDeminiaturizedNotification:
+            return .windowDeminiaturized
+        case kAXTitleChangedNotification:
+            return .titleChanged
+        case kAXFocusedWindowChangedNotification:
+            return .focusedWindowChanged
+        case kAXMainWindowChangedNotification:
+            return .mainWindowChanged
+        case kAXApplicationActivatedNotification:
+            return .applicationActivated
+        case kAXApplicationDeactivatedNotification:
+            return .applicationDeactivated
+        case kAXApplicationHiddenNotification:
+            return .applicationHidden
+        case kAXApplicationShownNotification:
+            return .applicationShown
+        default:
+            return nil
+        }
+    }
+
+    private static func isWindowLevelNotification(_ kind: AXObserverEventKind) -> Bool {
+        switch kind {
+        case .windowCreated, .windowMoved, .windowResized, .windowMiniaturized,
+             .windowDeminiaturized, .titleChanged, .focusedWindowChanged, .mainWindowChanged:
+            return true
+        case .windowDestroyed, .applicationActivated, .applicationDeactivated,
+             .applicationHidden, .applicationShown:
+            return false
+        }
+    }
+}

@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift Package Manager & Build Outputs
+.build/
+.swiftpm/
+build/
+Packages/
+Package.resolved
+
+# Xcode & IDE
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+DerivedData/
+.vscode/
+.idea/
+
+# Logs, Temp & Local Secrets
+*.log
+*.tmp
+*.swp
+*~
+.env
+.env.local

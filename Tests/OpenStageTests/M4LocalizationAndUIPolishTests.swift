@@ -1,0 +1,610 @@
+@testable import OpenStage
+@testable import OpenStageCore
+@testable import OpenStageLayout
+@testable import OpenStagePersistence
+@testable import OpenStageSystem
+@testable import OpenStageUI
+import AppKit
+import Foundation
+import os
+import SwiftUI
+import Testing
+
+private final class M4CMockHTTPTransport: HTTPTransporting, @unchecked Sendable {
+    var statusCode: Int = 200
+    var body: Data = Data("{}".utf8)
+    private(set) var capturedRequests: [URLRequest] = []
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        capturedRequests.append(request)
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "https://api.openai.com/v1/responses")!,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        return (body, response)
+    }
+}
+
+@MainActor
+private func m4cCountSystemGlassViews(in root: NSView?) -> Int {
+    guard let root else { return 0 }
+    var count = (root is SystemGlassView) ? 1 : 0
+    for child in root.subviews {
+        count += m4cCountSystemGlassViews(in: child)
+    }
+    return count
+}
+
+@Suite("M4C Localization Parity, Static UI String Audit & M4A+M4B Integration", .serialized)
+@MainActor
+struct M4LocalizationAndUIPolishTests {
+    private static var repoRootURL: URL {
+        URL(fileURLWithPath: "\(#filePath)")
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private static var localizationsDirURL: URL {
+        repoRootURL.appendingPathComponent("Resources/Localizations", isDirectory: true)
+    }
+
+    private static func swiftFiles(under directory: URL) throws -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        var results: [URL] = []
+        for case let fileURL as URL in enumerator {
+            if fileURL.pathExtension == "swift" {
+                results.append(fileURL)
+            }
+        }
+        return results.sorted { $0.path < $1.path }
+    }
+
+    private static func rawStringsKeys(at fileURL: URL) throws -> [String] {
+        let content = try String(contentsOf: fileURL, encoding: .utf8)
+        let regex = try NSRegularExpression(pattern: #"^\s*"([^"]+)"\s*="#, options: [.anchorsMatchLines])
+        let range = NSRange(content.startIndex..., in: content)
+        return regex.matches(in: content, range: range).compactMap { match in
+            guard let keyRange = Range(match.range(at: 1), in: content) else { return nil }
+            return String(content[keyRange])
+        }
+    }
+
+    // MARK: - 1. Localizable.strings Integrity
+
+    @Test("Localizable.strings en & zh-Hans pass plutil lint, zero duplicates, non-empty values, printf specifier parity, and zero OpenStage branding")
+    func localizableStringsIntegrityAndParity() throws {
+        let enURL = Self.localizationsDirURL.appendingPathComponent("en.lproj/Localizable.strings")
+        let zhURL = Self.localizationsDirURL.appendingPathComponent("zh-Hans.lproj/Localizable.strings")
+
+        for url in [enURL, zhURL] {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/plutil")
+            proc.arguments = ["-lint", url.path]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            #expect(proc.terminationStatus == 0, "plutil -lint failed for \(url.path): \(output)")
+        }
+
+        let rawEnKeys = try Self.rawStringsKeys(at: enURL)
+        let rawZhKeys = try Self.rawStringsKeys(at: zhURL)
+        #expect(rawEnKeys.count == Set(rawEnKeys).count, "Duplicate keys detected in en.lproj/Localizable.strings")
+        #expect(rawZhKeys.count == Set(rawZhKeys).count, "Duplicate keys detected in zh-Hans.lproj/Localizable.strings")
+
+        let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [Self.localizationsDirURL]))
+        let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [Self.localizationsDirURL]))
+
+        #expect(enTable.count == rawEnKeys.count)
+        #expect(zhTable.count == rawZhKeys.count)
+        #expect(enTable.count == 1044)
+        #expect(Set(enTable.keys) == Set(zhTable.keys))
+
+        let forbiddenTerms = ["OpenStage", "Paddle", "StoreKit", "LicenseKey", "Paywall", "ReceiptValidation"]
+        let specifierPattern = #"%%|%(?:\d+\$)?[-+0#']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j)?[@dDuUxXoOfeEgGcCsSp]"#
+        let specifierRegex = try NSRegularExpression(pattern: specifierPattern)
+
+        for key in enTable.keys.sorted() {
+            let enVal = enTable[key]!
+            let zhVal = zhTable[key]!
+            #expect(!enVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty en value for \(key)")
+            #expect(!zhVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty zh-Hans value for \(key)")
+
+            for term in forbiddenTerms {
+                #expect(!enVal.localizedCaseInsensitiveContains(term), "Forbidden term '\(term)' in en key \(key)")
+                #expect(!zhVal.localizedCaseInsensitiveContains(term), "Forbidden term '\(term)' in zh-Hans key \(key)")
+            }
+
+            let enSpecs = specifierRegex.matches(in: enVal, range: NSRange(enVal.startIndex..., in: enVal)).map {
+                String(enVal[Range($0.range, in: enVal)!])
+            }
+            let zhSpecs = specifierRegex.matches(in: zhVal, range: NSRange(zhVal.startIndex..., in: zhVal)).map {
+                String(zhVal[Range($0.range, in: zhVal)!])
+            }
+            #expect(enSpecs == zhSpecs, "Printf specifier mismatch for \(key): en=\(enSpecs) vs zh=\(zhSpecs)")
+        }
+    }
+
+    // MARK: - 2. Zero Missing Keys & Domain Enum Coverage
+
+    @Test("Zero missing localization keys across all static L10n calls, domain enums, and M4C validation/Bento strings")
+    func zeroMissingLocalizationKeys() throws {
+        let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [Self.localizationsDirURL]))
+        let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [Self.localizationsDirURL]))
+
+        let sourcesDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage", isDirectory: true)
+        let callRegex = try NSRegularExpression(pattern: #"L10n\.string\(\s*"([^"]+)""#)
+        for fileURL in try Self.swiftFiles(under: sourcesDir) {
+            let text = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(text.startIndex..., in: text)
+            for match in callRegex.matches(in: text, range: range) {
+                guard let keyRange = Range(match.range(at: 1), in: text) else { continue }
+                let key = String(text[keyRange])
+                guard !key.contains("\\(") else { continue }
+                #expect(enTable[key] != nil, "Missing en key '\(key)' referenced in \(fileURL.lastPathComponent)")
+                #expect(zhTable[key] != nil, "Missing zh-Hans key '\(key)' referenced in \(fileURL.lastPathComponent)")
+            }
+        }
+
+        var requiredDynamicKeys: [String] = []
+        requiredDynamicKeys += ShortcutAction.allCases.map { "shortcut.action.\($0.rawValue)" }
+        requiredDynamicKeys += ShortcutActionCategory.allCases.map { "shortcut.category.\($0.rawValue)" }
+        requiredDynamicKeys += TrackpadGesture.allCases.map { "trackpad.gesture.\($0.rawValue)" }
+        requiredDynamicKeys += SnapZone.allCases.map { "snap_zone.\($0.rawValue)" }
+        requiredDynamicKeys += BuiltInShortcutPresetKind.allCases.map { "shortcut.preset.\($0.rawValue)" }
+        requiredDynamicKeys += ShortcutSuperkeyPreset.allCases.map { "settings.shortcuts.superkey_preset.\($0.rawValue)" }
+        requiredDynamicKeys += SettingsPanelID.allCases.flatMap { [$0.localizationKey, $0.subtitleLocalizationKey] }
+        requiredDynamicKeys += OnboardingStep.allCases.flatMap { [$0.titleLocalizationKey, $0.subtitleLocalizationKey] }
+        requiredDynamicKeys += AppLanguage.allCases.map(\.localizationKey)
+        requiredDynamicKeys += [
+            "snapwheel.target.bento_preset",
+            "snapwheel.target.move_to_stage",
+            "snapwheel.target.switch_stage",
+            "snapwheel.target.user_action",
+            "snapwheel.target.submenu"
+        ]
+
+        for key in requiredDynamicKeys {
+            #expect(enTable[key]?.isEmpty == false, "Missing dynamic en key '\(key)'")
+            #expect(zhTable[key]?.isEmpty == false, "Missing dynamic zh-Hans key '\(key)'")
+        }
+
+        // Verify SnapWheel built-in presets & validation errors resolve cleanly in both locales
+        let previousLang = L10n.activeLanguageOverride
+        defer { L10n.activeLanguageOverride = previousLang }
+
+        for preset in [SnapWheelConfiguration.twoRingPreset, .defaultPreset] {
+            for sector in preset.sectors + preset.outerSectors {
+                for item in [sector] + sector.subItems {
+                    let enLabel = item.localizedLabel(language: .english)
+                    let zhLabel = item.localizedLabel(language: .simplifiedChinese)
+                    #expect(!enLabel.isEmpty && !enLabel.hasPrefix("snapwheel.") && !enLabel.hasPrefix("snap_zone."))
+                    #expect(!zhLabel.isEmpty && !zhLabel.hasPrefix("snapwheel.") && !zhLabel.hasPrefix("snap_zone."))
+                }
+            }
+        }
+
+        let sampleUUID = UUID()
+        let allErrors: [SnapWheelValidationError] = [
+            .invalidSectorCount(1),
+            .invalidRadiiOrdering(deadZone: 100, inner: 80, outer: 150),
+            .negativeDwellMilliseconds(-5),
+            .emptyLabel(sectorID: sampleUUID),
+            .tooManySubItems(sectorID: sampleUUID, count: 17),
+            .submenuOnlyWithoutSubItems(sectorID: sampleUUID),
+            .nestedSubmenuOnlyNotAllowed(sectorID: sampleUUID)
+        ]
+        L10n.activeLanguageOverride = .english
+        let enErrors = allErrors.compactMap(\.errorDescription)
+        L10n.activeLanguageOverride = .simplifiedChinese
+        let zhErrors = allErrors.compactMap(\.errorDescription)
+        #expect(enErrors.count == 7 && zhErrors.count == 7)
+        for index in 0..<7 {
+            #expect(enErrors[index] != zhErrors[index])
+            #expect(!enErrors[index].contains("snapwheel.error."))
+            #expect(!zhErrors[index].contains("snapwheel.error."))
+        }
+    }
+
+    // MARK: - 3. Zero Orphaned / Unused Keys
+
+    @Test("Zero orphaned or unused keys in Localizable.strings outside explicit E2E contract allowlist")
+    func zeroUnusedKeysOutsideAllowlist() throws {
+        let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [Self.localizationsDirURL]))
+        let sourcesDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage", isDirectory: true)
+        let combinedSources = try Self.swiftFiles(under: sourcesDir)
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+
+        var expectedDynamicKeys = Set<String>()
+        for action in ShortcutAction.allCases { expectedDynamicKeys.insert("shortcut.action.\(action.rawValue)") }
+        for category in ShortcutActionCategory.allCases { expectedDynamicKeys.insert("shortcut.category.\(category.rawValue)") }
+        for gesture in TrackpadGesture.allCases { expectedDynamicKeys.insert("trackpad.gesture.\(gesture.rawValue)") }
+        for zone in SnapZone.allCases { expectedDynamicKeys.insert("snap_zone.\(zone.rawValue)") }
+        for preset in BuiltInShortcutPresetKind.allCases { expectedDynamicKeys.insert("shortcut.preset.\(preset.rawValue)") }
+        for superkey in ShortcutSuperkeyPreset.allCases { expectedDynamicKeys.insert("settings.shortcuts.superkey_preset.\(superkey.rawValue)") }
+
+        // Pinned by read-only Tests/OpenStageE2ETests/Phase1RenameAndCoexistenceE2ETests.swift:142
+        let e2eContractAllowlist: Set<String> = ["error.invalid_url"]
+
+        var unusedKeys: [String] = []
+        for key in enTable.keys.sorted() {
+            if expectedDynamicKeys.contains(key) || e2eContractAllowlist.contains(key) {
+                continue
+            }
+            if !combinedSources.contains("\"\(key)\"") {
+                unusedKeys.append(key)
+            }
+        }
+        #expect(unusedKeys.isEmpty, "Unexpected unused localization keys: \(unusedKeys)")
+    }
+
+    // MARK: - 4. Static UI Hardcoded String & Brand Audit
+
+    @Test("Zero unlocalized hardcoded SwiftUI UI string literals or OpenStage branding in Sources/OpenStage/UI")
+    func zeroHardcodedUIStringLiteralsOrBrandResidue() throws {
+        let uiDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage/UI", isDirectory: true)
+        let pattern = #"(?:Text|Button|Label|Toggle|Picker|TextField|SecureField|Section|Menu|\.help|\.navigationTitle|\.accessibilityLabel|GlassBanner|GlassStatusBadge|SettingsSectionCard|NSMenuItem)\s*\(\s*"([^"]+)""#
+        let regex = try NSRegularExpression(pattern: pattern)
+        let allowedTechnicalLiterals: Set<String> = ["F18", "F19"]
+
+        var violations: [String] = []
+        for fileURL in try Self.swiftFiles(under: uiDir) {
+            let text = try String(contentsOf: fileURL, encoding: .utf8)
+            #expect(!text.localizedCaseInsensitiveContains("openstage"), "Brand residue found in \(fileURL.path)")
+
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                guard let literalRange = Range(match.range(at: 1), in: text) else { continue }
+                let literal = String(text[literalRange])
+                if allowedTechnicalLiterals.contains(literal) { continue }
+                if literal.contains("OpenStage \\(") { continue }
+                let trimmed = literal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.hasPrefix("\\(") { continue }
+                if !trimmed.contains(where: \.isLetter) { continue }
+                let line = text[..<literalRange.lowerBound].filter { $0 == "\n" }.count + 1
+                violations.append("\(fileURL.lastPathComponent):\(line): \"\(literal)\"")
+            }
+        }
+        #expect(violations.isEmpty, "Unlocalized hardcoded UI literals found: \(violations)")
+    }
+
+    // MARK: - 5. M4A + M4B Integration: MenuBar Shortcuts, Callbacks & Live Language Refresh
+
+    @Test("M4A+M4B Integration: MenuBarManager Option+1..9 shortcuts, Switcher/SnapWheel/AIStaging callbacks, and live language refresh")
+    func menuBarShortcutsCallbacksAndLiveLanguageRefresh() async {
+        let harness = M8AppTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let vm = harness.container.settingsViewModel
+        let onboarding = harness.container.onboardingViewModel
+        let menuBar = harness.container.menuBarManager
+        let settingsWC = harness.container.settingsWindowController
+
+        await vm.createStage(name: "Secondary", mode: .bentoBox)
+        menuBar.refresh()
+
+        let stageItems = menuBar.menu.items.filter { $0.tag == MenuBarManager.MenuItemTag.stage.rawValue }
+        #expect(stageItems.count == 2)
+        #expect(stageItems[0].keyEquivalent == "1")
+        #expect(stageItems[0].keyEquivalentModifierMask == [.option])
+        #expect(stageItems[1].keyEquivalent == "2")
+        #expect(stageItems[1].keyEquivalentModifierMask == [.option])
+
+        // Open Settings & Editor & AIStaging, then switch languages live
+        vm.setLanguageOverride(.english)
+        let settingsWindow = settingsWC.show(panel: .general)
+        #expect(settingsWindow.title == "OpenStage Settings")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI Staging…")
+
+        let editorPanel = vm.snapWheelEditorPresenter.present(viewModel: vm.snapWheelEditorViewModel)
+        #expect(editorPanel.title == "SnapWheel Layout Editor")
+
+        let aiPanel = harness.container.aiStagingPanelController.show()
+        #expect(harness.container.aiStagingPanelController.isVisible == true)
+        #expect(aiPanel === harness.container.aiStagingPanelController.activePanel)
+
+        vm.setLanguageOverride(.simplifiedChinese)
+        #expect(settingsWindow.title == "OpenStage 设置")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSwitcher.rawValue }?.title == "打开窗口切换器")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI 智能编排…")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.quit.rawValue }?.title == "退出 OpenStage")
+
+        // Bento default pane titles localize cleanly without breaking structure
+        vm.createCustomBentoPreset(name: "Bilingual Split")
+        let bilingualPreset = harness.container.tabbedPresetStore.allPresets().first { $0.name == "Bilingual Split" }
+        #expect(bilingualPreset != nil)
+        if case let .split(_, _, _, first, second)? = bilingualPreset?.rootNode,
+           case let .pane(_, leftTitle, _, _) = first,
+           case let .pane(_, rightTitle, _, _) = second {
+            #expect(leftTitle == "左侧")
+            #expect(rightTitle == "右侧")
+        } else {
+            Issue.record("Expected horizontal split with left/right panes")
+        }
+
+        // Onboarding language switch also refreshes MenuBarManager
+        onboarding.selectedLanguage = .english
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI Staging…")
+
+        vm.snapWheelEditorPresenter.close()
+        harness.container.aiStagingPanelController.hide()
+        settingsWC.close()
+
+        // MenuBar trigger callbacks open & dismiss Switcher, SnapWheel, AIStaging cleanly
+        menuBar.triggerOpenSwitcher()
+        #expect(harness.container.switcherController.isShowing == true)
+        harness.container.switcherController.dismiss()
+        #expect(harness.container.switcherController.isShowing == false)
+
+        menuBar.triggerOpenSnapWheel()
+        #expect(harness.container.snapWheelController.isShowing == true)
+        harness.container.snapWheelController.dismiss()
+        #expect(harness.container.snapWheelController.isShowing == false)
+
+        menuBar.triggerOpenAIStaging()
+        #expect(harness.container.aiStagingPanelController.isVisible == true)
+        harness.container.aiStagingPanelController.hide()
+        #expect(harness.container.aiStagingPanelController.isVisible == false)
+    }
+
+    // MARK: - 6. M4A + M4B Integration: SnapWheel Backup Roundtrip & Single-Layer SystemGlassView
+
+    @Test("M4A+M4B Integration: SnapWheelConfigRecord triggerMode + subItems <= 16 + outerSectors SettingsBackup roundtrip & single-layer SystemGlassView")
+    func snapWheelBackupRoundtripAndSingleLayerGlass() async throws {
+        let harness1 = M8AppTestHarness()
+        defer { harness1.cleanup() }
+        await harness1.container.start()
+
+        let twoRing = SnapWheelConfiguration.twoRingPreset
+        #expect(twoRing.outerSectors[1].subItems.count <= SnapWheelConfiguration.maxSubItemCount)
+
+        let customOuter = SnapWheelSector(
+            orderIndex: twoRing.outerSectors.count,
+            label: "Quick Center",
+            iconName: "scope",
+            action: .snapZone(.center)
+        )
+        harness1.container.settingsViewModel.updateSnapWheelSettings(
+            triggerMode: .hold,
+            outerSectors: twoRing.outerSectors + [customOuter]
+        )
+
+        let backupURL = harness1.rootURL.appendingPathComponent("m4c-roundtrip-backup.json")
+        _ = try harness1.container.settingsBackupCoordinator.exportBackup(to: backupURL)
+
+        let harness2 = M8AppTestHarness()
+        defer { harness2.cleanup() }
+        await harness2.container.start()
+
+        _ = try harness2.container.settingsBackupCoordinator.importBackup(from: backupURL)
+        let importedConfig = harness2.container.snapWheelConfigStore.configuration
+        #expect(importedConfig.triggerMode == .hold)
+        #expect(importedConfig.outerSectors.count == twoRing.outerSectors.count + 1)
+        #expect(importedConfig.outerSectors.last?.label == "Quick Center")
+        #expect(importedConfig.outerSectors[1].subItems.count == twoRing.outerSectors[1].subItems.count)
+
+        // Unknown SnapWheel action identifier in backup throws localized error
+        var invalidDoc = harness1.container.settingsBackupCoordinator.makeBackupDocument()
+        invalidDoc.snapWheelConfig?.outerSectors[0].actionIdentifier = "invalid:action"
+        let previousLang = L10n.activeLanguageOverride
+        defer { L10n.activeLanguageOverride = previousLang }
+        harness1.container.settingsViewModel.setLanguageOverride(.simplifiedChinese)
+        do {
+            try harness1.container.settingsBackupCoordinator.applyBackupDocument(invalidDoc)
+            Issue.record("Expected SettingsBackupError.invalidDocument")
+        } catch let error as SettingsBackupError {
+            #expect(error.localizedDescription.contains("invalid:action"))
+            #expect(error.localizedDescription.contains("未知的 SnapWheel 动作标识"))
+        }
+
+        // Single-layer SystemGlassView verification across StagesBar, Switcher, SnapWheel, and SettingsView
+        harness1.container.stagesBarController.show(pinned: true)
+        #expect(m4cCountSystemGlassViews(in: harness1.container.stagesBarController.activePanel?.contentView) == 1)
+        harness1.container.stagesBarController.hide()
+
+        #expect(harness1.container.switcherController.show(scope: .allWindows, interactive: true) == true)
+        #expect(m4cCountSystemGlassViews(in: harness1.container.switcherController.activePanel?.contentView) == 1)
+        harness1.container.switcherController.dismiss()
+
+        #expect(harness1.container.snapWheelController.show(atAppKitPoint: CGPoint(x: 600, y: 500)) == true)
+        #expect(m4cCountSystemGlassViews(in: harness1.container.snapWheelController.activePanel?.contentView) == 1)
+        harness1.container.snapWheelController.dismiss()
+
+        let settingsHosting = NSHostingView(
+            rootView: SettingsView(
+                viewModel: harness1.container.settingsViewModel,
+                forceVisualEffectFallback: true
+            )
+        )
+        settingsHosting.frame = NSRect(x: 0, y: 0, width: 940, height: 640)
+        settingsHosting.layoutSubtreeIfNeeded()
+        #expect(m4cCountSystemGlassViews(in: settingsHosting) <= 1)
+    }
+
+    // MARK: - 7. M4C Polish Regressions
+
+    @Test("M4C Polish Regressions: OpenAI/OpenAICompatible /responses testConnection, StagesBar isDraggingStage reset, and bilingual headless views")
+    func m4cPolishRegressions() async throws {
+        // 1. /responses payload branch sharing in both AIStagingViewModel & SettingsViewModel
+        let harness = M8AppTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let http = M4CMockHTTPTransport()
+        let byo = BYOAIStagingTransport(
+            secretStore: harness.secretStore,
+            httpTransport: http,
+            allowUnauthenticatedLocalEndpoint: true
+        )
+        let aiManager = AIStagingManager(
+            stageManager: harness.container.stageManager,
+            windowTracker: harness.container.windowTracker,
+            topologyProvider: harness.container.monitorManager,
+            presetStore: harness.container.tabbedPresetStore,
+            behaviorRules: harness.container.windowBehaviorRules,
+            promptLibrary: harness.container.aiPromptLibrary,
+            transport: byo
+        )
+        let aiController = AIStagingPanelController(
+            manager: aiManager,
+            byoTransport: byo,
+            orderPanelsOnScreen: false,
+            forceVisualEffectFallback: true
+        )
+        defer { aiController.teardown() }
+
+        let aiVM = aiController.viewModel
+        aiVM.selectProvider(.openAI)
+        aiVM.modelIdentifier = "gpt-4o"
+        aiVM.endpointURLString = "https://api.openai.com/v1/responses"
+        aiVM.saveAPIKey("sk-m4c-test")
+        #expect(await aiVM.testConnection() == true)
+
+        aiVM.selectProvider(.openAICompatible)
+        aiVM.endpointURLString = "http://127.0.0.1:11434/v1/responses"
+        aiVM.modelIdentifier = "llama3.2"
+        #expect(await aiVM.testConnection() == true)
+
+        #expect(http.capturedRequests.count == 2)
+        for request in http.capturedRequests {
+            let bodyData = try #require(request.httpBody)
+            let json = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            #expect(json["input"] as? String == "ping")
+            #expect(json["max_output_tokens"] as? Int == 1)
+            #expect(json["messages"] == nil)
+        }
+
+        // SettingsViewModel.testAIConnection() also shares /responses for .openAICompatible
+        let settingsVM = SettingsViewModel(
+            preferencesStore: harness.container.preferencesStore,
+            backupCoordinator: harness.container.settingsBackupCoordinator,
+            permissionsManager: harness.container.permissionsManager,
+            launchAtLogin: harness.container.settingsViewModel.launchAtLogin,
+            stageManager: harness.container.stageManager,
+            windowTracker: harness.container.windowTracker,
+            monitorManager: harness.container.monitorManager,
+            monitorNicknameStore: harness.container.monitorNicknameStore,
+            displaySpacingConfig: harness.container.displaySpacingConfig,
+            savedSetupLibrary: harness.container.savedSetupLibrary,
+            workspaceRestoreEngine: harness.container.workspaceRestoreEngine,
+            continuityCoordinator: harness.container.continuityCoordinator,
+            snapWheelConfigStore: harness.container.snapWheelConfigStore,
+            snapWheelEditorPresenter: harness.container.snapWheelEditorPresenter,
+            switcherController: harness.container.switcherController,
+            tabbedPresetStore: harness.container.tabbedPresetStore,
+            aiStagingManager: aiManager,
+            aiPromptLibrary: harness.container.aiPromptLibrary,
+            byoAITransport: byo,
+            userActionLibrary: harness.container.userActionLibrary,
+            userActionRunner: harness.container.userActionRunner,
+            appRoutingRuleStore: harness.container.appRoutingRuleStore,
+            popupApps: harness.container.popupApps,
+            stageExcludedApps: harness.container.stageExcludedApps,
+            tileIgnoredApps: harness.container.tileIgnoredApps,
+            windowBehaviorRules: harness.container.windowBehaviorRules,
+            stageWindowPolicy: harness.container.stageWindowPolicy,
+            shortcutPresetStore: harness.container.shortcutPresetStore,
+            hotkeyRouter: harness.container.hotkeyRouter,
+            symbolicHotKeyGuard: harness.container.symbolicHotKeyGuard,
+            trackpadMonitor: harness.container.settingsViewModel.trackpadMonitor,
+            multitouchWatcher: harness.container.multitouchWatcher
+        )
+        settingsVM.selectAIProvider(.openAICompatible)
+        settingsVM.aiEndpointURLInput = "http://127.0.0.1:11434/v1/responses"
+        settingsVM.aiModelInput = "llama3.2"
+        #expect(await settingsVM.testAIConnection() == true)
+        let settingsBodyData = try #require(http.capturedRequests.last?.httpBody)
+        let settingsJSON = try #require(try JSONSerialization.jsonObject(with: settingsBodyData) as? [String: Any])
+        #expect(settingsJSON["input"] as? String == "ping")
+        #expect(settingsJSON["max_output_tokens"] as? Int == 1)
+        #expect(settingsJSON["messages"] == nil)
+
+        // 2. StagesBarController isDraggingStage lifecycle hardening & stale token guard
+        let exposure = FakeDesktopExposureProvider()
+        let mouseDownFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let stagesBar = StagesBarController(
+            stageManager: harness.container.stageManager,
+            windowTracker: harness.container.windowTracker,
+            topologyProvider: harness.container.monitorManager,
+            desktopExposure: exposure,
+            orderPanelsOnScreen: false,
+            forceVisualEffectFallback: true,
+            isPrimaryMouseButtonDown: { mouseDownFlag.withLock { $0 } }
+        )
+        defer { stagesBar.teardown() }
+
+        let token1 = stagesBar.beginStageDrag()
+        #expect(stagesBar.isDraggingStage == true)
+        #expect(stagesBar.viewModel.isDraggingStage == true)
+        let token2 = stagesBar.beginStageDrag()
+        stagesBar.endStageDrag(token: token1) // stale token must not clear token2
+        #expect(stagesBar.isDraggingStage == true)
+        stagesBar.endStageDrag(token: token2)
+        #expect(stagesBar.isDraggingStage == false)
+        #expect(stagesBar.viewModel.isDraggingStage == false)
+
+        // hide() clears active stage drag
+        _ = stagesBar.beginStageDrag()
+        stagesBar.hide()
+        #expect(stagesBar.isDraggingStage == false)
+
+        // exposure activation clears stage drag even when pinned
+        stagesBar.show(pinned: true)
+        _ = stagesBar.beginStageDrag()
+        exposure.setActiveState(.missionControl)
+        await stagesBar.waitForPendingTransition()
+        #expect(stagesBar.isDraggingStage == false)
+
+        // mouse button down -> up release fallback in handleCursorMoved clears stage drag
+        exposure.setActiveState(.none)
+        await stagesBar.waitForPendingTransition()
+        mouseDownFlag.withLock { $0 = true }
+        _ = stagesBar.beginStageDrag()
+        stagesBar.handleCursorMoved(toAppKitPoint: CGPoint(x: 400, y: 400))
+        #expect(stagesBar.isDraggingStage == true)
+        mouseDownFlag.withLock { $0 = false }
+        stagesBar.handleCursorMoved(toAppKitPoint: CGPoint(x: 405, y: 405))
+        #expect(stagesBar.isDraggingStage == false)
+
+        // 3. Headless bilingual rendering across StagesBarView & SwitcherView (list + thumbnails/grid + diagnostics)
+        _ = try await harness.container.stageManager.createStage(name: "Design", mode: .bentoBox, switchToNewStage: false)
+        let previousLang = L10n.activeLanguageOverride
+        defer { L10n.activeLanguageOverride = previousLang }
+        for lang in [AppLanguage.english, .simplifiedChinese] {
+            L10n.activeLanguageOverride = lang
+            for style in [StagesBarPreviewStyle.list, .thumbnails] {
+                stagesBar.setPreviewStyle(style)
+                let sbHost = NSHostingView(
+                    rootView: StagesBarView(viewModel: stagesBar.viewModel)
+                        .environment(\.openStageForceVisualEffectFallback, true)
+                )
+                sbHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
+                sbHost.layoutSubtreeIfNeeded()
+            }
+
+            for mode in [SwitcherLayoutMode.grid, .list] {
+                harness.container.switcherController.setLayoutMode(mode)
+                let swHost = NSHostingView(
+                    rootView: SwitcherView(viewModel: harness.container.switcherController.viewModel)
+                        .environment(\.openStageForceVisualEffectFallback, true)
+                )
+                swHost.frame = NSRect(x: 0, y: 0, width: 820, height: 540)
+                swHost.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+}

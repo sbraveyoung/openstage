@@ -1,0 +1,2282 @@
+import AppKit
+import ApplicationServices
+import OpenStageCore
+import OpenStageLayout
+import OpenStagePersistence
+import OpenStageSystem
+import OpenStageUI
+import Combine
+import Foundation
+import os
+
+// MARK: - Runtime Configuration
+
+/// Controls live OS hooks and on-screen panel ordering so `AppContainer` runs both
+/// as a full macOS desktop app (`.live`) and deterministically in headless unit/E2E tests (`.headless`).
+public struct AppRuntimeConfiguration: Sendable, Equatable {
+    public var orderPanelsOnScreen: Bool
+    public var forceVisualEffectFallback: Bool
+    public var enableLiveInputHooks: Bool
+    public var enableDisplayLink: Bool
+    public var observeSystemNotifications: Bool
+    public var installStatusItem: Bool
+
+    public init(
+        orderPanelsOnScreen: Bool = true,
+        forceVisualEffectFallback: Bool = false,
+        enableLiveInputHooks: Bool = true,
+        enableDisplayLink: Bool = true,
+        observeSystemNotifications: Bool = true,
+        installStatusItem: Bool = true
+    ) {
+        self.orderPanelsOnScreen = orderPanelsOnScreen
+        self.forceVisualEffectFallback = forceVisualEffectFallback
+        self.enableLiveInputHooks = enableLiveInputHooks
+        self.enableDisplayLink = enableDisplayLink
+        self.observeSystemNotifications = observeSystemNotifications
+        self.installStatusItem = installStatusItem
+    }
+
+    public static let live = AppRuntimeConfiguration()
+
+    public static let headless = AppRuntimeConfiguration(
+        orderPanelsOnScreen: false,
+        forceVisualEffectFallback: true,
+        enableLiveInputHooks: false,
+        enableDisplayLink: false,
+        observeSystemNotifications: false,
+        installStatusItem: false
+    )
+}
+
+// MARK: - App-Layer Bridging Adapters
+
+@MainActor
+final class LaunchAtLoginAdapter: LaunchAtLoginControlling {
+    let manager: LaunchAtLoginManager
+
+    init(manager: LaunchAtLoginManager) {
+        self.manager = manager
+    }
+
+    var isEnabled: Bool { manager.isEnabled }
+    var statusDescription: String { manager.status.rawValue }
+
+    func refresh() {
+        _ = manager.refresh()
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        try manager.setEnabled(enabled)
+    }
+
+    func openSystemSettings() {
+        manager.openSystemSettings()
+    }
+}
+
+/// Bridges `WindowSpaceBridge` (`CGSDisableUpdate`/`CGSReenableUpdate`) to `CompositorUpdateFreezing`
+/// for `EnhancedUITransactionCoordinator` (Red Line 2 & Red Line 3).
+public final class WindowSpaceBridgeCompositorFreezer: CompositorUpdateFreezing, @unchecked Sendable {
+    let spaceBridge: WindowSpaceBridge
+
+    public init(spaceBridge: WindowSpaceBridge) {
+        self.spaceBridge = spaceBridge
+    }
+
+    public func disableUpdates() -> CompositorFreezeToken? {
+        spaceBridge.freezeCompositor() ? CompositorFreezeToken() : nil
+    }
+
+    public func reenableUpdates(_ token: CompositorFreezeToken) {
+        _ = spaceBridge.thawCompositor()
+    }
+}
+
+/// Thread-safe `WindowHitTesting` adapter querying the latest tracked window snapshot & active Stage Z-order
+/// without hopping onto `@MainActor` from `EventTapThread`.
+public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable {
+    struct SnapshotState: Sendable {
+        var windows: [TrackedWindow] = []
+        var activeStageZOrder: [WindowID] = []
+        var excludedWindowIDs: Set<WindowID> = []
+        var excludedBundleIDs: Set<String> = []
+    }
+
+    let lock = OSAllocatedUnfairLock(initialState: SnapshotState())
+
+    public init() {}
+
+    public func update(
+        windows: [TrackedWindow],
+        activeStageZOrder: [WindowID],
+        excludedWindowIDs: Set<WindowID> = [],
+        excludedBundleIDs: Set<String> = []
+    ) {
+        lock.withLock { state in
+            state.windows = windows
+            state.activeStageZOrder = activeStageZOrder
+            state.excludedWindowIDs = excludedWindowIDs
+            state.excludedBundleIDs = Set(excludedBundleIDs.map { $0.lowercased() })
+        }
+    }
+
+    public func windowCandidate(at point: CGPoint) -> DraggedWindowCandidate? {
+        let state = lock.withLock { $0 }
+        let eligible = state.windows.filter { window in
+            guard !state.excludedWindowIDs.contains(window.windowID),
+                  !window.isMinimized,
+                  !window.isHiddenByApp,
+                  window.frame.width >= 80,
+                  window.frame.height >= 60,
+                  !WindowBehaviorRules.isExcludedSubrole(window.fingerprint.subrole),
+                  !WindowBehaviorRules.isHelperOrBackgroundBundleID(window.bundleIdentifier) else {
+                return false
+            }
+            if let bid = window.bundleIdentifier?.lowercased(), state.excludedBundleIDs.contains(bid) {
+                return false
+            }
+            return window.frame.contains(point)
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        if let focused = eligible.first(where: \.isFocused) {
+            return DraggedWindowCandidate(windowID: focused.windowID.rawValue, frame: focused.frame)
+        }
+        let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        for windowID in state.activeStageZOrder.reversed() {
+            if let matched = eligibleByID[windowID] {
+                return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
+            }
+        }
+        let fallback = eligible[0]
+        return DraggedWindowCandidate(windowID: fallback.windowID.rawValue, frame: fallback.frame)
+    }
+}
+
+@MainActor
+final class WeakAppContainerBox {
+    weak var container: AppContainer?
+}
+
+@MainActor
+final class NoOpStatusItemAdapter: StatusItemProviding {
+    var buttonTitle: String = ""
+    var buttonImage: NSImage?
+    var toolTip: String?
+    var menu: NSMenu?
+    var isVisible: Bool = false
+
+    func removeFromStatusBar() {}
+}
+
+/// Forwards intercepted mouse-drag events from `EventTapManaging` into `DragInteractionCoordinator`
+/// while preserving `HotkeyRouter` disposition semantics.
+final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable {
+    let wrapped: any EventTapManaging
+    private weak var dragCoordinator: DragInteractionCoordinator?
+    let trackpadLock = OSAllocatedUnfairLock<RawTrackpadGestureMonitor?>(initialState: nil)
+
+    init(wrapped: any EventTapManaging, dragCoordinator: DragInteractionCoordinator) {
+        self.wrapped = wrapped
+        self.dragCoordinator = dragCoordinator
+    }
+
+    func setTrackpadMonitor(_ monitor: RawTrackpadGestureMonitor?) {
+        trackpadLock.withLock { $0 = monitor }
+    }
+
+    var isRunning: Bool { wrapped.isRunning }
+    var timeoutRecoveryCount: Int { wrapped.timeoutRecoveryCount }
+
+    func start(eventMask: CGEventMask, handler: @escaping EventTapCallback) throws {
+        try wrapped.start(eventMask: eventMask) { [weak dragCoordinator, trackpadLock] snapshot in
+            switch snapshot.kind {
+            case .leftMouseDown:
+                _ = trackpadLock.withLock { $0 }?.notifyPhysicalClick(timestamp: snapshot.timestamp)
+                _ = dragCoordinator?.processPointerEvent(
+                    kind: snapshot.kind,
+                    location: snapshot.mouseLocation,
+                    modifiers: snapshot.modifiers
+                )
+            case .leftMouseDragged, .leftMouseUp:
+                _ = dragCoordinator?.processPointerEvent(
+                    kind: snapshot.kind,
+                    location: snapshot.mouseLocation,
+                    modifiers: snapshot.modifiers
+                )
+            case .keyDown, .keyUp, .flagsChanged,
+                 .rightMouseDown, .rightMouseDragged, .rightMouseUp,
+                 .otherMouseDown, .otherMouseDragged, .otherMouseUp,
+                 .mouseMoved, .other:
+                break
+            }
+            return handler(snapshot)
+        }
+    }
+
+    func stop() {
+        wrapped.stop()
+    }
+}
+
+struct ContainerCancellableBox: @unchecked Sendable {
+    let rawValue: AnyCancellable
+}
+
+struct ContainerExposureBox: @unchecked Sendable {
+    let provider: any DesktopExposureProviding
+}
+
+struct ContainerMonitorBox: @unchecked Sendable {
+    let token: Any
+}
+
+final class AppContainerResources: @unchecked Sendable {
+    struct State: Sendable {
+        var cancellables: [ContainerCancellableBox] = []
+        var dragListenerToken: UUID?
+        var dragCoordinator: DragInteractionCoordinator?
+        var exposureToken: UUID?
+        var exposureProvider: ContainerExposureBox?
+        var pointerMonitors: [ContainerMonitorBox] = []
+        var stagesBarFlashTask: Task<Void, Never>?
+        var thumbnailPrewarmTask: Task<Void, Never>?
+    }
+
+    let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func setCancellables(_ cancellables: [AnyCancellable]) {
+        let wrapped = cancellables.map(ContainerCancellableBox.init(rawValue:))
+        let previous = lock.withLock { state -> [ContainerCancellableBox] in
+            let old = state.cancellables
+            state.cancellables = wrapped
+            return old
+        }
+        for item in previous {
+            item.rawValue.cancel()
+        }
+    }
+
+    func setDragListener(token: UUID?, coordinator: DragInteractionCoordinator?) {
+        let previous = lock.withLock { state -> (UUID?, DragInteractionCoordinator?) in
+            let old = (state.dragListenerToken, state.dragCoordinator)
+            state.dragListenerToken = token
+            state.dragCoordinator = coordinator
+            return old
+        }
+        if let token = previous.0 {
+            previous.1?.removeListener(token)
+        }
+    }
+
+    func setExposureObserver(token: UUID?, provider: (any DesktopExposureProviding)?) {
+        let previous = lock.withLock { state -> (UUID?, ContainerExposureBox?) in
+            let old = (state.exposureToken, state.exposureProvider)
+            state.exposureToken = token
+            state.exposureProvider = provider.map(ContainerExposureBox.init(provider:))
+            return old
+        }
+        if let token = previous.0 {
+            previous.1?.provider.removeObserver(token)
+        }
+    }
+
+    func setPointerMonitors(_ monitors: [Any]) {
+        let wrapped = monitors.map(ContainerMonitorBox.init(token:))
+        let previous = lock.withLock { state -> [ContainerMonitorBox] in
+            let old = state.pointerMonitors
+            state.pointerMonitors = wrapped
+            return old
+        }
+        Self.removeMonitors(previous)
+    }
+
+    func setStagesBarFlashTask(_ task: Task<Void, Never>?) {
+        let previous = lock.withLock { state -> Task<Void, Never>? in
+            let old = state.stagesBarFlashTask
+            state.stagesBarFlashTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func setThumbnailPrewarmTask(_ task: Task<Void, Never>?) {
+        let previous = lock.withLock { state -> Task<Void, Never>? in
+            let old = state.thumbnailPrewarmTask
+            state.thumbnailPrewarmTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    var hasActiveThumbnailPrewarmTask: Bool {
+        lock.withLock { $0.thumbnailPrewarmTask != nil }
+    }
+
+    func cleanup() {
+        let snapshot = lock.withLock { state -> State in
+            let copy = state
+            state = State()
+            return copy
+        }
+        snapshot.stagesBarFlashTask?.cancel()
+        snapshot.thumbnailPrewarmTask?.cancel()
+        for item in snapshot.cancellables {
+            item.rawValue.cancel()
+        }
+        if let token = snapshot.dragListenerToken {
+            snapshot.dragCoordinator?.removeListener(token)
+        }
+        if let token = snapshot.exposureToken {
+            snapshot.exposureProvider?.provider.removeObserver(token)
+        }
+        Self.removeMonitors(snapshot.pointerMonitors)
+    }
+
+    static func removeMonitors(_ boxes: [ContainerMonitorBox]) {
+        guard !boxes.isEmpty else { return }
+        let work: @MainActor () -> Void = {
+            for box in boxes {
+                NSEvent.removeMonitor(box.token)
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+        } else {
+            Task { @MainActor in work() }
+        }
+    }
+}
+
+final class CachedInstalledApplicationProvider: InstalledApplicationProviding, @unchecked Sendable {
+    struct CacheState: Sendable {
+        var applications: [InstalledApplicationDescriptor] = []
+        var expiresAt: TimeInterval = 0
+    }
+
+    let wrapped: LiveInstalledApplicationProvider
+    let ttlSeconds: TimeInterval
+    let now: @Sendable () -> TimeInterval
+    let lock = OSAllocatedUnfairLock(initialState: CacheState())
+
+    init(
+        wrapped: LiveInstalledApplicationProvider = LiveInstalledApplicationProvider(),
+        ttlSeconds: TimeInterval = 60.0,
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.wrapped = wrapped
+        self.ttlSeconds = ttlSeconds
+        self.now = now
+    }
+
+    func installedApplications() -> [InstalledApplicationDescriptor] {
+        let currentTime = now()
+        if let cached = lock.withLock({ state -> [InstalledApplicationDescriptor]? in
+            guard currentTime < state.expiresAt else { return nil }
+            return state.applications
+        }) {
+            return cached
+        }
+        let fresh = wrapped.installedApplications()
+        lock.withLock { state in
+            state.applications = fresh
+            state.expiresAt = currentTime + ttlSeconds
+        }
+        return fresh
+    }
+}
+
+// MARK: - AppContainer
+
+/// Full M0–M8 composition root wiring Persistence, System, Layout, Core, and UI subsystems,
+/// 3 App-layer adapters, fail-soft lifecycle startup/shutdown, and all 20 `openstage://` routes.
+@MainActor
+public final class AppContainer: URLRouteHandling {
+    // MARK: - Configuration & Persistence
+    public let paths: AppSupportPaths
+    public let durableFile: DurableFile
+    public let secretStore: any SecretStoring
+    public let userDefaults: UserDefaults
+    public let runtimeConfiguration: AppRuntimeConfiguration
+    public let symbolLoader: CustomSymbolLoader
+    public let urlRouter: URLSchemeRouter
+
+    public let preferencesStore: SettingsPreferencesStore
+    public let stageStore: StageStore
+    public let stashJournal: WindowStashJournal
+    public let tabbedPresetStore: TabbedLayoutPresetStore
+    public let snapWheelConfigStore: SnapWheelConfigStore
+    public let shortcutPresetStore: ShortcutPresetStore
+    public let monitorNicknameStore: MonitorNicknameStore
+    public let displaySpacingConfig: DisplaySpacingConfiguration
+    public let savedSetupLibrary: SavedSetupLibrary
+    public let userActionLibrary: UserActionLibrary
+    public let aiPromptLibrary: AIPromptLibrary
+    public let settingsBackupService: SettingsBackupService
+
+    // MARK: - Permissions & App Lifecycle
+    public let permissionsManager: PermissionsManager
+    public let launchAtLoginManager: LaunchAtLoginManager
+    public let singleInstanceCoordinator: SingleInstanceCoordinator
+
+    // MARK: - System Subsystems
+    public let skyLightBridge: any SkyLightBridging
+    public let windowSpaceBridge: WindowSpaceBridge
+    public let windowStashWatchdog: WindowStashWatchdog
+    public let windowSpaceStash: WindowSpaceStash
+    public let nativeSpaceCoordinator: NativeSpaceCoordinator
+    public let monitorManager: MonitorManager
+    public let windowThumbnailProvider: any WindowThumbnailProviding
+    public let axThreadRegistry: AppAXThreadRegistry
+    public let axClient: any AXClientProviding
+    public let compositorFreezer: WindowSpaceBridgeCompositorFreezer
+    public let enhancedUICoordinator: EnhancedUITransactionCoordinator
+    public let windowAccessibility: WindowAccessibility
+    public let liveWindowVisibilityController: LiveWindowVisibilityController
+    public let liveWindowFrameParker: LiveWindowFrameParker
+    public let axObserverAuthority: AXObserverLifecycleAuthority
+    public let desktopExposureMonitor: DesktopExposureMonitor
+    public let multitouchFrameProvider: any MultitouchFrameProviding
+    public let multitouchWatcher: any MultitouchDeviceWatching
+    public let carbonHotKeyManager: any CarbonHotKeyRegistering
+    public let eventTapManager: any EventTapManaging
+    public let symbolicHotKeyGuard: any SymbolicHotKeyGuarding
+    public let magicKeyManager: MagicKeyManager
+    public let windowHitTester: TrackedWindowHitTester
+    public let dragDetector: TitleBarDragDetector
+    public let dragCoordinator: DragInteractionCoordinator
+    public let actionDispatcher: ClosureActionDispatcher
+    public let hotkeyRouter: HotkeyRouter
+    public let rawTrackpadGestureMonitor: RawTrackpadGestureMonitor
+    public let systemTrackpadGestureMonitor: SystemTrackpadGestureMonitor
+
+    // MARK: - Layout Subsystems
+    public let snapEngine: SnapEngine
+    public let nativeTabGroupController: NativeTabGroupController
+    public internal(set) var tileEngine: TileEngine
+    public internal(set) var autoBSPPlanner: AutoBSPPlanner
+    public let bentoSolver: BentoLayoutSolver
+    public let layoutUndoStack: LayoutUndoStack
+    public let animationMailbox: AnimationWriteMailbox
+    public let tileAnimator: TileAnimator
+    public let animationWindowWriter: AnimationWindowWriter
+
+    // MARK: - Core Subsystems
+    public let windowBehaviorRules: WindowBehaviorRules
+    public let appRoutingRuleStore: AppRoutingRuleStore
+    public let popupApps: PopupApps
+    public let stageExcludedApps: StageExcludedApps
+    public let tileIgnoredApps: TileIgnoredApps
+    public let stageWindowPolicy: RuleBackedStageWindowPolicy
+    public let windowInventoryCoordinator: WindowInventoryCoordinator
+    public let windowTracker: WindowTracker
+    public let stageManager: StageManager
+    public let preSleepGate: PreSleepTransitionGate
+    public let continuityTopologyResolver: ContinuityTopologyResolver
+    public let displayHoldingStage: DisplayHoldingStage
+    public let knownDisplayHistoryStore: KnownDisplayHistoryStore
+    public let continuityCoordinator: WorkspaceContinuityCoordinator
+    public let browserTabScripting: BrowserTabScripting
+    public let workspaceRestoreEngine: WorkspaceRestoreEngine
+    public let userActionRunner: UserActionRunner
+    public let byoAITransport: BYOAIStagingTransport
+    public let aiStagingManager: AIStagingManager
+
+    // MARK: - UI & M8 Controllers
+    public let snapOverlayController: SnapOverlayController
+    public let bspInsertionOverlayController: BSPInsertionOverlayController
+    public let bspResizeGhostOverlayController: BSPResizeGhostOverlayController
+    public let bspResizeOverlayController: BSPResizeOverlayController
+    public let presetPaneTabOverlayController: PresetPaneTabOverlayController
+    public let tabStackDropOverlayController: TabStackDropOverlayController
+    public let displayIdentifyOverlayController: DisplayIdentifyOverlayController
+    public let stagesBarController: StagesBarController
+    public let switcherController: SwitcherController
+    public let snapWheelActionExecutor: LiveSnapWheelActionExecutor
+    public let snapWheelController: SnapWheelController
+    public let snapWheelEditorPresenter: SnapWheelLayoutEditorPresenter
+    public let aiStagingPanelController: AIStagingPanelController
+    public let windowBehaviorPopoverController: WindowBehaviorPopoverController
+    public let windowStagesPickerController: WindowStagesPickerController
+    public let workspaceRestoreHUDController: WorkspaceRestoreHUDController
+    public let disconnectedDisplayReminderController: DisconnectedDisplayReminderController
+    public let menuBarManager: MenuBarManager
+    public let settingsBackupCoordinator: SettingsBackupCoordinator
+    public let settingsViewModel: SettingsViewModel
+    public let settingsWindowController: SettingsWindowController
+    public let onboardingViewModel: OnboardingViewModel
+    public let onboardingWindowController: OnboardingWindowController
+
+    public internal(set) var lastHandledRoute: OpenStageRoute?
+    public internal(set) var isStarted = false
+    public internal(set) var lastDispatchedShortcutAction: ShortcutAction?
+
+    struct StageDisplayKey: Hashable, Sendable {
+        let stageID: StageID
+        let displayKey: String
+    }
+
+    struct StageLayoutSignature: Equatable {
+        struct MonitorState: Equatable {
+            let displayKey: String
+            let stageID: StageID
+            let stageMode: DefaultWindowMode
+            let effectiveMode: DefaultWindowMode
+            let safeArea: CGRect
+            let gap: CGFloat
+        }
+
+        struct WindowState: Equatable {
+            let windowID: WindowID
+            let displayKey: String
+            let isMinimized: Bool
+            let isFullscreen: Bool
+            let isHiddenByApp: Bool
+            let disposition: WindowLayoutDisposition
+        }
+
+        let stageID: StageID
+        let stageMode: DefaultWindowMode
+        let autoBSPEnabled: Bool
+        let monitors: [MonitorState]
+        let windows: [WindowState]
+    }
+
+    struct MultiDisplayUndoState {
+        let stageMode: DefaultWindowMode
+        let trees: [StageDisplayKey: TileTreeRoot]
+        let paneStates: [StageDisplayKey: [UUID: BentoPaneRuntimeState]]
+        let bentoPresetSnapshot: BentoPreset?
+        let runtimeWindowOverrides: [WindowID: WindowBehaviorOverrideMode]
+        let canvasBoundsOverrides: [StageDisplayKey: PersistedRect]
+    }
+
+    struct PendingSplitResizeBaseline {
+        let stageID: StageID
+        let sdKey: StageDisplayKey
+        let previousTree: TileTreeRoot?
+        let previousPreset: BentoPreset?
+        let snapshot: LayoutSnapshot
+        let multiState: MultiDisplayUndoState
+    }
+
+    var tileTreesByStageDisplay: [StageDisplayKey: TileTreeRoot] = [:]
+    public let terminalPaneLineage = TabbedTerminalPaneLineage()
+    public let nativeFullscreenQuarantine = NativeFullscreenQuarantine()
+    public let driftRepairScheduler = DriftRepairScheduler()
+    public let tileToastController: TileToastController
+    public let windowHighlightOverlayController: WindowHighlightOverlayController
+    public let menuBarHoverTooltipPresenter: MenuBarHoverTooltipPresenter
+    public let nativeTabGroupStripOverlayController: NativeTabGroupStripOverlayController
+    public let accessibilityPermissionFlowController: AccessibilityPermissionFlowController
+    public let foregroundCommandArbiter = ForegroundCommandArbiter()
+    public let activationPolicyCoordinator = ActivationPolicyCoordinator()
+    public let inputResponsivenessMonitor = InputResponsivenessMonitor()
+    public let mainThreadHeartbeat = MainThreadHeartbeat()
+    public let appGroupStore = AppGroupStore()
+    public let aiStagingChatSession = AIStagingChatSession()
+    var lastSnapCycleState: (windowID: WindowID, zone: SnapZone, timestamp: TimeInterval)?
+    var appUnhideObserver: NSObjectProtocol?
+    var appHideObserver: NSObjectProtocol?
+    var appActivationObserver: NSObjectProtocol?
+    var activeSpaceObserver: NSObjectProtocol?
+    var workspaceSystemWakeObservers: [NSObjectProtocol] = []
+    var distributedWakeObservers: [NSObjectProtocol] = []
+    var bentoPaneStatesByStageDisplay: [StageDisplayKey: [UUID: BentoPaneRuntimeState]] = [:]
+    var zoomedPaneIDByStageDisplay: [StageDisplayKey: UUID] = [:]
+    var canvasBoundsOverrideByStageDisplay: [StageDisplayKey: PersistedRect] = [:]
+    var canvasBoundsOverrideByStage: [StageID: PersistedRect] {
+        get {
+            var result: [StageID: PersistedRect] = [:]
+            let monitors = activeNonMirroredMonitors()
+            let primaryKey = monitors.first(where: \.isMain)?.stableKey ?? monitors.first?.stableKey
+            if let primaryKey {
+                for (sdKey, rect) in canvasBoundsOverrideByStageDisplay where sdKey.displayKey == primaryKey {
+                    result[sdKey.stageID] = rect
+                }
+            }
+            for (sdKey, rect) in canvasBoundsOverrideByStageDisplay where result[sdKey.stageID] == nil {
+                result[sdKey.stageID] = rect
+            }
+            return result
+        }
+        set {
+            let previous = self.canvasBoundsOverrideByStage
+            let monitors = activeNonMirroredMonitors()
+            let primaryKey = monitors.first(where: \.isMain)?.stableKey
+                ?? monitors.first?.stableKey
+                ?? "primary"
+            let newStageIDs = Set(newValue.keys)
+            for key in Array(canvasBoundsOverrideByStageDisplay.keys) where !newStageIDs.contains(key.stageID) {
+                canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
+            }
+            for (stageID, rect) in newValue {
+                guard previous[stageID] != rect else {
+                    continue
+                }
+                let existingKeys = canvasBoundsOverrideByStageDisplay.keys.filter { $0.stageID == stageID }
+                if existingKeys.isEmpty {
+                    canvasBoundsOverrideByStageDisplay[StageDisplayKey(stageID: stageID, displayKey: primaryKey)] = rect
+                } else {
+                    for key in existingKeys {
+                        canvasBoundsOverrideByStageDisplay[key] = rect
+                    }
+                }
+            }
+        }
+    }
+    var tabStackHiddenWindowIDs: Set<WindowID> = []
+    var lastKnownBentoPresetIDByStage: [StageID: UUID] = [:]
+    var lastKnownBentoPresetByStage: [StageID: BentoPreset] = [:]
+    var overlayToRealPaneID: [UUID: (displayKey: String, realPaneID: UUID)] = [:]
+    var overlayToRealSplitID: [UUID: (displayKey: String, realSplitID: UUID)] = [:]
+    var multiDisplayUndoStateBySnapshotID: [UUID: MultiDisplayUndoState] = [:]
+    var multiDisplayUndoSnapshotOrder: [UUID] = []
+    var pendingSplitResizeUndoBySDKey: [StageDisplayKey: PendingSplitResizeBaseline] = [:]
+    var savedNativeFramesByStage: [StageID: [WindowID: CGRect]] = [:]
+    var lastFloatingFrameByWindowID: [WindowID: CGRect] = [:]
+    var lastRestoredWorkspaceSetupID: UUID?
+    var lastKnownStageModes: [StageID: DefaultWindowMode] = [:]
+    var suppressStageModeEventRetile = false
+    var isSuppressingAssignmentLayoutSync = false
+    var isSuppressingNativeTabGroupMoveCleanup = false
+    var isPerformingLayoutUndo = false
+    var isShutDown = false
+    var wasDesktopExposureActive = false
+    var exposureRecoveryTask: Task<Void, Never>?
+    var autoRetileTask: Task<Void, Never>?
+    var stageModeTransitionTask: Task<Void, Never>?
+    var stageActivationLayoutTask: Task<Void, Never>?
+    var windowStageAssignmentsTask: Task<Void, Never>?
+    var workspaceAutoSaveTask: Task<Void, Never>?
+    var postAnimationRaiseTask: Task<Void, Never>?
+    var postAnimationRaiseEpoch: UInt64 = 0
+    var nativeStackHoverTask: Task<Void, Never>?
+    var nativeStackHoverTargetWindowID: WindowID?
+    var nativeStackHoverReadyTargetWindowID: WindowID?
+    var initialNativeSplitRatioByPairID: [UUID: Double] = [:]
+    var isDragInteractionActive = false
+    var lastRetileStructureSignature: StageLayoutSignature?
+    var appTerminationCancellable: AnyCancellable?
+    var permissionHooksInstalled = false
+    let resources = AppContainerResources()
+    let weakBox = WeakAppContainerBox()
+
+    public var revealDiagnosticLogHandler: @MainActor (URL) -> Void = { url in
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: url.path, contents: Data())
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public var relaunchHandler: @MainActor (URL) -> Void = { bundleOrExecutableURL in
+        let process = Process()
+        if bundleOrExecutableURL.pathExtension == "app" {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-n", bundleOrExecutableURL.path]
+        } else {
+            process.executableURL = bundleOrExecutableURL
+            process.arguments = []
+        }
+        try? process.run()
+    }
+
+    public var terminateHandler: @MainActor () -> Void = {
+        NSApp?.terminate(nil)
+    }
+
+    public init(
+        paths: AppSupportPaths = .live(),
+        durableFile: DurableFile = DurableFile(),
+        secretStore: any SecretStoring = KeychainSecretStore(),
+        permissionsManager: PermissionsManager? = nil,
+        launchAtLoginManager: LaunchAtLoginManager? = nil,
+        singleInstanceCoordinator: SingleInstanceCoordinator? = nil,
+        symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        urlRouter: URLSchemeRouter = URLSchemeRouter(),
+        userDefaults: UserDefaults = .standard,
+        runtimeConfiguration: AppRuntimeConfiguration = .live,
+        axClient: (any AXClientProviding)? = nil,
+        skyLightBridge: (any SkyLightBridging)? = nil,
+        displayScreenReader: (any DisplayScreenReading)? = nil,
+        displaySerialReader: (any DisplayHardwareSerialReading)? = nil,
+        windowThumbnailProvider: (any WindowThumbnailProviding)? = nil,
+        browserScripting: BrowserTabScripting? = nil,
+        aiTransport: (any AIStagingTransporting)? = nil,
+        symbolicHotKeyGuard: (any SymbolicHotKeyGuarding)? = nil,
+        carbonHotKeyManager: (any CarbonHotKeyRegistering)? = nil,
+        eventTapManager: (any EventTapManaging)? = nil,
+        multitouchFrameProvider: (any MultitouchFrameProviding)? = nil,
+        multitouchWatcher: (any MultitouchDeviceWatching)? = nil,
+        runningAppProvider: (any RunningApplicationProviding)? = nil
+    ) {
+        self.paths = paths
+        self.durableFile = durableFile
+        self.secretStore = secretStore
+        self.userDefaults = userDefaults
+        self.runtimeConfiguration = runtimeConfiguration
+        self.symbolLoader = symbolLoader
+        self.urlRouter = urlRouter
+
+        // 1. Persistence Stores
+        self.preferencesStore = SettingsPreferencesStore(userDefaults: userDefaults)
+        self.stageStore = StageStore(paths: paths, durableFile: durableFile)
+        self.stashJournal = WindowStashJournal(paths: paths, durableFile: durableFile)
+        self.tabbedPresetStore = TabbedLayoutPresetStore(paths: paths, durableFile: durableFile)
+        self.snapWheelConfigStore = SnapWheelConfigStore(
+            paths: paths,
+            durableFile: durableFile,
+            initialConfiguration: .twoRingPreset,
+            fallbackConfiguration: .twoRingPreset,
+            legacyUpgradeTarget: .twoRingPreset
+        )
+        self.shortcutPresetStore = ShortcutPresetStore(userDefaults: userDefaults)
+        self.monitorNicknameStore = MonitorNicknameStore(paths: paths, durableFile: durableFile)
+        self.displaySpacingConfig = DisplaySpacingConfiguration(paths: paths, durableFile: durableFile)
+        self.savedSetupLibrary = SavedSetupLibrary(paths: paths, durableFile: durableFile)
+        self.userActionLibrary = UserActionLibrary(paths: paths, durableFile: durableFile)
+        self.aiPromptLibrary = AIPromptLibrary(paths: paths, durableFile: durableFile)
+        self.settingsBackupService = SettingsBackupService(durableFile: durableFile)
+
+        // 2. Permissions & App Lifecycle
+        let resolvedPermissions = permissionsManager ?? PermissionsManager(
+            observeSystemNotifications: runtimeConfiguration.observeSystemNotifications
+        )
+        self.permissionsManager = resolvedPermissions
+        let resolvedLaunchAtLogin = launchAtLoginManager ?? LaunchAtLoginManager()
+        self.launchAtLoginManager = resolvedLaunchAtLogin
+
+        let heartbeat = self.mainThreadHeartbeat
+        if let singleInstanceCoordinator {
+            self.singleInstanceCoordinator = singleInstanceCoordinator
+        } else {
+            let lock = DistributedSingleInstanceLock(lockURL: paths.singleInstanceLockURL)
+            let resolvedSocketURL = UnixSocketSingleInstanceTransport.resolvedSocketURL(
+                preferred: paths.singleInstanceSocketURL
+            )
+            let transport = UnixSocketSingleInstanceTransport(socketURL: resolvedSocketURL)
+            self.singleInstanceCoordinator = SingleInstanceCoordinator(
+                lock: lock,
+                transport: transport,
+                pingHealthCheck: { heartbeat.isResponsive(maxStallSeconds: 1.5) }
+            )
+        }
+
+        let resolvedAXRegistry = AppAXThreadRegistry(
+            observeWorkspaceNotifications: runtimeConfiguration.observeSystemNotifications
+        )
+        self.axThreadRegistry = resolvedAXRegistry
+        let journalRef = self.stashJournal
+        let stashedProvider: @Sendable () -> Set<WindowID> = {
+            let entries = (try? journalRef.readJournal()?.entries) ?? []
+            return Set(entries.map(\.windowID))
+        }
+        let resolvedAXClient = axClient ?? LiveAXClient(stashedWindowIDsProvider: stashedProvider)
+        if let liveAX = resolvedAXClient as? LiveAXClient {
+            liveAX.setStashedWindowIDsProvider(stashedProvider)
+        }
+        self.axClient = resolvedAXClient
+        let resolvedFrameParker = LiveWindowFrameParker(
+            axClient: resolvedAXClient,
+            axThreadRegistry: resolvedAXRegistry
+        )
+        self.liveWindowFrameParker = resolvedFrameParker
+        let resolvedVisibilityController = LiveWindowVisibilityController(
+            axClient: resolvedAXClient,
+            axThreadRegistry: resolvedAXRegistry,
+            frameParker: runtimeConfiguration.orderPanelsOnScreen ? resolvedFrameParker : nil,
+            originalFrameProvider: { [weakBox] windowID in
+                guard let container = weakBox.container else { return nil }
+                if let preferred = container.stageManager.stageContaining(windowID: windowID),
+                   let rect = preferred.windowRecords[windowID]?.lastKnownFrame {
+                    return rect
+                }
+                for stage in container.stageManager.stages {
+                    if let rect = stage.windowRecords[windowID]?.lastKnownFrame {
+                        return rect
+                    }
+                }
+                return nil
+            }
+        )
+        self.liveWindowVisibilityController = resolvedVisibilityController
+
+        // 3. System Layer
+        let resolvedSkyLight = skyLightBridge ?? SkyLightBridge()
+        self.skyLightBridge = resolvedSkyLight
+        let resolvedSpaceBridge = WindowSpaceBridge(bridge: resolvedSkyLight)
+        self.windowSpaceBridge = resolvedSpaceBridge
+        let resolvedWatchdog = WindowStashWatchdog()
+        self.windowStashWatchdog = resolvedWatchdog
+        let resolvedSpaceStash = WindowSpaceStash(
+            spaceBridge: resolvedSpaceBridge,
+            journal: stashJournal,
+            watchdog: resolvedWatchdog,
+            miniaturizer: runtimeConfiguration.orderPanelsOnScreen ? resolvedVisibilityController : nil,
+            frameParker: runtimeConfiguration.orderPanelsOnScreen ? resolvedFrameParker : nil
+        )
+        self.windowSpaceStash = resolvedSpaceStash
+
+        let spaceObserver: any NativeSpaceObserving = WorkspaceNativeSpaceObserver()
+        let resolvedNativeSpace = NativeSpaceCoordinator(
+            spaceBridge: resolvedSpaceBridge,
+            quantizationPolicy: TerminalGridQuantizationPolicy(),
+            observer: spaceObserver
+        )
+        self.nativeSpaceCoordinator = resolvedNativeSpace
+
+        let resolvedMonitorManager = MonitorManager(
+            screenReader: displayScreenReader ?? LiveDisplayScreenReader(),
+            serialReader: displaySerialReader ?? LiveDisplayHardwareSerialReader(),
+            nicknameStore: monitorNicknameStore,
+            spacingConfig: displaySpacingConfig,
+            observeSystemEvents: runtimeConfiguration.observeSystemNotifications
+        )
+        self.monitorManager = resolvedMonitorManager
+
+        let resolvedThumbnailProvider = windowThumbnailProvider ?? WindowThumbnailProvider(
+            permissionCheck: { [checker = resolvedPermissions.checker] in
+                checker.checkScreenRecording()
+            }
+        )
+        self.windowThumbnailProvider = resolvedThumbnailProvider
+
+        let resolvedCompositorFreezer = WindowSpaceBridgeCompositorFreezer(spaceBridge: resolvedSpaceBridge)
+        self.compositorFreezer = resolvedCompositorFreezer
+        let resolvedEnhancedUI = EnhancedUITransactionCoordinator(
+            axClient: resolvedAXClient,
+            scheduler: resolvedAXRegistry,
+            compositorFreezer: resolvedCompositorFreezer
+        )
+        self.enhancedUICoordinator = resolvedEnhancedUI
+        let resolvedWindowAccessibility = WindowAccessibility(
+            axClient: resolvedAXClient,
+            scheduler: resolvedAXRegistry,
+            enhancedUICoordinator: resolvedEnhancedUI
+        )
+        self.windowAccessibility = resolvedWindowAccessibility
+        let resolvedObserverAuthority = AXObserverLifecycleAuthority(
+            axClient: resolvedAXClient,
+            scheduler: resolvedAXRegistry
+        )
+        self.axObserverAuthority = resolvedObserverAuthority
+
+        let resolvedExposureMonitor = DesktopExposureMonitor()
+        self.desktopExposureMonitor = resolvedExposureMonitor
+
+        let resolvedMultitouchProvider = multitouchFrameProvider ?? LiveMultitouchSupportBridge()
+        self.multitouchFrameProvider = resolvedMultitouchProvider
+        let resolvedMultitouchWatcher = multitouchWatcher ?? MultitouchDeviceWatcher(frameProvider: resolvedMultitouchProvider)
+        self.multitouchWatcher = resolvedMultitouchWatcher
+
+        let resolvedCarbon = carbonHotKeyManager ?? CarbonHotKeyManager()
+        self.carbonHotKeyManager = resolvedCarbon
+        let rawEventTap = eventTapManager ?? EventTapThread()
+        if let liveTap = rawEventTap as? EventTapThread {
+            liveTap.setLivenessCheck { heartbeat.isResponsive(maxStallSeconds: 1.5) }
+        }
+        let resolvedGuard = symbolicHotKeyGuard ?? SymbolicHotKeyGuard(
+            observeAppTermination: runtimeConfiguration.observeSystemNotifications,
+            persistenceURL: paths.rootURL.appendingPathComponent("symbolic-hotkey-guard.json", isDirectory: false)
+        )
+        self.symbolicHotKeyGuard = resolvedGuard
+        let resolvedMagicKey = MagicKeyManager(configuration: preferencesStore.magicKeyConfiguration)
+        self.magicKeyManager = resolvedMagicKey
+
+        let hitTester = TrackedWindowHitTester()
+        self.windowHitTester = hitTester
+        let detector = TitleBarDragDetector(hitTester: hitTester)
+        self.dragDetector = detector
+        let dragCoord = DragInteractionCoordinator(detector: detector, desktopExposure: resolvedExposureMonitor)
+        self.dragCoordinator = dragCoord
+
+        let wrappedEventTap = DragForwardingEventTapManager(wrapped: rawEventTap, dragCoordinator: dragCoord)
+        self.eventTapManager = wrappedEventTap
+
+        let box = self.weakBox
+        let dispatcher = ClosureActionDispatcher { action in
+            Task { @MainActor in
+                await box.container?.dispatchShortcutAction(action)
+            }
+        }
+        self.actionDispatcher = dispatcher
+
+        let activePreset = shortcutPresetStore.loadActivePreset()
+        self.hotkeyRouter = HotkeyRouter(
+            preset: activePreset,
+            carbonManager: resolvedCarbon,
+            eventTapManager: wrappedEventTap,
+            symbolicHotKeyGuard: resolvedGuard,
+            magicKeyManager: resolvedMagicKey,
+            actionDispatcher: dispatcher
+        )
+        let resolvedRawTrackpad = RawTrackpadGestureMonitor(
+            frameProvider: resolvedMultitouchProvider,
+            actionDispatcher: dispatcher,
+            bindings: activePreset.gestureBindings
+        )
+        self.rawTrackpadGestureMonitor = resolvedRawTrackpad
+        self.systemTrackpadGestureMonitor = SystemTrackpadGestureMonitor(
+            actionDispatcher: dispatcher,
+            bindings: activePreset.gestureBindings
+        )
+        wrappedEventTap.setTrackpadMonitor(resolvedRawTrackpad)
+
+        // 4. Layout Layer
+        let resolvedSnapEngine = SnapEngine()
+        self.snapEngine = resolvedSnapEngine
+        self.nativeTabGroupController = NativeTabGroupController()
+        let resolvedTileEngine = TileEngine(
+            defaultResizeDelta: CGFloat(preferencesStore.tilingResizeDelta),
+            minLeafSize: CGFloat(preferencesStore.tilingMinLeafSize),
+            defaultDividerHitThickness: CGFloat(preferencesStore.tilingDividerThickness)
+        )
+        self.tileEngine = resolvedTileEngine
+        let resolvedAutoBSP = AutoBSPPlanner(
+            engine: resolvedTileEngine,
+            preferFocusedLeaf: preferencesStore.tilingPreferFocusedLeaf
+        )
+        self.autoBSPPlanner = resolvedAutoBSP
+        let resolvedBentoSolver = BentoLayoutSolver(
+            defaultTabBarHeight: CGFloat(preferencesStore.bentoTabBarHeight)
+        )
+        self.bentoSolver = resolvedBentoSolver
+        let resolvedUndoStack = LayoutUndoStack(maxDepth: 30)
+        self.layoutUndoStack = resolvedUndoStack
+
+        let mailbox = AnimationWriteMailbox()
+        self.animationMailbox = mailbox
+        self.tileAnimator = TileAnimator(
+            configuration: preferencesStore.currentSpringConfiguration,
+            mailbox: mailbox,
+            nativeSpaceCoordinator: resolvedNativeSpace,
+            exposureProvider: resolvedExposureMonitor,
+            enableDisplayLink: runtimeConfiguration.enableDisplayLink
+        )
+        self.animationWindowWriter = AnimationWindowWriter(
+            mailbox: mailbox,
+            windowApplier: resolvedWindowAccessibility,
+            nativeSpaceCoordinator: resolvedNativeSpace,
+            exposureProvider: resolvedExposureMonitor
+        )
+
+        // 5. Core Layer
+        let behaviorRules = WindowBehaviorRules(
+            displayModeOverrides: preferencesStore.displayModeOverrides,
+            defaultMode: preferencesStore.defaultWindowMode
+        )
+        self.windowBehaviorRules = behaviorRules
+        let routingStore = AppRoutingRuleStore(
+            paths: paths,
+            durableFile: durableFile,
+            behaviorRules: behaviorRules
+        )
+        self.appRoutingRuleStore = routingStore
+        let resolvedPopupApps = PopupApps(ruleStore: routingStore)
+        let resolvedStageExcluded = StageExcludedApps(ruleStore: routingStore)
+        let resolvedTileIgnored = TileIgnoredApps(ruleStore: routingStore)
+        self.popupApps = resolvedPopupApps
+        self.stageExcludedApps = resolvedStageExcluded
+        self.tileIgnoredApps = resolvedTileIgnored
+
+        let stagePolicy = RuleBackedStageWindowPolicy(
+            ruleStore: routingStore,
+            popupApps: resolvedPopupApps,
+            stageExcludedApps: resolvedStageExcluded,
+            sharedBundleIDs: preferencesStore.sharedStageBundleIDs
+        )
+        self.stageWindowPolicy = stagePolicy
+
+        let resolvedAppProvider = runningAppProvider ?? LiveRunningApplicationProvider()
+        let inventoryCoord = WindowInventoryCoordinator(
+            axClient: resolvedAXClient,
+            scheduler: resolvedAXRegistry,
+            topologyProvider: resolvedMonitorManager,
+            appProvider: resolvedAppProvider,
+            closeVerifier: LiveWindowCloseVerifier(stashedWindowIDsProvider: stashedProvider)
+        )
+        self.windowInventoryCoordinator = inventoryCoord
+        let tracker = WindowTracker(
+            coordinator: inventoryCoord,
+            observerAuthority: resolvedObserverAuthority,
+            topologyProvider: resolvedMonitorManager,
+            appProvider: resolvedAppProvider,
+            permissionsManager: resolvedPermissions,
+            observeWorkspaceNotifications: runtimeConfiguration.observeSystemNotifications
+        )
+        self.windowTracker = tracker
+
+        let resolvedStageManager = StageManager(
+            stageStore: stageStore,
+            windowStash: resolvedSpaceStash,
+            spaceBridge: resolvedSpaceBridge,
+            nativeSpaceCoordinator: resolvedNativeSpace,
+            desktopExposure: resolvedExposureMonitor,
+            topologyProvider: resolvedMonitorManager,
+            windowTracker: tracker,
+            windowAccessibility: resolvedWindowAccessibility,
+            policy: stagePolicy,
+            stashJournal: stashJournal
+        )
+        self.stageManager = resolvedStageManager
+
+        let sleepGate = PreSleepTransitionGate()
+        self.preSleepGate = sleepGate
+        let continuityResolver = ContinuityTopologyResolver()
+        self.continuityTopologyResolver = continuityResolver
+        let holdingStage = DisplayHoldingStage()
+        self.displayHoldingStage = holdingStage
+        let knownDisplayStore = KnownDisplayHistoryStore(
+            fileURL: paths.knownDisplaysURL,
+            durableFile: durableFile
+        )
+        self.knownDisplayHistoryStore = knownDisplayStore
+
+        self.continuityCoordinator = WorkspaceContinuityCoordinator(
+            paths: paths,
+            durableFile: durableFile,
+            topologyProvider: resolvedMonitorManager,
+            windowTracker: tracker,
+            stageCoordinator: resolvedStageManager,
+            stageStore: stageStore,
+            frameApplier: resolvedWindowAccessibility,
+            desktopExposure: resolvedExposureMonitor,
+            nativeSpaceCoordinator: resolvedNativeSpace,
+            eligibility: behaviorRules,
+            sleepWakeGate: sleepGate,
+            topologyResolver: continuityResolver,
+            holdingStage: holdingStage,
+            layoutUndoStack: resolvedUndoStack,
+            knownDisplayHistoryStore: knownDisplayStore
+        )
+        self.continuityCoordinator.legacyDisconnectedDisplayProvider = { [weakBox] in
+            guard let container = weakBox.container else { return [] }
+            let nicknames = container.monitorNicknameStore.allNicknames()
+            var seenKeys = Set<String>()
+            var results: [(displayKey: String, displayName: String?)] = []
+            func appendKey(_ rawKey: String) {
+                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, seenKeys.insert(key).inserted else { return }
+                results.append((displayKey: key, displayName: nicknames[key]))
+            }
+            for key in container.displaySpacingConfig.allRuleOverrides().keys {
+                appendKey(key)
+            }
+            for key in nicknames.keys {
+                appendKey(key)
+            }
+            for key in container.preferencesStore.displayModeOverrides.keys {
+                appendKey(key)
+            }
+            for key in container.preferencesStore.pinnedDisplayKeys {
+                appendKey(key)
+            }
+            for key in container.preferencesStore.excludedDisplayKeys {
+                appendKey(key)
+            }
+            return results
+        }
+        self.continuityCoordinator.onForgetDisplayKeys = { [weakBox] keys in
+            guard let container = weakBox.container else { return }
+            var excluded = container.preferencesStore.excludedDisplayKeys
+            var pinned = container.preferencesStore.pinnedDisplayKeys
+            var modeOverrides = container.preferencesStore.displayModeOverrides
+            var excludedOrPinnedChanged = false
+            var modeOverridesChanged = false
+            for key in keys {
+                try? container.displaySpacingConfig.setRule(nil, forStableKey: key)
+                try? container.monitorNicknameStore.setNickname(nil, forStableKey: key)
+                if excluded.remove(key) != nil { excludedOrPinnedChanged = true }
+                if pinned.remove(key) != nil { excludedOrPinnedChanged = true }
+                if modeOverrides.removeValue(forKey: key) != nil { modeOverridesChanged = true }
+                container.windowBehaviorRules.setDisplayModeOverride(nil, forDisplayStableKey: key)
+            }
+            if excludedOrPinnedChanged {
+                container.preferencesStore.excludedDisplayKeys = excluded
+                container.preferencesStore.pinnedDisplayKeys = pinned
+                container.monitorManager.setExcludedAndPinnedKeys(excluded: excluded, pinned: pinned)
+            }
+            if modeOverridesChanged {
+                container.preferencesStore.displayModeOverrides = modeOverrides
+            }
+        }
+
+        let resolvedBrowserScripting = browserScripting ?? BrowserTabScripting()
+        self.browserTabScripting = resolvedBrowserScripting
+        self.workspaceRestoreEngine = WorkspaceRestoreEngine(
+            stageCoordinator: resolvedStageManager,
+            topologyProvider: resolvedMonitorManager,
+            windowTracker: tracker,
+            windowAccessibility: resolvedWindowAccessibility,
+            desktopExposure: resolvedExposureMonitor,
+            nativeSpaceCoordinator: resolvedNativeSpace,
+            eligibility: behaviorRules,
+            sleepWakeGate: sleepGate,
+            displayHolder: holdingStage,
+            browserScripting: resolvedBrowserScripting,
+            topologyResolver: continuityResolver,
+            configuration: preferencesStore.currentWorkspaceRestoreConfiguration
+        )
+
+        self.userActionRunner = UserActionRunner(
+            library: userActionLibrary,
+            actionDispatcher: dispatcher
+        )
+        let resolvedBYOTransport = (aiTransport as? BYOAIStagingTransport)
+            ?? BYOAIStagingTransport(secretStore: secretStore)
+        self.byoAITransport = resolvedBYOTransport
+        self.aiStagingManager = AIStagingManager(
+            stageManager: resolvedStageManager,
+            windowTracker: tracker,
+            topologyProvider: resolvedMonitorManager,
+            presetStore: tabbedPresetStore,
+            behaviorRules: behaviorRules,
+            snapEngine: resolvedSnapEngine,
+            tileEngine: resolvedTileEngine,
+            autoBSPPlanner: resolvedAutoBSP,
+            bentoSolver: resolvedBentoSolver,
+            promptLibrary: aiPromptLibrary,
+            transport: aiTransport ?? resolvedBYOTransport,
+            privacyOptions: preferencesStore.aiPrivacyOptions
+        )
+
+        // 6. UI Overlays & Product Controllers
+        let orderPanels = runtimeConfiguration.orderPanelsOnScreen
+        let forceFallback = runtimeConfiguration.forceVisualEffectFallback
+
+        let resolvedSnapOverlay = SnapOverlayController(
+            snapEngine: resolvedSnapEngine,
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.snapOverlayController = resolvedSnapOverlay
+        self.bspInsertionOverlayController = BSPInsertionOverlayController(
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.bspResizeGhostOverlayController = BSPResizeGhostOverlayController(
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.bspResizeOverlayController = BSPResizeOverlayController(
+            minHandleThickness: min(max(4, CGFloat(preferencesStore.tilingDividerThickness)), 24),
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.presetPaneTabOverlayController = PresetPaneTabOverlayController(
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.tabStackDropOverlayController = TabStackDropOverlayController(
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.displayIdentifyOverlayController = DisplayIdentifyOverlayController(
+            topologyProvider: resolvedMonitorManager,
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+
+        let barThumbnailProvider: any StagesBarThumbnailProviding =
+            (resolvedThumbnailProvider as? any StagesBarThumbnailProviding)
+            ?? PlaceholderStagesBarThumbnailProvider()
+        self.tileToastController = TileToastController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.windowHighlightOverlayController = WindowHighlightOverlayController(
+            orderPanelsOnScreen: orderPanels
+        )
+        self.menuBarHoverTooltipPresenter = MenuBarHoverTooltipPresenter(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.nativeTabGroupStripOverlayController = NativeTabGroupStripOverlayController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.accessibilityPermissionFlowController = AccessibilityPermissionFlowController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.stagesBarController = StagesBarController(
+            stageManager: resolvedStageManager,
+            windowTracker: tracker,
+            topologyProvider: resolvedMonitorManager,
+            desktopExposure: resolvedExposureMonitor,
+            thumbnailProvider: barThumbnailProvider,
+            windowAccessibility: resolvedWindowAccessibility,
+            configuration: preferencesStore.stagesBarConfiguration,
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+
+        let routerForSwitcher = self.hotkeyRouter
+        let switcherPermissionChecker = resolvedPermissions.checker
+        self.switcherController = SwitcherController(
+            stageManager: resolvedStageManager,
+            windowTracker: tracker,
+            windowAccessibility: resolvedWindowAccessibility,
+            thumbnailProvider: resolvedThumbnailProvider,
+            topologyProvider: resolvedMonitorManager,
+            desktopExposure: resolvedExposureMonitor,
+            inputMonitor: LiveSwitcherInputMonitor(
+                enabled: orderPanels,
+                isEventTapActive: { routerForSwitcher.isEventTapRunning }
+            ),
+            permissionCheck: { switcherPermissionChecker.checkScreenRecording() },
+            gridColumns: preferencesStore.switcherGridColumns,
+            enableLiveThumbnails: preferencesStore.switcherEnableLiveThumbnails,
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels,
+            installedAppProvider: CachedInstalledApplicationProvider(),
+            onLaunchInstalledApp: { [weakBox] appItem, targetStageID in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    if let targetStageID {
+                        container.stageManager.suppressAppRouting(
+                            forBundleIdentifier: appItem.bundleIdentifier,
+                            targetStageID: targetStageID,
+                            duration: 12.0
+                        )
+                        if !container.stageManager.isStageVisibleOnAnyDisplay(targetStageID) {
+                            let nonPinnedMonitors = container.activeNonMirroredMonitors().filter { !$0.isPinned }
+                            let activeStageSet = Set(nonPinnedMonitors.compactMap { container.stageManager.activeStageID(forDisplayKey: $0.stableKey) })
+                            let scope: StageSwitchScope
+                            if nonPinnedMonitors.count > 1,
+                               activeStageSet.count > 1,
+                               let targetPrimary = container.stageManager.stage(for: targetStageID)?.primaryDisplayKey,
+                               nonPinnedMonitors.contains(where: { $0.stableKey == targetPrimary }) {
+                                scope = .display(targetPrimary)
+                            } else {
+                                scope = .global
+                            }
+                            _ = try? await container.stageManager.switchToStage(targetStageID, scope: scope, reason: .userAction)
+                        }
+                    }
+                    guard container.runtimeConfiguration.orderPanelsOnScreen else { return true }
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    do {
+                        _ = try await NSWorkspace.shared.openApplication(at: appItem.bundleURL, configuration: config)
+                        return true
+                    } catch {
+                        OpenStageLog.ui.warning("Switcher failed to launch \(appItem.bundleIdentifier): \(error.localizedDescription)")
+                        return false
+                    }
+                }.value
+            }
+        )
+        self.switcherController.preferActiveAppDefaultScope = (preferencesStore.switcherDefaultScope == .activeApp)
+        self.switcherController.stageScopedAppWindows = preferencesStore.stageScopedCmdBacktick
+        self.switcherController.keepOpenAfterRelease = preferencesStore.switcherKeepOpenAfterRelease
+        self.switcherController.setLayoutMode(preferencesStore.switcherLayoutMode)
+        self.switcherController.setGroupingMode(preferencesStore.switcherGroupingMode)
+        self.switcherController.setSortOrder(preferencesStore.switcherSortOrder)
+        self.switcherController.setIncludeMinimizedWindows(preferencesStore.switcherIncludeMinimized)
+        self.switcherController.setCurrentDisplayOnly(preferencesStore.switcherCurrentDisplayOnly)
+        self.switcherController.setVisibleSpacesOnly(preferencesStore.switcherVisibleSpacesOnly)
+        self.switcherController.setBackgroundTint(preferencesStore.switcherBackgroundTint)
+        self.switcherController.onBringWindowToActiveStage = { [weakBox] windowID, targetStageID in
+            await weakBox.container?.moveSingleWindow(windowID, toStageID: targetStageID)
+        }
+        self.switcherController.triggerHoldModifiersProvider = { [weak routerForSwitcher] action in
+            routerForSwitcher?.holdModifiers(for: action) ?? [.command]
+        }
+        self.switcherController.visibleSpaceWindowIDsProvider = { [weak resolvedSpaceBridge] candidateIDs in
+            resolvedSpaceBridge?.visibleSpaceWindowIDs(from: candidateIDs)
+        }
+        self.switcherController.windowCloseVerifier = { [weakBox] windowID in
+            guard let container = weakBox.container else { return false }
+            guard let pid = container.windowTracker.window(for: windowID)?.pid
+                ?? container.stageManager.stageContaining(windowID: windowID)?.windowRecords[windowID]?.pid else {
+                return false
+            }
+            let windows = (try? await container.windowAccessibility.enumerateWindows(pid: pid)) ?? []
+            return windows.contains(where: { $0.windowID == windowID })
+        }
+
+        let executor = LiveSnapWheelActionExecutor(
+            snapEngine: resolvedSnapEngine,
+            windowAccessibility: resolvedWindowAccessibility,
+            actionDispatcher: dispatcher,
+            presetStore: tabbedPresetStore,
+            onApplyBentoPreset: { [weakBox] presetID, monitor in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    let targetStage = monitor.flatMap { container.stageManager.activeStage(forDisplayKey: $0.stableKey) }
+                        ?? container.focusedTargetStage()
+                        ?? container.stageManager.activeStage
+                    guard let preset = container.tabbedPresetStore.preset(id: presetID),
+                          targetStage != nil else {
+                        return false
+                    }
+                    await container.handlePresetSelectPreset(presetID, onMonitor: monitor)
+                    let toastFrame = monitor?.appKitFrame
+                        ?? container.monitorManager.connectedMonitors().first(where: \.isMain)?.appKitFrame
+                    container.tileToastController.show(
+                        title: preset.name,
+                        symbolName: "rectangle.grid.2x2",
+                        onScreen: toastFrame
+                    )
+                    return true
+                }.value
+            },
+            onSnapZone: { [weakBox] zone, targetWindowID, monitor in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    return await container.handleVirtualAppSnapZone(
+                        zone,
+                        targetWindowID: targetWindowID,
+                        monitor: monitor
+                    )
+                }.value
+            },
+            onMoveWindowToStage: { [weakBox] stageID, capturedWindowID in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    guard let wid = capturedWindowID ?? container.activeFocusedWindowID() else {
+                        return false
+                    }
+                    let sourceDisplayKey = container.activeMonitor(for: wid)?.stableKey
+                    await container.moveSingleWindow(wid, toStageID: stageID)
+                    if container.preferencesStore.stageSwitchOnSend,
+                       !container.stageManager.isStageVisibleOnAnyDisplay(stageID) {
+                        let scope = container.resolvedSendSwitchScope(
+                            forWindowID: wid,
+                            targetStageID: stageID,
+                            sourceDisplayKey: sourceDisplayKey
+                        )
+                        _ = try? await container.stageManager.switchToStage(stageID, scope: scope, reason: .userAction)
+                    }
+                    return true
+                }.value
+            },
+            onSwitchStage: { [weakBox] stageID in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    _ = try? await container.stageManager.switchToStage(stageID, reason: .shortcut)
+                    return true
+                }.value
+            },
+            onRunUserAction: { [weakBox] actionID in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    do {
+                        _ = try await container.userActionRunner.run(id: actionID)
+                        return true
+                    } catch {
+                        OpenStageLog.actions.warning("SnapWheel UserAction \(actionID.uuidString) failed: \(error.localizedDescription)")
+                        return false
+                    }
+                }.value
+            },
+            onMoveWindowInTabStack: { [weakBox] direction, capturedWindowID, monitor in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    let targetWID = capturedWindowID ?? container.activeFocusedWindowID()
+                    guard let wid = targetWID else { return false }
+                    let resolvedMon = monitor ?? container.activeMonitor(for: wid)
+                    guard let resolvedMon else { return false }
+                    return await container.moveWindowInTabStack(wid, direction: direction, on: resolvedMon)
+                }.value
+            },
+            onTogglePaneZoom: { [weakBox] capturedWindowID, monitor in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    let targetWID = capturedWindowID ?? container.activeFocusedWindowID()
+                    let resolvedMon = monitor ?? targetWID.flatMap { container.activeMonitor(for: $0) }
+                        ?? container.activeMonitor(for: nil)
+                    guard let resolvedMon else { return false }
+                    return await container.togglePaneZoomForSnapWheel(windowID: targetWID, on: resolvedMon)
+                }.value
+            },
+            onMoveWindowToDisplay: { [weakBox] displayKey, capturedWindowID in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    guard let wid = capturedWindowID ?? container.activeFocusedWindowID() else {
+                        return false
+                    }
+                    return await container.moveWindow(wid, toDisplayKey: displayKey)
+                }.value
+            },
+            onOpenWindowBehavior: { [weakBox] capturedWindowID, monitor in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    guard let wid = capturedWindowID ?? container.activeFocusedWindowID() else { return false }
+                    container.presentWindowBehaviorPopover(for: wid, anchorPoint: nil, monitor: monitor)
+                    return container.windowBehaviorPopoverController.isShowing
+                }.value
+            },
+            onOpenWindowStagesPicker: { [weakBox] capturedWindowID, _ in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    guard let wid = capturedWindowID ?? container.activeFocusedWindowID() else { return false }
+                    return container.presentWindowStagesPicker(for: wid, anchorAppKitPoint: nil)
+                }.value
+            }
+        )
+        self.snapWheelActionExecutor = executor
+        self.snapWheelController = SnapWheelController(
+            configStore: snapWheelConfigStore,
+            snapEngine: resolvedSnapEngine,
+            snapOverlayController: resolvedSnapOverlay,
+            topologyProvider: resolvedMonitorManager,
+            desktopExposure: resolvedExposureMonitor,
+            symbolLoader: symbolLoader,
+            actionExecutor: executor,
+            windowTracker: tracker,
+            isEventTapActive: { routerForSwitcher.isEventTapRunning },
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.snapWheelController.spacingOverrideProvider = { [weakBox] monitor in
+            weakBox.container?.effectiveSnapSpacingOverride(for: monitor)
+        }
+        self.snapWheelEditorPresenter = SnapWheelLayoutEditorPresenter(
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.aiStagingPanelController = AIStagingPanelController(
+            manager: aiStagingManager,
+            topologyProvider: resolvedMonitorManager,
+            byoTransport: resolvedBYOTransport,
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.windowBehaviorPopoverController = WindowBehaviorPopoverController(
+            topologyProvider: resolvedMonitorManager,
+            forceVisualEffectFallback: forceFallback,
+            orderPanelsOnScreen: orderPanels
+        )
+        self.windowStagesPickerController = WindowStagesPickerController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.workspaceRestoreHUDController = WorkspaceRestoreHUDController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.disconnectedDisplayReminderController = DisconnectedDisplayReminderController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+
+        let statusItem: any StatusItemProviding = runtimeConfiguration.installStatusItem
+            ? SystemStatusItemAdapter()
+            : NoOpStatusItemAdapter()
+        self.menuBarManager = MenuBarManager(
+            stageManager: resolvedStageManager,
+            windowTracker: tracker,
+            windowAccessibility: resolvedWindowAccessibility,
+            desktopExposure: resolvedExposureMonitor,
+            symbolLoader: symbolLoader,
+            statusItem: statusItem
+        )
+        self.menuBarManager.statusItem.isVisible = preferencesStore.showMenuBarIcon
+
+        // 7. M8 Settings, Backup & Onboarding
+        let launchAtLoginAdapter = LaunchAtLoginAdapter(manager: resolvedLaunchAtLogin)
+        let settingsCallbacks = SettingsCallbacks()
+        self.settingsBackupCoordinator = SettingsBackupCoordinator(
+            backupService: settingsBackupService,
+            preferencesStore: preferencesStore,
+            launchAtLogin: launchAtLoginAdapter,
+            monitorNicknameStore: monitorNicknameStore,
+            displaySpacingConfig: displaySpacingConfig,
+            shortcutPresetStore: shortcutPresetStore,
+            hotkeyRouter: hotkeyRouter,
+            trackpadMonitor: rawTrackpadGestureMonitor,
+            tabbedPresetStore: tabbedPresetStore,
+            snapWheelConfigStore: snapWheelConfigStore,
+            appRoutingRuleStore: routingStore,
+            windowBehaviorRules: behaviorRules,
+            stageWindowPolicy: stagePolicy,
+            userActionLibrary: userActionLibrary,
+            aiPromptLibrary: aiPromptLibrary,
+            savedSetupLibrary: savedSetupLibrary,
+            aiStagingManager: aiStagingManager,
+            callbacks: settingsCallbacks
+        )
+        let settingsVM = SettingsViewModel(
+            preferencesStore: preferencesStore,
+            backupCoordinator: settingsBackupCoordinator,
+            permissionsManager: resolvedPermissions,
+            launchAtLogin: launchAtLoginAdapter,
+            stageManager: resolvedStageManager,
+            windowTracker: tracker,
+            monitorManager: resolvedMonitorManager,
+            monitorNicknameStore: monitorNicknameStore,
+            displaySpacingConfig: displaySpacingConfig,
+            savedSetupLibrary: savedSetupLibrary,
+            workspaceRestoreEngine: workspaceRestoreEngine,
+            continuityCoordinator: continuityCoordinator,
+            snapWheelConfigStore: snapWheelConfigStore,
+            snapWheelEditorPresenter: snapWheelEditorPresenter,
+            switcherController: switcherController,
+            tabbedPresetStore: tabbedPresetStore,
+            aiStagingManager: aiStagingManager,
+            aiPromptLibrary: aiPromptLibrary,
+            byoAITransport: resolvedBYOTransport,
+            userActionLibrary: userActionLibrary,
+            userActionRunner: userActionRunner,
+            appRoutingRuleStore: routingStore,
+            popupApps: resolvedPopupApps,
+            stageExcludedApps: resolvedStageExcluded,
+            tileIgnoredApps: resolvedTileIgnored,
+            windowBehaviorRules: behaviorRules,
+            stageWindowPolicy: stagePolicy,
+            shortcutPresetStore: shortcutPresetStore,
+            hotkeyRouter: hotkeyRouter,
+            symbolicHotKeyGuard: resolvedGuard,
+            trackpadMonitor: rawTrackpadGestureMonitor,
+            multitouchWatcher: resolvedMultitouchWatcher,
+            symbolLoader: symbolLoader,
+            callbacks: settingsCallbacks,
+            magicKeyManager: resolvedMagicKey
+        )
+        self.settingsViewModel = settingsVM
+        let switcherRef = self.switcherController
+        let snapWheelRef = self.snapWheelController
+        self.hotkeyRouter.setPreFilterHandler { snapshot in
+            if switcherRef.handleEventTapSnapshot(snapshot) == .consume {
+                return .consume
+            }
+            if snapWheelRef.handleEventTapSnapshot(snapshot) == .consume {
+                return .consume
+            }
+            return .passThrough
+        }
+        self.settingsWindowController = SettingsWindowController(
+            viewModel: settingsVM,
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+
+        let onboardingVM = OnboardingViewModel(
+            permissionsManager: resolvedPermissions,
+            launchAtLogin: launchAtLoginAdapter,
+            shortcutPresetStore: shortcutPresetStore,
+            hotkeyRouter: hotkeyRouter,
+            trackpadMonitor: rawTrackpadGestureMonitor,
+            preferencesStore: preferencesStore,
+            symbolLoader: symbolLoader
+        )
+        self.onboardingViewModel = onboardingVM
+        self.onboardingWindowController = OnboardingWindowController(
+            viewModel: onboardingVM,
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+
+        self.menuBarManager.indicatorStyle = preferencesStore.menuBarIndicatorStyle
+        self.menuBarManager.displayConfiguration = preferencesStore.menuBarConfiguration
+        self.menuBarManager.displayModesProvider = { [weakBox] in
+            guard let container = weakBox.container,
+                  let activeStage = container.stageManager.activeStage else {
+                return []
+            }
+            let monitors = container.monitorManager.connectedMonitors()
+            guard !monitors.isEmpty else {
+                return [activeStage.mode]
+            }
+            return monitors.map { monitor in
+                let stageForMonitor = container.stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? activeStage
+                return container.windowBehaviorRules.resolvedDisplayMode(
+                    for: monitor.stableKey,
+                    stageMode: stageForMonitor.mode
+                )
+            }
+        }
+        self.menuBarManager.hoverTooltipPresenter = menuBarHoverTooltipPresenter
+        self.menuBarManager.bentoPresetsProvider = { [weakBox] in
+            guard let container = weakBox.container else { return [] }
+            let activeStageID = container.focusedTargetStage()?.id ?? container.stageManager.activeStageID
+            let assignedID = activeStageID.flatMap { container.tabbedPresetStore.assignedPresetID(for: $0) }
+                ?? container.tabbedPresetStore.allPresets().first?.id
+            return container.tabbedPresetStore.allPresets().map { preset in
+                (id: preset.id, name: preset.name, isAssigned: preset.id == assignedID)
+            }
+        }
+        self.menuBarManager.onSelectBentoPreset = { [weakBox] presetID in
+            Task { @MainActor in
+                await weakBox.container?.handlePresetSelectPreset(presetID)
+            }
+        }
+        self.stageManager.followOnRuleRoute = preferencesStore.stageFollowOnRuleRoute
+        self.monitorManager.setExcludedAndPinnedKeys(
+            excluded: preferencesStore.excludedDisplayKeys,
+            pinned: preferencesStore.pinnedDisplayKeys
+        )
+        self.stagesBarController.setPreviewStyle(preferencesStore.stagesBarPreviewStyle)
+        self.presetPaneTabOverlayController.tabBarPlacement = preferencesStore.bentoTabBarPlacement
+        self.presetPaneTabOverlayController.tabBarDisplayMode = preferencesStore.bentoTabBarDisplayMode
+        self.presetPaneTabOverlayController.hideSingleWindowTabBar = preferencesStore.bentoHideSingleWindowTabBar
+        self.presetPaneTabOverlayController.autoHideTabBar = preferencesStore.bentoAutoHideTabBar
+        self.presetPaneTabOverlayController.showEmptyPaneCloseButton = preferencesStore.bentoShowEmptyPaneCloseButton
+        self.presetPaneTabOverlayController.language = preferencesStore.languageOverride
+        self.presetPaneTabOverlayController.visualStyle = BentoTabBarVisualStyle(
+            paneOpacity: preferencesStore.bentoPaneOpacity,
+            tabBarOpacity: preferencesStore.bentoTabBarOpacity,
+            tabWidthStyle: preferencesStore.bentoTabWidthStyle,
+            tabTintMode: preferencesStore.bentoTabTintMode,
+            activeTextColor: preferencesStore.bentoActiveTabTextColor,
+            inactiveTextColor: preferencesStore.bentoInactiveTabTextColor,
+            tabHeight: CGFloat(preferencesStore.bentoTabBarHeight),
+            tabBarPadding: CGFloat(preferencesStore.bentoTabBarPadding),
+            panePadding: CGFloat(preferencesStore.bentoPanePadding),
+            verticalBarWidth: CGFloat(preferencesStore.bentoTabBarWidth),
+            iconRailWidth: CGFloat(preferencesStore.bentoIconRailWidth)
+        )
+        self.hotkeyRouter.setBentoPresetHandler { [weakBox] presetID in
+            Task { @MainActor in
+                await weakBox.container?.handlePresetSelectPreset(presetID)
+            }
+        }
+        self.snapWheelController.windowHitTester = windowHitTester
+        self.snapWheelController.onApplyBentoPreset = { [weakBox] presetID in
+            await Task { @MainActor in
+                guard let container = weakBox.container else { return false }
+                let targetStage = container.focusedTargetStage() ?? container.stageManager.activeStage
+                guard let preset = container.tabbedPresetStore.preset(id: presetID),
+                      targetStage != nil else {
+                    return false
+                }
+                let targetMonitor = container.activeMonitor(for: container.activeFocusedWindowID())
+                await container.handlePresetSelectPreset(presetID, onMonitor: targetMonitor)
+                container.tileToastController.show(
+                    title: preset.name,
+                    symbolName: "rectangle.grid.2x2",
+                    onScreen: targetMonitor?.appKitFrame
+                        ?? container.monitorManager.connectedMonitors().first(where: \.isMain)?.appKitFrame
+                )
+                return true
+            }.value
+        }
+        self.nativeTabGroupStripOverlayController.onSelectTab = { [weak self] groupID, windowID in
+            guard let self else { return }
+            let updatedGroup = try? self.nativeTabGroupController.switchTab(to: windowID, inGroup: groupID)
+            let partnerID: WindowID? = updatedGroup?.splitPairs
+                .first(where: { $0.leftWindowID == windowID || $0.rightWindowID == windowID })
+                .map { $0.leftWindowID == windowID ? $0.rightWindowID : $0.leftWindowID }
+            if let win = self.windowTracker.windows.first(where: { $0.windowID == windowID }) {
+                Task { @MainActor [weak self] in
+                    if let partnerID {
+                        try? await self?.windowAccessibility.raiseWindow(partnerID)
+                    }
+                    try? await self?.windowAccessibility.raiseWindow(windowID)
+                    try? await self?.windowAccessibility.focusWindow(windowID)
+                }
+                if let app = NSRunningApplication(processIdentifier: win.pid) {
+                    app.unhide()
+                    _ = app.activate(options: [.activateAllWindows])
+                }
+            }
+            self.refreshNativeTabGroupStrips()
+        }
+        self.nativeTabGroupStripOverlayController.language = preferencesStore.languageOverride
+        self.nativeTabGroupStripOverlayController.onSplitGroup = { [weak self] groupID in
+            guard let self,
+                  let group = self.nativeTabGroupController.group(id: groupID),
+                  group.windowIDs.count >= 2 else { return }
+            let left = group.activeWindowID ?? group.windowIDs[0]
+            let right = group.windowIDs.first(where: { $0 != left }) ?? group.windowIDs[1]
+            self.openNativeSplitPair(inGroup: groupID, left: left, right: right)
+        }
+        self.nativeTabGroupStripOverlayController.onSplitTabs = { [weak self] groupID, left, right in
+            self?.openNativeSplitPair(inGroup: groupID, left: left, right: right)
+        }
+        self.nativeTabGroupStripOverlayController.onResizeSplitPair = { [weak self] groupID, pairID, ratioDelta in
+            guard let self,
+                  let group = self.nativeTabGroupController.group(id: groupID),
+                  let pair = group.splitPairs.first(where: { $0.id == pairID }) else { return }
+            let baseRatio = self.initialNativeSplitRatioByPairID[pairID] ?? pair.ratio
+            self.initialNativeSplitRatioByPairID[pairID] = baseRatio
+            let targetRatio = baseRatio + Double(ratioDelta)
+            guard let updatedGroup = try? self.nativeTabGroupController.resizeSplitPair(
+                pairID: pairID,
+                ratio: targetRatio,
+                inGroup: groupID
+            ),
+                  let updatedPair = updatedGroup.splitPairs.first(where: { $0.id == pairID }) else { return }
+            let frames = NativeTabGroupController.resolvedSplitFrames(for: updatedPair, in: updatedGroup.frame)
+            Task { @MainActor [weak self] in
+                await self?.applyTargetFrames([
+                    updatedPair.leftWindowID: frames.left,
+                    updatedPair.rightWindowID: frames.right
+                ])
+            }
+            self.refreshNativeTabGroupStrips()
+        }
+        self.nativeTabGroupStripOverlayController.onResizeSplitPairEnded = { [weak self] _, pairID in
+            self?.initialNativeSplitRatioByPairID.removeValue(forKey: pairID)
+        }
+        self.nativeTabGroupStripOverlayController.onEvenOutSplitPair = { [weak self] groupID, pairID in
+            guard let self else { return }
+            self.initialNativeSplitRatioByPairID.removeValue(forKey: pairID)
+            guard let updatedGroup = try? self.nativeTabGroupController.evenOutSplitPair(pairID: pairID, inGroup: groupID),
+                  let updatedPair = updatedGroup.splitPairs.first(where: { $0.id == pairID }) else { return }
+            let frames = NativeTabGroupController.resolvedSplitFrames(for: updatedPair, in: updatedGroup.frame)
+            Task { @MainActor [weak self] in
+                await self?.applyTargetFrames([
+                    updatedPair.leftWindowID: frames.left,
+                    updatedPair.rightWindowID: frames.right
+                ])
+            }
+            self.refreshNativeTabGroupStrips()
+        }
+        self.nativeTabGroupStripOverlayController.onCloseSplitPair = { [weak self] groupID, pairID in
+            guard let self else { return }
+            self.initialNativeSplitRatioByPairID.removeValue(forKey: pairID)
+            let closedPair = self.nativeTabGroupController.group(id: groupID)?
+                .splitPairs
+                .first(where: { $0.id == pairID })
+            _ = try? self.nativeTabGroupController.closeSplitPair(pairID: pairID, inGroup: groupID)
+            if let group = self.nativeTabGroupController.group(id: groupID) {
+                var targets: [WindowID: CGRect] = [:]
+                if let closedPair {
+                    targets[closedPair.leftWindowID] = group.frame
+                    targets[closedPair.rightWindowID] = group.frame
+                }
+                if let active = group.activeWindowID {
+                    targets[active] = group.frame
+                }
+                if !targets.isEmpty {
+                    Task { @MainActor [weak self] in
+                        await self?.applyTargetFrames(targets)
+                    }
+                }
+            }
+            self.refreshNativeTabGroupStrips()
+        }
+        self.nativeTabGroupStripOverlayController.onDetachTab = { [weak self] _, windowID in
+            guard let self else { return }
+            _ = self.removeWindowFromNativeTabGroup(
+                windowID,
+                asClosed: false,
+                applyPartnerFramesImmediately: true
+            )
+        }
+        self.nativeTabGroupStripOverlayController.onDragGroupEnded = { [weak self] groupID, translation in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleNativeTabGroupDragEnded(groupID: groupID, translation: translation)
+            }
+        }
+        self.switcherController.landingHighlighter = SwitcherLandingHighlighter(
+            overlayController: windowHighlightOverlayController
+        )
+        let activateTabbedPane: @MainActor @Sendable (WindowID, StageID?) async -> Void = { [weakBox] windowID, stageID in
+            await Task { @MainActor in
+                weakBox.container?.activateTabbedPaneForWindowIfNeeded(windowID: windowID, stageID: stageID)
+            }.value
+        }
+        self.switcherController.onBeforeActivateWindow = activateTabbedPane
+        self.stagesBarController.onBeforeActivateWindow = activateTabbedPane
+        self.menuBarManager.onBeforeActivateWindow = activateTabbedPane
+
+        // P3-2: ForegroundCommandArbiter serializes Switcher / SnapWheel / AIStaging HUDs.
+        self.foregroundCommandArbiter.register(surface: .switcher) { [weak self] in
+            self?.switcherController.dismiss()
+        }
+        self.foregroundCommandArbiter.register(surface: .snapWheel) { [weak self] in
+            self?.snapWheelController.dismiss()
+        }
+        self.foregroundCommandArbiter.register(surface: .aiStaging) { [weak self] in
+            self?.aiStagingPanelController.hide()
+        }
+        self.switcherController.onWillShow = { [weak self] in
+            self?.foregroundCommandArbiter.activate(.switcher)
+        }
+        self.switcherController.onDidDismiss = { [weak self] in
+            self?.foregroundCommandArbiter.deactivate(.switcher)
+        }
+        self.snapWheelController.onWillShow = { [weak self] in
+            self?.foregroundCommandArbiter.activate(.snapWheel)
+        }
+        self.snapWheelController.onDidDismiss = { [weak self] in
+            self?.foregroundCommandArbiter.deactivate(.snapWheel)
+        }
+        self.aiStagingPanelController.onWillShow = { [weak self] in
+            self?.foregroundCommandArbiter.activate(.aiStaging)
+        }
+        self.aiStagingPanelController.onDidDismiss = { [weak self] in
+            self?.foregroundCommandArbiter.deactivate(.aiStaging)
+        }
+
+        // P3-3: ActivationPolicyCoordinator elevates to .regular while Settings/Onboarding are visible.
+        if orderPanels {
+            self.settingsWindowController.onPresentationChanged = { [weak self] presented in
+                guard let self else { return }
+                if presented {
+                    self.activationPolicyCoordinator.acquireRegularPolicy(token: "settings")
+                } else {
+                    self.activationPolicyCoordinator.releaseRegularPolicy(token: "settings")
+                }
+            }
+            self.onboardingWindowController.onPresentationChanged = { [weak self] presented in
+                guard let self else { return }
+                if presented {
+                    self.activationPolicyCoordinator.acquireRegularPolicy(token: "onboarding")
+                } else {
+                    self.activationPolicyCoordinator.releaseRegularPolicy(token: "onboarding")
+                }
+            }
+        }
+
+        // P2-6: Docked drag-app Accessibility permission helper panel.
+        onboardingVM.onAccessibilitySettingsOpened = { [weak self] in
+            guard let self, self.runtimeConfiguration.orderPanelsOnScreen else { return }
+            self.accessibilityPermissionFlowController.show(
+                language: self.preferencesStore.languageOverride,
+                onOpenSystemSettings: { [weak self] in
+                    self?.permissionsManager.openSystemSettings(for: .accessibility)
+                },
+                onResetTCC: { [weak self] in
+                    guard let self else { return }
+                    Task { @MainActor [weak self] in
+                        _ = await self?.permissionsManager.resetAndRefreshPermission(.accessibility)
+                    }
+                }
+            )
+        }
+
+        self.aiStagingManager.excludedBundleIDsProvider = { [weakBox] in
+            guard let container = weakBox.container else {
+                return (stageExcluded: [], popup: [])
+            }
+            return (
+                stageExcluded: Set(container.stageExcludedApps.allBundleIDs()),
+                popup: Set(container.popupApps.allBundleIDs())
+            )
+        }
+
+        self.aiStagingPanelController.viewModel.endpointRegion = preferencesStore.aiEndpointRegion
+        self.aiStagingPanelController.viewModel.onEndpointRegionChanged = { [weakBox] region in
+            weakBox.container?.preferencesStore.aiEndpointRegion = region
+        }
+
+        // P3-1: Enrich AIStagingWindowSnapshot with real AXDocument (cached on AppAXThread) or path-title fallback
+        // (Red Line 1: zero synchronous AX IPC on the main thread).
+        self.aiStagingManager.urlContextProvider = { tracked in
+            if let docURL = tracked.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !docURL.isEmpty {
+                return (docURL, nil)
+            }
+            let title = tracked.title
+            if title.hasPrefix("/") || title.hasPrefix("~/") {
+                return (URL(fileURLWithPath: NSString(string: title).expandingTildeInPath).absoluteString, nil)
+            }
+            return (nil, nil)
+        }
+
+        applyAppAppearanceOverride(preferencesStore.appearanceOverride)
+        box.container = self
+        wireCallbacks(settingsCallbacks: settingsCallbacks, onboardingVM: onboardingVM)
+        installHitTesterSubscriptions()
+        installDragCoordinatorListener()
+        wireOverlayControllers()
+    }
+
+    deinit {
+        resources.cleanup()
+    }
+
+    // MARK: - Lifecycle (`start` / `shutdown`)
+
+    public func start() async {
+        do {
+            try paths.ensureDirectoriesExist()
+        } catch {
+            OpenStageLog.persistence.error("Failed to create App Support directories: \(error.localizedDescription)")
+        }
+
+        loadPersistedStoresFailSoft()
+        syncExcludedDiagnosticLogTitles()
+        let savedWorkspaceLayout = loadWorkspaceLayoutRecord()
+
+        await monitorManager.refresh()
+        _ = await permissionsManager.refreshAll(includeAutomation: false)
+        installPermissionRecoveryHooksIfNeeded()
+        permissionsManager.startMonitoring()
+
+        if runtimeConfiguration.observeSystemNotifications {
+            nativeSpaceCoordinator.startObserving()
+            installWorkspaceAppObservers()
+        }
+        if runtimeConfiguration.enableLiveInputHooks {
+            mainThreadHeartbeat.start()
+            LiveUCKeyTranslator.warmKeyboardLayoutCache()
+            inputResponsivenessMonitor.start()
+            desktopExposureMonitor.startMonitoring(
+                observeWorkspaceNotifications: runtimeConfiguration.observeSystemNotifications
+            )
+            multitouchWatcher.start { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.settingsViewModel.syncFromLiveStores()
+                }
+            }
+            syncTrackpadGestureMonitorState()
+            if runtimeConfiguration.orderPanelsOnScreen {
+                installLivePointerMonitors()
+            }
+        }
+
+        await animationWindowWriter.start()
+        await windowTracker.start()
+
+        do {
+            try await stageManager.bootstrap()
+        } catch {
+            OpenStageLog.stage.error("StageManager bootstrap failed (continuing fail-soft): \(error.localizedDescription)")
+        }
+        _ = try? stageManager.purgeSelfApplicationWindows()
+
+        await ensureLiveDesktopWindowsTracked(pruneDeadWindows: false)
+        await restoreWorkspaceLayoutAndIsolateStagesOnLaunch(savedLayout: savedWorkspaceLayout)
+        lastKnownStageModes = Dictionary(uniqueKeysWithValues: stageManager.stages.map { ($0.id, $0.mode) })
+        for stage in stageManager.stages where stage.mode == .bentoBox || stage.mode == .tabbedLayout {
+            if let preset = tabbedPresetStore.assignedPreset(for: stage.id) ?? tabbedPresetStore.allPresets().first {
+                lastKnownBentoPresetIDByStage[stage.id] = preset.id
+                lastKnownBentoPresetByStage[stage.id] = preset
+            }
+        }
+
+        continuityCoordinator.start()
+        present7DayDisconnectedReminderIfNeeded()
+        startPeriodicWorkspaceAutoSave()
+
+        symbolicHotKeyGuard.recoverFromUncleanExitIfNeeded()
+
+        if runtimeConfiguration.enableLiveInputHooks {
+            startHotkeyRouterFailSoft()
+        }
+        syncBentoPresetHotkeys()
+        syncSavedWorkspaceHotkeys()
+
+        let routing = currentVisibleWindowRoutingContext()
+        let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())
+        windowHitTester.update(
+            windows: windowTracker.windows,
+            activeStageZOrder: routing.zOrder,
+            excludedWindowIDs: routing.excludedWindowIDs,
+            excludedBundleIDs: excludedBundles
+        )
+        snapWheelController.updateMirroredWindowTitleBars(
+            windows: windowTracker.windows,
+            activeStageZOrder: routing.zOrder,
+            excludedWindowIDs: routing.excludedWindowIDs
+        )
+        snapWheelController.syncEventTapMirror()
+        stagesBarController.rebuildCards()
+        menuBarManager.refresh()
+        settingsViewModel.syncFromLiveStores()
+
+        pruneDeadStageWindows()
+        if runtimeConfiguration.observeSystemNotifications {
+            appTerminationCancellable = NSWorkspace.shared.notificationCenter
+                .publisher(for: NSWorkspace.didTerminateApplicationNotification)
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(400))
+                        self?.pruneDeadStageWindows()
+                    }
+                }
+        }
+
+        if runtimeConfiguration.orderPanelsOnScreen {
+            scheduleLaunchThumbnailPrewarmIfEligible()
+        }
+
+        isStarted = true
+        OpenStageLog.app.info("OpenStage AppContainer started.")
+    }
+
+    internal func scheduleLaunchThumbnailPrewarmIfEligible() {
+        guard preferencesStore.switcherEnableLiveThumbnails,
+              permissionsManager.snapshot.screenRecording == .granted else {
+            resources.setThumbnailPrewarmTask(nil)
+            return
+        }
+        var prioritizedIDs: [WindowID] = []
+        var seen = Set<WindowID>()
+        if let activeWindows = stageManager.activeStage?.windows {
+            for wid in activeWindows where seen.insert(wid).inserted {
+                prioritizedIDs.append(wid)
+            }
+        }
+        for win in windowTracker.windows where seen.insert(win.windowID).inserted {
+            prioritizedIDs.append(win.windowID)
+        }
+        for stage in stageManager.stages {
+            for wid in stage.windows where seen.insert(wid).inserted {
+                prioritizedIDs.append(wid)
+            }
+        }
+        guard !prioritizedIDs.isEmpty else {
+            resources.setThumbnailPrewarmTask(nil)
+            return
+        }
+        let provider = windowThumbnailProvider
+        let maxSize = switcherController.thumbnailMaxSize
+        let task = Task(priority: .utility) { [weak resources] in
+            await provider.prewarmThumbnails(windowIDs: prioritizedIDs, maxSize: maxSize)
+            resources?.setThumbnailPrewarmTask(nil)
+        }
+        resources.setThumbnailPrewarmTask(task)
+    }
+
+    public func shutdown() {
+        let wasStarted = isStarted
+        isStarted = false
+        isShutDown = true
+        workspaceAutoSaveTask?.cancel()
+        workspaceAutoSaveTask = nil
+        if wasStarted {
+            _ = saveWorkspaceLayoutNow(reason: .manual)
+        }
+        autoRetileTask?.cancel()
+        autoRetileTask = nil
+        stageModeTransitionTask?.cancel()
+        stageModeTransitionTask = nil
+        stageActivationLayoutTask?.cancel()
+        stageActivationLayoutTask = nil
+        windowStageAssignmentsTask?.cancel()
+        windowStageAssignmentsTask = nil
+        exposureRecoveryTask?.cancel()
+        exposureRecoveryTask = nil
+        postAnimationRaiseTask?.cancel()
+        postAnimationRaiseTask = nil
+        postAnimationRaiseEpoch &+= 1
+        nativeStackHoverTask?.cancel()
+        nativeStackHoverTask = nil
+        nativeStackHoverTargetWindowID = nil
+        nativeStackHoverReadyTargetWindowID = nil
+        multiDisplayUndoSnapshotOrder.removeAll()
+        initialNativeSplitRatioByPairID.removeAll()
+        resources.cleanup()
+        appTerminationCancellable?.cancel()
+        appTerminationCancellable = nil
+        if let observer = appUnhideObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appUnhideObserver = nil
+        }
+        if let observer = appHideObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appHideObserver = nil
+        }
+        if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appActivationObserver = nil
+        }
+        if let observer = activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activeSpaceObserver = nil
+        }
+        for observer in workspaceSystemWakeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceSystemWakeObservers.removeAll()
+        for observer in distributedWakeObservers {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        distributedWakeObservers.removeAll()
+        hotkeyRouter.stop()
+        mainThreadHeartbeat.stop()
+        symbolicHotKeyGuard.restoreAll()
+        rawTrackpadGestureMonitor.stop()
+        systemTrackpadGestureMonitor.stop()
+        multitouchWatcher.stop()
+        _ = dragCoordinator.cancelActiveDragIfNeeded()
+
+        continuityCoordinator.stop()
+        tileAnimator.cancelAll()
+        animationMailbox.close()
+        Task { [writer = animationWindowWriter] in
+            await writer.stop()
+        }
+
+        if preferencesStore.quitBehavior == .restoreAllWindows {
+            liveWindowVisibilityController.setSynchronousRestoreMode(true)
+            liveWindowFrameParker.setSynchronousRestoreMode(true)
+            restoreAllTabStackHiddenWindows()
+            stageManager.shutdownCleanly()
+            if wasStarted && runtimeConfiguration.orderPanelsOnScreen {
+                restoreSavedNativeFramesSynchronouslyOnQuit()
+            }
+        } else {
+            restoreAllTabStackHiddenWindows()
+            stageManager.suspendWithoutRestoring()
+        }
+        Task { [tracker = windowTracker] in
+            await tracker.stop()
+        }
+        axThreadRegistry.shutdownAll()
+
+        nativeSpaceCoordinator.stopObserving()
+        inputResponsivenessMonitor.stop()
+        desktopExposureMonitor.stopMonitoring()
+        permissionsManager.stopMonitoring()
+        nativeTabGroupStripOverlayController.teardown()
+        accessibilityPermissionFlowController.teardown()
+        foregroundCommandArbiter.dismissAll()
+
+        snapOverlayController.teardown()
+        tileToastController.teardown()
+        windowHighlightOverlayController.teardown()
+        menuBarHoverTooltipPresenter.teardown()
+        bspInsertionOverlayController.teardown()
+        bspResizeGhostOverlayController.teardown()
+        bspResizeOverlayController.teardown()
+        presetPaneTabOverlayController.teardown()
+        tabStackDropOverlayController.teardown()
+        displayIdentifyOverlayController.teardown()
+        snapWheelController.teardown()
+        switcherController.teardown()
+        stagesBarController.teardown()
+        aiStagingPanelController.teardown()
+        windowBehaviorPopoverController.teardown()
+        windowStagesPickerController.teardown()
+        workspaceRestoreHUDController.teardown()
+        disconnectedDisplayReminderController.teardown()
+        snapWheelEditorPresenter.close()
+        menuBarManager.teardown()
+        settingsWindowController.teardown()
+        onboardingWindowController.teardown()
+
+        singleInstanceCoordinator.release()
+        OpenStageLog.flushDiagnosticLog()
+        OpenStageLog.app.info("OpenStage AppContainer shut down.")
+    }
+
+    // MARK: - M5 System Actions (Rescue, Diagnostic Log, Restart)
+
+    public struct WindowRescueReport: Sendable, Equatable {
+        public let restoredStashCount: Int
+        public let restoredTabStackCount: Int
+        public let unparkedFrameCount: Int
+        public let unhiddenAppCount: Int
+
+        public var totalRescued: Int {
+            restoredStashCount + restoredTabStackCount + unparkedFrameCount + unhiddenAppCount
+        }
+    }
+
+    @discardableResult
+    public func rescueAllWindows() -> WindowRescueReport {
+        liveWindowVisibilityController.setSynchronousRestoreMode(true)
+        liveWindowFrameParker.setSynchronousRestoreMode(true)
+        defer {
+            liveWindowVisibilityController.setSynchronousRestoreMode(false)
+            liveWindowFrameParker.setSynchronousRestoreMode(false)
+        }
+
+        let stashResult = (try? windowSpaceStash.restoreAllStashedWindows(fallbackTargetSpaceID: nil))
+        let restoredStashCount = stashResult?.restoredWindowIDs.count ?? 0
+
+        let hiddenTabIDs = Array(tabStackHiddenWindowIDs)
+        var restoredTabStackCount = 0
+        for wid in hiddenTabIDs {
+            if windowSpaceBridge.setWindowAlpha(1.0, for: wid) {
+                restoredTabStackCount += 1
+            }
+        }
+        tabStackHiddenWindowIDs.removeAll()
+        restoreSavedNativeFramesSynchronouslyOnQuit()
+
+        let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())
+        let normalizedSelfBundleID = Bundle.main.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let monitors = monitorManager.connectedMonitors()
+        let displayBounds = monitors.map(\.frame)
+        let primaryVisible = (monitors.first(where: \.isMain) ?? monitors.first)?.visibleFrame
+            ?? CGRect(x: 80, y: 80, width: 1000, height: 700)
+
+        var unparkedFrameCount = 0
+        var unhiddenPIDs: Set<pid_t> = []
+        for tracked in windowTracker.windows {
+            if let bid = tracked.bundleIdentifier?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+               !bid.isEmpty,
+               excludedBundles.contains(bid) || bid == normalizedSelfBundleID {
+                continue
+            }
+            _ = windowSpaceBridge.setWindowAlpha(1.0, for: tracked.windowID)
+            if tracked.isMinimized || liveWindowVisibilityController.isPIDHiddenByOpenStage(tracked.pid) {
+                if tracked.pid > 0, !unhiddenPIDs.contains(tracked.pid) {
+                    _ = NSRunningApplication(processIdentifier: tracked.pid)?.unhide()
+                    unhiddenPIDs.insert(tracked.pid)
+                }
+                _ = liveWindowVisibilityController.unminiaturize(
+                    windowID: tracked.windowID,
+                    fallbackOriginalFrame: nil
+                )
+            }
+            if tracked.isFullscreen { continue }
+            let isCornerParked = !displayBounds.isEmpty
+                && liveWindowFrameParker.isFrameCornerParked(tracked.frame, in: displayBounds)
+            let isCompletelyOffscreen = !displayBounds.isEmpty
+                && !displayBounds.contains(where: { $0.intersects(tracked.frame) })
+            if isCornerParked || isCompletelyOffscreen {
+                let width = max(480, min(tracked.frame.width > 120 ? tracked.frame.width : 840, primaryVisible.width * 0.8))
+                let height = max(360, min(tracked.frame.height > 120 ? tracked.frame.height : 620, primaryVisible.height * 0.8))
+                let safeRect = PersistedRect(
+                    x: primaryVisible.midX - width / 2.0,
+                    y: primaryVisible.midY - height / 2.0,
+                    width: width,
+                    height: height
+                )
+                if liveWindowFrameParker.restoreFrame(windowID: tracked.windowID, pid: tracked.pid, originalFrame: safeRect) {
+                    unparkedFrameCount += 1
+                }
+            }
+        }
+
+        menuBarManager.refresh()
+        stagesBarController.rebuildCards()
+        OpenStageLog.app.info(
+            "Rescued windows (stash=\(restoredStashCount), tabStack=\(restoredTabStackCount), unparked=\(unparkedFrameCount), unhiddenApps=\(unhiddenPIDs.count))."
+        )
+        OpenStageLog.flushDiagnosticLog()
+        return WindowRescueReport(
+            restoredStashCount: restoredStashCount,
+            restoredTabStackCount: restoredTabStackCount,
+            unparkedFrameCount: unparkedFrameCount,
+            unhiddenAppCount: unhiddenPIDs.count
+        )
+    }
+
+    public func revealDiagnosticLog() {
+        OpenStageLog.flushDiagnosticLog()
+        revealDiagnosticLogHandler(OpenStageLog.diagnosticLogFileURL)
+    }
+
+    public func restartApplication() {
+        OpenStageLog.app.info("Restarting OpenStage on user request.")
+        OpenStageLog.flushDiagnosticLog()
+        let launchURL = Bundle.main.bundleURL.pathExtension == "app"
+            ? Bundle.main.bundleURL
+            : (Bundle.main.executableURL ?? Bundle.main.bundleURL)
+        shutdown()
+        relaunchHandler(launchURL)
+        terminateHandler()
+    }
+
+    public func syncExcludedDiagnosticLogTitles() {
+        let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())
+        let excludedTitles = Set(windowTracker.windows
+            .filter { win in
+                guard let bid = win.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      !bid.isEmpty else { return false }
+                return excludedBundles.contains(bid)
+            }
+            .map(\.title))
+        OpenStageLog.updateExcludedWindowTitles(excludedTitles)
+    }
+
+}
