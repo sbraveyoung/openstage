@@ -29,13 +29,13 @@ struct Tier3Phase1PairwiseExpansionTests {
         return condition()
     }
 
-    @Test("T3-E2E-PW-01 (#1 x #2): OpenStage coexistence contract accepts openstage:// while isolating sibling openstage.lock & rejecting openstage://")
+    @Test("T3-E2E-PW-01 (#1 x #2): OpenStage coexistence contract accepts openstage:// while isolating sibling thirdparty.lock & rejecting thirdparty://")
     func pairFeature1AndFeature2Coexistence() async throws {
         let workspace = E2ETempWorkspace(prefix: "t3pw01")
         defer { workspace.cleanup() }
 
         let legacyLock = DistributedSingleInstanceLock(
-            lockURL: workspace.rootURL.appendingPathComponent("openstage.lock", isDirectory: false)
+            lockURL: workspace.rootURL.appendingPathComponent("thirdparty.lock", isDirectory: false)
         )
         #expect(legacyLock.tryAcquire() == true)
         defer { legacyLock.release() }
@@ -50,7 +50,7 @@ struct Tier3Phase1PairwiseExpansionTests {
 
         #expect(harness.handleIncomingURL("openstage://settings/shortcuts") == true)
         #expect(harness.settingsViewModel.selectedPanel == .shortcuts)
-        #expect(harness.handleIncomingURL("openstage://settings/general") == false)
+        #expect(harness.handleIncomingURL("thirdparty://settings/general") == false)
         #expect(harness.settingsViewModel.selectedPanel == .shortcuts)
     }
 
@@ -62,10 +62,10 @@ struct Tier3Phase1PairwiseExpansionTests {
         #expect(Set(enTable.keys) == Set(zhTable.keys))
 
         for (k, v) in enTable {
-            #expect(!v.localizedCaseInsensitiveContains("openstage"), "en[\(k)] leaked legacy brand")
+            #expect(!v.localizedCaseInsensitiveContains("paddle.com"), "en[\(k)] leaked commercial marker")
         }
         for (k, v) in zhTable {
-            #expect(!v.localizedCaseInsensitiveContains("openstage"), "zh[\(k)] leaked legacy brand")
+            #expect(!v.localizedCaseInsensitiveContains("paddle.com"), "zh[\(k)] leaked commercial marker")
         }
 
         try await E2EBundleArtifactLock.withExclusiveAccess {
@@ -75,7 +75,7 @@ struct Tier3Phase1PairwiseExpansionTests {
             for key in ["NSAccessibilityUsageDescription", "NSScreenCaptureUsageDescription", "NSAppleEventsUsageDescription"] {
                 let desc = try #require(plist[key] as? String)
                 #expect(desc.contains("OpenStage"))
-                #expect(!desc.localizedCaseInsensitiveContains("openstage"))
+                #expect(!desc.localizedCaseInsensitiveContains("paddle.com"))
             }
         }
     }

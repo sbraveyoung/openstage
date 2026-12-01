@@ -5,9 +5,14 @@ public protocol SecretStoring: Sendable {
     func saveSecret(_ data: Data, account: String) throws
     func loadSecret(account: String) throws -> Data?
     func deleteSecret(account: String) throws
+    func hasSecret(account: String) -> Bool
 }
 
 public extension SecretStoring {
+    func hasSecret(account: String) -> Bool {
+        (try? loadStringSecret(account: account))?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     func saveStringSecret(_ secret: String, account: String) throws {
         guard let data = secret.data(using: .utf8) else {
             throw KeychainError.invalidData
@@ -106,6 +111,18 @@ public struct KeychainSecretStore: SecretStoring, Sendable {
             throw KeychainError.invalidData
         }
         return data
+    }
+
+    public func hasSecret(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnAttributes as String: true
+        ]
+        var result: AnyObject?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
     }
 
     public func deleteSecret(account: String) throws {

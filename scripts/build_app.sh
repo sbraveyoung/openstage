@@ -4,10 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIGURATION="release"
 DISABLE_SANDBOX="${OPENSTAGE_SWIFTPM_DISABLE_SANDBOX:-0}"
+UNIVERSAL=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build_app.sh [--configuration debug|release] [--disable-sandbox]
+Usage: scripts/build_app.sh [--configuration debug|release] [--disable-sandbox] [--universal]
 EOF
 }
 
@@ -23,6 +24,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --disable-sandbox)
             DISABLE_SANDBOX="1"
+            shift
+            ;;
+        --universal)
+            UNIVERSAL=1
             shift
             ;;
         --help|-h)
@@ -43,6 +48,9 @@ if [[ "$CONFIGURATION" != "debug" && "$CONFIGURATION" != "release" ]]; then
 fi
 
 COMMON_SWIFT_ARGS=(--package-path "$ROOT_DIR" -c "$CONFIGURATION" --product OpenStage)
+if [[ "$CONFIGURATION" == "release" ]]; then
+    COMMON_SWIFT_ARGS+=(-Xlinker -dead_strip)
+fi
 if [[ -n "${SWIFTPM_SCRATCH_PATH:-}" ]]; then
     COMMON_SWIFT_ARGS+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
 fi
@@ -55,48 +63,56 @@ if [[ "$DISABLE_SANDBOX" == "1" ]]; then
     SANDBOX_ARGS=(--disable-sandbox -Xswiftc -disable-sandbox)
 fi
 
-run_swift_build() {
+run_swift_build_arch() {
+    local arch="$1"
     local -a args=("${COMMON_SWIFT_ARGS[@]}")
+    if [[ -n "$arch" ]]; then
+        args+=(--arch "$arch")
+    fi
     if [[ ${#SANDBOX_ARGS[@]} -gt 0 ]]; then
         args+=("${SANDBOX_ARGS[@]}")
     fi
     swift build "${args[@]}"
 }
 
-echo "==> Building OpenStage ($CONFIGURATION)..."
-if [[ "$DISABLE_SANDBOX" == "1" ]]; then
-    run_swift_build
-else
-    BUILD_LOG="$(mktemp)"
-    trap 'rm -f "$BUILD_LOG"' EXIT
-    if ! run_swift_build 2>&1 | tee "$BUILD_LOG"; then
-        if grep -qE "sandbox-exec:|sandbox_apply: Operation not permitted" "$BUILD_LOG"; then
-            echo "==> Detected nested sandbox restriction; retrying SwiftPM build with --disable-sandbox..."
-            DISABLE_SANDBOX="1"
-            SANDBOX_ARGS=(--disable-sandbox -Xswiftc -disable-sandbox)
-            run_swift_build
+run_swift_build_with_fallback() {
+    local arch="$1"
+    if [[ "$DISABLE_SANDBOX" == "1" ]]; then
+        run_swift_build_arch "$arch"
+    else
+        local build_log
+        build_log="$(mktemp)"
+        if ! run_swift_build_arch "$arch" 2>&1 | tee "$build_log"; then
+            if grep -qE "sandbox-exec:|sandbox_apply: Operation not permitted" "$build_log"; then
+                rm -f "$build_log"
+                echo "==> Detected nested sandbox restriction; retrying SwiftPM build with --disable-sandbox..."
+                DISABLE_SANDBOX="1"
+                SANDBOX_ARGS=(--disable-sandbox -Xswiftc -disable-sandbox)
+                run_swift_build_arch "$arch"
+            else
+                rm -f "$build_log"
+                exit 1
+            fi
         else
-            exit 1
+            rm -f "$build_log"
         fi
     fi
-    rm -f "$BUILD_LOG"
-    trap - EXIT
-fi
+}
 
-BIN_PATH_ARGS=(--package-path "$ROOT_DIR" -c "$CONFIGURATION" --show-bin-path)
-if [[ -n "${SWIFTPM_SCRATCH_PATH:-}" ]]; then
-    BIN_PATH_ARGS+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
-fi
-if [[ ${#SANDBOX_ARGS[@]} -gt 0 ]]; then
-    BIN_PATH_ARGS+=("${SANDBOX_ARGS[@]}")
-fi
-
-BIN_DIR="$(swift build "${BIN_PATH_ARGS[@]}")"
-EXECUTABLE_PATH="$BIN_DIR/OpenStage"
-if [[ ! -x "$EXECUTABLE_PATH" ]]; then
-    echo "Built executable not found at: $EXECUTABLE_PATH" >&2
-    exit 1
-fi
+resolve_bin_dir() {
+    local arch="$1"
+    local -a bin_args=(--package-path "$ROOT_DIR" -c "$CONFIGURATION" --show-bin-path)
+    if [[ -n "$arch" ]]; then
+        bin_args+=(--arch "$arch")
+    fi
+    if [[ -n "${SWIFTPM_SCRATCH_PATH:-}" ]]; then
+        bin_args+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
+    fi
+    if [[ ${#SANDBOX_ARGS[@]} -gt 0 ]]; then
+        bin_args+=("${SANDBOX_ARGS[@]}")
+    fi
+    swift build "${bin_args[@]}"
+}
 
 BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$BUILD_DIR/OpenStage.app"
@@ -104,12 +120,49 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
+UNIVERSAL_TMP=""
+cleanup_tmp() {
+    if [[ -n "$UNIVERSAL_TMP" ]]; then
+        rm -rf "$UNIVERSAL_TMP"
+    fi
+}
+trap cleanup_tmp EXIT
+
+if [[ "$UNIVERSAL" == "1" ]]; then
+    echo "==> Building OpenStage ($CONFIGURATION, universal arm64 + x86_64)..."
+    run_swift_build_with_fallback "arm64"
+    ARM64_BIN="$(resolve_bin_dir "arm64")/OpenStage"
+    run_swift_build_with_fallback "x86_64"
+    X64_BIN="$(resolve_bin_dir "x86_64")/OpenStage"
+    if [[ ! -x "$ARM64_BIN" || ! -x "$X64_BIN" ]]; then
+        echo "Universal build missing slice binaries ($ARM64_BIN, $X64_BIN)" >&2
+        exit 1
+    fi
+    UNIVERSAL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/openstage_universal.XXXXXX")"
+    EXECUTABLE_PATH="$UNIVERSAL_TMP/OpenStage"
+    lipo -create -output "$EXECUTABLE_PATH" "$ARM64_BIN" "$X64_BIN"
+else
+    echo "==> Building OpenStage ($CONFIGURATION)..."
+    run_swift_build_with_fallback ""
+    BIN_DIR="$(resolve_bin_dir "")"
+    EXECUTABLE_PATH="$BIN_DIR/OpenStage"
+fi
+
+if [[ ! -x "$EXECUTABLE_PATH" ]]; then
+    echo "Built executable not found at: $EXECUTABLE_PATH" >&2
+    exit 1
+fi
+
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$EXECUTABLE_PATH" "$MACOS_DIR/OpenStage"
 chmod 755 "$MACOS_DIR/OpenStage"
+if [[ "$CONFIGURATION" == "release" ]]; then
+    echo "==> Stripping debug/local symbols (strip -x)..."
+    strip -x "$MACOS_DIR/OpenStage"
+fi
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
@@ -169,12 +222,21 @@ else
     echo "==> Signing with Xcode certificate: $SIGNING_IDENTITY_NAME ($SIGNING_IDENTITY)"
 fi
 
-codesign \
-    --force \
-    --deep \
-    --identifier "com.openstage.macos" \
-    --sign "$SIGNING_IDENTITY" \
-    --options runtime \
+CODESIGN_ARGS=(
+    --force
+    --identifier "com.openstage.macos"
+    --sign "$SIGNING_IDENTITY"
+    --options runtime
+)
+if [[ "$SIGNING_IDENTITY" != "-" ]]; then
+    CODESIGN_ARGS+=(--timestamp)
+fi
+
+codesign "${CODESIGN_ARGS[@]}" \
+    --entitlements "$ROOT_DIR/Resources/OpenStage.entitlements" \
+    "$MACOS_DIR/OpenStage"
+
+codesign "${CODESIGN_ARGS[@]}" \
     --entitlements "$ROOT_DIR/Resources/OpenStage.entitlements" \
     "$APP_DIR"
 

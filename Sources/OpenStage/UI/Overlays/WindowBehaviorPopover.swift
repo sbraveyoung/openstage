@@ -355,6 +355,7 @@ public final class WindowBehaviorPopoverController {
                 if (event.type == .leftMouseDown || event.type == .rightMouseDown),
                    let panel = self.activePanel,
                    event.window !== panel,
+                   !Self.isAuxiliaryMenuOrIMEWindow(event.window),
                    !panel.frame.contains(NSEvent.mouseLocation) {
                     self.dismiss()
                 }
@@ -380,6 +381,17 @@ public final class WindowBehaviorPopoverController {
         }
         let replaced = resources.setMonitors(monitors)
         WindowBehaviorTeardownResources.removeMonitors(replaced)
+    }
+
+    private static func isAuxiliaryMenuOrIMEWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+            return true
+        }
+        let className = String(describing: type(of: window))
+        return className.contains("Menu")
+            || className.contains("InputMethod")
+            || className.contains("Candidate")
     }
 }
 
@@ -477,7 +489,7 @@ public struct WindowBehaviorPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help(L10n.string("common.close", language: language))
+                .compactHoverTooltip(L10n.string("common.close", language: language), placement: .bottom)
             }
 
             Divider()

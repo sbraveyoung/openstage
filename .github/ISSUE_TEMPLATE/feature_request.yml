@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new capability or UX improvement for OpenStage
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Need
+      description: What workflow friction or multi-display scenario does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: How should OpenStage behave (e.g., Settings option, shortcut action, URL route, or layout mode)?
+    validations:
+      required: true
+  - type: checkboxes
+    id: clean_room
+    attributes:
+      label: Open-Source Constraints
+      options:
+        - label: Compatible with GNU GPL-3.0, zero third-party SwiftPM dependencies, and SIP enabled.
+          required: true

@@ -20,6 +20,7 @@ private final class MonitoringResources: @unchecked Sendable {
         var task: Task<Void, Never>?
         var observer: ObserverToken?
         var appActiveObserver: ObserverToken?
+        var wakeObserver: ObserverToken?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -57,6 +58,22 @@ private final class MonitoringResources: @unchecked Sendable {
         }
     }
 
+    func setWakeObserver(_ observer: NSObjectProtocol?) {
+        let wrapped = observer.map(ObserverToken.init(rawValue:))
+        let previous = lock.withLock { state -> ObserverToken? in
+            let old = state.wakeObserver
+            state.wakeObserver = wrapped
+            return old
+        }
+        if let previous {
+            NSWorkspace.shared.notificationCenter.removeObserver(previous.rawValue)
+        }
+    }
+
+    var hasTask: Bool {
+        lock.withLock { $0.task != nil }
+    }
+
     var hasObserver: Bool {
         lock.withLock { $0.observer != nil }
     }
@@ -65,12 +82,17 @@ private final class MonitoringResources: @unchecked Sendable {
         lock.withLock { $0.appActiveObserver != nil }
     }
 
+    var hasWakeObserver: Bool {
+        lock.withLock { $0.wakeObserver != nil }
+    }
+
     func cancelAndCleanup() {
-        let (task, observer, appActiveObserver) = lock.withLock { state -> (Task<Void, Never>?, ObserverToken?, ObserverToken?) in
-            let existing = (state.task, state.observer, state.appActiveObserver)
+        let (task, observer, appActiveObserver, wakeObserver) = lock.withLock { state -> (Task<Void, Never>?, ObserverToken?, ObserverToken?, ObserverToken?) in
+            let existing = (state.task, state.observer, state.appActiveObserver, state.wakeObserver)
             state.task = nil
             state.observer = nil
             state.appActiveObserver = nil
+            state.wakeObserver = nil
             return existing
         }
         task?.cancel()
@@ -79,6 +101,9 @@ private final class MonitoringResources: @unchecked Sendable {
         }
         if let appActiveObserver {
             NotificationCenter.default.removeObserver(appActiveObserver.rawValue)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver.rawValue)
         }
     }
 }
@@ -110,6 +135,14 @@ public final class PermissionsManager {
     private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored
     private let observeSystemNotifications: Bool
+    @ObservationIgnored
+    private let pausePollingWhenHealthy: Bool
+    @ObservationIgnored
+    public internal(set) var monitoringTickCount: Int = 0
+    @ObservationIgnored
+    public var isIdlePollingSuspended: Bool {
+        isMonitoring && !monitoringResources.hasTask
+    }
     private enum PendingEffect {
         case snapshot(TCCPermissionSnapshot)
         case accessibilityInitiallyGranted
@@ -155,6 +188,7 @@ public final class PermissionsManager {
         fastPollingInterval: Duration = .milliseconds(500),
         normalPollingInterval: Duration = .seconds(2),
         observeSystemNotifications: Bool = true,
+        pausePollingWhenHealthy: Bool? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (Duration) async throws -> Void = { duration in
             try await Task.sleep(for: duration)
@@ -165,6 +199,7 @@ public final class PermissionsManager {
         self.fastPollingInterval = fastPollingInterval
         self.normalPollingInterval = normalPollingInterval
         self.observeSystemNotifications = observeSystemNotifications
+        self.pausePollingWhenHealthy = pausePollingWhenHealthy ?? observeSystemNotifications
         self.now = now
         self.sleep = sleep
 
@@ -333,6 +368,45 @@ public final class PermissionsManager {
             monitoringResources.setAppActiveObserver(appObserver)
         }
 
+        if observeSystemNotifications && !monitoringResources.hasWakeObserver {
+            let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    _ = await self?.refreshAll(includeAutomation: false)
+                }
+            }
+            monitoringResources.setWakeObserver(wakeObserver)
+        }
+
+        syncPollingTaskState()
+    }
+
+    private func syncPollingTaskState() {
+        guard isMonitoring else {
+            monitoringResources.setTask(nil)
+            return
+        }
+        let shouldSuspendPolling: Bool
+        if pausePollingWhenHealthy {
+            switch accessibilityRecoveryState {
+            case .healthy, .recovered:
+                shouldSuspendPolling = true
+            case .awaitingInitialGrant, .lostAwaitingRecovery:
+                shouldSuspendPolling = false
+            }
+        } else {
+            shouldSuspendPolling = false
+        }
+
+        if shouldSuspendPolling {
+            monitoringResources.setTask(nil)
+            return
+        }
+
+        guard !monitoringResources.hasTask else { return }
         let sleep = self.sleep
         let task = Task { [weak self, sleep] in
             while !Task.isCancelled {
@@ -403,6 +477,7 @@ public final class PermissionsManager {
     }
 
     private func performMonitoringTick() async -> Duration {
+        monitoringTickCount &+= 1
         await refreshAll(includeAutomation: false)
         return currentPollingInterval
     }
@@ -456,6 +531,7 @@ public final class PermissionsManager {
             pendingEffects.append(transitionEffect)
         }
 
+        syncPollingTaskState()
         drainPendingEffects()
     }
 

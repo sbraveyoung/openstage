@@ -400,6 +400,16 @@ public final class RuleBackedStageWindowPolicy: StageWindowPolicyProviding, @unc
         if WindowBehaviorRules.isHelperOrBackgroundBundleID(tracked.bundleIdentifier) {
             return false
         }
+        if LiveAXClient.isSmallTransientDialogOrBubble(
+            subrole: tracked.fingerprint.subrole,
+            bundleIdentifier: tracked.bundleIdentifier,
+            frame: tracked.frame,
+            isMain: tracked.isMain,
+            isMinimized: tracked.isMinimized,
+            isFullscreen: tracked.isFullscreen
+        ) {
+            return false
+        }
         if !tracked.isMinimized && !tracked.isFullscreen
             && (tracked.frame.width < 80 || tracked.frame.height < 60) {
             return false

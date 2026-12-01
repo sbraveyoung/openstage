@@ -15,6 +15,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
     private struct State: Sendable {
         var synchronousRestore: Bool = false
         var actionEpochByWindowID: [WindowID: UInt64] = [:]
+        var parkedOrRolledBackWindowIDs: Set<WindowID> = []
     }
 
     private let desktopBoundsProvider: (@Sendable () -> CGRect)?
@@ -88,7 +89,8 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         windowID: WindowID,
         pid: pid_t,
         originalFrame: PersistedRect?,
-        avoidAdjacentDisplaySpill: Bool = false
+        avoidAdjacentDisplaySpill: Bool = false,
+        onRejectedByClamp: (@Sendable (WindowID, pid_t) -> Void)? = nil
     ) -> Bool {
         guard axClient.isProcessTrusted(), pid > 0 else {
             return false
@@ -97,17 +99,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         guard let sourceRect, !sourceRect.isNull, sourceRect.width > 0, sourceRect.height > 0 else {
             return false
         }
-        let candidateDisplays: [CGRect]
-        if let displaysProvider {
-            candidateDisplays = displaysProvider()
-        } else if let desktopBoundsProvider {
-            candidateDisplays = [desktopBoundsProvider()]
-        } else {
-            candidateDisplays = Self.liveDisplayBounds()
-        }
-        let validDisplays = candidateDisplays.filter {
-            !$0.isNull && !$0.isEmpty && $0.width >= 4 && $0.height >= 4
-        }
+        let validDisplays = resolvedValidDisplays(from: nil)
         guard let parked = Self.selectSafeParkDisplayAndFrame(
             from: validDisplays,
             for: sourceRect,
@@ -119,42 +111,87 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         let expectedEpoch = lock.withLock { state -> UInt64 in
             let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
             state.actionEpochByWindowID[windowID] = next
+            state.parkedOrRolledBackWindowIDs.insert(windowID)
             return next
         }
         if shouldRouteAXAsynchronously {
             dispatchAX(for: pid) { [weak self, axClient] in
-                guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                guard let self,
+                      self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
                     return
                 }
-                _ = try? axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID)
+                guard let applied = try? axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID) else {
+                    return
+                }
+                if !self.isFrameCornerParked(applied, in: validDisplays) {
+                    if self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch {
+                        _ = try? axClient.setWindowFrame(sourceRect, pid: pid, windowID: windowID)
+                    }
+                    OpenStageLog.stage.info(
+                        "Rolled back clamped offscreen park for window \(windowID.rawValue) (pid \(pid)): applied=(\(Int(applied.origin.x)),\(Int(applied.origin.y))) -> source=(\(Int(sourceRect.origin.x)),\(Int(sourceRect.origin.y)))."
+                    )
+                    onRejectedByClamp?(windowID, pid)
+                }
             }
             return true
         }
         do {
-            _ = try axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID)
+            let applied = try axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID)
+            if !isFrameCornerParked(applied, in: validDisplays) {
+                _ = try? axClient.setWindowFrame(sourceRect, pid: pid, windowID: windowID)
+                OpenStageLog.stage.info(
+                    "Rolled back clamped offscreen park for window \(windowID.rawValue) (pid \(pid)): applied=(\(Int(applied.origin.x)),\(Int(applied.origin.y))) -> source=(\(Int(sourceRect.origin.x)),\(Int(sourceRect.origin.y)))."
+                )
+                onRejectedByClamp?(windowID, pid)
+                return false
+            }
             return true
         } catch {
             return false
         }
     }
 
-    public func isFrameCornerParked(_ rect: CGRect, in displays: [CGRect]? = nil) -> Bool {
+    private func resolvedValidDisplays(from displays: [CGRect]?) -> [CGRect] {
         let candidateDisplays = displays
             ?? displaysProvider?()
             ?? (desktopBoundsProvider.map { [$0()] } ?? Self.liveDisplayBounds())
-        let validDisplays = candidateDisplays.filter {
+        return candidateDisplays.filter {
             !$0.isNull && !$0.isEmpty && $0.width >= 4 && $0.height >= 4
         }
-        guard !validDisplays.isEmpty else { return false }
-        for display in validDisplays {
-            if rect.origin.x >= display.maxX - 36
-                && rect.origin.y >= display.maxY - 36
-                && rect.origin.x <= display.maxX + 36
-                && rect.origin.y <= display.maxY + 36 {
+    }
+
+    public static func isFrameCornerParked(_ rect: CGRect, in displays: [CGRect]) -> Bool {
+        guard !displays.isEmpty else { return false }
+        for display in displays {
+            if rect.origin.x >= display.maxX - 64
+                && rect.origin.y >= display.maxY - 80
+                && rect.origin.x <= display.maxX + 64
+                && rect.origin.y <= display.maxY + 80 {
                 return true
             }
         }
-        return !validDisplays.contains(where: { $0.intersects(rect) })
+        return !displays.contains(where: { $0.intersects(rect) })
+    }
+
+    public func isFrameCornerParked(_ rect: CGRect, in displays: [CGRect]? = nil) -> Bool {
+        let validDisplays = resolvedValidDisplays(from: displays)
+        return Self.isFrameCornerParked(rect, in: validDisplays)
+    }
+
+    /// Detects a window frame that macOS clamped flush against a display's bottom-right edge
+    /// (typically after corner-parking `(maxX-2, maxY-2)` when `NSRunningApplication.hide()` declined).
+    public static func isFrameClampedToBottomRightCorner(_ rect: CGRect, in displays: [CGRect]) -> Bool {
+        guard !displays.isEmpty else { return false }
+        return displays.contains { display in
+            abs(rect.maxX - display.maxX) <= 12
+                && abs(rect.maxY - display.maxY) <= 12
+                && (rect.origin.x > display.origin.x + 24 && rect.origin.y > display.origin.y + 80)
+        }
+    }
+
+    public func isFrameClampedToBottomRightCorner(_ rect: CGRect, in displays: [CGRect]? = nil) -> Bool {
+        let validDisplays = resolvedValidDisplays(from: displays)
+        return Self.isFrameClampedToBottomRightCorner(rect, in: validDisplays)
     }
 
     private static func selectSafeParkDisplayAndFrame(
@@ -221,6 +258,14 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         return restoreFrame(windowID: windowID, pid: pid, originalFrame: originalFrame)
     }
 
+    public func isWindowTrackedAsParkedOrRolledBack(_ windowID: WindowID) -> Bool {
+        lock.withLock { $0.parkedOrRolledBackWindowIDs.contains(windowID) }
+    }
+
+    public func clearTrackedParkState(for windowID: WindowID) {
+        lock.withLock { _ = $0.parkedOrRolledBackWindowIDs.remove(windowID) }
+    }
+
     public func restoreFrame(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect) -> Bool {
         guard axClient.isProcessTrusted(), pid > 0 else {
             return false
@@ -229,6 +274,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         let (syncMode, expectedEpoch) = lock.withLock { state -> (Bool, UInt64) in
             let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
             state.actionEpochByWindowID[windowID] = next
+            state.parkedOrRolledBackWindowIDs.remove(windowID)
             return (state.synchronousRestore, next)
         }
         if syncMode, let registry = axThreadRegistry {

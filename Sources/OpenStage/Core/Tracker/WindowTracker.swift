@@ -142,6 +142,8 @@ public final class WindowTracker {
     private var appliedSequence: UInt64 = 0
     @ObservationIgnored
     private var trackingEpoch: UInt64 = 0
+    @ObservationIgnored
+    private var windowsByID: [WindowID: TrackedWindow] = [:]
 
     public var windowsPublisher: AnyPublisher<[TrackedWindow], Never> {
         windowsSubject.eraseToAnyPublisher()
@@ -257,7 +259,7 @@ public final class WindowTracker {
     }
 
     public func window(for id: WindowID) -> TrackedWindow? {
-        windows.first(where: { $0.windowID == id })
+        windowsByID[id]
     }
 
     public func markApplicationsUnhidden(pids: Set<pid_t>) {
@@ -294,7 +296,7 @@ public final class WindowTracker {
         }
     }
 
-    public func recordAppliedFrame(_ frame: CGRect, for windowID: WindowID) {
+    public func recordAppliedFrame(_ frame: CGRect, for windowID: WindowID, emitSnapshotEvent: Bool = true) {
         var changed = false
         let updated = windows.map { win -> TrackedWindow in
             guard win.windowID == windowID, win.frame != frame else { return win }
@@ -320,7 +322,9 @@ public final class WindowTracker {
         }
         if changed {
             applySnapshotState(updated)
-            eventsSubject.send(.snapshotUpdated(updated))
+            if emitSnapshotEvent {
+                eventsSubject.send(.snapshotUpdated(updated))
+            }
         }
         Task { [coordinator] in
             await coordinator.recordAppliedFrame(frame, for: windowID)
@@ -517,7 +521,16 @@ public final class WindowTracker {
     private func applySnapshotState(_ updated: [TrackedWindow]) {
         if windows != updated {
             windows = updated
+            windowsByID = Dictionary(
+                updated.map { ($0.windowID, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             windowsSubject.send(updated)
+        } else if windowsByID.count != updated.count {
+            windowsByID = Dictionary(
+                updated.map { ($0.windowID, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
         }
         focusedWindowID = updated.first(where: \.isFocused)?.windowID
     }

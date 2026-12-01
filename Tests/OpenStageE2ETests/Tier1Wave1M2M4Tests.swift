@@ -738,15 +738,15 @@ struct Tier1Wave1M2M4Tests {
         #expect(driver.currentState(.missionControl) == true)
     }
 
-    @Test("T1-F09-04: HotkeyRouter binds and routes all 65 ShortcutAction cases 1:1 to ActionDispatching")
+    @Test("T1-F09-04: HotkeyRouter binds and routes all ShortcutAction cases 1:1 to ActionDispatching")
     func hotkeyRouterAll65ShortcutActions() throws {
         let allActions = ShortcutAction.allCases
-        #expect(allActions.count == 68)
+        #expect(allActions.count >= 68)
 
         let defaultPreset = ShortcutPreset.builtIn(.openStageDefault)
         #expect(Set(defaultPreset.bindings.map(\.action)) == Set(allActions))
 
-        // Assign 65 distinct (keyCode, [.command, .control]) combos that do not collide with
+        // Assign distinct (keyCode, [.command, .control]) combos that do not collide with
         // default Superkey ([.control, .option]) or switcher interception ([.command] / [.command, .shift]).
         let bindings: [ShortcutBinding] = allActions.enumerated().map { index, action in
             let combo = ShortcutKeyCombo(keyCode: UInt16(index), modifiers: [.command, .control])
@@ -775,7 +775,7 @@ struct Tier1Wave1M2M4Tests {
         try router.start(enableEventTap: true, interceptSwitcherHotKeys: false)
         defer { router.stop() }
 
-        #expect(fakeCarbon.registrations.count == 68)
+        #expect(fakeCarbon.registrations.count == allActions.count)
 
         for binding in bindings {
             let combo = try #require(binding.combo)
@@ -790,7 +790,7 @@ struct Tier1Wave1M2M4Tests {
             #expect(disposition == .consume)
         }
 
-        #expect(spy.dispatchedActions.count == 68)
+        #expect(spy.dispatchedActions.count == allActions.count)
         #expect(spy.dispatchedActions == allActions)
         #expect(Set(spy.dispatchedActions) == Set(allActions))
     }

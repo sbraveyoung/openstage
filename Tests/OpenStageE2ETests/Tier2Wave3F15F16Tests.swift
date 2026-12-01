@@ -1004,7 +1004,7 @@ struct Tier2Wave3F15F16Tests {
         )
 
         let zenSaveScript = try #require(harness.scriptExecutor.recordedCalls.last?.script)
-        #expect(zenSaveScript.contains("BS_WIN"))
+        #expect(zenSaveScript.contains("OS_WIN"))
         #expect(!zenSaveScript.contains("every tab"))
         #expect(!zenSaveScript.contains("URL of t"))
 

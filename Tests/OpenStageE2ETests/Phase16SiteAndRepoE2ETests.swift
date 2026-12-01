@@ -119,7 +119,7 @@ struct Phase16SiteAndRepoE2ETests {
         }
     }
 
-    @Test("T2-P16-F31-01: Zero OpenStage brand residue or commercial paywall claims in repo docs, LICENSE, site HTML/llms, and CI")
+    @Test("T2-P16-F31-01: Zero commercial paywall claims in repo docs, LICENSE, site HTML/llms, and CI")
     func tier2RepoDocsFreeOfCommercialResidue() throws {
         let siteEntries = try FileManager.default.contentsOfDirectory(atPath: siteRootURL.path)
             .filter { $0.hasSuffix(".html") || ($0.hasPrefix("llms") && $0.hasSuffix(".txt")) }
@@ -131,7 +131,7 @@ struct Phase16SiteAndRepoE2ETests {
         #expect(siteEntries.contains("site/llms-zh.txt"))
 
         let files = ["LICENSE", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", ".github/workflows/deploy-pages.yml"] + siteEntries
-        let forbidden = ["openstage", "paddle.com", "gumroad", "license key", "buy pro"]
+        let forbidden = ["paddle.com", "gumroad", "license key", "buy pro"]
         for path in files {
             let content = try readRepoFile(path)
                 .lowercased()

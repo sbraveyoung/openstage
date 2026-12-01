@@ -251,7 +251,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         let adapted = container.snapWheelController.viewModel.configuration
         #expect(adapted.sectors.allSatisfy { if case .moveToPane = $0.action { return true }; return false })
         #expect(adapted.outerSectors[0].action == SnapWheelActionTarget.togglePaneZoom)
-        #expect(adapted.outerSectors[0].localizedLabel(language: .english) == "Zoom Pane")
+        #expect(adapted.outerSectors[0].localizedLabel(language: .english) == "Fullscreen Tab Group")
         #expect(adapted.outerSectors[7].localizedLabel(language: .english).contains("TabStack"))
 
         let prevLang = container.preferencesStore.languageOverride
@@ -302,7 +302,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         #expect(zoomed == true)
         #expect(container.zoomedPaneIDByStageDisplay[sdKey] == paneIDs[1])
         let zoomedWheel = container.injectedLiveStagesConfiguration(from: .twoRingPreset, monitor: mainMonitor, targetWindowID: w1)
-        #expect(zoomedWheel.outerSectors[0].localizedLabel(language: .english) == "Restore Pane")
+        #expect(zoomedWheel.outerSectors[0].localizedLabel(language: .english) == "Restore Tab Group")
         _ = await container.togglePaneZoomForSnapWheel(windowID: w1, on: mainMonitor)
         #expect(container.zoomedPaneIDByStageDisplay[sdKey] == nil)
 

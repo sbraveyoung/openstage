@@ -531,7 +531,48 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     // MARK: - Snapshot & Menu Construction
 
+    @ObservationIgnored
+    public var isNativeFullscreenActiveProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored
+    private var isMenuOpen: Bool = false
+    @ObservationIgnored
+    private var needsDeferredRefreshAfterFullscreen: Bool = false
+    @ObservationIgnored
+    private var needsDeferredMenuRebuild: Bool = false
+
+    private struct MenuPresetSignature: Equatable {
+        let id: UUID
+        let name: String
+        let isAssigned: Bool
+    }
+
+    private struct MenuRebuildSignature: Equatable {
+        let snapshot: MenuBarSnapshot
+        let language: AppLanguage
+        let presets: [MenuPresetSignature]
+    }
+
+    @ObservationIgnored
+    private var lastMenuRebuildSignature: MenuRebuildSignature?
+
     public func refresh() {
+        performRefresh(force: false)
+    }
+
+    public func refreshIfNeededAfterFullscreen() {
+        guard needsDeferredRefreshAfterFullscreen,
+              !(isNativeFullscreenActiveProvider?() ?? false) else {
+            return
+        }
+        performRefresh(force: true)
+    }
+
+    private func performRefresh(force: Bool) {
+        if !force && !isMenuOpen && (isNativeFullscreenActiveProvider?() ?? false) {
+            needsDeferredRefreshAfterFullscreen = true
+            return
+        }
+        needsDeferredRefreshAfterFullscreen = false
         let updated = Self.buildSnapshot(
             stageManager: stageManager,
             windowTracker: windowTracker,
@@ -540,12 +581,47 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         )
         snapshot = updated
         updateStatusItemAppearance(with: updated)
-        rebuildMenu(from: updated)
+        if isMenuOpen && !force {
+            needsDeferredMenuRebuild = true
+            return
+        }
+        needsDeferredMenuRebuild = false
+        rebuildMenuIfNeeded(from: updated, force: force)
     }
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === self.menu else { return }
-        refresh()
+        performRefresh(force: true)
+    }
+
+    public func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = true
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isMenuOpen = false
+        if needsDeferredMenuRebuild {
+            needsDeferredMenuRebuild = false
+            rebuildMenuIfNeeded(from: snapshot, force: false)
+        }
+    }
+
+    private func rebuildMenuIfNeeded(from snapshot: MenuBarSnapshot, force: Bool) {
+        let presets = (bentoPresetsProvider?() ?? []).map {
+            MenuPresetSignature(id: $0.id, name: $0.name, isAssigned: $0.isAssigned)
+        }
+        let signature = MenuRebuildSignature(
+            snapshot: snapshot,
+            language: L10n.activeLanguageOverride,
+            presets: presets
+        )
+        if !force && lastMenuRebuildSignature == signature && !menu.items.isEmpty {
+            return
+        }
+        lastMenuRebuildSignature = signature
+        rebuildMenu(from: snapshot)
     }
 
     public var indicatorStyle: MenuBarIndicatorStyle = .iconAndName {
@@ -573,37 +649,38 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     @ObservationIgnored
     public var onOpenWindowStagesPicker: (@MainActor (WindowID) -> Void)?
 
+    private struct StatusItemAppearanceKey: Equatable {
+        let usesBundledLogo: Bool
+        let symbolName: String
+        let showLogo: Bool
+        let logoTrailing: Bool
+        let title: String
+        let toolTip: String
+        let language: AppLanguage
+    }
+
+    private static let cachedBundledMenuIconURL: URL? = Bundle.main.url(forResource: "menu-icon", withExtension: "pdf")
+
+    @ObservationIgnored
+    private var lastStatusItemAppearanceKey: StatusItemAppearanceKey?
+
     private func updateStatusItemAppearance(with snapshot: MenuBarSnapshot) {
         let symbolName = Self.symbolName(for: snapshot.activeMode)
         let appTitle = L10n.string("app.name", fallback: "OpenStage")
-        let resolvedImage: NSImage?
-        if let menuIconURL = Bundle.main.url(forResource: "menu-icon", withExtension: "pdf"),
-           let bundled = NSImage(contentsOf: menuIconURL) {
-            bundled.isTemplate = true
-            bundled.size = NSSize(width: 16, height: 16)
-            bundled.accessibilityDescription = appTitle
-            resolvedImage = bundled
-        } else {
-            resolvedImage = symbolLoader.loadSymbol(
-                named: "menubar_icon",
-                fallbackSystemSymbol: symbolName,
-                accessibilityDescription: appTitle,
-                pointSize: 14
-            )
-        }
-        resolvedImage?.isTemplate = true
+        let menuIconURL = Self.cachedBundledMenuIconURL
+        let usesBundledLogo = (menuIconURL != nil)
 
         let activeIdx = snapshot.stages.firstIndex(where: \.isActive) ?? 0
         let totalStages = max(1, snapshot.stages.count)
 
+        let showLogo: Bool
+        let logoTrailing: Bool
+        let targetTitle: String
         if let config = displayConfiguration {
-            let showLogo = config.enabledModules.contains(.logo)
-            statusItem.buttonImage = showLogo ? resolvedImage : nil
-
+            showLogo = config.enabledModules.contains(.logo)
             let firstEnabled = config.orderedModules.first { config.enabledModules.contains($0) }
             let lastEnabled = config.orderedModules.last { config.enabledModules.contains($0) }
-            let logoTrailing = showLogo && firstEnabled != .logo && lastEnabled == .logo
-            statusItem.setLogoPlacement(trailing: logoTrailing)
+            logoTrailing = showLogo && firstEnabled != .logo && lastEnabled == .logo
 
             var parts: [String] = []
             for module in config.orderedModules where config.enabledModules.contains(module) {
@@ -628,32 +705,68 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
                 }
             }
             if parts.isEmpty {
-                statusItem.buttonTitle = ""
+                targetTitle = ""
             } else {
                 let prefix = showLogo && !logoTrailing ? " " : ""
                 let suffix = showLogo && logoTrailing ? " " : ""
-                statusItem.buttonTitle = prefix + parts.joined(separator: " · ") + suffix
+                targetTitle = prefix + parts.joined(separator: " · ") + suffix
             }
         } else {
-            statusItem.setLogoPlacement(trailing: false)
-            statusItem.buttonImage = resolvedImage
+            showLogo = true
+            logoTrailing = false
             switch indicatorStyle {
             case .iconAndName:
-                statusItem.buttonTitle = " \(snapshot.activeStageName)"
+                targetTitle = " \(snapshot.activeStageName)"
             case .squares:
                 let squares = snapshot.stages.map { $0.isActive ? "■" : "□" }.joined(separator: " ")
-                statusItem.buttonTitle = squares.isEmpty ? " \(snapshot.activeStageName)" : " \(squares)"
+                targetTitle = squares.isEmpty ? " \(snapshot.activeStageName)" : " \(squares)"
             case .stepper:
-                statusItem.buttonTitle = " ‹ \(snapshot.activeStageName) ›"
+                targetTitle = " ‹ \(snapshot.activeStageName) ›"
             case .compactChip:
-                statusItem.buttonTitle = " [\(activeIdx + 1)/\(totalStages)] \(snapshot.activeStageName)"
+                targetTitle = " [\(activeIdx + 1)/\(totalStages)] \(snapshot.activeStageName)"
             }
         }
-        statusItem.toolTip = String(
+
+        let targetToolTip = String(
             format: L10n.string("menubar.tooltip_format", fallback: "OpenStage — %@ (%@)"),
             snapshot.activeStageName,
             snapshot.windowModesSummary
         )
+        let appearanceKey = StatusItemAppearanceKey(
+            usesBundledLogo: usesBundledLogo,
+            symbolName: symbolName,
+            showLogo: showLogo,
+            logoTrailing: logoTrailing,
+            title: targetTitle,
+            toolTip: targetToolTip,
+            language: L10n.activeLanguageOverride
+        )
+        guard appearanceKey != lastStatusItemAppearanceKey else {
+            return
+        }
+        lastStatusItemAppearanceKey = appearanceKey
+
+        let resolvedImage: NSImage?
+        if let menuIconURL,
+           let bundled = NSImage(contentsOf: menuIconURL) {
+            bundled.isTemplate = true
+            bundled.size = NSSize(width: 16, height: 16)
+            bundled.accessibilityDescription = appTitle
+            resolvedImage = bundled
+        } else {
+            resolvedImage = symbolLoader.loadSymbol(
+                named: "menubar_icon",
+                fallbackSystemSymbol: symbolName,
+                accessibilityDescription: appTitle,
+                pointSize: 14
+            )
+        }
+        resolvedImage?.isTemplate = true
+
+        statusItem.buttonImage = showLogo ? resolvedImage : nil
+        statusItem.setLogoPlacement(trailing: logoTrailing)
+        statusItem.buttonTitle = targetTitle
+        statusItem.toolTip = targetToolTip
     }
 
     public func presentHoverTooltip(at anchorAppKitFrame: CGRect) {
@@ -811,7 +924,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         menu.addItem(newStageItem)
 
         let toggleBarItem = NSMenuItem(
-            title: L10n.string("menubar.toggle_stages_bar", fallback: "Toggle Stages Bar"),
+            title: L10n.string("menubar.toggle_stages_bar", fallback: "Toggle StageStrip"),
             action: #selector(handleToggleStagesBarMenuItem(_:)),
             keyEquivalent: "b"
         )
@@ -829,7 +942,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         menu.addItem(openSwitcherItem)
 
         let openSnapWheelItem = NSMenuItem(
-            title: L10n.string("menubar.open_snap_wheel", fallback: "Open SnapWheel"),
+            title: L10n.string("menubar.open_snap_wheel", fallback: "Open SnapDeck"),
             action: #selector(handleOpenSnapWheelMenuItem(_:)),
             keyEquivalent: ""
         )
@@ -1131,8 +1244,10 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         }
     }
 
-    public func triggerFocusWindow(_ windowID: WindowID) async {
-        let owningStage = stageManager.stageContaining(windowID: windowID)
+    public func triggerFocusWindow(_ windowID: WindowID, preferredStageID: StageID? = nil) async {
+        let owningStage = preferredStageID.flatMap { stageID in
+            stageManager.stage(for: stageID).flatMap { $0.windows.contains(windowID) ? $0 : nil }
+        } ?? stageManager.stageContaining(windowID: windowID)
         await onBeforeActivateWindow?(windowID, owningStage?.id ?? stageManager.activeStageID)
         if let owningStage,
            !stageManager.isWindowCurrentlyVisibleInStage(windowID, stageID: owningStage.id) {
@@ -1174,7 +1289,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
             app.unhide()
         }
         NSApp?.yieldActivation(to: app)
-        _ = app.activate(options: [.activateAllWindows])
+        _ = app.activate()
     }
 
     public func triggerMoveWindow(_ windowID: WindowID, toStageID targetStageID: StageID) async {
@@ -1246,8 +1361,12 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     @objc private func handleFocusWindowMenuItem(_ sender: NSMenuItem) {
         guard let windowID = sender.representedObject as? WindowID else { return }
+        let preferredStageID = (sender.parent?.representedObject as? StageID)
+            ?? sender.menu.flatMap { submenu in
+                menu.items.first { $0.submenu === submenu }?.representedObject as? StageID
+            }
         enqueueAction { [weak self] in
-            await self?.triggerFocusWindow(windowID)
+            await self?.triggerFocusWindow(windowID, preferredStageID: preferredStageID)
         }
     }
 
@@ -1426,7 +1545,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         case .native:
             return L10n.string("mode.native", fallback: "macOS Native")
         case .bentoBox:
-            return L10n.string("mode.bento_box", fallback: "Bento Box")
+            return L10n.string("mode.bento_box", fallback: "TileGrid")
         case .tabbedLayout:
             return L10n.string("mode.tabstack", fallback: "TabStack")
         }
@@ -1493,6 +1612,7 @@ private final class ClickableMenuRowView: NSView {
         self.hasSubmenuChevron = hasSubmenuChevron
         self.onClick = onClick
         super.init(frame: NSRect(x: 0, y: 0, width: 256, height: 24))
+        self.autoresizingMask = [.width]
     }
 
     @available(*, unavailable)
@@ -1524,6 +1644,8 @@ private final class ClickableMenuRowView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(location) else { return }
         onClick()
     }
 
@@ -1549,11 +1671,14 @@ private final class ClickableMenuRowView: NSView {
             NSString(string: "✓").draw(at: NSPoint(x: 11, y: 4), withAttributes: checkAttrs)
         }
 
+        let titleParagraphStyle = NSMutableParagraphStyle()
+        titleParagraphStyle.lineBreakMode = .byTruncatingTail
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: primaryColor
+            .foregroundColor: primaryColor,
+            .paragraphStyle: titleParagraphStyle
         ]
-        let titleRect = NSRect(x: 26, y: 3, width: bounds.width - 82, height: 18)
+        let titleRect = NSRect(x: 26, y: 3, width: max(40, bounds.width - 82), height: 18)
         NSString(string: title).draw(in: titleRect, withAttributes: titleAttrs)
 
         if !shortcutHint.isEmpty {

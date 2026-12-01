@@ -24,13 +24,17 @@ public struct StagesBarView: View {
 
     public var body: some View {
         let _ = languageRevision
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             headerBar
+                .layoutPriority(1)
+                .fixedSize(horizontal: false, vertical: true)
             Divider()
                 .opacity(0.35)
             cardContainer
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: viewModel.isDraggingWindow) { _, isDragging in
             if !isDragging {
@@ -54,37 +58,48 @@ public struct StagesBarView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Label(L10n.string("stagesbar.title", fallback: "Stages"), systemImage: "square.stack.3d.up")
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
 
             Spacer(minLength: 4)
 
-            Button {
-                viewModel.togglePreviewStyle()
-            } label: {
-                Image(systemName: viewModel.previewStyle == .list ? "square.grid.2x2" : "list.bullet")
-                    .font(.caption.weight(.semibold))
+            HStack(spacing: 2) {
+                previewStyleButton(
+                    style: .list,
+                    symbol: "list.bullet",
+                    tooltip: L10n.string("stagesbar.tooltip.show_list", fallback: "Show App List")
+                )
+                previewStyleButton(
+                    style: .thumbnails,
+                    symbol: "square.grid.2x2",
+                    tooltip: L10n.string("stagesbar.tooltip.show_thumbnails", fallback: "Show App Thumbnails")
+                )
+                previewStyleButton(
+                    style: .collage,
+                    symbol: "photo.on.rectangle.angled",
+                    tooltip: L10n.string("stagesbar.tooltip.show_collage", fallback: "2×2 Collage Preview")
+                )
             }
-            .buttonStyle(.borderless)
-            .help(
-                viewModel.previewStyle == .list
-                    ? L10n.string("stagesbar.tooltip.show_thumbnails", fallback: "Show App Thumbnails")
-                    : L10n.string("stagesbar.tooltip.show_list", fallback: "Show App List")
-            )
+            .padding(2)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
 
             Button {
                 viewModel.setPinned(!viewModel.isPinned)
             } label: {
                 Image(systemName: viewModel.isPinned ? "pin.fill" : "pin")
                     .font(.caption.weight(.semibold))
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(.borderless)
-            .help(
+            .compactHoverTooltip(
                 viewModel.isPinned
-                    ? L10n.string("stagesbar.tooltip.unpin", fallback: "Unpin Stages Bar")
-                    : L10n.string("stagesbar.tooltip.pin", fallback: "Pin Stages Bar")
+                    ? L10n.string("stagesbar.tooltip.unpin", fallback: "Unpin StageStrip")
+                    : L10n.string("stagesbar.tooltip.pin", fallback: "Pin StageStrip"),
+                placement: .bottom
             )
 
             Button {
@@ -94,19 +109,50 @@ public struct StagesBarView: View {
             } label: {
                 Image(systemName: "plus")
                     .font(.caption.weight(.bold))
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(.borderless)
-            .help(L10n.string("stagesbar.tooltip.new_stage", fallback: "Create New Stage"))
+            .compactHoverTooltip(
+                L10n.string("stagesbar.tooltip.new_stage", fallback: "Create New Stage"),
+                placement: .bottom
+            )
 
             Button {
                 viewModel.hide()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
+                    .frame(width: 18, height: 18)
             }
             .buttonStyle(.borderless)
-            .help(L10n.string("stagesbar.tooltip.hide", fallback: "Hide Stages Bar"))
+            .compactHoverTooltip(
+                L10n.string("stagesbar.tooltip.hide", fallback: "Hide StageStrip"),
+                placement: .bottom
+            )
         }
+    }
+
+    private func previewStyleButton(
+        style: StagesBarPreviewStyle,
+        symbol: String,
+        tooltip: String
+    ) -> some View {
+        let isSelected = (viewModel.previewStyle == style)
+        return Button {
+            viewModel.setPreviewStyle(style)
+        } label: {
+            Image(systemName: symbol)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .frame(width: 18, height: 17)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .compactHoverTooltip(tooltip, placement: .bottom)
     }
 
     @ViewBuilder
@@ -227,12 +273,13 @@ public struct StagesBarView: View {
                     viewModel.endStageDrag(token: token)
                 },
                 onDropStrings: { rawItems in
+                    let optionShare = NSEvent.modifierFlags.contains(.option)
                     for raw in rawItems {
                         if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
                             targetedStageID = nil
                             reorderTargetedStageID = nil
                             Task { @MainActor in
-                                _ = await viewModel.handleDrop(windowPayload, ontoStage: card.id)
+                                _ = await viewModel.handleDrop(windowPayload, ontoStage: card.id, optionShare: optionShare)
                             }
                             return true
                         }
@@ -269,16 +316,21 @@ public struct StagesBarView: View {
         .frame(width: viewModel.isHorizontal ? 160 : nil)
         .dropDestination(for: String.self, action: { items, _ in
             isNewStageDropTargeted = false
+            let optionShare = NSEvent.modifierFlags.contains(.option)
             for raw in items {
                 if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
                     Task { @MainActor in
-                        if let created = await viewModel.createStage() {
-                            _ = await viewModel.handleDrop(windowPayload, ontoStage: created.id)
+                        if let created = await viewModel.createStage(switchToNewStage: false) {
+                            _ = await viewModel.handleDrop(windowPayload, ontoStage: created.id, optionShare: optionShare)
+                            await viewModel.switchToStage(created.id)
+                        } else {
+                            viewModel.endWindowDrag(token: nil)
                         }
                     }
                     return true
                 }
             }
+            viewModel.endWindowDrag(token: nil)
             return false
         }, isTargeted: { targeted in
             isNewStageDropTargeted = targeted
@@ -326,7 +378,7 @@ private struct StageCardView: View {
     var body: some View {
         let showOptionShareBadge = isDropTargeted && isOptionShareActive && !isStageReorderTargeted
         let isHighlighted = card.isActive || isDropTargeted || isStageReorderTargeted
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: isHorizontal ? 5 : 7) {
             HStack(spacing: 6) {
                 if isRenaming {
                     TextField(
@@ -368,7 +420,10 @@ private struct StageCardView: View {
                     .buttonStyle(.borderless)
                     .opacity(isCardHovered ? 1 : 0)
                     .allowsHitTesting(isCardHovered)
-                    .help(L10n.string("stagesbar.tooltip.delete_stage", fallback: "Delete Stage"))
+                    .compactHoverTooltip(
+                        L10n.string("stagesbar.tooltip.delete_stage", fallback: "Delete Stage"),
+                        placement: .top
+                    )
                 }
             }
 
@@ -380,7 +435,7 @@ private struct StageCardView: View {
                     .padding(.vertical, 6)
             } else {
                 let groups = card.appGroups
-                if isHorizontal || groups.count > 5 {
+                if previewStyle != .collage && (isHorizontal || groups.count > 5) {
                     ScrollView(.vertical, showsIndicators: false) {
                         groupsContent(groups)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -393,7 +448,7 @@ private struct StageCardView: View {
         }
         .glassCard(
             cornerRadius: 12,
-            padding: 10,
+            padding: isHorizontal ? 8 : 10,
             tint: showOptionShareBadge ? .green : (isHighlighted ? .accentColor : nil),
             isSelected: isHighlighted,
             isInteractive: true
@@ -499,11 +554,12 @@ private struct StageCardView: View {
                 }
             }
         case .thumbnails:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: isHorizontal ? 84 : 94), spacing: 6)], spacing: 6) {
                 ForEach(groups) { group in
                     StageAppTileView(
                         group: group,
                         stageID: card.id,
+                        isHorizontal: isHorizontal,
                         thumbnail: thumbnails[group.frontmostWindowID],
                         onFocusWindow: onFocusWindow,
                         onCloseWindow: onCloseWindow,
@@ -519,6 +575,40 @@ private struct StageCardView: View {
                     )
                 }
             }
+        case .collage:
+            let partition = StagesBarPreviewStyle.collagePartition(groups: groups)
+            let columns = [
+                GridItem(.flexible(), spacing: 4),
+                GridItem(.flexible(), spacing: 4)
+            ]
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(partition.visible) { group in
+                    StageAppCollageCell(
+                        group: group,
+                        stageID: card.id,
+                        isHorizontal: isHorizontal,
+                        thumbnail: thumbnails[group.frontmostWindowID],
+                        onFocusWindow: onFocusWindow,
+                        onCloseWindow: onCloseWindow,
+                        allStages: allStages,
+                        assignedStagesProvider: assignedStagesProvider,
+                        isShownInAllStagesProvider: isShownInAllStagesProvider,
+                        ineligibilityProvider: ineligibilityProvider,
+                        onApplyWindowStages: onApplyWindowStages,
+                        onRemoveWindowFromStage: onRemoveWindowFromStage,
+                        onWindowBehavior: onWindowBehavior,
+                        onBeginWindowDrag: onBeginWindowDrag,
+                        onEndWindowDrag: onEndWindowDrag
+                    )
+                }
+                if !partition.overflow.isEmpty {
+                    StageAppCollageOverflowCell(
+                        isHorizontal: isHorizontal,
+                        extraGroups: partition.overflow,
+                        onActivateStage: onActivate
+                    )
+                }
+            }
         }
     }
 
@@ -527,7 +617,7 @@ private struct StageCardView: View {
         case .native:
             return L10n.string("mode.native", fallback: "macOS Native")
         case .bentoBox:
-            return L10n.string("mode.bento_box", fallback: "Bento Box")
+            return L10n.string("mode.bento_box", fallback: "TileGrid")
         case .tabbedLayout:
             return L10n.string("mode.tabstack", fallback: "TabStack")
         }
@@ -591,7 +681,7 @@ private struct StageAppRowView: View {
                         .background(Color.accentColor.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help(L10n.string("window_stages.shared_badge_tooltip"))
+                    .compactHoverTooltip(L10n.string("window_stages.shared_badge_tooltip"), placement: .top)
                 }
 
                 if group.windowCount > 1 {
@@ -627,7 +717,10 @@ private struct StageAppRowView: View {
                 .buttonStyle(.plain)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
-                .help(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
+                .compactHoverTooltip(
+                    L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
+                    placement: .top
+                )
             }
 
             if isExpanded && windows.count > 1 {
@@ -657,7 +750,10 @@ private struct StageAppRowView: View {
                                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
-                                .help(L10n.string("window_stages.shared_badge_tooltip"))
+                                .compactHoverTooltip(
+                                    L10n.string("window_stages.shared_badge_tooltip"),
+                                    placement: .top
+                                )
                             }
                             Spacer(minLength: 4)
                             Button {
@@ -787,6 +883,7 @@ private extension String {
 private struct StageAppTileView: View {
     let group: StageCardAppGroup
     let stageID: StageID
+    let isHorizontal: Bool
     let thumbnail: CGImage?
     let onFocusWindow: (WindowID) -> Void
     let onCloseWindow: (WindowID) -> Void
@@ -814,10 +911,10 @@ private struct StageAppTileView: View {
                         .aspectRatio(contentMode: .fill)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 } else {
-                    StageAppIconView(group: group, size: 34)
+                    StageAppIconView(group: group, size: 20)
                 }
             }
-            .frame(height: 64)
+            .frame(height: isHorizontal ? 44 : 52)
             .overlay(alignment: .topTrailing) {
                 Button {
                     onCloseWindow(group.frontmostWindowID)
@@ -831,7 +928,10 @@ private struct StageAppTileView: View {
                 .buttonStyle(.plain)
                 .opacity(isHovered ? 1 : 0)
                 .allowsHitTesting(isHovered)
-                .help(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
+                .compactHoverTooltip(
+                    L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
+                    placement: .top
+                )
                 .padding(3)
             }
             .overlay(alignment: .bottomLeading) {
@@ -851,7 +951,7 @@ private struct StageAppTileView: View {
                         .background(Color.accentColor.opacity(0.85), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help(L10n.string("window_stages.shared_badge_tooltip"))
+                    .compactHoverTooltip(L10n.string("window_stages.shared_badge_tooltip"), placement: .top)
                     .padding(3)
                 }
             }
@@ -1011,5 +1111,184 @@ private struct WindowChipDragPreview: View {
                     dragToken = nil
                 }
             }
+    }
+}
+
+private struct StageAppCollageCell: View {
+    let group: StageCardAppGroup
+    let stageID: StageID
+    let isHorizontal: Bool
+    let thumbnail: CGImage?
+    let onFocusWindow: (WindowID) -> Void
+    let onCloseWindow: (WindowID) -> Void
+    let allStages: [Stage]
+    let assignedStagesProvider: (WindowID) -> Set<StageID>
+    let isShownInAllStagesProvider: (WindowID) -> Bool
+    let ineligibilityProvider: (WindowID) -> WindowStageSharingIneligibility?
+    let onApplyWindowStages: (WindowID, Set<StageID>, Bool) -> Void
+    let onRemoveWindowFromStage: (WindowID, StageID) -> Void
+    let onWindowBehavior: (WindowID) -> Void
+    let onBeginWindowDrag: (WindowID) -> UUID
+    let onEndWindowDrag: (UUID) -> Void
+
+    @State private var isHovered = false
+    @State private var stagesPickerWindowID: WindowID?
+
+    var body: some View {
+        let cellHeight: CGFloat = isHorizontal ? 38 : 44
+        let badgeIconSize: CGFloat = 10
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.08))
+            if let cgImage = thumbnail {
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                StageAppIconView(group: group, size: isHorizontal ? 18 : 20)
+            }
+        }
+        .frame(height: cellHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(alignment: .bottomLeading) {
+            HStack(spacing: 2.5) {
+                StageAppIconView(group: group, size: badgeIconSize)
+                Text(group.displayName)
+                    .font(.system(size: 9, weight: group.isFocused ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1.5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .padding(3)
+        }
+        .overlay(alignment: .topTrailing) {
+            Button {
+                onCloseWindow(group.frontmostWindowID)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .padding(3)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovered ? 1 : 0)
+            .allowsHitTesting(isHovered)
+            .compactHoverTooltip(
+                L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
+                placement: .top
+            )
+            .padding(3)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    group.isFocused
+                        ? Color.accentColor.opacity(0.70)
+                        : (isHovered ? Color.primary.opacity(0.22) : Color.primary.opacity(0.10)),
+                    lineWidth: group.isFocused ? 1.5 : 0.75
+                )
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .compactHoverTooltip(group.displayName, placement: .top)
+        .onTapGesture {
+            onFocusWindow(group.frontmostWindowID)
+        }
+        .contextMenu {
+            Button(L10n.string("window_behavior.menu_item", fallback: "Window Behavior…")) {
+                onWindowBehavior(group.frontmostWindowID)
+            }
+            if allStages.count > 1 {
+                Button(L10n.string("window_stages.menu_item")) {
+                    stagesPickerWindowID = group.frontmostWindowID
+                }
+                if assignedStagesProvider(group.frontmostWindowID).count >= 2 {
+                    Button(L10n.string("window_stages.remove_from_this_stage")) {
+                        onRemoveWindowFromStage(group.frontmostWindowID, stageID)
+                    }
+                }
+            }
+            Button(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"), role: .destructive) {
+                onCloseWindow(group.frontmostWindowID)
+            }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { stagesPickerWindowID != nil },
+                set: { if !$0 { stagesPickerWindowID = nil } }
+            )
+        ) {
+            if let pickerWID = stagesPickerWindowID {
+                WindowStagesPickerView(
+                    windowTitle: group.displayName,
+                    stages: allStages,
+                    assignedStageIDs: assignedStagesProvider(pickerWID),
+                    initialShowInAllStages: isShownInAllStagesProvider(pickerWID),
+                    ineligibility: ineligibilityProvider(pickerWID),
+                    onCancel: {
+                        stagesPickerWindowID = nil
+                    },
+                    onApply: { selectedIDs, showInAll in
+                        stagesPickerWindowID = nil
+                        onApplyWindowStages(pickerWID, selectedIDs, showInAll)
+                    }
+                )
+            }
+        }
+        .draggable(StagesBarDragPayload(windowID: group.frontmostWindowID, sourceStageID: stageID)) {
+            WindowChipDragPreview(
+                label: group.displayName,
+                onBegin: {
+                    onBeginWindowDrag(group.frontmostWindowID)
+                },
+                onEnd: onEndWindowDrag
+            )
+        }
+    }
+}
+
+private struct StageAppCollageOverflowCell: View {
+    let isHorizontal: Bool
+    let extraGroups: [StageCardAppGroup]
+    let onActivateStage: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let overflowLabel = "+\(extraGroups.count)"
+        VStack(spacing: 3) {
+            Text(overflowLabel)
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(.primary)
+
+            HStack(spacing: -3) {
+                ForEach(extraGroups.prefix(3)) { group in
+                    StageAppIconView(group: group, size: 11)
+                        .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.65)))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: isHorizontal ? 38 : 44)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHovered ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12),
+                    lineWidth: 0.75
+                )
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .compactHoverTooltip(extraGroups.map(\.displayName).joined(separator: ", "), placement: .top)
+        .onTapGesture(perform: onActivateStage)
     }
 }

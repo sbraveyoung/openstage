@@ -8,7 +8,7 @@ Thank you for contributing to **OpenStage** (`https://github.com/sbraveyoung/ope
 
 - **License**: All contributions are licensed under the **GNU General Public License v3.0 (GPL-3.0)** (`LICENSE`).
 - **Zero Third-Party Dependencies**: `Package.swift` must use **only Apple system frameworks** (`AppKit`, `SwiftUI`, `Combine`, `ScreenCaptureKit`, `ApplicationServices`, `Carbon`, `ServiceManagement`, `OSLog`) plus dynamic `dlopen`/`dlsym` SPI wrappers in `Sources/OpenStage/System/`. Do not add SwiftPM external packages.
-- **Zero Commercial / Telemetry Code**: Never introduce licensing checks, paywalls, StoreKit/Paddle hooks, accounts, hardware ID server check-ins, or telemetry/analytics SDKs.
+- **Zero Commercial / Telemetry Code**: Never introduce licensing checks, paywalls, third-party payment SDKs, accounts, hardware ID server check-ins, or telemetry/analytics SDKs.
 - **Brand Hygiene**: Keep `com.openstage.macos`, `openstage://`, and `OpenStage` branding consistent. Do not introduce commercial brand strings or unverified links anywhere in `Sources/`, `Resources/`, `scripts/`, `docs/`, or `site/`.
 
 ---
@@ -53,7 +53,7 @@ All PRs must pass warning-free compilation, tests, bundle signing, and the 9-gat
 # 1. Strict build (warnings as errors)
 swift build --build-tests -Xswiftc -warnings-as-errors
 
-# 2. Full unit & E2E test suites (never run probe_adversarial)
+# 2. Full unit & E2E test suites
 swift test --disable-sandbox --no-parallel -j 2 -Xswiftc -warnings-as-errors
 
 # 3. Build & verify signed Release .app
@@ -83,5 +83,5 @@ Unit tests and mock E2E tests verify code logic, **not** human desktop experienc
 - [ ] **Onboarding & TCC Permissions**: Traffic-light buttons sit cleanly inside window bounds without corner clipping; Accessibility, Screen Recording, and Automation statuses auto-refresh on `NSApplication.didBecomeActiveNotification`; ad-hoc TCC reset recovery works; interactive checks show loading + clear success/failure feedback; users are never deadlocked.
 - [ ] **Settings Geometry & Split Views**: Left navigation sidebar and right detail pane share identical full-window height with unified titlebar alignment; no wrapped/stacked `Picker` labels (`.labelsHidden()`).
 - [ ] **Real Stage Switching & Visibility**: Switching Stage 1 → Stage 2 genuinely hides Stage 1 desktop windows (Space stash / fallback) and restores them cleanly on switch-back.
-- [ ] **Layout Modes**: Switching between `Native`, `Bento Box`, and `TabStack` immediately retiles visible windows (or restores natural frames in `Native`) from Settings, Stages Bar, Menu Bar, or shortcuts.
-- [ ] **Global Shortcuts, SnapWheel, Switcher & Chinese IME**: Shortcuts fire once (no Carbon + EventTap double-fire); HUD/overlays float at `level >= .popUpMenu`; clicking Switcher/StagesBar items genuinely activates and raises target windows; text/search fields activate and support macOS CJK IME (`NSTextView.hasMarkedText()`).
+- [ ] **Layout Modes**: Switching between `Native`, `TileGrid`, and `TabStack` immediately retiles visible windows (or restores natural frames in `Native`) from Settings, StageStrip, Menu Bar, or shortcuts.
+- [ ] **Global Shortcuts, SnapDeck, Switcher & Chinese IME**: Shortcuts fire once (no Carbon + EventTap double-fire); HUD/overlays float at `level >= .popUpMenu`; clicking Switcher/StageStrip items genuinely activates and raises target windows; text/search fields activate and support macOS CJK IME (`NSTextView.hasMarkedText()`).

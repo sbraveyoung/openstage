@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import OpenStageSystem
 import Foundation
 
@@ -6,15 +7,28 @@ import Foundation
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     public let container: AppContainer
     public private(set) var pendingLaunchURLs: [URL] = []
+    public private(set) var isExitingAsSecondaryInstance: Bool = false
     private var pendingActivationTask: Task<Void, Never>?
+    private let terminateApplication: @MainActor () -> Void
 
     public override init() {
         self.container = AppContainer()
+        self.terminateApplication = { NSApp?.terminate(nil) }
         super.init()
     }
 
     public init(container: AppContainer) {
         self.container = container
+        self.terminateApplication = { NSApp?.terminate(nil) }
+        super.init()
+    }
+
+    internal init(
+        container: AppContainer,
+        terminateApplication: @escaping @MainActor () -> Void
+    ) {
+        self.container = container
+        self.terminateApplication = terminateApplication
         super.init()
     }
 
@@ -31,20 +45,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             if result == .secondaryHandledByExistingInstance {
+                isExitingAsSecondaryInstance = true
                 pendingLaunchURLs.removeAll()
                 OpenStageLog.app.info("Another OpenStage instance is already active; exiting secondary launch.")
-                NSApp.terminate(nil)
+                terminateApplication()
                 return
             }
         } catch {
             OpenStageLog.app.error("Single-instance coordination error: \(error.localizedDescription)")
         }
 
-        if container.runtimeConfiguration.orderPanelsOnScreen,
+        if container.singleInstanceCoordinator.didRecoverFromStaleLock,
+           container.runtimeConfiguration.orderPanelsOnScreen,
            let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
             let selfPID = ProcessInfo.processInfo.processIdentifier
             for sibling in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             where sibling.processIdentifier != selfPID {
+                if Self.isWatchdogProcess(pid: sibling.processIdentifier) {
+                    continue
+                }
                 OpenStageLog.app.warning("Terminating unresponsive duplicate OpenStage pid=\(sibling.processIdentifier).")
                 _ = sibling.forceTerminate()
             }
@@ -89,7 +108,55 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         pendingActivationTask?.cancel()
         pendingActivationTask = nil
+        guard !isExitingAsSecondaryInstance else { return }
         container.shutdown()
+    }
+
+    internal nonisolated static func processArguments(pid: pid_t) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard Darwin.sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard Darwin.sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        let validCount = min(size, buffer.count)
+        let argc = buffer.withUnsafeBytes { raw in
+            raw.load(as: Int32.self)
+        }
+        guard argc > 0 else { return [] }
+        var idx = MemoryLayout<Int32>.size
+        while idx < validCount, buffer[idx] != 0 {
+            idx += 1
+        }
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        while idx < validCount && args.count < Int(argc) {
+            while idx < validCount, buffer[idx] == 0 {
+                idx += 1
+            }
+            guard idx < validCount else { break }
+            let start = idx
+            while idx < validCount, buffer[idx] != 0 {
+                idx += 1
+            }
+            if let arg = String(bytes: buffer[start..<idx], encoding: .utf8) {
+                args.append(arg)
+            }
+        }
+        return args
+    }
+
+    internal nonisolated static func isWatchdogProcess(pid: pid_t) -> Bool {
+        guard let args = processArguments(pid: pid) else {
+            // Fail safe: if process arguments cannot be inspected, avoid killing a sibling blindly.
+            return true
+        }
+        return args.contains("--watchdog")
     }
 
     private func handleSingleInstanceMessage(_ message: SingleInstanceMessage) {

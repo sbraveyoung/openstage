@@ -6,7 +6,7 @@ public struct ShortcutsSettingsPanel: View {
     @Bindable public var viewModel: SettingsViewModel
     @State private var filterText: String = ""
     @State private var customPresetName: String = ""
-    @State private var expandedCategories: Set<ShortcutActionCategory> = Set(ShortcutActionCategory.allCases)
+    @State private var expandedCategories: Set<ShortcutActionCategory> = [.stages, .snap]
     @State private var trackConflictMessage: String?
 
     public init(viewModel: SettingsViewModel) {
@@ -334,6 +334,7 @@ public struct ShortcutsSettingsPanel: View {
                                             set: { viewModel.setShortcutBinding($0, for: action) }
                                         ),
                                         language: language,
+                                        useGlassBackground: false,
                                         allowSingleKeyShortcuts: true,
                                         onConflictCheck: { candidate in
                                             viewModel.hotkeyRouter.conflictDescription(for: candidate, excluding: action)
@@ -439,7 +440,7 @@ public struct ShortcutsSettingsPanel: View {
                         Picker(
                             "",
                             selection: Binding(
-                                get: { existing?.action },
+                                get: { existing?.isEnabled == true ? existing?.action : nil },
                                 set: { newAction in
                                     viewModel.setGestureBinding(gesture: gesture, action: newAction, isEnabled: true)
                                 }

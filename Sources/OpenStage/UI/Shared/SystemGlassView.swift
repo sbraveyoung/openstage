@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 public enum SystemGlassStyle: String, Sendable, CaseIterable {
@@ -16,11 +17,21 @@ public enum SystemGlassBackend: String, Sendable, Equatable {
 /// and falls back cleanly to `NSVisualEffectView` on macOS 14.0–15.x.
 @MainActor
 public final class SystemGlassView: NSView {
+    public static let allCorners: CACornerMask = [
+        .layerMinXMinYCorner,
+        .layerMaxXMinYCorner,
+        .layerMinXMaxYCorner,
+        .layerMaxXMaxYCorner
+    ]
+
     public let activeBackend: SystemGlassBackend
     public var glassStyle: SystemGlassStyle {
         didSet { applyConfiguration() }
     }
     public var cornerRadius: CGFloat {
+        didSet { applyConfiguration() }
+    }
+    public var maskedCorners: CACornerMask = SystemGlassView.allCorners {
         didSet { applyConfiguration() }
     }
     public var tintColor: NSColor? {
@@ -29,6 +40,58 @@ public final class SystemGlassView: NSView {
 
     private let backingView: NSView
     private var hostedContentView: NSView?
+
+    @MainActor
+    private enum RuntimeGlassBridge {
+        static let regularStyleRawValue: Int = 0
+        static let clearStyleRawValue: Int = 1
+
+        static func makeGlassView(frame: NSRect) -> NSView? {
+            guard let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type else {
+                return nil
+            }
+            return glassClass.init(frame: frame)
+        }
+
+        static func contentView(of glassView: NSView) -> NSView? {
+            guard glassView.responds(to: NSSelectorFromString("contentView")) else {
+                return nil
+            }
+            return glassView.value(forKey: "contentView") as? NSView
+        }
+
+        static func setContentView(_ view: NSView?, on glassView: NSView) {
+            guard glassView.responds(to: NSSelectorFromString("setContentView:")) else {
+                return
+            }
+            glassView.setValue(view, forKey: "contentView")
+        }
+
+        static func configure(
+            _ glassView: NSView,
+            style: SystemGlassStyle,
+            cornerRadius: CGFloat,
+            tintColor: NSColor?
+        ) {
+            if glassView.responds(to: NSSelectorFromString("setStyle:")) {
+                let rawStyle: Int = {
+                    switch style {
+                    case .regular, .hud:
+                        return regularStyleRawValue
+                    case .clear:
+                        return clearStyleRawValue
+                    }
+                }()
+                glassView.setValue(NSNumber(value: rawStyle), forKey: "style")
+            }
+            if glassView.responds(to: NSSelectorFromString("setCornerRadius:")) {
+                glassView.setValue(NSNumber(value: Double(cornerRadius)), forKey: "cornerRadius")
+            }
+            if glassView.responds(to: NSSelectorFromString("setTintColor:")) {
+                glassView.setValue(tintColor, forKey: "tintColor")
+            }
+        }
+    }
 
     public init(
         frame frameRect: NSRect = .zero,
@@ -41,8 +104,9 @@ public final class SystemGlassView: NSView {
         self.cornerRadius = cornerRadius
         self.tintColor = tintColor
 
-        if !forceVisualEffectFallback, #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: frameRect)
+        if !forceVisualEffectFallback,
+           #available(macOS 26.0, *),
+           let glass = RuntimeGlassBridge.makeGlassView(frame: frameRect) {
             self.backingView = glass
             self.activeBackend = .liquidGlass
         } else {
@@ -65,8 +129,8 @@ public final class SystemGlassView: NSView {
     /// Returns the actual view into which glass content is hosted:
     /// `NSGlassEffectView.contentView` on macOS 26+ (after `setContentView`), or the `NSVisualEffectView` on fallback.
     public var glassContentContainer: NSView? {
-        if activeBackend == .liquidGlass, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
-            return glass.contentView
+        if activeBackend == .liquidGlass {
+            return RuntimeGlassBridge.contentView(of: backingView)
         }
         return backingView
     }
@@ -79,8 +143,8 @@ public final class SystemGlassView: NSView {
     public func setContentView(_ view: NSView) {
         hostedContentView = view
 
-        if activeBackend == .liquidGlass, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
-            glass.contentView = view
+        if activeBackend == .liquidGlass {
+            RuntimeGlassBridge.setContentView(view, on: backingView)
             return
         }
 
@@ -98,8 +162,8 @@ public final class SystemGlassView: NSView {
     }
 
     public func clearContentView() {
-        if activeBackend == .liquidGlass, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
-            glass.contentView = nil
+        if activeBackend == .liquidGlass {
+            RuntimeGlassBridge.setContentView(nil, on: backingView)
         }
         hostedContentView?.removeFromSuperview()
         hostedContentView = nil
@@ -124,15 +188,26 @@ public final class SystemGlassView: NSView {
     }
 
     private func applyConfiguration() {
-        if activeBackend == .liquidGlass, #available(macOS 26.0, *), let glass = backingView as? NSGlassEffectView {
-            switch glassStyle {
-            case .regular, .hud:
-                glass.style = .regular
-            case .clear:
-                glass.style = .clear
-            }
-            glass.cornerRadius = cornerRadius
-            glass.tintColor = tintColor
+        let isCustomMask = (maskedCorners != Self.allCorners)
+        wantsLayer = true
+        if isCustomMask {
+            layer?.cornerRadius = cornerRadius
+            layer?.maskedCorners = maskedCorners
+            layer?.cornerCurve = .continuous
+            layer?.masksToBounds = true
+        } else {
+            layer?.cornerRadius = 0
+            layer?.maskedCorners = Self.allCorners
+            layer?.masksToBounds = false
+        }
+
+        if activeBackend == .liquidGlass {
+            RuntimeGlassBridge.configure(
+                backingView,
+                style: glassStyle,
+                cornerRadius: isCustomMask ? 0 : cornerRadius,
+                tintColor: tintColor
+            )
         } else if let effect = backingView as? NSVisualEffectView {
             switch glassStyle {
             case .regular:
@@ -147,8 +222,8 @@ public final class SystemGlassView: NSView {
             }
             effect.state = .active
             effect.wantsLayer = true
-            effect.layer?.cornerRadius = cornerRadius
-            effect.layer?.masksToBounds = true
+            effect.layer?.cornerRadius = isCustomMask ? 0 : cornerRadius
+            effect.layer?.masksToBounds = !isCustomMask
             if let tintColor {
                 effect.layer?.backgroundColor = tintColor.withAlphaComponent(0.12).cgColor
             } else {

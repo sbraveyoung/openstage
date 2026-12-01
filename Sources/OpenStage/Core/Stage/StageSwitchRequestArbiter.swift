@@ -46,6 +46,7 @@ public actor StageSwitchRequestArbiter {
     }
 
     private var scopes: [StageSwitchScope: ScopeState] = [:]
+    public private(set) var submissionGeneration: UInt64 = 0
 
     public init() {}
 
@@ -61,6 +62,10 @@ public actor StageSwitchRequestArbiter {
         scopes[scope]?.pending != nil
     }
 
+    public var hasAnyPendingRequest: Bool {
+        scopes.values.contains { $0.pending != nil }
+    }
+
     public func submit(
         _ request: StageSwitchRequest,
         executor: @escaping @Sendable (StageSwitchRequest) async throws -> StageSwitchResult
@@ -68,6 +73,7 @@ public actor StageSwitchRequestArbiter {
         if Task.isCancelled {
             return .cancelled
         }
+        submissionGeneration &+= 1
 
         let scope = request.scope
         if scopes[scope]?.activeRequestID == nil {

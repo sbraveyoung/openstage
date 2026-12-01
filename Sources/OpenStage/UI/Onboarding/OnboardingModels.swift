@@ -56,10 +56,18 @@ public final class OnboardingViewModel {
             onLanguageChanged?(selectedLanguage)
         }
     }
-    public var selectedPresetKind: BuiltInShortcutPresetKind = .openStageDefault
+    public var selectedPresetKind: BuiltInShortcutPresetKind = .openStageDefault {
+        didSet {
+            if !isSyncingFromPreferences {
+                didModifyPresetInSession = true
+            }
+        }
+    }
     public var selectedKeyboardFlavor: ShortcutKeyboardFlavor = .standard
     public var selectedStagesBarEdge: StagesBarEdge {
         didSet {
+            guard !isSyncingFromPreferences else { return }
+            didModifyStagesBarEdgeInSession = true
             var config = preferencesStore.stagesBarConfiguration
             config.edge = selectedStagesBarEdge
             preferencesStore.stagesBarConfiguration = config
@@ -99,6 +107,12 @@ public final class OnboardingViewModel {
     public var onTrySnapWheel: (() -> Void)?
     @ObservationIgnored
     public var onTrySwitcher: (() -> Void)?
+    @ObservationIgnored
+    private var isSyncingFromPreferences: Bool = false
+    @ObservationIgnored
+    private var didModifyPresetInSession: Bool = false
+    @ObservationIgnored
+    private var didModifyStagesBarEdgeInSession: Bool = false
 
     public init(
         permissionsManager: PermissionsManager,
@@ -219,6 +233,11 @@ public final class OnboardingViewModel {
     /// Synchronizes observable language & edge selections with `preferencesStore`
     /// and notifies `onLanguageChanged`.
     public func syncFromPreferences() {
+        isSyncingFromPreferences = true
+        defer { isSyncingFromPreferences = false }
+        didModifyPresetInSession = false
+        didModifyStagesBarEdgeInSession = false
+
         let storeLanguage = preferencesStore.languageOverride
         if selectedLanguage != storeLanguage {
             selectedLanguage = storeLanguage
@@ -228,6 +247,14 @@ public final class OnboardingViewModel {
         let storeEdge = preferencesStore.stagesBarConfiguration.edge
         if selectedStagesBarEdge != storeEdge {
             selectedStagesBarEdge = storeEdge
+        }
+        let activePreset = shortcutPresetStore.loadActivePreset()
+        if selectedKeyboardFlavor != activePreset.keyboardFlavor {
+            selectedKeyboardFlavor = activePreset.keyboardFlavor
+        }
+        if let kind = BuiltInShortcutPresetKind(rawValue: activePreset.id),
+           selectedPresetKind != kind {
+            selectedPresetKind = kind
         }
     }
 
@@ -327,12 +354,19 @@ public final class OnboardingViewModel {
     }
 
     public func finishOnboarding() {
-        applyQuickSetupPreset(selectedPresetKind)
-        var config = preferencesStore.stagesBarConfiguration
-        config.edge = selectedStagesBarEdge
-        preferencesStore.stagesBarConfiguration = config
+        let isFirstRun = !preferencesStore.onboardingCompleted
+        if isFirstRun || didModifyPresetInSession {
+            applyQuickSetupPreset(selectedPresetKind)
+        }
+        if isFirstRun || didModifyStagesBarEdgeInSession {
+            var config = preferencesStore.stagesBarConfiguration
+            config.edge = selectedStagesBarEdge
+            preferencesStore.stagesBarConfiguration = config
+            onStagesBarEdgeChanged?(selectedStagesBarEdge)
+        }
+        didModifyPresetInSession = false
+        didModifyStagesBarEdgeInSession = false
         preferencesStore.onboardingCompleted = true
-        onStagesBarEdgeChanged?(selectedStagesBarEdge)
         onCompleted?()
     }
 }

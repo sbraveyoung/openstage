@@ -603,7 +603,10 @@ public final class HotkeyRouter: @unchecked Sendable {
             case bentoPresetCandidate(UUID, suppressionCheck: (@Sendable () -> Bool)?)
             case savedWorkspaceCandidate(UUID, suppressionCheck: (@Sendable () -> Bool)?)
         }
-        let systemCycle = systemWindowCycleBinding()
+        let needsSystemCycleCheck = lock.withLock { state -> Bool in
+            !state.isRecordingShortcut && state.comboToAction[normalized] == .showAppWindowsSwitcher
+        }
+        let systemCycle = needsSystemCycleCheck ? systemWindowCycleBinding() : nil
         let candidate = lock.withLock { state -> RouteResolution? in
             guard !state.isRecordingShortcut else { return nil }
             if let resolved = state.comboToAction[normalized] {
@@ -949,7 +952,17 @@ public final class HotkeyRouter: @unchecked Sendable {
                 case none
             }
             let directCombo = ShortcutKeyCombo(keyCode: snapshot.keyCode, modifiers: effectiveMods).normalizedForMatching
-            let systemCycle = systemWindowCycleBinding()
+            let hasPrimaryModifiers = !effectiveMods.intersection([.command, .option, .control]).isEmpty
+            let needsSystemCycleCheck = lock.withLock { state -> Bool in
+                if hasPrimaryModifiers {
+                    return true
+                }
+                if let explicit = state.actionToCombo[.showAppWindowsSwitcher]?.normalizedForMatching {
+                    return explicit.modifiers.intersection([.command, .option, .control]).isEmpty
+                }
+                return false
+            }
+            let systemCycle = needsSystemCycleCheck ? systemWindowCycleBinding() : nil
             let (switcherResolution, keyboardFlavor, suppressionCheck) = lock.withLock { state -> (SwitcherEventTapResolution, ShortcutKeyboardFlavor, (@Sendable () -> Bool)?) in
                 func matchAction(_ action: ShortcutAction) -> SwitcherEventTapResolution? {
                     guard let bound = Self.resolvedSwitcherCombo(for: action, in: state, systemWindowCycle: systemCycle) else {

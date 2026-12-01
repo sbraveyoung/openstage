@@ -211,6 +211,7 @@ public final class BSPInsertionOverlayController {
             )
             created.ignoresMouseEvents = true
             created.level = .floating
+            created.collectionBehavior = [.ignoresCycle, .transient]
             let hostingView = NSHostingView(rootView: BSPInsertionOverlayView(model: model))
             hostingView.sizingOptions = []
             created.setGlassContent(hostingView)

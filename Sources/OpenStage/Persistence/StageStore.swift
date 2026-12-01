@@ -72,21 +72,31 @@ public extension StageStoring {
 }
 
 /// Linearized, crash-safe Stage store backed by `StageStoreJournal` and `OSAllocatedUnfairLock`.
+/// When `asyncWriteQueueEnabled` is enabled (live desktop app runtime), in-memory snapshots update
+/// synchronously while disk writes coalesce onto a background serial utility queue, eliminating `F_FULLFSYNC` stalls.
 public final class StageStore: StageStoring, @unchecked Sendable {
-    private struct State {
+    private struct State: Sendable {
         var record: StageStoreJournalRecord
         var materializedSnapshot: StageStoreSnapshot
+        var latestGeneration: UInt64 = 0
+        var writtenGeneration: UInt64 = 0
+        var pendingRecordForDisk: StageStoreJournalRecord?
     }
 
     public let journal: StageStoreJournal
+    public let asyncWriteQueueEnabled: Bool
     private let stateLock: OSAllocatedUnfairLock<State>
+    private let diskWriteLock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private let writeQueue = DispatchQueue(label: "com.openstage.persistence.stagestore", qos: .utility)
     private let now: @Sendable () -> Date
 
     public init(
         journal: StageStoreJournal,
+        asyncWriteQueueEnabled: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.journal = journal
+        self.asyncWriteQueueEnabled = asyncWriteQueueEnabled
         self.now = now
         let initial = StageStoreJournalRecord(lastCompactedAt: now())
         self.stateLock = OSAllocatedUnfairLock(
@@ -98,6 +108,7 @@ public final class StageStore: StageStoring, @unchecked Sendable {
         paths: AppSupportPaths = .live(),
         durableFile: DurableFile = DurableFile(),
         configuration: StageStoreJournalConfiguration = StageStoreJournalConfiguration(),
+        asyncWriteQueueEnabled: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         let journal = StageStoreJournal(
@@ -106,15 +117,26 @@ public final class StageStore: StageStoring, @unchecked Sendable {
             configuration: configuration,
             now: now
         )
-        self.init(journal: journal, now: now)
+        self.init(journal: journal, asyncWriteQueueEnabled: asyncWriteQueueEnabled, now: now)
+    }
+
+    /// Drains any pending coalesced background journal writes synchronously onto disk.
+    public func flushPendingWrites() {
+        guard asyncWriteQueueEnabled else { return }
+        writeQueue.sync {
+            flushPendingWriteWork()
+        }
     }
 
     @discardableResult
     public func load() throws -> StageStoreLoadResult {
-        try stateLock.withLock { state in
+        flushPendingWrites()
+        return try stateLock.withLock { state in
             let result = try journal.loadOrCreate()
             state.record = result.record
             state.materializedSnapshot = result.materializedSnapshot
+            state.pendingRecordForDisk = nil
+            state.writtenGeneration = state.latestGeneration
             return result
         }
     }
@@ -326,44 +348,174 @@ public final class StageStore: StageStoring, @unchecked Sendable {
         }
     }
 
+    public func applyBatch(_ operations: [StageJournalOperation]) throws {
+        guard !operations.isEmpty else { return }
+        let pendingDispatch: Bool = try stateLock.withLock { state in
+            try applyOperations(operations, to: &state)
+        }
+        if pendingDispatch {
+            scheduleAsyncWrite()
+        }
+    }
+
     public func commitAtomicSnapshot(_ snapshot: StageStoreSnapshot) throws {
+        if asyncWriteQueueEnabled {
+            stateLock.withLock { state in
+                let record = StageStoreJournalRecord(
+                    schemaVersion: StageStoreJournalRecord.currentSchemaVersion,
+                    lastCompactedAt: now(),
+                    nextSequenceNumber: max(1, state.record.nextSequenceNumber),
+                    snapshot: snapshot,
+                    entries: []
+                )
+                state.record = record
+                state.materializedSnapshot = snapshot
+                state.latestGeneration &+= 1
+                state.pendingRecordForDisk = record
+            }
+            scheduleAsyncWrite()
+            return
+        }
+
         try stateLock.withLock { state in
-            let record = try journal.commitSnapshot(
-                snapshot,
-                nextSequenceNumber: state.record.nextSequenceNumber
-            )
+            let nextSeq = state.record.nextSequenceNumber
+            let record = try diskWriteLock.withLock { _ in
+                try journal.commitSnapshot(
+                    snapshot,
+                    nextSequenceNumber: nextSeq
+                )
+            }
             state.record = record
             state.materializedSnapshot = snapshot
+            state.latestGeneration &+= 1
+            state.writtenGeneration = state.latestGeneration
+            state.pendingRecordForDisk = nil
         }
     }
 
     public func compact() throws {
+        if asyncWriteQueueEnabled {
+            stateLock.withLock { state in
+                var working = state.record
+                working.snapshot = StageStoreJournal.replay(snapshot: working.snapshot, entries: working.entries)
+                working.entries.removeAll(keepingCapacity: false)
+                working.lastCompactedAt = now()
+                state.record = working
+                state.materializedSnapshot = working.snapshot
+                state.latestGeneration &+= 1
+                state.pendingRecordForDisk = working
+            }
+            scheduleAsyncWrite()
+            return
+        }
+
         try stateLock.withLock { state in
-            var working = state.record
-            try journal.compact(&working)
+            let initialWorking = state.record
+            let working = try diskWriteLock.withLock { _ -> StageStoreJournalRecord in
+                var local = initialWorking
+                try journal.compact(&local)
+                return local
+            }
             state.record = working
             state.materializedSnapshot = working.snapshot
+            state.latestGeneration &+= 1
+            state.writtenGeneration = state.latestGeneration
+            state.pendingRecordForDisk = nil
         }
     }
 
     private func applyOperation(_ operation: StageJournalOperation, to state: inout State) throws {
+        let shouldDispatch = try applyOperations([operation], to: &state)
+        if shouldDispatch {
+            scheduleAsyncWrite()
+        }
+    }
+
+    @discardableResult
+    private func applyOperations(_ operations: [StageJournalOperation], to state: inout State) throws -> Bool {
         var workingRecord = state.record
         let prevEntryCount = workingRecord.entries.count
-        _ = try journal.append(operation, to: &workingRecord, autoCompact: true)
+        if asyncWriteQueueEnabled {
+            _ = journal.prepareAppendBatch(operations, to: &workingRecord, autoCompact: true)
+            state.record = workingRecord
+            updateMaterializedSnapshot(in: &state, prevEntryCount: prevEntryCount)
+            state.latestGeneration &+= 1
+            state.pendingRecordForDisk = workingRecord
+            return true
+        }
+
+        let initialWorking = workingRecord
+        workingRecord = try diskWriteLock.withLock { _ -> StageStoreJournalRecord in
+            var local = initialWorking
+            _ = try journal.appendBatch(operations, to: &local, autoCompact: true)
+            return local
+        }
         state.record = workingRecord
+        updateMaterializedSnapshot(in: &state, prevEntryCount: prevEntryCount)
+        state.latestGeneration &+= 1
+        state.writtenGeneration = state.latestGeneration
+        state.pendingRecordForDisk = nil
+        return false
+    }
+
+    private func updateMaterializedSnapshot(in state: inout State, prevEntryCount: Int) {
+        let workingRecord = state.record
         if workingRecord.entries.isEmpty {
-            // Threshold compaction folded everything into `workingRecord.snapshot`.
             state.materializedSnapshot = workingRecord.snapshot
-        } else if workingRecord.entries.count > prevEntryCount, let newest = workingRecord.entries.last {
+        } else if workingRecord.entries.count > prevEntryCount {
+            let added = Array(workingRecord.entries[prevEntryCount...])
             state.materializedSnapshot = StageStoreJournal.replay(
                 snapshot: state.materializedSnapshot,
-                entries: [newest]
+                entries: added
             )
         } else {
             state.materializedSnapshot = StageStoreJournal.replay(
                 snapshot: workingRecord.snapshot,
                 entries: workingRecord.entries
             )
+        }
+    }
+
+    private func scheduleAsyncWrite() {
+        writeQueue.async { [weak self] in
+            self?.flushPendingWriteWork()
+        }
+    }
+
+    private func flushPendingWriteWork() {
+        while true {
+            let nextWork = stateLock.withLock { state -> (record: StageStoreJournalRecord, generation: UInt64)? in
+                guard state.latestGeneration > state.writtenGeneration,
+                      let pending = state.pendingRecordForDisk else {
+                    return nil
+                }
+                return (pending, state.latestGeneration)
+            }
+            guard let nextWork else { return }
+
+            do {
+                try diskWriteLock.withLock { _ in
+                    try journal.durableFile.writeAtomically(nextWork.record, to: journal.fileURL)
+                }
+                stateLock.withLock { state in
+                    if nextWork.generation > state.writtenGeneration {
+                        state.writtenGeneration = nextWork.generation
+                    }
+                    if state.latestGeneration == nextWork.generation {
+                        state.pendingRecordForDisk = nil
+                    }
+                }
+            } catch {
+                stateLock.withLock { state in
+                    if nextWork.generation > state.writtenGeneration {
+                        state.writtenGeneration = nextWork.generation
+                    }
+                    if state.latestGeneration == nextWork.generation {
+                        state.pendingRecordForDisk = nil
+                    }
+                }
+                return
+            }
         }
     }
 }

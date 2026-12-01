@@ -1,9 +1,9 @@
 # OpenStage Development & Verification Checklist
 
-## 1. Architecture & 1:1 Replica Constraints
+## 1. Architecture & Open-Source Invariants
 
-### 1.1 Replica Scope & Toolchain Invariants
-- **1:1 OpenStage 2.3.4 learning replica**: Zero commercial licensing, payment, DRM, activation keys, or account login modules anywhere in source, tests, or resources.
+### 1.1 Scope & Toolchain Invariants
+- **Clean-room GPL-3.0 architecture (`v0.0.1`)**: Zero commercial licensing, payment, DRM, activation keys, telemetry, or account login modules anywhere in source, tests, or resources.
 - **Zero third-party dependencies**: `Package.swift` (`// swift-tools-version: 6.0`, `platforms: [.macOS(.v14)]`) uses only Apple native frameworks (`Foundation`, `AppKit`, `SwiftUI`, `Combine`, `Observation`, `ApplicationServices`, `Carbon`, `IOKit`, `ScreenCaptureKit`, `CoreVideo`, `ServiceManagement`, `Security`, `OSLog`, and `dlopen`/`dlsym` bridges for `SkyLight.framework` and `MultitouchSupport.framework`).
 - **Bundle & URL identity**: `LSUIElement = true`, `CFBundleIdentifier = com.openstage.macos`, `CFBundleShortVersionString = 0.0.1` (`v0.0.1`), `NSPrincipalClass = NSApplication`, URL scheme `openstage://`.
 - **Glass compatibility**: `NSGlassEffectView` (`@available(macOS 26.0, *)`, subviews hosted via `glassView.contentView`) with `NSVisualEffectView` fallback on macOS 14.0–15.x; avoid `effectIsInteractive` unless gated by `#available(macOS 27.0, *)`.

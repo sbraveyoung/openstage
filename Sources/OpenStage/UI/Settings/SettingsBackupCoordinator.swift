@@ -199,7 +199,7 @@ public final class SettingsBackupCoordinator {
                             format: L10n.string(
                                 "error.backup_unknown_snapwheel_action",
                                 language: language,
-                                fallback: "Unknown SnapWheel action identifier “%@”."
+                                fallback: "Unknown SnapDeck action identifier “%@”."
                             ),
                             sector.actionIdentifier
                         )
@@ -212,7 +212,7 @@ public final class SettingsBackupCoordinator {
                                 format: L10n.string(
                                     "error.backup_unknown_snapwheel_action",
                                     language: language,
-                                    fallback: "Unknown SnapWheel action identifier “%@”."
+                                    fallback: "Unknown SnapDeck action identifier “%@”."
                                 ),
                                 sub.actionIdentifier
                             )
@@ -503,9 +503,25 @@ public final class SettingsBackupCoordinator {
         hotkeyRouter?.setSwitcherInterceptionEnabled(preferencesStore.switcherInterceptionEnabled)
         trackpadMonitor?.applyBindings(defaultPreset.gestureBindings)
         try snapWheelConfigStore.resetToDefaults(persist: true)
+        stageWindowPolicy?.setSharedBundleIDs([])
+        for rule in appRoutingRuleStore.allRules() {
+            _ = try? appRoutingRuleStore.deleteRule(id: rule.id, persist: false)
+        }
+        try? appRoutingRuleStore.updateBundleLists(
+            popupBundleIDs: [],
+            stageExcludedBundleIDs: [],
+            tileIgnoredBundleIDs: [],
+            floatingBundleIDs: [],
+            centeredBundleIDs: [],
+            persist: false
+        )
         try? appRoutingRuleStore.replaceAllWindowBehaviorRules([], persist: true)
         windowBehaviorRules.clearAllRuntimeWindowOverrides()
         appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
+        for stageID in tabbedPresetStore.allStageAssignments().keys {
+            try? tabbedPresetStore.clearAssignment(for: stageID, persist: false)
+        }
+        try? tabbedPresetStore.save()
         try displaySpacingConfig.setDefaultRule(.zero)
         for key in displaySpacingConfig.allRuleOverrides().keys {
             try displaySpacingConfig.setRule(nil, forStableKey: key)

@@ -19,6 +19,7 @@ public struct NativeTabGroupStripModel: Identifiable, Sendable, Equatable {
     public let titlesByWindowID: [WindowID: String]
     public let activeWindowID: WindowID?
     public let splitPairs: [NativeTabSplitPair]
+    public let notificationBadgesByWindowID: [WindowID: String]
     public let language: AppLanguage
 
     public init(
@@ -30,6 +31,7 @@ public struct NativeTabGroupStripModel: Identifiable, Sendable, Equatable {
         titlesByWindowID: [WindowID: String],
         activeWindowID: WindowID?,
         splitPairs: [NativeTabSplitPair] = [],
+        notificationBadgesByWindowID: [WindowID: String] = [:],
         language: AppLanguage = .english
     ) {
         self.groupID = groupID
@@ -40,6 +42,7 @@ public struct NativeTabGroupStripModel: Identifiable, Sendable, Equatable {
         self.titlesByWindowID = titlesByWindowID
         self.activeWindowID = activeWindowID
         self.splitPairs = splitPairs
+        self.notificationBadgesByWindowID = notificationBadgesByWindowID
         self.language = language
     }
 
@@ -106,6 +109,15 @@ public struct NativeTabGroupStripOverlayView: View {
                                         Image(systemName: "rectangle.split.2x1")
                                             .font(.system(size: 9.5, weight: .semibold))
                                             .foregroundStyle(.secondary)
+                                    }
+                                    if let badge = model.notificationBadgesByWindowID[wid], !badge.isEmpty {
+                                        Circle()
+                                            .fill(Color(red: 1.0, green: 0.231, blue: 0.188))
+                                            .frame(width: 6.5, height: 6.5)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(Color.black.opacity(0.35), lineWidth: 0.75)
+                                            )
                                     }
                                     Text(
                                         model.titlesByWindowID[wid]
@@ -214,7 +226,10 @@ public struct NativeTabGroupStripOverlayView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help(L10n.string("overlay.native_tab.split_help", language: model.language))
+            .compactHoverTooltip(
+                L10n.string("overlay.native_tab.split_help", language: model.language),
+                placement: .bottom
+            )
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
@@ -487,9 +502,10 @@ public final class NativeTabGroupStripOverlayController {
         groups: [NativeTabGroup],
         windowTitles: [WindowID: String],
         primaryDisplayHeight: CGFloat,
-        stripHeight: CGFloat = 28
+        stripHeight: CGFloat = 28,
+        windowNotificationBadges: [WindowID: String] = [:]
     ) {
-        let validIDs = Set(groups.map(\.id))
+        let validIDs = Set(groups.filter { $0.windowIDs.count >= 2 }.map(\.id))
         for (gid, panel) in panels where !validIDs.contains(gid) {
             panel.detachContentAndClose()
             panels.removeValue(forKey: gid)
@@ -519,8 +535,10 @@ public final class NativeTabGroupStripOverlayController {
                 titlesByWindowID: windowTitles,
                 activeWindowID: group.activeWindowID,
                 splitPairs: group.splitPairs,
+                notificationBadgesByWindowID: windowNotificationBadges,
                 language: language
             )
+            let previousModel = activeModels[group.id]
             activeModels[group.id] = model
             let view = NativeTabGroupStripOverlayView(
                 model: model,
@@ -534,14 +552,16 @@ public final class NativeTabGroupStripOverlayController {
                 onWindowBehavior: { [weak self] wid in self?.onWindowBehavior?(wid) }
             )
             if let existing = panels[group.id] {
-                existing.setFrame(appKitFrame, display: orderPanelsOnScreen)
-                if let existingHosting = hostingViews[group.id] {
-                    existingHosting.rootView = view
-                } else {
-                    let hosting = FirstMouseHostingView(rootView: view)
-                    hosting.sizingOptions = []
-                    existing.setGlassContent(hosting)
-                    hostingViews[group.id] = hosting
+                if previousModel != model || hostingViews[group.id] == nil {
+                    existing.setFrame(appKitFrame, display: orderPanelsOnScreen)
+                    if let existingHosting = hostingViews[group.id] {
+                        existingHosting.rootView = view
+                    } else {
+                        let hosting = FirstMouseHostingView(rootView: view)
+                        hosting.sizingOptions = []
+                        existing.setGlassContent(hosting)
+                        hostingViews[group.id] = hosting
+                    }
                 }
                 if orderPanelsOnScreen {
                     existing.orderFrontRegardless()

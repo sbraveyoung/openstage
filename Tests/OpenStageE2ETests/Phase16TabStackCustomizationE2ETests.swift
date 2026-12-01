@@ -913,7 +913,7 @@ struct Phase16TabStackCustomizationE2ETests {
         harness.settingsViewModel.applyBentoAppearanceStyle(.comfortable)
         #expect(harness.preferencesStore.bentoAppearanceStyle == .comfortable)
         #expect(harness.preferencesStore.bentoPanePadding == 4)
-        #expect(harness.preferencesStore.bentoTabBarPadding == 4)
+        #expect(harness.preferencesStore.bentoTabBarPadding == 0)
         #expect(harness.preferencesStore.bentoPaneOpacity == 1.0)
         #expect(harness.preferencesStore.bentoTabBarOpacity == 0.92)
         #expect(harness.preferencesStore.bentoTabWidthStyle == .wide)
@@ -925,7 +925,7 @@ struct Phase16TabStackCustomizationE2ETests {
         harness.settingsViewModel.applyBentoAppearanceStyle(.compact)
         #expect(harness.preferencesStore.bentoAppearanceStyle == .compact)
         #expect(harness.preferencesStore.bentoPanePadding == 0)
-        #expect(harness.preferencesStore.bentoTabBarPadding == 2)
+        #expect(harness.preferencesStore.bentoTabBarPadding == 0)
         #expect(harness.preferencesStore.bentoPaneOpacity == 1.0)
         #expect(harness.preferencesStore.bentoTabBarOpacity == 0.78)
         #expect(harness.preferencesStore.bentoTabWidthStyle == .narrow)
@@ -1222,7 +1222,7 @@ struct Phase16TabStackCustomizationE2ETests {
 
     // MARK: - Feature #11: New Window Placement Rule (Tier 1 & Tier 2)
 
-    @Test("T1-P16-F11-01: Automatic placement routes new unpinned window into least-populated pane (tie-broken by paneOrder)")
+    @Test("T1-P16-F11-01: Automatic placement routes new unpinned window into active/first pane without auto-balancing")
     func tier1AutomaticPlacementRoutesToLeastPopulatedPane() throws {
         let pane1 = UUID()
         let pane2 = UUID()
@@ -1245,9 +1245,9 @@ struct Phase16TabStackCustomizationE2ETests {
             newWindowPlacement: .automatic
         )
 
-        #expect(states[pane2]?.windowIDs == [w3])
-        #expect(states[pane2]?.activeWindowID == w3)
-        #expect(states[pane1]?.windowIDs == [w1, w2])
+        #expect(states[pane1]?.windowIDs == [w1, w2, w3])
+        #expect(states[pane1]?.activeWindowID == w3)
+        #expect(states[pane2]?.windowIDs == [])
     }
 
     @Test("T1-P16-F11-02: ActivePane placement appends new window as active tab inside activePaneID even when sibling is empty")
@@ -1464,7 +1464,7 @@ struct Phase16TabStackCustomizationE2ETests {
         #expect(states[pane1]?.windowIDs == [w1, w2])
     }
 
-    @Test("T2-P16-F11-03: ActivePane with nil or unknown activePaneID falls back cleanly to least-populated pane")
+    @Test("T2-P16-F11-03: ActivePane with nil or unknown activePaneID falls back cleanly to first pane without auto-balancing")
     func tier2ActivePaneUnknownFallsBackToLeastPopulated() {
         let pane1 = UUID()
         let pane2 = UUID()
@@ -1485,7 +1485,8 @@ struct Phase16TabStackCustomizationE2ETests {
             activePaneID: UUID(),
             newWindowPlacement: .activePane
         )
-        #expect(states[pane2]?.windowIDs == [w2])
+        #expect(states[pane1]?.windowIDs == [w1, w2])
+        #expect(states[pane2]?.windowIDs == [])
     }
 
     @Test("T2-P16-F11-04: Floating and stage-excluded windows are never placed into TabStack panes under any placement rule")

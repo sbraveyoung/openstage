@@ -53,6 +53,7 @@ extension AppContainer {
             previousInitiallyGranted?()
             guard let self else { return }
             self.accessibilityPermissionFlowController.dismiss()
+            self.notificationBadgeMonitor.refreshNow()
             guard self.isStarted, self.runtimeConfiguration.enableLiveInputHooks else { return }
             self.startHotkeyRouterFailSoft()
             self.syncTrackpadGestureMonitorState()
@@ -72,6 +73,7 @@ extension AppContainer {
             previousRecovered?()
             guard let self else { return }
             self.accessibilityPermissionFlowController.dismiss()
+            self.notificationBadgeMonitor.refreshNow()
             guard self.isStarted, self.runtimeConfiguration.enableLiveInputHooks else { return }
             self.startHotkeyRouterFailSoft()
             self.syncTrackpadGestureMonitorState()
@@ -133,6 +135,46 @@ extension AppContainer {
             guard let self else { return }
             _ = self.permissionsManager.requestScreenRecording()
             self.permissionsManager.openSystemSettings(for: .screenRecording)
+        }
+        switcherController.browserTabsLoader = { bundleIdentifier in
+            guard let browser = SupportedBrowser.match(bundleIdentifier: bundleIdentifier) else {
+                return .unsupported
+            }
+            if browser.dialect == .gecko {
+                return .unsupported
+            }
+            let scripting = BrowserTabScripting()
+            let captured = await scripting.captureRunningBrowserTabs(bundleIdentifiers: [bundleIdentifier])
+            if captured.deniedBundleIDs.contains(where: { $0.caseInsensitiveCompare(bundleIdentifier) == .orderedSame }) {
+                return .permissionDenied
+            }
+            let browserDisplay = await WorkspaceRestoreHUDController.browserDisplayName(forBundleID: bundleIdentifier)
+            let items = captured.tabsByBrowser.flatMap(\.tabs).map { entry in
+                SwitcherBrowserTabItem(
+                    id: entry.id,
+                    browserName: browserDisplay,
+                    bundleIdentifier: entry.bundleIdentifier,
+                    windowIndex: entry.windowIndex,
+                    tabIndex: entry.tabIndex,
+                    title: entry.title,
+                    urlString: entry.urlString,
+                    isActive: entry.isActive
+                )
+            }
+            return .loaded(items)
+        }
+        switcherController.onActivateBrowserTab = { tab in
+            let scripting = BrowserTabScripting()
+            return await scripting.activateTab(
+                bundleIdentifier: tab.bundleIdentifier,
+                windowIndex: tab.windowIndex,
+                tabIndex: tab.tabIndex,
+                tabURL: tab.urlString
+            )
+        }
+        switcherController.onOpenAutomationSettings = { [weak self] in
+            self?.switcherController.dismiss()
+            self?.permissionsManager.openSystemSettings(for: .automation)
         }
         menuBarManager.onOpenSettings = { [weak self] in
             _ = self?.settingsWindowController.show(panel: nil)
@@ -510,7 +552,7 @@ extension AppContainer {
             }
         }
 
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
         let excluded = stashedIDs
             .union(inactiveStageWindowIDs.subtracting(activeStageWindowIDs))
             .union(tabStackHiddenWindowIDs)
@@ -546,6 +588,9 @@ extension AppContainer {
                 }
             }
             self?.liveWindowVisibilityController.registerWindows(pidMap)
+            if let self {
+                _ = self.syncNativeFullscreenQuarantine(from: windows)
+            }
             let routing = self?.currentVisibleWindowRoutingContext() ?? (zOrder: [], excludedWindowIDs: [])
             let excludedBundles: Set<String> = self.map {
                 Set($0.popupApps.allBundleIDs()).union($0.stageExcludedApps.allBundleIDs())
@@ -750,10 +795,26 @@ extension AppContainer {
                 self.bspInsertionOverlayController.dismiss()
                 self.bspResizeGhostOverlayController.dismiss()
                 self.bspResizeOverlayController.dismiss()
-                self.presetPaneTabOverlayController.dismiss()
+                let switchedStage = self.stageManager.stage(for: summary.toStageID) ?? self.stageManager.activeStage
+                let activeMonitors = self.activeNonMirroredMonitors()
+                let keepsTabbedOverlays: Bool = {
+                    guard let switchedStage else { return false }
+                    if activeMonitors.isEmpty {
+                        return switchedStage.mode == .tabbedLayout
+                    }
+                    return activeMonitors.contains { monitor in
+                        self.windowBehaviorRules.resolvedDisplayMode(
+                            for: monitor.stableKey,
+                            stageMode: switchedStage.mode
+                        ) == .tabbedLayout
+                    }
+                }()
+                if !keepsTabbedOverlays {
+                    self.presetPaneTabOverlayController.dismiss()
+                }
                 self.tabStackDropOverlayController.dismiss()
                 self.nativeTabGroupStripOverlayController.dismiss()
-                if let switchedStage = self.stageManager.stage(for: summary.toStageID) ?? self.stageManager.activeStage {
+                if let switchedStage {
                     self.stageActivationLayoutTask?.cancel()
                     self.stageActivationLayoutTask = Task { @MainActor [weak self] in
                         guard let self, !Task.isCancelled else { return }
@@ -762,6 +823,7 @@ extension AppContainer {
                 }
                 if self.preferencesStore.stagesBarFlashOnSwitch,
                    !self.desktopExposureMonitor.isExposureActive,
+                   !self.isAnyDisplayOrFocusedWindowInNativeFullscreen(),
                    summary.reason != .stagesBar,
                    summary.reason != .bootstrapRecovery,
                    summary.reason != .continuity,
@@ -787,6 +849,7 @@ extension AppContainer {
                 }
 
             case let .stageModeChanged(stageID, newMode):
+                self.dismissedEmptyTabStageDisplays = self.dismissedEmptyTabStageDisplays.filter { $0.stageID != stageID }
                 let oldMode = self.lastKnownStageModes[stageID] ?? .native
                 self.lastKnownStageModes[stageID] = newMode
                 let isActiveOnAnyDisplay = (stageID == self.stageManager.activeStageID)
@@ -863,11 +926,20 @@ extension AppContainer {
 
     func handleTrackerEventForAutoRetile(_ event: WindowInventoryEvent) {
         switch event {
-        case .windowAdded:
-            if shouldAutoRetileAnyActiveMonitor() {
+        case let .windowAdded(window):
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
+                    if (claimed || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
+                        self.scheduleAutoRetile(delayMilliseconds: 100)
+                    }
+                }
+            } else if shouldAutoRetileAnyActiveMonitor() {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowClosed(window):
+            _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
             _ = removeWindowFromNativeTabGroup(
                 window.windowID,
@@ -877,10 +949,34 @@ extension AppContainer {
             if shouldAutoRetileAnyActiveMonitor() {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
-        case .windowUpdated, .snapshotUpdated:
-            if shouldAutoRetileAnyActiveMonitor(),
-               let signature = currentLayoutSignature(),
-               signature != lastRetileStructureSignature {
+        case let .windowUpdated(window):
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
+                    guard !self.isShutDown, self.shouldAutoRetileAnyActiveMonitor() else { return }
+                    if claimed || self.currentLayoutSignature() != self.lastRetileStructureSignature {
+                        self.scheduleAutoRetile(delayMilliseconds: 100)
+                    }
+                }
+            } else if shouldAutoRetileAnyActiveMonitor(),
+                      let signature = currentLayoutSignature(),
+                      signature != lastRetileStructureSignature {
+                scheduleAutoRetile(delayMilliseconds: 100)
+            }
+        case let .snapshotUpdated(windows):
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: windows)
+                    guard !self.isShutDown, self.shouldAutoRetileAnyActiveMonitor() else { return }
+                    if claimed || self.currentLayoutSignature() != self.lastRetileStructureSignature {
+                        self.scheduleAutoRetile(delayMilliseconds: 100)
+                    }
+                }
+            } else if shouldAutoRetileAnyActiveMonitor(),
+                      let signature = currentLayoutSignature(),
+                      signature != lastRetileStructureSignature {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .focusedWindowChanged(windowID):
@@ -945,12 +1041,15 @@ extension AppContainer {
                             return
                         }
                         await self.windowTracker.refreshAll()
-                        let fullscreenIDs = Set(self.windowTracker.windows.filter(\.isFullscreen).map(\.windowID))
-                        _ = self.nativeFullscreenQuarantine.sync(fullscreenWindowIDs: fullscreenIDs)
+                        _ = self.syncNativeFullscreenQuarantine(from: self.windowTracker.windows)
+                        guard !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+                            return
+                        }
                         guard self.shouldAutoRetileAnyActiveMonitor() else {
                             self.refreshNativeTabGroupStrips()
                             return
                         }
+                        self.lastRequestedFrameByWindowID.removeAll()
                         await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
                         await self.performBoundedDriftRepairIfNeeded()
                     }
@@ -1068,6 +1167,7 @@ extension AppContainer {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                CompactHoverTooltipController.shared.dismiss()
                 if self.tabStackHiddenWindowIDs.remove(windowID) != nil {
                     _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
                 }
@@ -1075,10 +1175,70 @@ extension AppContainer {
             }
         }
 
+        presetPaneTabOverlayController.onClosePaneAllWindows = { [weak self] paneID, windowIDs in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                CompactHoverTooltipController.shared.dismiss()
+                let resolvedContext = self.stageManager.activeStage.flatMap {
+                    self.resolveOverlayPaneContext(overlayPaneID: paneID, active: $0)
+                }
+                for wid in windowIDs {
+                    if self.tabStackHiddenWindowIDs.remove(wid) != nil {
+                        _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+                    }
+                    try? await self.windowAccessibility.closeWindow(wid)
+                }
+                await self.windowTracker.refreshNow()
+                if let resolved = resolvedContext {
+                    let effectiveMode = self.windowBehaviorRules.resolvedDisplayMode(
+                        for: resolved.monitor.stableKey,
+                        stageMode: resolved.stage.mode
+                    )
+                    if let config = self.resolvedPresetAndTabConfig(
+                        for: resolved.stage,
+                        displayKey: resolved.monitor.stableKey,
+                        effectiveMode: effectiveMode
+                    ), !config.preset.isLockedStructure, config.preset.rootNode.paneCount > 1 {
+                        await self.handlePresetRemovePane(paneID: paneID)
+                        return
+                    }
+                    self.dismissedEmptyTabStageDisplays.insert(resolved.sdKey)
+                    if var paneMap = self.bentoPaneStatesByStageDisplay[resolved.sdKey],
+                       var paneState = paneMap[resolved.realPaneID] {
+                        paneState.windowIDs.removeAll { windowIDs.contains($0) }
+                        paneState.mruWindowIDs.removeAll { windowIDs.contains($0) }
+                        paneState.activeTabIndex = 0
+                        paneState.syncLauncherState()
+                        paneMap[resolved.realPaneID] = paneState
+                        self.bentoPaneStatesByStageDisplay[resolved.sdKey] = paneMap
+                    }
+                }
+                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+            }
+        }
+
         presetPaneTabOverlayController.onMinimizeWindow = { [weak self] windowID in
             guard let self else { return }
             Task { @MainActor [weak self] in
+                CompactHoverTooltipController.shared.dismiss()
                 await self?.minimizeWindowViaAXThread(windowID)
+            }
+        }
+
+        presetPaneTabOverlayController.onMinimizePaneAllWindows = { [weak self] _, windowIDs in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                CompactHoverTooltipController.shared.dismiss()
+                for wid in windowIDs {
+                    if self.tabStackHiddenWindowIDs.remove(wid) != nil {
+                        _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+                    }
+                    await self.minimizeWindowViaAXThread(wid)
+                }
+                await self.windowTracker.refreshNow()
+                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
             }
         }
 
@@ -1092,7 +1252,7 @@ extension AppContainer {
         presetPaneTabOverlayController.onToggleNativeFullscreen = { [weak self] windowID in
             guard let self else { return }
             Task { @MainActor [weak self] in
-                _ = try? await self?.windowAccessibility.toggleWindowFullscreen(windowID)
+                _ = await self?.toggleWindowNativeFullscreen(windowID)
             }
         }
 
@@ -1199,11 +1359,49 @@ extension AppContainer {
                 }
             }
         }
+        presetPaneTabOverlayController.onToggleVerticalTabs = { [weak self] paneID in
+            guard let self else { return }
+            let currentPlacement = self.presetPaneTabOverlayController.activeModels[paneID]?.placement
+                ?? self.preferencesStore.bentoTabBarPlacement
+            if currentPlacement == .left || currentPlacement == .right {
+                if self.preferencesStore.bentoTabBarPlacement == .left
+                    || self.preferencesStore.bentoTabBarPlacement == .right {
+                    self.preferencesStore.bentoTabBarPlacement = .top
+                }
+                self.preferencesStore.bentoSinglePaneVerticalTabs = false
+            } else {
+                if self.preferencesStore.bentoTabBarPlacement == .bottom {
+                    self.preferencesStore.bentoTabBarPlacement = .top
+                }
+                self.preferencesStore.bentoSinglePaneVerticalTabs = true
+            }
+            self.syncPresetTabOverlayAppearance()
+            self.lastRetileStructureSignature = nil
+            Task { @MainActor [weak self] in
+                await self?.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+            }
+        }
+        presetPaneTabOverlayController.onToggleVerticalRailCompact = { [weak self] _ in
+            guard let self else { return }
+            self.preferencesStore.bentoTabBarDisplayMode =
+                (self.preferencesStore.bentoTabBarDisplayMode == .iconsOnly) ? .iconAndTitle : .iconsOnly
+            self.syncPresetTabOverlayAppearance()
+            self.lastRetileStructureSignature = nil
+            Task { @MainActor [weak self] in
+                await self?.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+            }
+        }
         nativeTabGroupStripOverlayController.onWindowBehavior = { [weak self] windowID in
             self?.presentWindowBehaviorPopover(for: windowID, anchorPoint: nil, monitor: nil)
         }
         stagesBarController.onWindowBehavior = { [weak self] windowID in
             self?.presentWindowBehaviorPopover(for: windowID, anchorPoint: nil, monitor: nil)
+        }
+        stagesBarController.isNativeFullscreenActiveProvider = { [weak self] in
+            self?.isAnyDisplayOrFocusedWindowInNativeFullscreen() ?? false
+        }
+        menuBarManager.isNativeFullscreenActiveProvider = { [weak self] in
+            self?.isAnyDisplayOrFocusedWindowInNativeFullscreen() ?? false
         }
     }
 
@@ -1220,7 +1418,7 @@ extension AppContainer {
             action = shortcutAction
         case .bentoPreset:
             action = .setModeBentoBox
-        case .togglePaneZoom:
+        case .togglePaneZoom, .toggleNativeFullscreen:
             action = nil
         case .moveToStage, .switchStage, .userAction, .moveToPane, .moveToDisplay, .openWindowBehaviorPopover, .openWindowStagesPicker, .submenuOnly:
             action = nil
@@ -1372,18 +1570,20 @@ extension AppContainer {
                     SnapWheelSector(
                         id: UUID(uuidString: "52000000-0000-4000-8000-000000000001")!,
                         orderIndex: subItems.count,
-                        label: "Next Stage",
+                        label: L10n.string("snapwheel.sector.next_stage", language: lang, fallback: "Next Stage"),
                         iconName: "arrow.right.circle",
-                        action: .shortcut(.moveFocusedWindowToNextStage)
+                        action: .shortcut(.moveFocusedWindowToNextStage),
+                        localizationKeyOverride: "snapwheel.sector.next_stage"
                     )
                 )
                 subItems.append(
                     SnapWheelSector(
                         id: UUID(uuidString: "52000000-0000-4000-8000-000000000002")!,
                         orderIndex: subItems.count,
-                        label: "Previous Stage",
+                        label: L10n.string("snapwheel.sector.prev_stage", language: lang, fallback: "Previous Stage"),
                         iconName: "arrow.left.circle",
-                        action: .shortcut(.moveFocusedWindowToPreviousStage)
+                        action: .shortcut(.moveFocusedWindowToPreviousStage),
+                        localizationKeyOverride: "snapwheel.sector.prev_stage"
                     )
                 )
 
@@ -1407,7 +1607,8 @@ extension AppContainer {
                     orderIndex: subItems.count,
                     label: "New Stage",
                     iconName: "plus.circle",
-                    action: .shortcut(.moveFocusedWindowToNewStage)
+                    action: .shortcut(.moveFocusedWindowToNewStage),
+                    localizationKeyOverride: "snapwheel.sector.new_stage"
                 )
             )
             if stages.count > 1 {
@@ -1467,8 +1668,27 @@ extension AppContainer {
                         localizationKeyOverride: "window_behavior.menu_item"
                     )
                 )
-                updated.outerSectors[moreIdx].subItems = moreSubItems
             }
+            let nativeFullscreenActionID = UUID(uuidString: "52000000-0000-4000-8000-000000000110")!
+            if !moreSubItems.contains(where: { $0.action == .toggleNativeFullscreen }),
+               moreSubItems.count < SnapWheelConfiguration.maxSubItemCount {
+                let fullscreenTitle = L10n.string(
+                    "snapwheel.action.native_fullscreen",
+                    language: lang,
+                    fallback: "macOS Full Screen"
+                )
+                moreSubItems.append(
+                    SnapWheelSector(
+                        id: nativeFullscreenActionID,
+                        orderIndex: moreSubItems.count,
+                        label: fullscreenTitle,
+                        iconName: "macwindow.on.rectangle",
+                        action: .toggleNativeFullscreen,
+                        localizationKeyOverride: "snapwheel.action.native_fullscreen"
+                    )
+                )
+            }
+            updated.outerSectors[moreIdx].subItems = moreSubItems
         }
 
         // Feature #16: TabStack Context Adaptation (only unmodified default twoRingPreset sectors; user-customized slots untouched)
@@ -1569,6 +1789,43 @@ extension AppContainer {
             }
         }
 
+        // Feature #8 (Round 7): 12 o'clock sector fans out Desktop Fill / Zoom + macOS Native Full Screen.
+        let defaultMaximizeSector = SnapWheelConfiguration.twoRingPreset.outerSectors.first
+        if let defaultMax = defaultMaximizeSector,
+           let maxIdx = updated.outerSectors.firstIndex(where: { $0.id == Self.twoRingMaximizeSectorID }),
+           updated.outerSectors[maxIdx].subItems.isEmpty
+               || updated.outerSectors[maxIdx].subItems.contains(where: { $0.action == .toggleNativeFullscreen }) {
+            let primarySubItem: SnapWheelSector
+            if effectiveMode == .tabbedLayout {
+                primarySubItem = SnapWheelSector(
+                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000111")!,
+                    orderIndex: 0,
+                    label: updated.outerSectors[maxIdx].label,
+                    iconName: updated.outerSectors[maxIdx].effectiveSymbolName,
+                    action: .togglePaneZoom,
+                    localizationKeyOverride: updated.outerSectors[maxIdx].localizationKeyOverride
+                )
+            } else {
+                primarySubItem = SnapWheelSector(
+                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000111")!,
+                    orderIndex: 0,
+                    label: L10n.string("snapwheel.action.fill_desktop", language: lang, fallback: "Fill Desktop"),
+                    iconName: defaultMax.effectiveSymbolName,
+                    action: .snapZone(.maximize),
+                    localizationKeyOverride: "snapwheel.action.fill_desktop"
+                )
+            }
+            let nativeFullscreenItem = SnapWheelSector(
+                id: UUID(uuidString: "52000000-0000-4000-8000-000000000112")!,
+                orderIndex: 1,
+                label: L10n.string("snapwheel.action.native_fullscreen", language: lang, fallback: "macOS Full Screen"),
+                iconName: "macwindow.on.rectangle",
+                action: .toggleNativeFullscreen,
+                localizationKeyOverride: "snapwheel.action.native_fullscreen"
+            )
+            updated.outerSectors[maxIdx].subItems = [primarySubItem, nativeFullscreenItem]
+        }
+
         let maxStageSwitchItems = max(1, SnapWheelConfiguration.maxSubItemCount - 3)
         let currentStageIDForMon = resolvedMon.flatMap { stageManager.activeStage(forDisplayKey: $0.stableKey)?.id }
             ?? stageForMon?.id
@@ -1592,18 +1849,20 @@ extension AppContainer {
                     SnapWheelSector(
                         id: UUID(uuidString: "52000000-0000-4000-8000-000000000004")!,
                         orderIndex: subItems.count,
-                        label: "Next Stage",
+                        label: L10n.string("snapwheel.sector.next_stage", language: lang, fallback: "Next Stage"),
                         iconName: "arrow.right.circle",
-                        action: .shortcut(.nextStage)
+                        action: .shortcut(.nextStage),
+                        localizationKeyOverride: "snapwheel.sector.next_stage"
                     )
                 )
                 subItems.append(
                     SnapWheelSector(
                         id: UUID(uuidString: "52000000-0000-4000-8000-000000000005")!,
                         orderIndex: subItems.count,
-                        label: "Previous Stage",
+                        label: L10n.string("snapwheel.sector.prev_stage", language: lang, fallback: "Previous Stage"),
                         iconName: "arrow.left.circle",
-                        action: .shortcut(.previousStage)
+                        action: .shortcut(.previousStage),
+                        localizationKeyOverride: "snapwheel.sector.prev_stage"
                     )
                 )
             }
@@ -1611,9 +1870,10 @@ extension AppContainer {
                 SnapWheelSector(
                     id: UUID(uuidString: "52000000-0000-4000-8000-000000000006")!,
                     orderIndex: subItems.count,
-                    label: "New Stage",
+                    label: L10n.string("snapwheel.sector.new_stage", language: lang, fallback: "New Stage"),
                     iconName: "plus.circle",
-                    action: .shortcut(.createStage)
+                    action: .shortcut(.createStage),
+                    localizationKeyOverride: "snapwheel.sector.new_stage"
                 )
             )
             updated.outerSectors[switchIdx].subItems = subItems
@@ -1624,14 +1884,15 @@ extension AppContainer {
             let activeMode = effectiveMode
             let assignedPresetID = (stageForMon?.id ?? activeStageID).flatMap { tabbedPresetStore.assignedPresetID(for: $0) }
                 ?? tabbedPresetStore.allPresets().first?.id
-            let modeDisplayName: String = switch effectiveMode {
-            case .native: L10n.string("mode.native", language: lang, fallback: "macOS Native")
-            case .bentoBox: L10n.string("mode.bento_box", language: lang, fallback: "Bento Box")
-            case .tabbedLayout: L10n.string("mode.tabstack", language: lang, fallback: "TabStack")
+            let modeKey: String = switch effectiveMode {
+            case .native: "mode.native"
+            case .bentoBox: "mode.bento_box"
+            case .tabbedLayout: "mode.tabstack"
             }
+            let modeDisplayName = L10n.string(modeKey, language: lang)
             let baseModesTitle = L10n.string("snapwheel.sector.window_modes_menu", language: lang, fallback: "Window Modes…")
             updated.outerSectors[modeIdx].label = "\(baseModesTitle) (\(modeDisplayName))"
-            updated.outerSectors[modeIdx].localizationKeyOverride = ""
+            updated.outerSectors[modeIdx].localizationKeyOverride = "compound:snapwheel.sector.window_modes_menu|\(modeKey)"
 
             var subItems: [SnapWheelSector] = [
                 SnapWheelSector(
@@ -1639,62 +1900,70 @@ extension AppContainer {
                     orderIndex: 0,
                     label: L10n.string("mode.native", language: lang, fallback: "macOS Native"),
                     iconName: activeMode == .native ? "checkmark.circle.fill" : "macwindow",
-                    action: .shortcut(.setModeNative)
+                    action: .shortcut(.setModeNative),
+                    localizationKeyOverride: "mode.native"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "51000000-0000-4000-8000-000000001082")!,
                     orderIndex: 1,
-                    label: L10n.string("mode.bento_box", language: lang, fallback: "Bento Box"),
+                    label: L10n.string("mode.bento_box", language: lang, fallback: "TileGrid"),
                     iconName: activeMode == .bentoBox ? "checkmark.circle.fill" : "rectangle.grid.2x2",
-                    action: .shortcut(.setModeBentoBox)
+                    action: .shortcut(.setModeBentoBox),
+                    localizationKeyOverride: "mode.bento_box"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "51000000-0000-4000-8000-000000001083")!,
                     orderIndex: 2,
                     label: L10n.string("mode.tabstack", language: lang, fallback: "TabStack"),
                     iconName: activeMode == .tabbedLayout ? "checkmark.circle.fill" : "rectangle.topthird.inset.filled",
-                    action: .shortcut(.setModeTabbedLayout)
+                    action: .shortcut(.setModeTabbedLayout),
+                    localizationKeyOverride: "mode.tabstack"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "52000000-0000-4000-8000-000000000101")!,
                     orderIndex: 3,
                     label: L10n.string("settings.bento_box.region_full_screen", language: lang, fallback: "Full Screen"),
                     iconName: "arrow.up.left.and.arrow.down.right",
-                    action: .snapZone(.maximize)
+                    action: .snapZone(.maximize),
+                    localizationKeyOverride: "settings.bento_box.region_full_screen"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "52000000-0000-4000-8000-000000000102")!,
                     orderIndex: 4,
                     label: L10n.string("settings.bento_box.region_center", language: lang, fallback: "Center"),
                     iconName: "rectangle.center.inset.filled",
-                    action: .snapZone(.center)
+                    action: .snapZone(.center),
+                    localizationKeyOverride: "settings.bento_box.region_center"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "52000000-0000-4000-8000-000000000103")!,
                     orderIndex: 5,
                     label: L10n.string("settings.bento_box.region_left_two_thirds", language: lang, fallback: "Left Two-Thirds"),
                     iconName: "rectangle.lefthalf.inset.filled",
-                    action: .snapZone(.leftTwoThirds)
+                    action: .snapZone(.leftTwoThirds),
+                    localizationKeyOverride: "settings.bento_box.region_left_two_thirds"
                 ),
                 SnapWheelSector(
                     id: UUID(uuidString: "52000000-0000-4000-8000-000000000104")!,
                     orderIndex: 6,
                     label: L10n.string("settings.bento_box.region_right_two_thirds", language: lang, fallback: "Right Two-Thirds"),
                     iconName: "rectangle.righthalf.inset.filled",
-                    action: .snapZone(.rightTwoThirds)
+                    action: .snapZone(.rightTwoThirds),
+                    localizationKeyOverride: "settings.bento_box.region_right_two_thirds"
                 )
             ]
 
             let remainingSlots = max(0, SnapWheelConfiguration.maxSubItemCount - subItems.count)
             for preset in tabbedPresetStore.allPresets().prefix(remainingSlots) {
                 let isAssigned = preset.id == assignedPresetID
+                let displayName = L10n.localizedPresetName(id: preset.id, fallbackName: preset.name, language: lang)
                 subItems.append(
                     SnapWheelSector(
                         id: preset.id,
                         orderIndex: subItems.count,
-                        label: isAssigned ? "• \(preset.name)" : preset.name,
+                        label: isAssigned ? "• \(displayName)" : displayName,
                         iconName: isAssigned ? "checkmark.circle.fill" : "rectangle.grid.2x2",
-                        action: .bentoPreset(presetID: preset.id, label: preset.name)
+                        action: .bentoPreset(presetID: preset.id, label: displayName)
                     )
                 )
             }

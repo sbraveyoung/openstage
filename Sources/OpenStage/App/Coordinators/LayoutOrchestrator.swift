@@ -60,7 +60,11 @@ extension AppContainer {
                 if stageManager.isWindowCurrentlyVisibleInStage(focused, stageID: containingStage.id) {
                     return focused
                 }
-            } else {
+            } else if let tracked = windowTracker.window(for: focused),
+                      !tracked.isMinimized,
+                      !tracked.isHiddenByApp,
+                      !WindowBehaviorRules.isHelperOrBackgroundBundleID(tracked.bundleIdentifier),
+                      !WindowBehaviorRules.isExcludedSubrole(tracked.fingerprint.subrole) {
                 return focused
             }
         }
@@ -141,12 +145,13 @@ extension AppContainer {
 
     func framesSnapshot(for stage: Stage) -> [WindowID: CGRect] {
         let displayBounds = activeNonMirroredMonitors().map(\.frame)
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
         var frames: [WindowID: CGRect] = [:]
         for wid in stage.windows {
             if let tracked = windowTracker.window(for: wid) {
                 let isParked = !displayBounds.isEmpty && liveWindowFrameParker.isFrameCornerParked(tracked.frame, in: displayBounds)
-                if (isParked || stashedIDs.contains(wid)),
+                let isPendingSwitchRestore = stageManager.hasPendingSwitchFrameRestoration(for: wid)
+                if (isParked || stashedIDs.contains(wid) || isPendingSwitchRestore),
                    let persisted = stage.windowRecords[wid]?.lastKnownFrame {
                     frames[wid] = persisted.cgRect
                 } else {
@@ -458,22 +463,121 @@ extension AppContainer {
         }
 
         guard let wid = targetWindowID else { return false }
-        pushUndoSnapshot(reason: "snap:\(zone.rawValue)", for: stageForMon)
-        if preferencesStore.springAnimationEnabled {
-            let current = currentStageFramesSnapshot()
-            let bundleID = windowTracker.window(for: wid)?.bundleIdentifier
-            _ = tileAnimator.setTargets([wid: frame], currentFrames: current, bundleIDs: [wid: bundleID], animated: true)
-        } else {
-            _ = try? await windowAccessibility.applyFrame(frame, to: wid, animated: false)
+        let trackedTarget = windowTracker.window(for: wid)
+        let ownerStageID = stageForMon?.id ?? stageManager.stageContaining(windowID: wid)?.id
+        let resolvedPID = trackedTarget?.pid ?? stageForMon?.windowRecords[wid]?.pid ?? 0
+        if resolvedPID > 0 {
+            windowAccessibility.registerWindow(wid, pid: resolvedPID)
         }
-        showSnapToastAndHighlight(zone: zone, frame: frame, monitor: monitor)
+        if trackedTarget?.isMinimized == true {
+            await windowAccessibility.unminimizeWindow(wid, pid: resolvedPID > 0 ? resolvedPID : nil)
+        }
+        let resolvedEffectiveMode = stageForMon.map {
+            windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: $0.mode)
+        } ?? preferencesStore.defaultWindowMode
+        if resolvedEffectiveMode == .native {
+            driftRepairScheduler.removeExpectedFrame(for: wid)
+        }
+
+        pushUndoSnapshot(reason: "snap:\(zone.rawValue)", for: stageForMon)
+
+        var appliedFrame = frame
+        if preferencesStore.springAnimationEnabled {
+            var current = allActiveDisplayFramesSnapshot()
+            if current[wid] == nil {
+                if let fallbackFrame = trackedTarget?.frame ?? stageForMon?.windowRecords[wid]?.lastKnownFrame?.cgRect {
+                    current[wid] = fallbackFrame
+                }
+            }
+            let bundleID = trackedTarget?.bundleIdentifier ?? stageForMon?.windowRecords[wid]?.bundleIdentifier
+            let started = tileAnimator.setTargets([wid: frame], currentFrames: current, bundleIDs: [wid: bundleID], animated: true)
+            if !started || (runtimeConfiguration.enableDisplayLink && !tileAnimator.isDisplayLinkRunning) {
+                if let result = try? await windowAccessibility.applyFrame(frame, to: wid, animated: false),
+                   let directApplied = result.appliedFrame {
+                    appliedFrame = directApplied
+                }
+            } else if runtimeConfiguration.enableDisplayLink {
+                let targetPID = resolvedPID > 0 ? resolvedPID : nil
+                let targetDisplayKey = monitor.stableKey
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    for _ in 0..<11 {
+                        if self.isShutDown || !self.tileAnimator.isAnimating {
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(40))
+                    }
+                    guard !self.isShutDown,
+                          self.lastRequestedFrameByWindowID[wid] == frame else {
+                        return
+                    }
+                    let observedFrame: CGRect? = if let liveSnapshot = try? await self.windowAccessibility.readWindowSnapshot(windowID: wid, pid: targetPID) {
+                        liveSnapshot.frame
+                    } else {
+                        self.windowTracker.window(for: wid)?.frame
+                    }
+                    let needsFallback: Bool = {
+                        guard let observedFrame else { return true }
+                        return abs(observedFrame.origin.x - frame.origin.x) > 4.0
+                            || abs(observedFrame.origin.y - frame.origin.y) > 4.0
+                            || abs(observedFrame.width - frame.width) > 4.0
+                            || abs(observedFrame.height - frame.height) > 4.0
+                    }()
+                    if needsFallback {
+                        if self.tileAnimator.activeWindowIDs.contains(wid) {
+                            self.tileAnimator.cancelAll()
+                        }
+                        if let directResult = try? await self.windowAccessibility.applyFrame(frame, to: wid, animated: false) {
+                            let correctedFrame = directResult.appliedFrame ?? frame
+                            self.lastRequestedFrameByWindowID[wid] = correctedFrame
+                            self.windowTracker.recordAppliedFrame(correctedFrame, for: wid)
+                            if let ownerStageID {
+                                self.stageManager.updateWindowFrameRecord(
+                                    wid,
+                                    inStageID: ownerStageID,
+                                    frame: PersistedRect(correctedFrame),
+                                    displayKey: targetDisplayKey
+                                )
+                            }
+                        }
+                    } else if let observedFrame {
+                        self.windowTracker.recordAppliedFrame(observedFrame, for: wid)
+                        if let ownerStageID {
+                            self.stageManager.updateWindowFrameRecord(
+                                wid,
+                                inStageID: ownerStageID,
+                                frame: PersistedRect(observedFrame),
+                                displayKey: targetDisplayKey
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            if let result = try? await windowAccessibility.applyFrame(frame, to: wid, animated: false),
+               let directApplied = result.appliedFrame {
+                appliedFrame = directApplied
+            }
+        }
+
+        lastRequestedFrameByWindowID[wid] = appliedFrame
+        windowTracker.recordAppliedFrame(appliedFrame, for: wid)
+        if let ownerStageID {
+            stageManager.updateWindowFrameRecord(
+                wid,
+                inStageID: ownerStageID,
+                frame: PersistedRect(appliedFrame),
+                displayKey: monitor.stableKey
+            )
+        }
+        showSnapToastAndHighlight(zone: zone, frame: appliedFrame, monitor: monitor)
         return true
     }
 
     private func showSnapToastAndHighlight(zone: SnapZone, frame: CGRect, monitor: MonitorSnapshot) {
         if runtimeConfiguration.orderPanelsOnScreen {
             tileToastController.show(
-                title: zone.displayTitle,
+                title: L10n.localizedTitle(for: zone, language: preferencesStore.languageOverride),
                 symbolName: zone.symbolName,
                 duration: 1.0,
                 onScreen: monitor.appKitVisibleFrame
@@ -593,6 +697,7 @@ extension AppContainer {
         _ preset: BentoPreset,
         sdKey: StageDisplayKey,
         in safeArea: CGRect,
+        zoomedSafeArea: CGRect? = nil,
         gap: CGFloat,
         paneStates: [UUID: BentoPaneRuntimeState],
         tabBarHeight: CGFloat,
@@ -619,12 +724,14 @@ extension AppContainer {
                 ),
                 canvasBounds: BentoPreset.fullScreenCanvasBounds
             )
+            var zoomedTabConfig = tbConfig
+            zoomedTabConfig.panePadding = 0
             let solved = bentoSolver.solve(
                 preset: zoomedPreset,
-                in: safeArea,
-                gap: gap,
+                in: zoomedSafeArea ?? safeArea,
+                gap: 0,
                 paneStates: [descriptor.id: zoomedState],
-                tabBarConfig: tbConfig
+                tabBarConfig: zoomedTabConfig
             )
             var hiddenSiblings = Set<WindowID>()
             for (otherPaneID, state) in paneStates where otherPaneID != zoomedID {
@@ -711,13 +818,21 @@ extension AppContainer {
     }
 
     func currentTabBarLayoutConfig(
-        for _: BentoPreset?,
+        for preset: BentoPreset?,
         reserveOverride: Bool? = nil,
         heightOverride: CGFloat? = nil
     ) -> BentoTabBarLayoutConfig {
         let reserve = reserveOverride ?? preferencesStore.bentoReserveTabBarSpace
+        let effectivePlacement: PresetTabBarPlacement = {
+            if preferencesStore.bentoSinglePaneVerticalTabs,
+               preferencesStore.bentoTabBarPlacement == .top,
+               preset?.rootNode.allPaneIDs.count == 1 {
+                return .left
+            }
+            return preferencesStore.bentoTabBarPlacement
+        }()
         return BentoTabBarLayoutConfig(
-            placement: preferencesStore.bentoTabBarPlacement,
+            placement: effectivePlacement,
             displayMode: preferencesStore.bentoTabBarDisplayMode,
             tabBarHeight: heightOverride ?? CGFloat(preferencesStore.bentoTabBarHeight),
             verticalBarWidth: CGFloat(preferencesStore.bentoTabBarWidth),
@@ -1162,7 +1277,7 @@ extension AppContainer {
             await restoreSavedNativeFramesIfNeeded(for: switchedStage)
         }
         if shouldAutoRetileAnyActiveMonitor() {
-            await retileActiveStage(forceInNativeMode: false, recordUndo: false)
+            await retileActiveStage(forceInNativeMode: false, recordUndo: false, activateFocusedTab: true)
         } else {
             restoreAllTabStackHiddenWindows()
             lastRetileStructureSignature = currentLayoutSignature()
@@ -1355,16 +1470,16 @@ extension AppContainer {
             return
         }
 
-        var paneIdx = 0
-        for group in groups {
+        var touchedMonitorsBySDKey: [StageDisplayKey: MonitorSnapshot] = [:]
+        for (idx, group) in groups.enumerated() {
             let targetMon = monitors.first(where: { $0.stableKey == group.displayStableKey })
                 ?? monitors.first(where: { $0.frame.intersects(group.frame) })
                 ?? monitors.first
             guard let targetMon else { continue }
             let sdKey = StageDisplayKey(stageID: stage.id, displayKey: targetMon.stableKey)
+            touchedMonitorsBySDKey[sdKey] = targetMon
             var paneStates = bentoPaneStatesByStageDisplay[sdKey] ?? bentoSolver.initialPaneStates(for: config.preset)
-            let desc = descriptors[paneIdx % descriptors.count]
-            paneIdx += 1
+            let desc = descriptors[idx % descriptors.count]
             var state = paneStates[desc.id] ?? BentoPaneRuntimeState(id: desc.id, title: desc.title, pinnedBundleIDs: desc.pinnedBundleIDs)
             for wid in group.windowIDs where !paneStates.values.contains(where: { $0.windowIDs.contains(wid) }) {
                 state.windowIDs.append(wid)
@@ -1379,6 +1494,37 @@ extension AppContainer {
             for wid in group.windowIDs {
                 _ = try? nativeTabGroupController.removeWindow(wid)
             }
+        }
+        let trackedByID = Dictionary(windowTracker.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        for (sdKey, mon) in touchedMonitorsBySDKey {
+            guard var paneStates = bentoPaneStatesByStageDisplay[sdKey] else { continue }
+            var assigned = Set(paneStates.values.flatMap(\.windowIDs))
+            for wid in stage.windows where !assigned.contains(wid) {
+                guard let tracked = trackedByID[wid],
+                      resolvedMonitor(for: tracked, in: monitors)?.stableKey == mon.stableKey,
+                      !tracked.isFullscreen,
+                      !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) else {
+                    continue
+                }
+                let decision = windowBehaviorRules.evaluate(
+                    WindowLayoutCandidate(trackedWindow: tracked),
+                    stageMode: .tabbedLayout,
+                    displayStableKey: mon.stableKey
+                )
+                guard decision.isTileEligible else { continue }
+                guard let emptyDesc = descriptors.first(where: { (paneStates[$0.id]?.windowIDs.isEmpty ?? true) }) else {
+                    break
+                }
+                var emptyState = paneStates[emptyDesc.id]
+                    ?? BentoPaneRuntimeState(id: emptyDesc.id, title: emptyDesc.title, pinnedBundleIDs: emptyDesc.pinnedBundleIDs)
+                emptyState.windowIDs.append(wid)
+                emptyState.activeTabIndex = 0
+                emptyState.recordMRUFocus(wid)
+                emptyState.syncLauncherState()
+                paneStates[emptyDesc.id] = emptyState
+                assigned.insert(wid)
+            }
+            bentoPaneStatesByStageDisplay[sdKey] = paneStates
         }
         refreshNativeTabGroupStrips()
     }
@@ -1632,12 +1778,13 @@ extension AppContainer {
         forceInNativeMode: Bool = false,
         recordUndo: Bool = true,
         undoTargetStage: Stage? = nil,
-        stageModeOverrideForActive: DefaultWindowMode? = nil
+        stageModeOverrideForActive: DefaultWindowMode? = nil,
+        activateFocusedTab: Bool = false
     ) async {
         autoRetileTask?.cancel()
         autoRetileTask = nil
         guard !desktopExposureMonitor.isExposureActive,
-              !nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() else {
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
             presetPaneTabOverlayController.dismiss()
             bspResizeOverlayController.dismiss()
             bspResizeGhostOverlayController.dismiss()
@@ -1747,8 +1894,16 @@ extension AppContainer {
                let activePreset = tabbedPresetStore.assignedPreset(for: stage.id) ?? tabbedPresetStore.allPresets().first {
                 let previousPresetID = lastKnownBentoPresetIDByStage[stage.id]
                 if let previousPresetID, previousPresetID != activePreset.id {
-                    for key in bentoPaneStatesByStageDisplay.keys where key.stageID == stage.id {
-                        bentoPaneStatesByStageDisplay.removeValue(forKey: key)
+                    let previousPreset = lastKnownBentoPresetByStage[stage.id]
+                        ?? tabbedPresetStore.preset(id: previousPresetID)
+                    for key in Array(bentoPaneStatesByStageDisplay.keys) where key.stageID == stage.id {
+                        if let oldStates = bentoPaneStatesByStageDisplay[key] {
+                            bentoPaneStatesByStageDisplay[key] = bentoSolver.migratePaneStates(
+                                from: oldStates,
+                                oldPreset: previousPreset,
+                                to: activePreset
+                            )
+                        }
                     }
                 }
                 lastKnownBentoPresetIDByStage[stage.id] = activePreset.id
@@ -1758,6 +1913,8 @@ extension AppContainer {
 
         let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitorManager.connectedMonitors())
         var combinedPanes: [BentoSolvedPane] = []
+        var combinedPlacementByPaneID: [UUID: PresetTabBarPlacement] = [:]
+        var combinedSinglePaneIDs = Set<UUID>()
         var combinedBentoHandles: [BentoSplitHandle] = []
         var combinedResizeHandles: [TileSplitHandle] = []
         var allTargets: [WindowID: CGRect] = [:]
@@ -1912,6 +2069,9 @@ extension AppContainer {
                     let decision = windowBehaviorRules.evaluate(candidate, stageMode: effectiveMode, displayStableKey: mon.stableKey)
                     return decision.isTileEligible ? (candidate.windowID, candidate.bundleIdentifier) : nil
                 }
+                if !eligiblePairs.isEmpty {
+                    dismissedEmptyTabStageDisplays.remove(sdKey)
+                }
                 // P1-1: Pre-seed terminal window pane placement from TabbedTerminalPaneLineage before reconcile.
                 let alreadyAssigned = Set(paneStates.values.flatMap(\.windowIDs))
                 for (wid, bid) in eligiblePairs where !alreadyAssigned.contains(wid) {
@@ -1927,20 +2087,53 @@ extension AppContainer {
                         paneStates[preferredPane] = paneState
                     }
                 }
+                let stashedWindowIDs = stashJournal.cachedStashedWindowIDs()
                 var retainedWindowIDs = Set(eligiblePairs.map(\.windowID))
-                for wid in stage.windows {
-                    guard let tracked = trackedByID[wid],
-                          resolvedMonitor(for: tracked, in: monitors)?.stableKey == mon.stableKey,
-                          !tracked.isHiddenByApp,
-                          (tracked.isMinimized || tracked.isFullscreen) else {
-                        continue
-                    }
-                    let decision = windowBehaviorRules.evaluate(
-                        WindowLayoutCandidate(trackedWindow: tracked),
-                        stageMode: effectiveMode,
-                        displayStableKey: mon.stableKey
-                    )
-                    if decision.disposition != .float && decision.disposition != .exclude && decision.disposition != .ignoreTile {
+                for wid in stage.windows where !retainedWindowIDs.contains(wid) {
+                    if let tracked = trackedByID[wid] {
+                        guard resolvedMonitor(for: tracked, in: monitors)?.stableKey == mon.stableKey else {
+                            continue
+                        }
+                        if tracked.isFullscreen || nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) {
+                            continue
+                        }
+                        let decision = windowBehaviorRules.evaluate(
+                            WindowLayoutCandidate(trackedWindow: tracked),
+                            stageMode: effectiveMode,
+                            displayStableKey: mon.stableKey
+                        )
+                        if decision.disposition == .float || decision.disposition == .exclude || decision.disposition == .ignoreTile {
+                            continue
+                        }
+                        retainedWindowIDs.insert(wid)
+                    } else if stashedWindowIDs.contains(wid),
+                              !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) {
+                        if let record = stage.windowRecords[wid] {
+                            if let recordKey = record.displayKey, !recordKey.isEmpty, recordKey != mon.stableKey, monitors.count > 1 {
+                                continue
+                            }
+                            if record.isNativeFullScreen {
+                                continue
+                            }
+                            let candidate = WindowLayoutCandidate(
+                                windowID: wid,
+                                pid: record.pid,
+                                bundleIdentifier: record.bundleIdentifier,
+                                appName: record.appName,
+                                title: record.title ?? "",
+                                displayStableKey: record.displayKey ?? mon.stableKey,
+                                isMinimized: false,
+                                isFullscreen: record.isNativeFullScreen
+                            )
+                            let decision = windowBehaviorRules.evaluate(
+                                candidate,
+                                stageMode: effectiveMode,
+                                displayStableKey: record.displayKey ?? mon.stableKey
+                            )
+                            if decision.disposition == .float || decision.disposition == .exclude || decision.disposition == .ignoreTile {
+                                continue
+                            }
+                        }
                         retainedWindowIDs.insert(wid)
                     }
                 }
@@ -2004,85 +2197,102 @@ extension AppContainer {
                     mutablePreset,
                     sdKey: sdKey,
                     in: safeArea,
+                    zoomedSafeArea: mon.safeAreaFrame,
                     gap: gap,
                     paneStates: paneStates,
                     tabBarHeight: config.tabBarHeight,
                     reserveTabBarSpace: config.reserveTabBarSpace
                 )
+                let hasAnyPaneWindows = paneStates.values.contains(where: { !$0.windowIDs.isEmpty })
+                let suppressDismissedEmptyPaneOverlay = !hasAnyPaneWindows
+                    && eligiblePairs.isEmpty
+                    && dismissedEmptyTabStageDisplays.contains(sdKey)
                 let solved = solveResult.solved
+                let monPlacement = currentTabBarLayoutConfig(
+                    for: config.preset,
+                    reserveOverride: config.reserveTabBarSpace,
+                    heightOverride: config.tabBarHeight
+                ).placement
+                let isSinglePaneMon = (solved.panes.count == 1)
                 if !solveResult.hiddenSiblingWindowIDs.isEmpty {
                     tabStackInactiveWindowIDs.formUnion(solveResult.hiddenSiblingWindowIDs)
                 }
-                for pane in solved.panes {
-                    if let activeWID = pane.activeWindowID {
-                        tabStackActiveWindowIDs.insert(activeWID)
-                    }
-                    for inactiveWID in pane.inactiveWindowIDs {
-                        tabStackInactiveWindowIDs.insert(inactiveWID)
-                    }
-                    let overlayPaneID = Self.disambiguatedOverlayUUID(
-                        base: pane.id,
-                        displayKey: mon.stableKey,
-                        isPrimaryGroup: isFirstGroup,
-                        used: &usedPaneIDs
-                    )
-                    if pane.id == solveResult.zoomedRealPaneID,
-                       resolvedZoomedOverlayPaneID == nil || stage.id == stageManager.activeStageID {
-                        resolvedZoomedOverlayPaneID = overlayPaneID
-                    }
-                    newOverlayToRealPane[overlayPaneID] = (mon.stableKey, pane.id)
-                    let remappedRuntime = BentoPaneRuntimeState(
-                        id: overlayPaneID,
-                        title: pane.runtime.title,
-                        windowIDs: pane.runtime.windowIDs,
-                        activeTabIndex: pane.runtime.activeTabIndex,
-                        pinnedBundleIDs: pane.runtime.pinnedBundleIDs,
-                        launcherState: pane.runtime.launcherState,
-                        mruWindowIDs: pane.runtime.mruWindowIDs
-                    )
-                    combinedPanes.append(
-                        BentoSolvedPane(
-                            id: overlayPaneID,
-                            frame: pane.frame,
-                            tabBarFrame: pane.tabBarFrame,
-                            contentFrame: pane.contentFrame,
-                            runtime: remappedRuntime,
-                            activeWindowID: pane.activeWindowID,
-                            inactiveWindowIDs: pane.inactiveWindowIDs
-                        )
-                    )
-                }
-                if !solved.isLockedStructure {
-                    for split in solved.splitHandles {
-                        let overlaySplitID = Self.disambiguatedOverlayUUID(
-                            base: split.splitID,
+                if !suppressDismissedEmptyPaneOverlay {
+                    for pane in solved.panes {
+                        if let activeWID = pane.activeWindowID {
+                            tabStackActiveWindowIDs.insert(activeWID)
+                        }
+                        for inactiveWID in pane.inactiveWindowIDs {
+                            tabStackInactiveWindowIDs.insert(inactiveWID)
+                        }
+                        let overlayPaneID = Self.disambiguatedOverlayUUID(
+                            base: pane.id,
                             displayKey: mon.stableKey,
                             isPrimaryGroup: isFirstGroup,
-                            used: &usedSplitIDs
+                            used: &usedPaneIDs
                         )
-                        newOverlayToRealSplit[overlaySplitID] = (mon.stableKey, split.splitID)
-                        let remappedSplit = BentoSplitHandle(
-                            splitID: overlaySplitID,
-                            axis: split.axis,
-                            ratio: split.ratio,
-                            containerFrame: split.containerFrame,
-                            dividerFrame: split.dividerFrame,
-                            firstFrame: split.firstFrame,
-                            secondFrame: split.secondFrame,
-                            isLocked: split.isLocked
+                        combinedPlacementByPaneID[overlayPaneID] = monPlacement
+                        if isSinglePaneMon {
+                            combinedSinglePaneIDs.insert(overlayPaneID)
+                        }
+                        if pane.id == solveResult.zoomedRealPaneID,
+                           resolvedZoomedOverlayPaneID == nil || stage.id == stageManager.activeStageID {
+                            resolvedZoomedOverlayPaneID = overlayPaneID
+                        }
+                        newOverlayToRealPane[overlayPaneID] = (mon.stableKey, pane.id)
+                        let remappedRuntime = BentoPaneRuntimeState(
+                            id: overlayPaneID,
+                            title: pane.runtime.title,
+                            windowIDs: pane.runtime.windowIDs,
+                            activeTabIndex: pane.runtime.activeTabIndex,
+                            pinnedBundleIDs: pane.runtime.pinnedBundleIDs,
+                            launcherState: pane.runtime.launcherState,
+                            mruWindowIDs: pane.runtime.mruWindowIDs
                         )
-                        combinedBentoHandles.append(remappedSplit)
-                        combinedResizeHandles.append(
-                            TileSplitHandle(
+                        combinedPanes.append(
+                            BentoSolvedPane(
+                                id: overlayPaneID,
+                                frame: pane.frame,
+                                tabBarFrame: pane.tabBarFrame,
+                                contentFrame: pane.contentFrame,
+                                runtime: remappedRuntime,
+                                activeWindowID: pane.activeWindowID,
+                                inactiveWindowIDs: pane.inactiveWindowIDs
+                            )
+                        )
+                    }
+                    if !solved.isLockedStructure {
+                        for split in solved.splitHandles {
+                            let overlaySplitID = Self.disambiguatedOverlayUUID(
+                                base: split.splitID,
+                                displayKey: mon.stableKey,
+                                isPrimaryGroup: isFirstGroup,
+                                used: &usedSplitIDs
+                            )
+                            newOverlayToRealSplit[overlaySplitID] = (mon.stableKey, split.splitID)
+                            let remappedSplit = BentoSplitHandle(
                                 splitID: overlaySplitID,
-                                axis: split.axis == .horizontal ? .horizontal : .vertical,
-                                ratio: CGFloat(split.ratio),
+                                axis: split.axis,
+                                ratio: split.ratio,
                                 containerFrame: split.containerFrame,
                                 dividerFrame: split.dividerFrame,
                                 firstFrame: split.firstFrame,
-                                secondFrame: split.secondFrame
+                                secondFrame: split.secondFrame,
+                                isLocked: split.isLocked
                             )
-                        )
+                            combinedBentoHandles.append(remappedSplit)
+                            combinedResizeHandles.append(
+                                TileSplitHandle(
+                                    splitID: overlaySplitID,
+                                    axis: split.axis == .horizontal ? .horizontal : .vertical,
+                                    ratio: CGFloat(split.ratio),
+                                    containerFrame: split.containerFrame,
+                                    dividerFrame: split.dividerFrame,
+                                    firstFrame: split.firstFrame,
+                                    secondFrame: split.secondFrame
+                                )
+                            )
+                        }
                     }
                 }
                 let eligibleSet = Set(eligiblePairs.map(\.windowID))
@@ -2090,7 +2300,8 @@ extension AppContainer {
                     allTargets[mutation.windowID] = mutation.frame
                 }
                 let activeWindows = solved.panes.compactMap(\.activeWindowID)
-                let focusedOnMonitor = stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID
+                let rawFocusedOnMonitor = stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID
+                let focusedOnMonitor = rawFocusedOnMonitor.flatMap { activeWindows.contains($0) ? $0 : nil } ?? activeWindows.last
                 activePaneRaiseSpecs.append((stageID: stage.id, orderedActiveWindows: activeWindows, focusedWindowID: focusedOnMonitor))
             }
         }
@@ -2110,7 +2321,9 @@ extension AppContainer {
                 bentoLayout: combinedLayout,
                 resizeHandles: combinedResizeHandles,
                 primaryDisplayHeight: primaryHeight,
-                zoomedOverlayPaneID: resolvedZoomedOverlayPaneID
+                zoomedOverlayPaneID: resolvedZoomedOverlayPaneID,
+                placementByPaneID: combinedPlacementByPaneID,
+                singlePaneIDs: combinedSinglePaneIDs
             )
             syncTabStackInactiveVisibility(
                 activeWindows: tabStackActiveWindowIDs,
@@ -2147,11 +2360,14 @@ extension AppContainer {
             }
         }
         if isStarted {
-            _ = saveWorkspaceLayoutNow(reason: .periodic)
+            scheduleWorkspaceLayoutSave(reason: .periodic, delayMilliseconds: 400)
         }
 
         if !activePaneRaiseSpecs.isEmpty {
-            await performOrSchedulePostAnimationRaise(specs: activePaneRaiseSpecs)
+            await performOrSchedulePostAnimationRaise(
+                specs: activePaneRaiseSpecs,
+                activateFocusedTab: activateFocusedTab
+            )
         }
     }
 
@@ -2159,9 +2375,11 @@ extension AppContainer {
         bentoLayout: BentoSolvedLayout?,
         resizeHandles: [TileSplitHandle],
         primaryDisplayHeight: CGFloat,
-        zoomedOverlayPaneID: UUID? = nil
+        zoomedOverlayPaneID: UUID? = nil,
+        placementByPaneID: [UUID: PresetTabBarPlacement] = [:],
+        singlePaneIDs: Set<UUID> = []
     ) {
-        if desktopExposureMonitor.isExposureActive || nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() {
+        if desktopExposureMonitor.isExposureActive || isAnyDisplayOrFocusedWindowInNativeFullscreen() {
             presetPaneTabOverlayController.zoomedPaneID = nil
             presetPaneTabOverlayController.dismiss()
             bspResizeOverlayController.dismiss()
@@ -2184,14 +2402,50 @@ extension AppContainer {
             }()
             presetPaneTabOverlayController.zoomedPaneID = zoomedOverlayPaneID
             presetPaneTabOverlayController.availablePresets = tabbedPresetStore.allPresets().map { preset in
-                PresetQuickChoice(id: preset.id, name: preset.name, isSelected: preset.id == activeAssignedID)
+                let displayName = L10n.localizedPresetName(
+                    id: preset.id,
+                    fallbackName: preset.name,
+                    language: preferencesStore.languageOverride
+                )
+                return PresetQuickChoice(id: preset.id, name: displayName, isSelected: preset.id == activeAssignedID)
             }
             var titles: [WindowID: String] = [:]
             var bundleIDs: [WindowID: String] = [:]
+            var pids: [WindowID: pid_t] = [:]
             for window in windowTracker.windows {
-                titles[window.windowID] = window.title
-                if let bid = window.bundleIdentifier {
+                let trimmedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTitle.isEmpty {
+                    titles[window.windowID] = trimmedTitle
+                } else if let appName = window.appName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !appName.isEmpty {
+                    titles[window.windowID] = appName
+                }
+                if let bid = window.bundleIdentifier, !bid.isEmpty {
                     bundleIDs[window.windowID] = bid
+                }
+                if window.pid > 0 {
+                    pids[window.windowID] = window.pid
+                }
+            }
+            for pane in bentoLayout.panes {
+                for wid in pane.runtime.windowIDs {
+                    let record = focusedStage?.windowRecords[wid]
+                        ?? stageManager.stages.first(where: { $0.windowRecords[wid] != nil })?.windowRecords[wid]
+                    guard let record else { continue }
+                    if titles[wid] == nil || titles[wid]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                        let recTitle = (record.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let recAppName = (record.appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fallbackTitle = recTitle.isEmpty ? recAppName : recTitle
+                        if !fallbackTitle.isEmpty {
+                            titles[wid] = fallbackTitle
+                        }
+                    }
+                    if bundleIDs[wid] == nil, !record.bundleIdentifier.isEmpty {
+                        bundleIDs[wid] = record.bundleIdentifier
+                    }
+                    if pids[wid] == nil, record.pid > 0 {
+                        pids[wid] = record.pid
+                    }
                 }
             }
             var sharedStageCounts: [WindowID: Int] = [:]
@@ -2200,13 +2454,21 @@ extension AppContainer {
                     sharedStageCounts[wid] = stageManager.stagesContaining(windowID: wid).count
                 }
             }
+            let notificationBadges = currentWindowNotificationBadges(
+                for: bentoLayout.panes.flatMap(\.runtime.windowIDs),
+                bundleIDs: bundleIDs
+            )
             syncPresetTabOverlayAppearance()
             presetPaneTabOverlayController.show(
                 layout: bentoLayout,
                 windowTitles: titles,
                 windowBundleIDs: bundleIDs,
+                windowPIDs: pids,
                 windowSharedStageCounts: sharedStageCounts,
-                primaryDisplayHeight: primaryDisplayHeight
+                windowNotificationBadges: notificationBadges,
+                primaryDisplayHeight: primaryDisplayHeight,
+                placementByPaneID: placementByPaneID,
+                singlePaneIDs: singlePaneIDs
             )
         } else {
             presetPaneTabOverlayController.zoomedPaneID = nil
@@ -2221,15 +2483,52 @@ extension AppContainer {
         refreshNativeTabGroupStrips()
     }
 
+    func currentWindowNotificationBadges(
+        for windowIDs: [WindowID],
+        bundleIDs: [WindowID: String]
+    ) -> [WindowID: String] {
+        var badges: [WindowID: String] = [:]
+        for wid in windowIDs where badges[wid] == nil {
+            if let badge = notificationBadgeMonitor.badgeLabel(forBundleIdentifier: bundleIDs[wid]) {
+                badges[wid] = badge
+            }
+        }
+        return badges
+    }
+
+    func refreshTabOverlayNotificationBadges() {
+        var bundleIDs: [WindowID: String] = [:]
+        var trackedIDs: [WindowID] = []
+        for win in windowTracker.windows {
+            if let bid = win.bundleIdentifier, !bid.isEmpty {
+                bundleIDs[win.windowID] = bid
+            }
+            trackedIDs.append(win.windowID)
+        }
+        for stage in stageManager.stages {
+            for (wid, record) in stage.windowRecords {
+                if bundleIDs[wid] == nil, !record.bundleIdentifier.isEmpty {
+                    bundleIDs[wid] = record.bundleIdentifier
+                }
+                if !trackedIDs.contains(wid) {
+                    trackedIDs.append(wid)
+                }
+            }
+        }
+        let badges = currentWindowNotificationBadges(for: trackedIDs, bundleIDs: bundleIDs)
+        presetPaneTabOverlayController.updateNotificationBadges(badges)
+        refreshNativeTabGroupStrips()
+    }
+
     public func refreshNativeTabGroupStrips() {
         guard !desktopExposureMonitor.isExposureActive,
-              !nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() else {
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
             nativeTabGroupStripOverlayController.dismiss()
             return
         }
         let monitors = activeNonMirroredMonitors()
         let connectedMonitorKeys = Set(monitors.map(\.stableKey))
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
         let allManagedWindowIDs = Set(stageManager.stages.flatMap(\.windows))
         let trackedIDs = Set(windowTracker.windows.map(\.windowID))
         let groups = nativeTabGroupController.allGroups().filter { group in
@@ -2277,14 +2576,23 @@ extension AppContainer {
             return
         }
         var titles: [WindowID: String] = [:]
+        var bundleIDs: [WindowID: String] = [:]
         for window in windowTracker.windows {
             titles[window.windowID] = window.title.isEmpty ? (window.appName ?? "Window \(window.windowID.rawValue)") : window.title
+            if let bid = window.bundleIdentifier, !bid.isEmpty {
+                bundleIDs[window.windowID] = bid
+            }
         }
+        let groupBadges = currentWindowNotificationBadges(
+            for: groups.flatMap(\.windowIDs),
+            bundleIDs: bundleIDs
+        )
         let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitorManager.connectedMonitors())
         nativeTabGroupStripOverlayController.sync(
             groups: groups,
             windowTitles: titles,
-            primaryDisplayHeight: primaryHeight
+            primaryDisplayHeight: primaryHeight,
+            windowNotificationBadges: groupBadges
         )
     }
 
@@ -2364,7 +2672,7 @@ extension AppContainer {
            !priorGroup.frame.isEmpty,
            priorGroup.frame.width > 0,
            priorGroup.frame.height > 0 {
-            let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+            let stashedIDs = stashJournal.cachedStashedWindowIDs()
             let remainingSplitWindowIDs = Set(
                 nativeTabGroupController.allGroups().flatMap { group in
                     group.splitPairs.flatMap { [$0.leftWindowID, $0.rightWindowID] }
@@ -2457,6 +2765,8 @@ extension AppContainer {
         }
 
         var combinedPanes: [BentoSolvedPane] = []
+        var combinedPlacementByPaneID: [UUID: PresetTabBarPlacement] = [:]
+        var combinedSinglePaneIDs = Set<UUID>()
         var combinedBentoHandles: [BentoSplitHandle] = []
         var combinedResizeHandles: [TileSplitHandle] = []
         var newOverlayToRealPane: [UUID: (displayKey: String, realPaneID: UUID)] = [:]
@@ -2504,6 +2814,10 @@ extension AppContainer {
                 }
             } else if let config = resolvedPresetAndTabConfig(for: stageForMon, displayKey: mon.stableKey, effectiveMode: effectiveMode),
                       let paneStates = bentoPaneStatesByStageDisplay[sdKey] {
+                let hasAnyPaneWindows = paneStates.values.contains(where: { !$0.windowIDs.isEmpty })
+                if !hasAnyPaneWindows && dismissedEmptyTabStageDisplays.contains(sdKey) {
+                    continue
+                }
                 lastPresetID = config.preset.id
                 if !config.preset.isLockedStructure {
                     hasAnyUnlockedBento = true
@@ -2512,12 +2826,19 @@ extension AppContainer {
                     config.preset,
                     sdKey: sdKey,
                     in: safeArea,
+                    zoomedSafeArea: mon.safeAreaFrame,
                     gap: gap,
                     paneStates: paneStates,
                     tabBarHeight: config.tabBarHeight,
                     reserveTabBarSpace: config.reserveTabBarSpace
                 )
                 let solved = solveResult.solved
+                let monPlacement = currentTabBarLayoutConfig(
+                    for: config.preset,
+                    reserveOverride: config.reserveTabBarSpace,
+                    heightOverride: config.tabBarHeight
+                ).placement
+                let isSinglePaneMon = (solved.panes.count == 1)
                 for pane in solved.panes {
                     let overlayPaneID = Self.disambiguatedOverlayUUID(
                         base: pane.id,
@@ -2525,6 +2846,10 @@ extension AppContainer {
                         isPrimaryGroup: isFirstGroup,
                         used: &usedPaneIDs
                     )
+                    combinedPlacementByPaneID[overlayPaneID] = monPlacement
+                    if isSinglePaneMon {
+                        combinedSinglePaneIDs.insert(overlayPaneID)
+                    }
                     if pane.id == solveResult.zoomedRealPaneID,
                        resolvedZoomedOverlayPaneID == nil || stageForMon.id == stageManager.activeStageID {
                         resolvedZoomedOverlayPaneID = overlayPaneID
@@ -2600,17 +2925,69 @@ extension AppContainer {
             bentoLayout: bentoLayout,
             resizeHandles: combinedResizeHandles,
             primaryDisplayHeight: primaryHeight,
-            zoomedOverlayPaneID: resolvedZoomedOverlayPaneID
+            zoomedOverlayPaneID: resolvedZoomedOverlayPaneID,
+            placementByPaneID: combinedPlacementByPaneID,
+            singlePaneIDs: combinedSinglePaneIDs
         )
     }
 
+    func isAnyDisplayOrFocusedWindowInNativeFullscreen() -> Bool {
+        let now = Date()
+        if nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() {
+            return true
+        }
+        if nativeFullscreenTransitionGraceUntil.values.contains(where: { $0 > now }) {
+            return true
+        }
+        return windowTracker.windows.contains(where: { $0.isFocused && $0.isFullscreen })
+    }
+
+    @discardableResult
+    func syncNativeFullscreenQuarantine(from windows: [TrackedWindow]) -> Set<WindowID> {
+        let now = Date()
+        nativeFullscreenTransitionGraceUntil = nativeFullscreenTransitionGraceUntil.filter { $0.value > now }
+
+        var fullscreenIDs = Set(windows.filter(\.isFullscreen).map(\.windowID))
+        for win in windows where !fullscreenIDs.contains(win.windowID) {
+            if nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: win.windowID) {
+                fullscreenIDs.insert(win.windowID)
+            }
+        }
+        for wid in nativeFullscreenQuarantine.quarantinedWindowIDs where !fullscreenIDs.contains(wid) {
+            if nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) {
+                fullscreenIDs.insert(wid)
+            }
+        }
+        for wid in nativeFullscreenTransitionGraceUntil.keys {
+            fullscreenIDs.insert(wid)
+        }
+
+        let delta = nativeFullscreenQuarantine.sync(fullscreenWindowIDs: fullscreenIDs)
+        if !delta.entered.isEmpty {
+            tileAnimator.cancelAll()
+            autoRetileTask?.cancel()
+            autoRetileTask = nil
+            postAnimationRaiseTask?.cancel()
+            postAnimationRaiseTask = nil
+            postAnimationRaiseEpoch &+= 1
+            for wid in delta.entered {
+                driftRepairScheduler.removeExpectedFrame(for: wid)
+            }
+        }
+        return delta.entered
+    }
+
     func performOrSchedulePostAnimationRaise(
-        specs: [(stageID: StageID, orderedActiveWindows: [WindowID], focusedWindowID: WindowID?)]
+        specs: [(stageID: StageID, orderedActiveWindows: [WindowID], focusedWindowID: WindowID?)],
+        activateFocusedTab: Bool = false
     ) async {
         postAnimationRaiseTask?.cancel()
         postAnimationRaiseTask = nil
         postAnimationRaiseEpoch &+= 1
         let epoch = postAnimationRaiseEpoch
+        guard !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            return
+        }
 
         let raiseItems: [(stageID: StageID, windowID: WindowID)] = specs.flatMap { spec -> [(StageID, WindowID)] in
             var seq = spec.orderedActiveWindows.filter { $0 != spec.focusedWindowID }
@@ -2622,14 +2999,19 @@ extension AppContainer {
         guard !raiseItems.isEmpty else { return }
 
         if !preferencesStore.springAnimationEnabled {
-            let activeDisplayStageIDs = Set(stageManager.activeStageIDByDisplay.values)
-            for item in raiseItems {
-                guard !desktopExposureMonitor.isExposureActive,
-                      !stageManager.isSwitching,
-                      stageManager.activeStageID == item.stageID || activeDisplayStageIDs.contains(item.stageID) else {
-                    continue
+            await applyPostAnimationRaiseAndFocus(
+                raiseItems: raiseItems,
+                activateFocusedTab: activateFocusedTab,
+                expectedEpoch: epoch
+            )
+            if activateFocusedTab && NSApp != nil && !isShutDown,
+               let finalTarget = raiseItems.last {
+                postAnimationRaiseTask = Task { @MainActor [weak self] in
+                    await self?.performPostSwitchTabZOrderSettleCheck(
+                        finalTarget: finalTarget,
+                        epoch: epoch
+                    )
                 }
-                try? await windowAccessibility.raiseWindow(item.windowID)
             }
             return
         }
@@ -2650,26 +3032,132 @@ extension AppContainer {
                 }
                 try? await Task.sleep(for: .milliseconds(25))
             }
-            guard !Task.isCancelled,
-                  self.postAnimationRaiseEpoch == epoch,
-                  !self.desktopExposureMonitor.isExposureActive,
-                  !self.stageManager.isSwitching else {
-                return
-            }
-            let activeDisplayStageIDs = Set(self.stageManager.activeStageIDByDisplay.values)
-            for item in raiseItems {
-                guard !Task.isCancelled, self.postAnimationRaiseEpoch == epoch else { return }
-                guard self.stageManager.activeStageID == item.stageID || activeDisplayStageIDs.contains(item.stageID) else {
-                    continue
-                }
-                try? await self.windowAccessibility.raiseWindow(item.windowID)
+            await self.applyPostAnimationRaiseAndFocus(
+                raiseItems: raiseItems,
+                activateFocusedTab: activateFocusedTab,
+                expectedEpoch: epoch
+            )
+            if activateFocusedTab && NSApp != nil && !self.isShutDown,
+               let finalTarget = raiseItems.last {
+                await self.performPostSwitchTabZOrderSettleCheck(
+                    finalTarget: finalTarget,
+                    epoch: epoch
+                )
             }
         }
     }
 
+    private func hasActiveInteractiveOpenStageSurface() -> Bool {
+        foregroundCommandArbiter.activeSurface != nil || (NSApp?.keyWindow?.isVisible == true)
+    }
+
+    private func activateAndFocusWindow(_ windowID: WindowID) async {
+        let pid = windowTracker.window(for: windowID)?.pid
+            ?? WindowAccessibility.liveWindowServerPIDLookup(windowID)
+        if NSApp != nil,
+           let pid,
+           pid > 0,
+           !stageManager.selfHidingSuppressedPIDs.contains(pid),
+           let app = NSRunningApplication(processIdentifier: pid),
+           !app.isTerminated,
+           !app.isHidden {
+            NSApp?.yieldActivation(to: app)
+            _ = app.activate()
+            await windowAccessibility.setApplicationFrontmost(pid: pid)
+        }
+        try? await windowAccessibility.raiseWindow(windowID)
+        try? await windowAccessibility.focusWindow(windowID)
+    }
+
+    private func applyPostAnimationRaiseAndFocus(
+        raiseItems: [(stageID: StageID, windowID: WindowID)],
+        activateFocusedTab: Bool,
+        expectedEpoch: UInt64
+    ) async {
+        guard !Task.isCancelled,
+              postAnimationRaiseEpoch == expectedEpoch,
+              !desktopExposureMonitor.isExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !stageManager.isSwitching else {
+            return
+        }
+        let activeDisplayStageIDs = Set(stageManager.activeStageIDByDisplay.values)
+        for item in raiseItems {
+            guard !Task.isCancelled, postAnimationRaiseEpoch == expectedEpoch else { return }
+            guard !desktopExposureMonitor.isExposureActive,
+                  !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+                  !stageManager.isSwitching,
+                  !nativeFullscreenQuarantine.isQuarantined(item.windowID),
+                  stageManager.activeStageID == item.stageID || activeDisplayStageIDs.contains(item.stageID) else {
+                continue
+            }
+            try? await windowAccessibility.raiseWindow(item.windowID)
+        }
+        guard !Task.isCancelled,
+              !isShutDown,
+              postAnimationRaiseEpoch == expectedEpoch,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            return
+        }
+        if activateFocusedTab,
+           !hasActiveInteractiveOpenStageSurface(),
+           !stageManager.isSwitching,
+           let finalTarget = raiseItems.last,
+           !nativeFullscreenQuarantine.isQuarantined(finalTarget.windowID),
+           stageManager.activeStageID == finalTarget.stageID || activeDisplayStageIDs.contains(finalTarget.stageID) {
+            await activateAndFocusWindow(finalTarget.windowID)
+        }
+        guard !Task.isCancelled, !isShutDown, !isAnyDisplayOrFocusedWindowInNativeFullscreen() else { return }
+        presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+    }
+
+    private func performPostSwitchTabZOrderSettleCheck(
+        finalTarget: (stageID: StageID, windowID: WindowID),
+        epoch: UInt64
+    ) async {
+        try? await Task.sleep(for: .milliseconds(180))
+        guard !Task.isCancelled,
+              !isShutDown,
+              postAnimationRaiseEpoch == epoch,
+              !desktopExposureMonitor.isExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !stageManager.isSwitching,
+              !hasActiveInteractiveOpenStageSurface() else {
+            return
+        }
+        let activeDisplayStageIDs = Set(stageManager.activeStageIDByDisplay.values)
+        guard stageManager.activeStageID == finalTarget.stageID
+            || activeDisplayStageIDs.contains(finalTarget.stageID) else {
+            return
+        }
+        let inactiveSiblings = collectTabStackVisibilitySets(forStageID: finalTarget.stageID).inactive
+        guard !inactiveSiblings.isEmpty else { return }
+
+        let frontToBack = AppContainer.captureOnScreenFrontToBackWindowIDs()
+        let activeIdx = frontToBack.firstIndex(of: finalTarget.windowID)
+        let hasInactiveSiblingInFront: Bool = {
+            if let activeIdx {
+                return frontToBack.prefix(activeIdx).contains { inactiveSiblings.contains($0) }
+            }
+            return frontToBack.contains { inactiveSiblings.contains($0) }
+        }()
+        guard hasInactiveSiblingInFront else { return }
+
+        await activateAndFocusWindow(finalTarget.windowID)
+        guard !Task.isCancelled, !isShutDown, !isAnyDisplayOrFocusedWindowInNativeFullscreen() else { return }
+        presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+    }
+
     func applyTargetFrames(_ targets: [WindowID: CGRect]) async {
-        guard !targets.isEmpty, !desktopExposureMonitor.isExposureActive else { return }
-        let filteredTargets = targets.filter { !nativeFullscreenQuarantine.isQuarantined($0.key) }
+        guard !targets.isEmpty,
+              !desktopExposureMonitor.isExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            return
+        }
+        let filteredTargets = targets.filter {
+            !nativeFullscreenQuarantine.isQuarantined($0.key)
+                && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: $0.key)
+        }
         guard !filteredTargets.isEmpty else { return }
 
         var bundleIDs: [WindowID: String?] = [:]
@@ -2680,19 +3168,49 @@ extension AppContainer {
 
         driftRepairScheduler.recordExpectedFrames(filteredTargets)
 
+        let changedTargets = filteredTargets.filter { wid, rect in
+            let bundleID = bundleIDs[wid] ?? nil
+            let quantized = nativeSpaceCoordinator.quantizeIfTerminal(
+                frame: rect,
+                bundleIdentifier: bundleID
+            )
+            guard let liveFrame = windowTracker.window(for: wid)?.frame,
+                  let prevRequested = lastRequestedFrameByWindowID[wid] else {
+                return true
+            }
+            let liveMatches = abs(liveFrame.origin.x - quantized.origin.x) <= 1.0
+                && abs(liveFrame.origin.y - quantized.origin.y) <= 1.0
+                && abs(liveFrame.width - quantized.width) <= 1.0
+                && abs(liveFrame.height - quantized.height) <= 1.0
+            let prevMatches = abs(prevRequested.origin.x - quantized.origin.x) <= 1.0
+                && abs(prevRequested.origin.y - quantized.origin.y) <= 1.0
+                && abs(prevRequested.width - quantized.width) <= 1.0
+                && abs(prevRequested.height - quantized.height) <= 1.0
+            return !(liveMatches && prevMatches)
+        }
+        guard !changedTargets.isEmpty else { return }
+
+        var quantizedByWID: [WindowID: CGRect] = [:]
+        quantizedByWID.reserveCapacity(changedTargets.count)
+        for (wid, rect) in changedTargets {
+            let quantized = nativeSpaceCoordinator.quantizeIfTerminal(
+                frame: rect,
+                bundleIdentifier: bundleIDs[wid] ?? nil
+            )
+            quantizedByWID[wid] = quantized
+            lastRequestedFrameByWindowID[wid] = quantized
+        }
+
         if preferencesStore.springAnimationEnabled {
             _ = tileAnimator.setTargets(
-                filteredTargets,
+                changedTargets,
                 currentFrames: allActiveDisplayFramesSnapshot(),
                 bundleIDs: bundleIDs,
                 animated: true
             )
         } else {
-            let mutations = filteredTargets.map { wid, rect -> WindowFrameMutation in
-                let quantized = nativeSpaceCoordinator.quantizeIfTerminal(
-                    frame: rect,
-                    bundleIdentifier: bundleIDs[wid] ?? nil
-                )
+            let mutations = changedTargets.map { wid, rect -> WindowFrameMutation in
+                let quantized = quantizedByWID[wid] ?? rect
                 return WindowFrameMutation(windowID: wid, frame: quantized, animated: false)
             }
             _ = try? await windowAccessibility.applyBatchFrames(mutations)
@@ -2700,13 +3218,19 @@ extension AppContainer {
     }
 
     func performBoundedDriftRepairIfNeeded() async {
-        guard !desktopExposureMonitor.isExposureActive else { return }
+        guard !desktopExposureMonitor.isExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            return
+        }
         let actualFrames = allActiveDisplayFramesSnapshot()
         var bundleIDs: [WindowID: String?] = [:]
         for w in windowTracker.windows {
             bundleIDs[w.windowID] = w.bundleIdentifier
         }
-        let repairs = driftRepairScheduler.driftedTargets(actualFrames: actualFrames, bundleIDs: bundleIDs)
+        let repairs = driftRepairScheduler.driftedTargets(actualFrames: actualFrames, bundleIDs: bundleIDs).filter {
+            !nativeFullscreenQuarantine.isQuarantined($0.key)
+                && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: $0.key)
+        }
         guard !repairs.isEmpty else { return }
         await applyTargetFrames(repairs)
     }
@@ -2717,12 +3241,27 @@ extension AppContainer {
                 forName: NSWorkspace.didUnhideApplicationNotification,
                 object: nil,
                 queue: .main
-            ) { [weak self] _ in
+            ) { [weak self] notification in
+                let unhiddenPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
                 Task { @MainActor [weak self] in
                     guard let self, self.isStarted, !self.stageManager.isSwitching else { return }
                     await self.windowTracker.refreshAll()
-                    if self.shouldAutoRetileAnyActiveMonitor() {
+                    if self.shouldAutoRetileAnyActiveMonitor(),
+                       !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() {
                         await self.performBoundedDriftRepairIfNeeded()
+                    }
+                    guard unhiddenPID > 0,
+                          unhiddenPID != ProcessInfo.processInfo.processIdentifier else {
+                        return
+                    }
+                    if self.stageManager.wasPIDRecentlyHiddenBySwitch(unhiddenPID, within: 1.5) {
+                        self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
+                    } else if self.preferencesStore.followActivatedWindowStage {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                        if NSWorkspace.shared.frontmostApplication?.processIdentifier != unhiddenPID {
+                            self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
+                        }
                     }
                 }
             }
@@ -2789,6 +3328,26 @@ extension AppContainer {
             }
             distributedWakeObservers.append(unlockObserver)
         }
+        if symbolicHotKeyCacheObservers.isEmpty {
+            let cacheInvalidationNames: [Notification.Name] = [
+                NSApplication.didBecomeActiveNotification,
+                NSTextInputContext.keyboardSelectionDidChangeNotification
+            ]
+            for name in cacheInvalidationNames {
+                let observer = NotificationCenter.default.addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.symbolicHotKeyGuard.invalidateBindingCache()
+                        LiveUCKeyTranslator.invalidateKeyboardLayoutCache()
+                        LiveUCKeyTranslator.warmKeyboardLayoutCache()
+                    }
+                }
+                symbolicHotKeyCacheObservers.append(observer)
+            }
+        }
         if activeSpaceObserver == nil {
             activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.activeSpaceDidChangeNotification,
@@ -2804,12 +3363,21 @@ extension AppContainer {
 
     func handleActiveSpaceChangedForOverlays() {
         guard isStarted else { return }
-        if nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() {
+        _ = syncNativeFullscreenQuarantine(from: windowTracker.windows)
+        if isAnyDisplayOrFocusedWindowInNativeFullscreen() {
             autoRetileTask?.cancel()
             autoRetileTask = nil
             postAnimationRaiseTask?.cancel()
             postAnimationRaiseTask = nil
             postAnimationRaiseEpoch &+= 1
+            tileAnimator.cancelAll()
+            CompactHoverTooltipController.shared.dismiss()
+            if !stagesBarController.visibilityState.isPinned {
+                stagesBarController.hide()
+            }
+            windowHighlightOverlayController.dismiss()
+            tileToastController.dismiss()
+            menuBarHoverTooltipPresenter.dismiss()
             bspResizeOverlayController.dismiss()
             bspResizeGhostOverlayController.dismiss()
             presetPaneTabOverlayController.dismiss()
@@ -2817,6 +3385,7 @@ extension AppContainer {
             snapOverlayController.dismiss()
             return
         }
+        menuBarManager.refreshIfNeededAfterFullscreen()
         exposureRecoveryTask?.cancel()
         exposureRecoveryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(180))
@@ -2824,7 +3393,7 @@ extension AppContainer {
                   !Task.isCancelled,
                   self.isStarted,
                   !self.desktopExposureMonitor.isExposureActive,
-                  !self.nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() else {
+                  !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
                 return
             }
             self.refreshActiveOverlaysFromStoredState()
@@ -2847,7 +3416,8 @@ extension AppContainer {
               pid > 0,
               pid != selfPID,
               !stageManager.isSwitching,
-              (ProcessInfo.processInfo.systemUptime - stageManager.lastSwitchCompletedUptime) >= 0.35,
+              (ProcessInfo.processInfo.systemUptime - stageManager.lastSwitchCompletedUptime) >= 0.30,
+              !stageManager.wasPIDRecentlyHiddenBySwitch(pid, within: 0.30),
               !desktopExposureMonitor.isExposureActive,
               !nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen(),
               !nativeSpaceCoordinator.isSpaceTransitionActive,
@@ -3208,6 +3778,7 @@ extension AppContainer {
             tabGroups: nativeTabGroupController.allGroups()
         )
         guard let previous = layoutUndoStack.popUndo(current: current) else { return }
+        lastRequestedFrameByWindowID.removeAll()
         let multiState = multiDisplayUndoStateBySnapshotID.removeValue(forKey: previous.id)
         let targetMode = multiState?.stageMode ?? previous.mode
         let trackedByID = Dictionary(windowTracker.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
@@ -3604,27 +4175,72 @@ extension AppContainer {
         }
     }
 
-    private typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    /// Cleanly transitions the target window into or out of macOS Native Full Screen (`AXFullScreen`) (#8, #9):
+    /// dismisses auxiliary overlays/tooltips and stops background layout timers/animations so the system
+    /// menu bar and window title bar do not jitter or drop down spuriously.
+    @discardableResult
+    public func toggleWindowNativeFullscreen(_ requestedWindowID: WindowID? = nil) async -> Bool {
+        CompactHoverTooltipController.shared.dismiss()
+        if !stagesBarController.visibilityState.isPinned {
+            stagesBarController.hide()
+        }
+        presetPaneTabOverlayController.dismissZoomMenu()
+        snapOverlayController.dismiss()
+        windowHighlightOverlayController.dismiss()
+        tileToastController.dismiss()
+        menuBarHoverTooltipPresenter.dismiss()
+        snapWheelController.dismiss()
 
-    private nonisolated static let axUIElementGetWindowFn: AXGetWindowFn? = {
-        let path = "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices"
-        guard let handle = dlopen(path, RTLD_LAZY) else {
-            return nil
+        autoRetileTask?.cancel()
+        autoRetileTask = nil
+        stageActivationLayoutTask?.cancel()
+        stageActivationLayoutTask = nil
+        postAnimationRaiseTask?.cancel()
+        postAnimationRaiseTask = nil
+        postAnimationRaiseEpoch &+= 1
+        tileAnimator.cancelAll()
+
+        guard let targetID = requestedWindowID ?? activeFocusedWindowID() else {
+            return false
         }
-        guard let sym = dlsym(handle, "_AXUIElementGetWindow") else {
-            dlclose(handle)
-            return nil
+
+        driftRepairScheduler.removeExpectedFrame(for: targetID)
+        if runtimeConfiguration.orderPanelsOnScreen,
+           let pid = windowTracker.window(for: targetID)?.pid ?? WindowAccessibility.liveWindowServerPIDLookup(targetID),
+           pid > 0,
+           let app = NSRunningApplication(processIdentifier: pid),
+           !app.isTerminated {
+            if app.isHidden {
+                _ = app.unhide()
+            }
+            _ = app.activate()
         }
-        return unsafeBitCast(sym, to: AXGetWindowFn.self)
-    }()
+        try? await windowAccessibility.focusWindow(targetID)
+
+        do {
+            let nextFullscreenState = try await windowAccessibility.toggleWindowFullscreen(targetID)
+            if nextFullscreenState {
+                nativeFullscreenTransitionGraceUntil[targetID] = Date().addingTimeInterval(1.8)
+                var fullscreenIDs = Set(windowTracker.windows.filter(\.isFullscreen).map(\.windowID))
+                fullscreenIDs.insert(targetID)
+                _ = nativeFullscreenQuarantine.sync(fullscreenWindowIDs: fullscreenIDs)
+                presetPaneTabOverlayController.dismiss()
+                bspResizeOverlayController.dismiss()
+                bspResizeGhostOverlayController.dismiss()
+                nativeTabGroupStripOverlayController.dismiss()
+            } else {
+                nativeFullscreenTransitionGraceUntil.removeValue(forKey: targetID)
+                nativeFullscreenQuarantine.release(targetID)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
 
     private nonisolated static func matchingAXWindow(in windows: [AXUIElement], windowID: UInt32) -> AXUIElement? {
-        guard let getWindow = axUIElementGetWindowFn else {
-            return nil
-        }
         for element in windows {
-            var wid: CGWindowID = 0
-            if getWindow(element, &wid) == .success, wid == windowID {
+            if AXPrivateWindowBridge.windowID(for: element) == windowID {
                 return element
             }
         }
@@ -3835,6 +4451,7 @@ extension AppContainer {
             config.preset,
             sdKey: sdKey,
             in: safeArea,
+            zoomedSafeArea: monitor.safeAreaFrame,
             gap: gap,
             paneStates: paneStates,
             tabBarHeight: config.tabBarHeight,
@@ -3853,6 +4470,7 @@ extension AppContainer {
         await performOrSchedulePostAnimationRaise(
             specs: [(stageID: stage.id, orderedActiveWindows: activeWindows, focusedWindowID: windowID)]
         )
+        scheduleWorkspaceLayoutSave(reason: .manual)
         return true
     }
 

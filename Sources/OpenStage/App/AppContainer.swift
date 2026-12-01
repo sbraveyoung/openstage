@@ -104,8 +104,11 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
     }
 
     let lock = OSAllocatedUnfairLock(initialState: SnapshotState())
+    private let liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])?
 
-    public init() {}
+    public init(liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])? = nil) {
+        self.liveFrontToBackWindowIDsProvider = liveFrontToBackWindowIDsProvider
+    }
 
     public func update(
         windows: [TrackedWindow],
@@ -140,14 +143,21 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
         }
         guard !eligible.isEmpty else { return nil }
 
-        if let focused = eligible.first(where: \.isFocused) {
-            return DraggedWindowCandidate(windowID: focused.windowID.rawValue, frame: focused.frame)
-        }
         let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        if let frontOrder = liveFrontToBackWindowIDsProvider?() {
+            for windowID in frontOrder {
+                if let matched = eligibleByID[windowID] {
+                    return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
+                }
+            }
+        }
         for windowID in state.activeStageZOrder.reversed() {
             if let matched = eligibleByID[windowID] {
                 return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
             }
+        }
+        if let focused = eligible.first(where: \.isFocused) {
+            return DraggedWindowCandidate(windowID: focused.windowID.rawValue, frame: focused.frame)
         }
         let fallback = eligible[0]
         return DraggedWindowCandidate(windowID: fallback.windowID.rawValue, frame: fallback.frame)
@@ -353,6 +363,8 @@ final class CachedInstalledApplicationProvider: InstalledApplicationProviding, @
     struct CacheState: Sendable {
         var applications: [InstalledApplicationDescriptor] = []
         var expiresAt: TimeInterval = 0
+        var hasLoadedOnce: Bool = false
+        var isRefreshing: Bool = false
     }
 
     let wrapped: LiveInstalledApplicationProvider
@@ -370,18 +382,55 @@ final class CachedInstalledApplicationProvider: InstalledApplicationProviding, @
         self.now = now
     }
 
+    func warmInBackgroundIfNeeded() {
+        let currentTime = now()
+        let shouldStart = lock.withLock { state -> Bool in
+            guard !state.isRefreshing else { return false }
+            guard !state.hasLoadedOnce || currentTime >= state.expiresAt else { return false }
+            state.isRefreshing = true
+            return true
+        }
+        guard shouldStart else { return }
+        let wrappedProvider = wrapped
+        let clock = now
+        let ttl = ttlSeconds
+        let lockRef = lock
+        Task.detached(priority: .utility) {
+            let fresh = wrappedProvider.installedApplications()
+            let refreshedAt = clock()
+            lockRef.withLock { state in
+                state.applications = fresh
+                state.expiresAt = refreshedAt + ttl
+                state.hasLoadedOnce = true
+                state.isRefreshing = false
+            }
+        }
+    }
+
     func installedApplications() -> [InstalledApplicationDescriptor] {
         let currentTime = now()
-        if let cached = lock.withLock({ state -> [InstalledApplicationDescriptor]? in
-            guard currentTime < state.expiresAt else { return nil }
-            return state.applications
-        }) {
-            return cached
+        let decision = lock.withLock { state -> (apps: [InstalledApplicationDescriptor]?, shouldWarm: Bool) in
+            guard state.hasLoadedOnce else {
+                return (nil, false)
+            }
+            if currentTime < state.expiresAt {
+                return (state.applications, false)
+            }
+            return (state.applications, true)
+        }
+        if decision.shouldWarm {
+            warmInBackgroundIfNeeded()
+        }
+        if let apps = decision.apps {
+            return apps
         }
         let fresh = wrapped.installedApplications()
+        let loadedAt = now()
         lock.withLock { state in
             state.applications = fresh
-            state.expiresAt = currentTime + ttlSeconds
+            state.expiresAt = loadedAt + ttlSeconds
+            state.hasLoadedOnce = true
+            state.isRefreshing = false
         }
         return fresh
     }
@@ -436,6 +485,7 @@ public final class AppContainer: URLRouteHandling {
     public let liveWindowVisibilityController: LiveWindowVisibilityController
     public let liveWindowFrameParker: LiveWindowFrameParker
     public let axObserverAuthority: AXObserverLifecycleAuthority
+    public let notificationBadgeMonitor: AppNotificationBadgeMonitor
     public let desktopExposureMonitor: DesktopExposureMonitor
     public let multitouchFrameProvider: any MultitouchFrameProviding
     public let multitouchWatcher: any MultitouchDeviceWatching
@@ -507,6 +557,7 @@ public final class AppContainer: URLRouteHandling {
     public let settingsWindowController: SettingsWindowController
     public let onboardingViewModel: OnboardingViewModel
     public let onboardingWindowController: OnboardingWindowController
+    private let cachedInstalledAppProvider: CachedInstalledApplicationProvider
 
     public internal(set) var lastHandledRoute: OpenStageRoute?
     public internal(set) var isStarted = false
@@ -562,8 +613,10 @@ public final class AppContainer: URLRouteHandling {
     }
 
     var tileTreesByStageDisplay: [StageDisplayKey: TileTreeRoot] = [:]
+    var dismissedEmptyTabStageDisplays: Set<StageDisplayKey> = []
     public let terminalPaneLineage = TabbedTerminalPaneLineage()
     public let nativeFullscreenQuarantine = NativeFullscreenQuarantine()
+    var nativeFullscreenTransitionGraceUntil: [WindowID: Date] = [:]
     public let driftRepairScheduler = DriftRepairScheduler()
     public let tileToastController: TileToastController
     public let windowHighlightOverlayController: WindowHighlightOverlayController
@@ -583,6 +636,7 @@ public final class AppContainer: URLRouteHandling {
     var activeSpaceObserver: NSObjectProtocol?
     var workspaceSystemWakeObservers: [NSObjectProtocol] = []
     var distributedWakeObservers: [NSObjectProtocol] = []
+    var symbolicHotKeyCacheObservers: [NSObjectProtocol] = []
     var bentoPaneStatesByStageDisplay: [StageDisplayKey: [UUID: BentoPaneRuntimeState]] = [:]
     var zoomedPaneIDByStageDisplay: [StageDisplayKey: UUID] = [:]
     var canvasBoundsOverrideByStageDisplay: [StageDisplayKey: PersistedRect] = [:]
@@ -650,11 +704,24 @@ public final class AppContainer: URLRouteHandling {
     var stageActivationLayoutTask: Task<Void, Never>?
     var windowStageAssignmentsTask: Task<Void, Never>?
     var workspaceAutoSaveTask: Task<Void, Never>?
+    var workspaceLayoutSaveDebounceTask: Task<Void, Never>?
+    let workspaceSaveWriteQueue = DispatchQueue(
+        label: "com.openstage.persistence.workspace.\(UUID().uuidString)",
+        qos: .utility
+    )
+    var lastPersistedWorkspaceLayoutDigest: Data?
+    public internal(set) var workspaceLayoutDiskWriteCount: Int = 0
+    var lastRequestedFrameByWindowID: [WindowID: CGRect] = [:]
+    var pendingPaneTabBlueprintsBySDKey: [StageDisplayKey: [UUID: [PersistedPaneTabSlot]]] = [:]
+    var pendingStageWindowBlueprintsByStageID: [StageID: [WindowIdentityRecord]] = [:]
+    var pendingRebootBlueprintExpiresAt: Date?
+    var claimedRebootLiveWindowIDs: Set<WindowID> = []
     var postAnimationRaiseTask: Task<Void, Never>?
     var postAnimationRaiseEpoch: UInt64 = 0
     var nativeStackHoverTask: Task<Void, Never>?
     var nativeStackHoverTargetWindowID: WindowID?
     var nativeStackHoverReadyTargetWindowID: WindowID?
+    var nativeStackHoverCompletedTargetWindowID: WindowID?
     var initialNativeSplitRatioByPairID: [UUID: Double] = [:]
     var isDragInteractionActive = false
     var lastRetileStructureSignature: StageLayoutSignature?
@@ -688,6 +755,8 @@ public final class AppContainer: URLRouteHandling {
         NSApp?.terminate(nil)
     }
 
+    public var confirmSensitiveURLRoute: (@MainActor (OpenStageRoute) -> Bool)?
+
     public init(
         paths: AppSupportPaths = .live(),
         durableFile: DurableFile = DurableFile(),
@@ -711,7 +780,8 @@ public final class AppContainer: URLRouteHandling {
         eventTapManager: (any EventTapManaging)? = nil,
         multitouchFrameProvider: (any MultitouchFrameProviding)? = nil,
         multitouchWatcher: (any MultitouchDeviceWatching)? = nil,
-        runningAppProvider: (any RunningApplicationProviding)? = nil
+        runningAppProvider: (any RunningApplicationProviding)? = nil,
+        notificationBadgeProvider: (any AppNotificationBadgeProviding)? = nil
     ) {
         self.paths = paths
         self.durableFile = durableFile
@@ -722,9 +792,18 @@ public final class AppContainer: URLRouteHandling {
         self.urlRouter = urlRouter
 
         // 1. Persistence Stores
+        let useAsyncPersistenceWrites = runtimeConfiguration.orderPanelsOnScreen
         self.preferencesStore = SettingsPreferencesStore(userDefaults: userDefaults)
-        self.stageStore = StageStore(paths: paths, durableFile: durableFile)
-        self.stashJournal = WindowStashJournal(paths: paths, durableFile: durableFile)
+        self.stageStore = StageStore(
+            paths: paths,
+            durableFile: durableFile,
+            asyncWriteQueueEnabled: useAsyncPersistenceWrites
+        )
+        self.stashJournal = WindowStashJournal(
+            paths: paths,
+            durableFile: durableFile,
+            asyncWriteQueueEnabled: useAsyncPersistenceWrites
+        )
         self.tabbedPresetStore = TabbedLayoutPresetStore(paths: paths, durableFile: durableFile)
         self.snapWheelConfigStore = SnapWheelConfigStore(
             paths: paths,
@@ -771,8 +850,7 @@ public final class AppContainer: URLRouteHandling {
         self.axThreadRegistry = resolvedAXRegistry
         let journalRef = self.stashJournal
         let stashedProvider: @Sendable () -> Set<WindowID> = {
-            let entries = (try? journalRef.readJournal()?.entries) ?? []
-            return Set(entries.map(\.windowID))
+            journalRef.cachedStashedWindowIDs()
         }
         let resolvedAXClient = axClient ?? LiveAXClient(stashedWindowIDsProvider: stashedProvider)
         if let liveAX = resolvedAXClient as? LiveAXClient {
@@ -864,6 +942,10 @@ public final class AppContainer: URLRouteHandling {
         )
         self.axObserverAuthority = resolvedObserverAuthority
 
+        self.notificationBadgeMonitor = AppNotificationBadgeMonitor(
+            provider: notificationBadgeProvider ?? LiveDockNotificationBadgeProvider()
+        )
+
         let resolvedExposureMonitor = DesktopExposureMonitor()
         self.desktopExposureMonitor = resolvedExposureMonitor
 
@@ -880,13 +962,24 @@ public final class AppContainer: URLRouteHandling {
         }
         let resolvedGuard = symbolicHotKeyGuard ?? SymbolicHotKeyGuard(
             observeAppTermination: runtimeConfiguration.observeSystemNotifications,
-            persistenceURL: paths.rootURL.appendingPathComponent("symbolic-hotkey-guard.json", isDirectory: false)
+            persistenceURL: paths.rootURL.appendingPathComponent("symbolic-hotkey-guard.json", isDirectory: false),
+            guaranteedEnabledOnRestoreIDs: runtimeConfiguration.enableLiveInputHooks
+                ? SymbolicHotKeyGuard.systemSwitcherHotKeyIDs
+                : []
         )
         self.symbolicHotKeyGuard = resolvedGuard
         let resolvedMagicKey = MagicKeyManager(configuration: preferencesStore.magicKeyConfiguration)
         self.magicKeyManager = resolvedMagicKey
 
-        let hitTester = TrackedWindowHitTester()
+        let liveFrontOrderProvider: (@Sendable () -> [WindowID])?
+        if runtimeConfiguration.orderPanelsOnScreen {
+            liveFrontOrderProvider = { @Sendable in AppContainer.captureOnScreenFrontToBackWindowIDs() }
+        } else {
+            liveFrontOrderProvider = nil
+        }
+        let hitTester = TrackedWindowHitTester(
+            liveFrontToBackWindowIDsProvider: liveFrontOrderProvider
+        )
         self.windowHitTester = hitTester
         let detector = TitleBarDragDetector(hitTester: hitTester)
         self.dragDetector = detector
@@ -1216,6 +1309,8 @@ public final class AppContainer: URLRouteHandling {
 
         let routerForSwitcher = self.hotkeyRouter
         let switcherPermissionChecker = resolvedPermissions.checker
+        let cachedInstalledAppProvider = CachedInstalledApplicationProvider()
+        self.cachedInstalledAppProvider = cachedInstalledAppProvider
         self.switcherController = SwitcherController(
             stageManager: resolvedStageManager,
             windowTracker: tracker,
@@ -1232,7 +1327,7 @@ public final class AppContainer: URLRouteHandling {
             enableLiveThumbnails: preferencesStore.switcherEnableLiveThumbnails,
             forceVisualEffectFallback: forceFallback,
             orderPanelsOnScreen: orderPanels,
-            installedAppProvider: CachedInstalledApplicationProvider(),
+            installedAppProvider: cachedInstalledAppProvider,
             onLaunchInstalledApp: { [weakBox] appItem, targetStageID in
                 await Task { @MainActor in
                     guard let container = weakBox.container else { return false }
@@ -1286,6 +1381,9 @@ public final class AppContainer: URLRouteHandling {
         self.switcherController.triggerHoldModifiersProvider = { [weak routerForSwitcher] action in
             routerForSwitcher?.holdModifiers(for: action) ?? [.command]
         }
+        self.switcherController.triggerKeyComboProvider = { [weakBox] action in
+            weakBox.container?.shortcutPresetStore.loadActivePreset().binding(for: action)?.combo
+        }
         self.switcherController.visibleSpaceWindowIDsProvider = { [weak resolvedSpaceBridge] candidateIDs in
             resolvedSpaceBridge?.visibleSpaceWindowIDs(from: candidateIDs)
         }
@@ -1318,7 +1416,11 @@ public final class AppContainer: URLRouteHandling {
                     let toastFrame = monitor?.appKitFrame
                         ?? container.monitorManager.connectedMonitors().first(where: \.isMain)?.appKitFrame
                     container.tileToastController.show(
-                        title: preset.name,
+                        title: L10n.localizedPresetName(
+                            id: preset.id,
+                            fallbackName: preset.name,
+                            language: container.preferencesStore.languageOverride
+                        ),
                         symbolName: "rectangle.grid.2x2",
                         onScreen: toastFrame
                     )
@@ -1394,6 +1496,12 @@ public final class AppContainer: URLRouteHandling {
                     return await container.togglePaneZoomForSnapWheel(windowID: targetWID, on: resolvedMon)
                 }.value
             },
+            onToggleNativeFullscreen: { [weakBox] capturedWindowID, _ in
+                await Task { @MainActor in
+                    guard let container = weakBox.container else { return false }
+                    return await container.toggleWindowNativeFullscreen(capturedWindowID)
+                }.value
+            },
             onMoveWindowToDisplay: { [weakBox] displayKey, capturedWindowID in
                 await Task { @MainActor in
                     guard let container = weakBox.container else { return false }
@@ -1435,6 +1543,28 @@ public final class AppContainer: URLRouteHandling {
         )
         self.snapWheelController.spacingOverrideProvider = { [weakBox] monitor in
             weakBox.container?.effectiveSnapSpacingOverride(for: monitor)
+        }
+        self.snapWheelController.fallbackTargetWindowIDProvider = { [weakBox] in
+            weakBox.container?.activeFocusedWindowID()
+        }
+        self.snapWheelController.targetWindowInfoProvider = { [weakBox] windowID in
+            guard let container = weakBox.container else { return nil }
+            let resolvedID = windowID ?? container.activeFocusedWindowID()
+            guard let wid = resolvedID else { return nil }
+            let tracked = container.windowTracker.window(for: wid)
+            let ownerStage = container.stageManager.stageContaining(windowID: wid)
+                ?? container.focusedTargetStage()
+            let fallbackRecord = ownerStage?.windowRecords[wid]
+            let appName = tracked?.appName ?? fallbackRecord?.appName ?? ""
+            let windowTitle = tracked?.title ?? fallbackRecord?.title ?? ""
+            let bundleID = tracked?.bundleIdentifier ?? fallbackRecord?.bundleIdentifier
+            return SnapDeckTargetWindowInfo(
+                windowID: wid,
+                appName: appName,
+                windowTitle: windowTitle,
+                bundleIdentifier: bundleID,
+                stageName: ownerStage?.name
+            )
         }
         self.snapWheelEditorPresenter = SnapWheelLayoutEditorPresenter(
             forceVisualEffectFallback: forceFallback,
@@ -1598,7 +1728,12 @@ public final class AppContainer: URLRouteHandling {
             let assignedID = activeStageID.flatMap { container.tabbedPresetStore.assignedPresetID(for: $0) }
                 ?? container.tabbedPresetStore.allPresets().first?.id
             return container.tabbedPresetStore.allPresets().map { preset in
-                (id: preset.id, name: preset.name, isAssigned: preset.id == assignedID)
+                let displayName = L10n.localizedPresetName(
+                    id: preset.id,
+                    fallbackName: preset.name,
+                    language: container.preferencesStore.languageOverride
+                )
+                return (id: preset.id, name: displayName, isAssigned: preset.id == assignedID)
             }
         }
         self.menuBarManager.onSelectBentoPreset = { [weakBox] presetID in
@@ -1648,7 +1783,11 @@ public final class AppContainer: URLRouteHandling {
                 let targetMonitor = container.activeMonitor(for: container.activeFocusedWindowID())
                 await container.handlePresetSelectPreset(presetID, onMonitor: targetMonitor)
                 container.tileToastController.show(
-                    title: preset.name,
+                    title: L10n.localizedPresetName(
+                        id: preset.id,
+                        fallbackName: preset.name,
+                        language: container.preferencesStore.languageOverride
+                    ),
                     symbolName: "rectangle.grid.2x2",
                     onScreen: targetMonitor?.appKitFrame
                         ?? container.monitorManager.connectedMonitors().first(where: \.isMain)?.appKitFrame
@@ -1672,7 +1811,7 @@ public final class AppContainer: URLRouteHandling {
                 }
                 if let app = NSRunningApplication(processIdentifier: win.pid) {
                     app.unhide()
-                    _ = app.activate(options: [.activateAllWindows])
+                    _ = app.activate()
                 }
             }
             self.refreshNativeTabGroupStrips()
@@ -1853,6 +1992,27 @@ public final class AppContainer: URLRouteHandling {
                 popup: Set(container.popupApps.allBundleIDs())
             )
         }
+        self.aiStagingManager.onDidApplyBentoPreset = { [weakBox] stageID, displayKey, preset, paneStates in
+            guard let container = weakBox.container else { return }
+            let sdKey = StageDisplayKey(stageID: stageID, displayKey: displayKey)
+            container.bentoPaneStatesByStageDisplay[sdKey] = paneStates
+            container.lastKnownBentoPresetIDByStage[stageID] = preset.id
+            container.lastKnownBentoPresetByStage[stageID] = preset
+        }
+        self.aiStagingManager.onDidApplyTileTree = { [weakBox] stageID, displayKey, tree in
+            guard let container = weakBox.container else { return }
+            let sdKey = StageDisplayKey(stageID: stageID, displayKey: displayKey)
+            container.tileTreesByStageDisplay[sdKey] = tree
+        }
+        self.aiStagingManager.onDidCompleteLayoutMutation = { [weakBox] in
+            guard let container = weakBox.container,
+                  container.stageManager.activeStageID != nil else {
+                return
+            }
+            Task { @MainActor in
+                await weakBox.container?.retileActiveStage(recordUndo: false)
+            }
+        }
 
         self.aiStagingPanelController.viewModel.endpointRegion = preferencesStore.aiEndpointRegion
         self.aiStagingPanelController.viewModel.onEndpointRegionChanged = { [weakBox] region in
@@ -1875,6 +2035,34 @@ public final class AppContainer: URLRouteHandling {
 
         applyAppAppearanceOverride(preferencesStore.appearanceOverride)
         box.container = self
+        self.notificationBadgeMonitor.onBadgesChanged = { [weakBox] _ in
+            weakBox.container?.refreshTabOverlayNotificationBadges()
+        }
+        self.stageManager.tabStackInactiveWindowIDsProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.tabStackHiddenWindowIDs.union(self.collectActiveMonitorTabStackVisibilitySets().inactive)
+        }
+        self.stageManager.tabStackInactiveWindowIDsForStageProvider = { [weak self] stageID in
+            self?.collectTabStackVisibilitySets(forStageID: stageID).inactive ?? []
+        }
+        self.stageManager.tabStackPreferredFocusWindowIDProvider = { [weak self] stageID, displayKey in
+            self?.preferredActiveTabWindowID(forStageID: stageID, displayKey: displayKey)
+        }
+        self.stageManager.onWillBeginSwitch = { [weak self] in
+            guard let self else { return }
+            self.tileAnimator.cancelAll()
+            self.autoRetileTask?.cancel()
+            self.autoRetileTask = nil
+            self.stageActivationLayoutTask?.cancel()
+            self.stageActivationLayoutTask = nil
+            self.postAnimationRaiseTask?.cancel()
+            self.postAnimationRaiseTask = nil
+            self.postAnimationRaiseEpoch &+= 1
+        }
+        self.stageManager.shouldRestoreFrameOnSwitch = { [weak self] stage, _ in
+            guard let self else { return stage.mode == .native }
+            return stage.mode == .native && !self.preferencesStore.tilingAutoBSPEnabled
+        }
         wireCallbacks(settingsCallbacks: settingsCallbacks, onboardingVM: onboardingVM)
         installHitTesterSubscriptions()
         installDragCoordinatorListener()
@@ -1897,13 +2085,20 @@ public final class AppContainer: URLRouteHandling {
         loadPersistedStoresFailSoft()
         syncExcludedDiagnosticLogTitles()
         let savedWorkspaceLayout = loadWorkspaceLayoutRecord()
+        if runtimeConfiguration.orderPanelsOnScreen || runtimeConfiguration.observeSystemNotifications {
+            cachedInstalledAppProvider.warmInBackgroundIfNeeded()
+        }
 
         await monitorManager.refresh()
         _ = await permissionsManager.refreshAll(includeAutomation: false)
         installPermissionRecoveryHooksIfNeeded()
         permissionsManager.startMonitoring()
+        if runtimeConfiguration.observeSystemNotifications || runtimeConfiguration.orderPanelsOnScreen {
+            notificationBadgeMonitor.start()
+        }
 
         if runtimeConfiguration.observeSystemNotifications {
+            OpenStageMotionPreferences.startObserving()
             nativeSpaceCoordinator.startObserving()
             installWorkspaceAppObservers()
         }
@@ -2036,8 +2231,13 @@ public final class AppContainer: URLRouteHandling {
         workspaceAutoSaveTask?.cancel()
         workspaceAutoSaveTask = nil
         if wasStarted {
-            _ = saveWorkspaceLayoutNow(reason: .manual)
+            flushPendingWorkspaceLayoutSave()
+        } else {
+            workspaceLayoutSaveDebounceTask?.cancel()
+            workspaceLayoutSaveDebounceTask = nil
         }
+        stageStore.flushPendingWrites()
+        stashJournal.flushPendingWrites()
         autoRetileTask?.cancel()
         autoRetileTask = nil
         stageModeTransitionTask?.cancel()
@@ -2055,6 +2255,7 @@ public final class AppContainer: URLRouteHandling {
         nativeStackHoverTask = nil
         nativeStackHoverTargetWindowID = nil
         nativeStackHoverReadyTargetWindowID = nil
+        nativeStackHoverCompletedTargetWindowID = nil
         multiDisplayUndoSnapshotOrder.removeAll()
         initialNativeSplitRatioByPairID.removeAll()
         resources.cleanup()
@@ -2084,9 +2285,17 @@ public final class AppContainer: URLRouteHandling {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
         distributedWakeObservers.removeAll()
+        for observer in symbolicHotKeyCacheObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        symbolicHotKeyCacheObservers.removeAll()
+        hotkeyRouter.setPreFilterHandler(nil)
         hotkeyRouter.stop()
         mainThreadHeartbeat.stop()
-        symbolicHotKeyGuard.restoreAll()
+        if wasStarted {
+            symbolicHotKeyGuard.restoreAll()
+            symbolicHotKeyGuard.ensureGuaranteedHotKeysEnabled()
+        }
         rawTrackpadGestureMonitor.stop()
         systemTrackpadGestureMonitor.stop()
         multitouchWatcher.stop()
@@ -2099,17 +2308,19 @@ public final class AppContainer: URLRouteHandling {
             await writer.stop()
         }
 
-        if preferencesStore.quitBehavior == .restoreAllWindows {
-            liveWindowVisibilityController.setSynchronousRestoreMode(true)
-            liveWindowFrameParker.setSynchronousRestoreMode(true)
-            restoreAllTabStackHiddenWindows()
-            stageManager.shutdownCleanly()
-            if wasStarted && runtimeConfiguration.orderPanelsOnScreen {
-                restoreSavedNativeFramesSynchronouslyOnQuit()
+        if wasStarted {
+            if preferencesStore.quitBehavior == .restoreAllWindows {
+                liveWindowVisibilityController.setSynchronousRestoreMode(true)
+                liveWindowFrameParker.setSynchronousRestoreMode(true)
+                restoreAllTabStackHiddenWindows()
+                stageManager.shutdownCleanly()
+                if runtimeConfiguration.orderPanelsOnScreen {
+                    restoreSavedNativeFramesSynchronouslyOnQuit()
+                }
+            } else {
+                restoreAllTabStackHiddenWindows()
+                stageManager.suspendWithoutRestoring()
             }
-        } else {
-            restoreAllTabStackHiddenWindows()
-            stageManager.suspendWithoutRestoring()
         }
         Task { [tracker = windowTracker] in
             await tracker.stop()
@@ -2120,6 +2331,7 @@ public final class AppContainer: URLRouteHandling {
         inputResponsivenessMonitor.stop()
         desktopExposureMonitor.stopMonitoring()
         permissionsManager.stopMonitoring()
+        notificationBadgeMonitor.stop()
         nativeTabGroupStripOverlayController.teardown()
         accessibilityPermissionFlowController.teardown()
         foregroundCommandArbiter.dismissAll()
@@ -2128,6 +2340,7 @@ public final class AppContainer: URLRouteHandling {
         tileToastController.teardown()
         windowHighlightOverlayController.teardown()
         menuBarHoverTooltipPresenter.teardown()
+        CompactHoverTooltipController.shared.dismiss()
         bspInsertionOverlayController.teardown()
         bspResizeGhostOverlayController.teardown()
         bspResizeOverlayController.teardown()
@@ -2167,9 +2380,11 @@ public final class AppContainer: URLRouteHandling {
 
     @discardableResult
     public func rescueAllWindows() -> WindowRescueReport {
+        stashJournal.flushPendingWrites()
         liveWindowVisibilityController.setSynchronousRestoreMode(true)
         liveWindowFrameParker.setSynchronousRestoreMode(true)
         defer {
+            stashJournal.flushPendingWrites()
             liveWindowVisibilityController.setSynchronousRestoreMode(false)
             liveWindowFrameParker.setSynchronousRestoreMode(false)
         }
@@ -2277,6 +2492,24 @@ public final class AppContainer: URLRouteHandling {
             }
             .map(\.title))
         OpenStageLog.updateExcludedWindowTitles(excludedTitles)
+    }
+
+    internal nonisolated static func captureOnScreenFrontToBackWindowIDs() -> [WindowID] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { info -> WindowID? in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0,
+                  let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num > 0 else {
+                return nil
+            }
+            return WindowID(num)
+        }
     }
 
 }

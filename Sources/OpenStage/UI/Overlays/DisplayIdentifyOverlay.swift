@@ -354,6 +354,7 @@ public final class DisplayIdentifyOverlayController {
                 )
                 created.ignoresMouseEvents = true
                 created.level = .statusBar
+                created.collectionBehavior = [.ignoresCycle, .transient]
                 let hostingView = NSHostingView(rootView: DisplayIdentifyBadgeView(model: model))
                 hostingView.sizingOptions = []
                 created.setGlassContent(hostingView)

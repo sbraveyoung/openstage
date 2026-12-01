@@ -235,7 +235,7 @@ public final class TileAnimator: @unchecked Sendable {
             return true
         }
 
-        if !animated {
+        if !animated || OpenStageMotionPreferences.shouldReduceMotion {
             let targetEpoch = lock.withLock { state -> UInt64 in
                 state.animations.removeAll()
                 state.pendingConverged.removeAll()
@@ -555,16 +555,22 @@ public final class TileAnimator: @unchecked Sendable {
         box?.stopAndRelease()
     }
 
-    private func handleDisplayLinkTick(nowTimestamp: UInt64, outputPeriod: Int64, timeScale: Int32) {
+    internal func handleDisplayLinkTick(
+        nowTimestamp: UInt64,
+        outputPeriod: Int64,
+        timeScale: Int32,
+        hostFrequency: Double = CVGetHostClockFrequency()
+    ) {
         let dt = lock.withLock { state -> TimeInterval in
             let previous = state.lastDisplayLinkTimestamp
             state.lastDisplayLinkTimestamp = nowTimestamp
-            if let previous, nowTimestamp > previous, timeScale > 0 {
-                let deltaTicks = Double(nowTimestamp - previous)
-                return deltaTicks / Double(timeScale)
+            if let previous, nowTimestamp > previous, hostFrequency > 0 {
+                let rawDt = Double(nowTimestamp - previous) / hostFrequency
+                return min(max(rawDt, 1.0 / 240.0), 0.05)
             }
             if outputPeriod > 0 && timeScale > 0 {
-                return Double(outputPeriod) / Double(timeScale)
+                let rawDt = Double(outputPeriod) / Double(timeScale)
+                return min(max(rawDt, 1.0 / 240.0), 0.05)
             }
             return 1.0 / 60.0
         }

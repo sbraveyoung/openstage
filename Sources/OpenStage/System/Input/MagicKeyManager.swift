@@ -30,12 +30,21 @@ private final class KeyboardLayoutCache: @unchecked Sendable {
     func store(_ value: (Data, UInt32)?) {
         lock.withLock { $0 = value }
     }
+
+    func invalidate() {
+        lock.withLock { $0 = nil }
+    }
 }
 
 /// Translates virtual key codes using `UCKeyTranslate` against the active keyboard layout,
 /// falling back to `TISCopyCurrentASCIICapableKeyboardLayoutInputSource` when an IME is active.
 public struct LiveUCKeyTranslator: KeyCodeTranslating, Sendable {
     public init() {}
+
+    /// Clears the cached keyboard layout data so subsequent translations re-resolve the active source.
+    public static func invalidateKeyboardLayoutCache() {
+        KeyboardLayoutCache.shared.invalidate()
+    }
 
     /// Refreshes the cached keyboard layout data on the main thread so off-main-thread
     /// `CGEventTap` callers can translate keys without blocking.
@@ -66,16 +75,16 @@ public struct LiveUCKeyTranslator: KeyCodeTranslating, Sendable {
 
     private func translateWithUCKey(keyCode: UInt16, modifiers: ShortcutModifiers) -> String? {
         let layoutAndKbdType: (Data, UInt32)?
-        if Thread.isMainThread {
+        if let cached = KeyboardLayoutCache.shared.cached() {
+            layoutAndKbdType = cached
+        } else if Thread.isMainThread {
             if let data = Self.resolveKeyboardLayoutData() {
                 let entry = (data, UInt32(LMGetKbdType()))
                 KeyboardLayoutCache.shared.store(entry)
                 layoutAndKbdType = entry
             } else {
-                layoutAndKbdType = KeyboardLayoutCache.shared.cached()
+                layoutAndKbdType = nil
             }
-        } else if let cached = KeyboardLayoutCache.shared.cached() {
-            layoutAndKbdType = cached
         } else {
             // Warm asynchronously for future calls; return nil now so ansiFallbackKeyName handles
             // this keystroke immediately without blocking EventTapThread on DispatchQueue.main.sync.

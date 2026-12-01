@@ -384,8 +384,8 @@ struct UIMenuBarOnboardingAndL10nBaselineE2ETests {
                 Self.extractPrintfSpecifiers(from: enValue) == Self.extractPrintfSpecifiers(from: zhValue),
                 "Printf format specifier mismatch for key '\(key)'"
             )
-            #expect(!enValue.localizedCaseInsensitiveContains("openstage"))
-            #expect(!zhValue.localizedCaseInsensitiveContains("openstage"))
+            #expect(!enValue.localizedCaseInsensitiveContains("paddle.com"))
+            #expect(!zhValue.localizedCaseInsensitiveContains("paddle.com"))
         }
 
         let previousOverride = L10n.activeLanguageOverride

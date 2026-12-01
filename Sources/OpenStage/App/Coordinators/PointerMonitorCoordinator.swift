@@ -39,7 +39,8 @@ extension AppContainer {
                     }
                     let isExposure = self.desktopExposureMonitor.isExposureActive
                     let isDraggingLeft = (NSEvent.pressedMouseButtons & 1) != 0
-                    let hasFileDrag = !isExposure && isDraggingLeft && NSPasteboard(name: .drag).canReadObject(
+                    let hasTabPanels = !self.presetPaneTabOverlayController.activePanels.isEmpty
+                    let hasFileDrag = hasTabPanels && !isExposure && isDraggingLeft && NSPasteboard(name: .drag).canReadObject(
                         forClasses: [NSURL.self],
                         options: [.urlReadingFileURLsOnly: true]
                     )
@@ -188,7 +189,8 @@ extension AppContainer {
 
     internal static func liveWindowIDs(
         from windowInfoList: [[String: Any]],
-        stashedWindowIDs: Set<WindowID>
+        stashedWindowIDs: Set<WindowID>,
+        liveAXWindowIDsByPID: [pid_t: Set<WindowID>] = [:]
     ) -> Set<WindowID> {
         Set(windowInfoList.compactMap { info -> WindowID? in
             guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
@@ -206,11 +208,22 @@ extension AppContainer {
                alpha < 0.02 {
                 return nil
             }
-            if !isStashed,
-               let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-               let rect = CGRect(dictionaryRepresentation: bounds),
-               rect.width < 80 || rect.height < 60 {
+            let cgRect: CGRect? = {
+                guard let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+                return CGRect(dictionaryRepresentation: bounds)
+            }()
+            if !isStashed, let rect = cgRect, rect.width < 80 || rect.height < 60 {
                 return nil
+            }
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+            if !isOnscreen,
+               let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+               let axIDs = liveAXWindowIDsByPID[pid],
+               !axIDs.contains(wid) {
+                let isCompactBubble = cgRect.map { $0.width <= 460 && $0.height <= 300 } ?? false
+                if !isStashed || isCompactBubble {
+                    return nil
+                }
             }
             return wid
         })
@@ -223,16 +236,29 @@ extension AppContainer {
         guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return
         }
-        _ = pruneDeadStageWindows(from: list)
+        var axByPID: [pid_t: Set<WindowID>] = [:]
+        for win in windowTracker.windows where win.pid > 0 && !win.isHiddenByApp {
+            axByPID[win.pid, default: []].insert(win.windowID)
+        }
+        _ = pruneDeadStageWindows(from: list, liveAXWindowIDsByPID: axByPID)
     }
 
     @discardableResult
-    internal func pruneDeadStageWindows(from list: [[String: Any]]) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
-        let live = Self.liveWindowIDs(from: list, stashedWindowIDs: stashedIDs)
+    internal func pruneDeadStageWindows(
+        from list: [[String: Any]],
+        liveAXWindowIDsByPID: [pid_t: Set<WindowID>] = [:]
+    ) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
+        let live = Self.liveWindowIDs(
+            from: list,
+            stashedWindowIDs: stashedIDs,
+            liveAXWindowIDsByPID: liveAXWindowIDsByPID
+        )
         guard !live.isEmpty else { return (0, []) }
-        let removedFromStages = (try? stageManager.pruneWindows(notIn: live)) ?? 0
-        let removedFromStash = (try? windowSpaceStash.pruneDeadStashedWindows(notIn: live)) ?? []
+        let unmanageable = (try? stageManager.pruneUnmanageablePersistedWindows())
+            ?? (removedFromStages: 0, removedFromStash: [])
+        let removedFromStages = unmanageable.removedFromStages + ((try? stageManager.pruneWindows(notIn: live)) ?? 0)
+        let removedFromStash = unmanageable.removedFromStash + ((try? windowSpaceStash.pruneDeadStashedWindows(notIn: live)) ?? [])
         if removedFromStages > 0 {
             OpenStageLog.stage.info("Pruned \(removedFromStages) stale window membership(s) from Stages.")
             stagesBarController.rebuildCards()

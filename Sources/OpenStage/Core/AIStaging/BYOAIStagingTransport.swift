@@ -7,12 +7,51 @@ public protocol HTTPTransporting: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 
-/// Live `URLSession`-backed `HTTPTransporting`.
+private final class EphemeralRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let originalURL = task.originalRequest?.url ?? task.currentRequest?.url,
+              let nextURL = request.url,
+              Self.isSameOrigin(originalURL, nextURL) else {
+            OpenStageLog.ai.warning("Blocked cross-origin HTTP redirect for AI Staging request.")
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    private static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        let lScheme = lhs.scheme?.lowercased()
+        let rScheme = rhs.scheme?.lowercased()
+        let lHost = lhs.host?.lowercased()
+        let rHost = rhs.host?.lowercased()
+        let lPort = lhs.port ?? (lScheme == "https" ? 443 : 80)
+        let rPort = rhs.port ?? (rScheme == "https" ? 443 : 80)
+        return lScheme == rScheme && lHost == rHost && lPort == rPort
+    }
+}
+
+/// Live `URLSession`-backed `HTTPTransporting` using an ephemeral zero-cache session that blocks cross-origin redirects.
 public struct URLSessionHTTPTransport: HTTPTransporting, Sendable {
+    private static let redirectGuardDelegate = EphemeralRedirectGuardDelegate()
+    private static let sharedEphemeralSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration, delegate: redirectGuardDelegate, delegateQueue: nil)
+    }()
+
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.sharedEphemeralSession
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -238,7 +277,16 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     }
 
     public func hasAPIKey(for provider: AIProviderKind) -> Bool {
-        (try? loadAPIKey(for: provider)) != nil
+        secretStore.hasSecret(account: Self.keychainAccount(for: provider))
+    }
+
+    public static func isReasoningModel(_ model: String) -> Bool {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+        return base == "o1" || base.hasPrefix("o1-")
+            || base == "o3" || base.hasPrefix("o3-")
+            || base == "o4" || base.hasPrefix("o4-")
+            || base == "gpt-5" || base.hasPrefix("gpt-5-")
     }
 
     // MARK: - Request Execution
@@ -376,6 +424,55 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
         }
     }
 
+    public static func makeConnectionTestURLRequest(
+        provider: AIProviderKind,
+        endpointURL: URL,
+        model: String,
+        apiKey: String?,
+        timeoutSeconds: TimeInterval
+    ) throws -> URLRequest {
+        var urlRequest = URLRequest(url: endpointURL)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let payload: [String: Any]
+        switch provider {
+        case .openAI, .openAICompatible:
+            if let apiKey {
+                urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            if isResponsesEndpoint(endpointURL) {
+                payload = ["model": model, "input": "ping", "max_output_tokens": 16]
+            } else if isReasoningModel(model) {
+                payload = [
+                    "model": model,
+                    "max_completion_tokens": 16,
+                    "messages": [["role": "user", "content": "ping"]]
+                ]
+            } else {
+                payload = [
+                    "model": model,
+                    "max_tokens": 1,
+                    "messages": [["role": "user", "content": "ping"]]
+                ]
+            }
+        case .anthropic:
+            if let apiKey {
+                urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+            urlRequest.setValue(defaultAnthropicVersion, forHTTPHeaderField: "anthropic-version")
+            payload = [
+                "model": model,
+                "max_tokens": 1,
+                "messages": [["role": "user", "content": "ping"]]
+            ]
+        }
+
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return urlRequest
+    }
+
     func resolveEndpointURL(for request: AIStagingTransportRequest) throws -> URL {
         try Self.resolveEndpointURL(
             provider: request.provider,
@@ -402,6 +499,7 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
             return ["role": msg.role.rawValue, "content": trimmed]
         }
 
+        let isReasoning = Self.isReasoningModel(model)
         let bodyObject: [String: Any]
         switch request.provider {
         case .openAI:
@@ -416,13 +514,16 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
                     resolvedMentions: request.resolvedMentions,
                     conversationHistory: request.conversationHistory
                 )
-                bodyObject = [
+                var obj: [String: Any] = [
                     "model": model,
                     "instructions": composedSystem,
                     "input": composedUser,
-                    "temperature": request.temperature,
                     "max_output_tokens": request.maxTokens
                 ]
+                if !isReasoning {
+                    obj["temperature"] = request.temperature
+                }
+                bodyObject = obj
             } else {
                 let composedUser = try Self.buildComposedUserPrompt(
                     userPrompt: request.userPrompt,
@@ -435,13 +536,18 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
                 ]
                 messages.append(contentsOf: historyTurns)
                 messages.append(["role": "user", "content": composedUser])
-                bodyObject = [
+                var obj: [String: Any] = [
                     "model": model,
-                    "temperature": request.temperature,
-                    "max_tokens": request.maxTokens,
                     "response_format": ["type": "json_object"],
                     "messages": messages
                 ]
+                if isReasoning {
+                    obj["max_completion_tokens"] = request.maxTokens
+                } else {
+                    obj["temperature"] = request.temperature
+                    obj["max_tokens"] = request.maxTokens
+                }
+                bodyObject = obj
             }
 
         case .anthropic:
@@ -477,13 +583,16 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
                     resolvedMentions: request.resolvedMentions,
                     conversationHistory: request.conversationHistory
                 )
-                bodyObject = [
+                var obj: [String: Any] = [
                     "model": model,
                     "instructions": composedSystem,
                     "input": composedUser,
-                    "temperature": request.temperature,
                     "max_output_tokens": request.maxTokens
                 ]
+                if !isReasoning {
+                    obj["temperature"] = request.temperature
+                }
+                bodyObject = obj
             } else {
                 let composedUser = try Self.buildComposedUserPrompt(
                     userPrompt: request.userPrompt,
@@ -496,12 +605,17 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
                 ]
                 messages.append(contentsOf: historyTurns)
                 messages.append(["role": "user", "content": composedUser])
-                bodyObject = [
+                var obj: [String: Any] = [
                     "model": model,
-                    "temperature": request.temperature,
-                    "max_tokens": request.maxTokens,
                     "messages": messages
                 ]
+                if isReasoning {
+                    obj["max_completion_tokens"] = request.maxTokens
+                } else {
+                    obj["temperature"] = request.temperature
+                    obj["max_tokens"] = request.maxTokens
+                }
+                bodyObject = obj
             }
         }
 
@@ -799,12 +913,17 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
 
     public static func isValidHTTPURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
               let host = url.host,
               !host.isEmpty else {
             return false
         }
-        return true
+        if scheme == "https" {
+            return true
+        }
+        if scheme == "http" {
+            return isLoopbackHost(host)
+        }
+        return false
     }
 
     public static func isLoopbackHost(_ host: String?) -> Bool {

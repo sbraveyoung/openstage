@@ -79,9 +79,14 @@
     function updateActive() {
       var scrollTop = global.scrollY + 130;
       var activeIdx = sections[0].getAttribute('data-section-index');
-      for (var i = 0; i < sections.length; i++) {
-        if (sections[i].offsetTop <= scrollTop) {
-          activeIdx = sections[i].getAttribute('data-section-index');
+      var docEl = document.documentElement;
+      if (docEl && (global.scrollY + global.innerHeight) >= (docEl.scrollHeight - 40)) {
+        activeIdx = sections[sections.length - 1].getAttribute('data-section-index');
+      } else {
+        for (var i = 0; i < sections.length; i++) {
+          if (sections[i].offsetTop <= scrollTop) {
+            activeIdx = sections[i].getAttribute('data-section-index');
+          }
         }
       }
       pills.forEach(function (pill) {
@@ -96,7 +101,7 @@
 
   function setupKeyboardNavigation() {
     global.addEventListener('keydown', function (e) {
-      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
       var active = document.activeElement;
       if (active) {
         var tag = active.tagName;
@@ -120,17 +125,52 @@
         var codeEl = document.getElementById(targetId);
         if (!codeEl) return;
         var text = codeEl.textContent || '';
+        var original = btn.getAttribute('data-original-label') || btn.textContent;
+        btn.setAttribute('data-original-label', original);
         var confirmCopy = function () {
-          var original = btn.textContent;
           btn.textContent = global.OpenStageI18n ? global.OpenStageI18n.t('install.copied') : 'Copied';
           setTimeout(function () {
             btn.textContent = global.OpenStageI18n ? global.OpenStageI18n.t('install.copy_btn') : original;
           }, 1400);
         };
+        var failCopy = function () {
+          var failedMsg = (global.OpenStageI18n && global.OpenStageI18n.t('install.copy_failed')) || 'Copy failed';
+          btn.textContent = failedMsg;
+          showToast(failedMsg);
+          setTimeout(function () {
+            btn.textContent = global.OpenStageI18n ? global.OpenStageI18n.t('install.copy_btn') : original;
+          }, 1400);
+        };
+        var fallbackCopy = function () {
+          if (typeof document.createElement !== 'function' || !document.body) {
+            failCopy();
+            return;
+          }
+          var ok = false;
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.select();
+            ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch (_) {
+            ok = false;
+          }
+          if (ok) {
+            confirmCopy();
+          } else {
+            failCopy();
+          }
+        };
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(confirmCopy, confirmCopy);
+          navigator.clipboard.writeText(text).then(confirmCopy, fallbackCopy);
         } else {
-          confirmCopy();
+          fallbackCopy();
         }
       });
     });

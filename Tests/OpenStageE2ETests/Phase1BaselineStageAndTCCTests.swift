@@ -53,7 +53,7 @@ struct Phase1BaselineStageAndTCCTests {
             case .arc:
                 #expect(saveScript.contains("active tab of w"))
             case .gecko:
-                #expect(saveScript.contains("BS_WIN"))
+                #expect(saveScript.contains("OS_WIN"))
             }
 
             let group = SavedBrowserTabGroupRecord(

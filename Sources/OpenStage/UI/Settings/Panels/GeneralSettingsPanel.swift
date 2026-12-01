@@ -1,4 +1,5 @@
 import AppKit
+import OpenStageCore
 import OpenStageSystem
 import SwiftUI
 import UniformTypeIdentifiers
@@ -6,6 +7,7 @@ import UniformTypeIdentifiers
 public struct GeneralSettingsPanel: View {
     @Bindable public var viewModel: SettingsViewModel
     @State private var draggedModule: MenuBarModuleKind?
+    @State private var showFactoryResetConfirmation: Bool = false
 
     public init(viewModel: SettingsViewModel) {
         self.viewModel = viewModel
@@ -258,6 +260,10 @@ public struct GeneralSettingsPanel: View {
                     }
                 )
 
+                BrowserTabsLivePreviewCard(language: language) {
+                    viewModel.permissionsManager.openSystemSettings(for: .automation)
+                }
+
                 HStack(spacing: 12) {
                     Button(L10n.string("common.refresh", language: language)) {
                         Task { @MainActor in
@@ -280,7 +286,22 @@ public struct GeneralSettingsPanel: View {
                     }
                     Spacer()
                     Button(L10n.string("settings.general.factory_reset", language: language, fallback: "Factory Reset"), role: .destructive) {
-                        viewModel.resetAllSettingsToDefaults()
+                        showFactoryResetConfirmation = true
+                    }
+                    .confirmationDialog(
+                        L10n.string("settings.reset.confirm_title", language: language),
+                        isPresented: $showFactoryResetConfirmation,
+                        titleVisibility: .visible
+                    ) {
+                        Button(
+                            L10n.string("settings.reset.confirm_action", language: language),
+                            role: .destructive
+                        ) {
+                            viewModel.resetAllSettingsToDefaults()
+                        }
+                        Button(L10n.string("common.cancel", language: language), role: .cancel) {}
+                    } message: {
+                        Text(L10n.string("settings.reset.confirm_message", language: language))
                     }
                 }
                 Text(L10n.string("backup.secret_excluded_note", language: language))
@@ -295,6 +316,7 @@ public struct GeneralSettingsPanel: View {
             _ = await viewModel.permissionsManager.refreshAll(includeAutomation: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard viewModel.isSettingsWindowPresented else { return }
             Task { @MainActor in
                 _ = await viewModel.permissionsManager.refreshAll(includeAutomation: true)
             }
@@ -405,5 +427,180 @@ public struct GeneralSettingsPanel: View {
         if panel.runModal() == .OK, let url = panel.url {
             _ = viewModel.importBackup(from: url)
         }
+    }
+}
+
+/// Interactive browser-tab live preview card shared between General -> Permissions and Workspaces Settings (#5).
+struct BrowserTabsLivePreviewCard: View {
+    let language: AppLanguage
+    let onOpenAutomationSettings: () -> Void
+
+    @State private var isExpanded: Bool = false
+    @State private var isLoading: Bool = false
+    @State private var didLoadOnce: Bool = false
+    @State private var browserGroups: [(browser: SupportedBrowser, bundleID: String, tabs: [BrowserTabScripting.LiveBrowserTabEntry])] = []
+    @State private var deniedBundleIDs: [String] = []
+    @State private var failureDetails: [(bundleID: String, reason: String)] = []
+
+    var body: some View {
+        GlassCard(cornerRadius: 10, padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "safari")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.string("settings.browser_tabs.preview_title", language: language, fallback: "Live Browser Tabs Preview"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(L10n.string("settings.browser_tabs.preview_subtitle", language: language, fallback: "Inspect and jump directly to open tabs in Safari, Chrome, Edge, or Arc."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button(
+                        isExpanded
+                            ? L10n.string("common.refresh", language: language)
+                            : L10n.string("settings.browser_tabs.preview_button", language: language, fallback: "Preview Browser Tabs")
+                    ) {
+                        isExpanded = true
+                        Task { @MainActor in
+                            await loadRunningTabs()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isLoading)
+                }
+
+                if isExpanded {
+                    Divider()
+
+                    if isLoading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(L10n.string("settings.browser_tabs.loading", language: language, fallback: "Reading browser tabs…"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    } else if !deniedBundleIDs.isEmpty && browserGroups.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(L10n.string("settings.browser_tabs.permission_required", language: language, fallback: "Grant Automation permission to preview and switch browser tabs."))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(L10n.string("workspace_restore.automation.open_settings", language: language)) {
+                                onOpenAutomationSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    } else if didLoadOnce && browserGroups.isEmpty && !failureDetails.isEmpty {
+                        let summary = failureDetails
+                            .map { "\(WorkspaceRestoreHUDController.browserDisplayName(forBundleID: $0.bundleID)): \($0.reason)" }
+                            .joined(separator: "; ")
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(
+                                String(
+                                    format: L10n.string(
+                                        "settings.browser_tabs.capture_failed_format",
+                                        language: language,
+                                        fallback: "Could not read browser tabs: %@"
+                                    ),
+                                    summary
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 2)
+                    } else if didLoadOnce && browserGroups.isEmpty {
+                        Text(L10n.string("settings.browser_tabs.no_running_browser", language: language, fallback: "No open tabs found in running supported browsers (Safari, Chrome, Edge, Brave, Arc, Vivaldi, Opera)."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 2)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(browserGroups, id: \.bundleID) { group in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(WorkspaceRestoreHUDController.browserDisplayName(forBundleID: group.bundleID)) (\(group.tabs.count))")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+
+                                        ForEach(group.tabs) { tab in
+                                            Button {
+                                                Task { @MainActor in
+                                                    _ = await BrowserTabScripting().activateTab(
+                                                        bundleIdentifier: tab.bundleIdentifier,
+                                                        windowIndex: tab.windowIndex,
+                                                        tabIndex: tab.tabIndex,
+                                                        tabURL: tab.urlString
+                                                    )
+                                                }
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    Circle()
+                                                        .fill(tab.isActive ? Color.accentColor : Color.secondary.opacity(0.35))
+                                                        .frame(width: 6, height: 6)
+                                                    Text(tab.title)
+                                                        .font(.caption.weight(tab.isActive ? .semibold : .regular))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Spacer(minLength: 6)
+                                                    if let host = URL(string: tab.urlString)?.host {
+                                                        Text(host)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                    }
+                                                }
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 4)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                        .fill(tab.isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                                                )
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 220)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func loadRunningTabs() async {
+        isLoading = true
+        defer {
+            isLoading = false
+            didLoadOnce = true
+        }
+        let runningBundleIDs = BrowserTabScripting.runningSupportedBrowserBundleIDs(includeGecko: false)
+        guard !runningBundleIDs.isEmpty else {
+            browserGroups = []
+            deniedBundleIDs = []
+            failureDetails = []
+            return
+        }
+        let captured = await BrowserTabScripting().captureRunningBrowserTabsDetailed(
+            bundleIdentifiers: runningBundleIDs,
+            timeout: .seconds(8)
+        )
+        browserGroups = captured.tabsByBrowser
+        deniedBundleIDs = captured.deniedBundleIDs
+        failureDetails = captured.failedReasons
     }
 }

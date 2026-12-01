@@ -569,7 +569,7 @@ struct M3InputIMEStabilityTests {
                 .bentoPreset(presetID: uuid, label: nil),
                 .bentoPreset(presetID: uuid, label: "padded"),
                 "bento:\(uuid.uuidString)",
-                "Bento Preset"
+                "Grid Preset"
             ),
             (
                 .moveToStage(stageID: stageID, label: ""),

@@ -666,7 +666,7 @@ public struct SwitcherSettingsPanel: View {
                         "",
                         selection: Binding(
                             get: { viewModel.preferencesStore.switcherDefaultScope },
-                            set: { viewModel.preferencesStore.switcherDefaultScope = $0 }
+                            set: { viewModel.setSwitcherDefaultScope($0) }
                         )
                     ) {
                         Text(L10n.string("settings.switcher.scope.all_windows", language: language))

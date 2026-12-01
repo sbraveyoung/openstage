@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 /// diagnostic export, SettingsBackup export/import/reset, and update check toggle.
 public struct UpdateSupportSettingsPanel: View {
     @Bindable public var viewModel: SettingsViewModel
+    @State private var showFactoryResetConfirmation: Bool = false
 
     public init(viewModel: SettingsViewModel) {
         self.viewModel = viewModel
@@ -120,7 +121,22 @@ public struct UpdateSupportSettingsPanel: View {
                         }
                     }
                     Button(L10n.string("settings.update_support.reset_all", language: language), role: .destructive) {
-                        viewModel.resetAllSettings()
+                        showFactoryResetConfirmation = true
+                    }
+                    .confirmationDialog(
+                        L10n.string("settings.reset.confirm_title", language: language),
+                        isPresented: $showFactoryResetConfirmation,
+                        titleVisibility: .visible
+                    ) {
+                        Button(
+                            L10n.string("settings.reset.confirm_action", language: language),
+                            role: .destructive
+                        ) {
+                            viewModel.resetAllSettings()
+                        }
+                        Button(L10n.string("common.cancel", language: language), role: .cancel) {}
+                    } message: {
+                        Text(L10n.string("settings.reset.confirm_message", language: language))
                     }
                 }
             }

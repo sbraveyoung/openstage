@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -117,6 +118,8 @@ public final class RollingDiagnosticFileLogger: @unchecked Sendable {
     private let writeQueue: DispatchQueue
     private let lock = OSAllocatedUnfairLock<Void>(initialState: ())
     private let isoFormatter: ISO8601DateFormatter
+    private var cachedHandle: FileHandle?
+    private var cachedFileInode: UInt64?
 
     public var activeFileURL: URL {
         directoryURL.appendingPathComponent(fileName, isDirectory: false)
@@ -150,8 +153,19 @@ public final class RollingDiagnosticFileLogger: @unchecked Sendable {
         self.isoFormatter = formatter
     }
 
+    deinit {
+        try? cachedHandle?.close()
+        cachedHandle = nil
+        cachedFileInode = nil
+    }
+
     public func append(level: String, category: String, message: String) {
-        let sanitized = redactor.redact(message)
+        let redacted = redactor.redact(message)
+        appendPreRedacted(level: level, category: category, sanitizedMessage: redacted)
+    }
+
+    internal func appendPreRedacted(level: String, category: String, sanitizedMessage: String) {
+        let sanitized = sanitizedMessage
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
         let timestamp = lock.withLock { _ in isoFormatter.string(from: Date()) }
@@ -172,16 +186,34 @@ public final class RollingDiagnosticFileLogger: @unchecked Sendable {
     public func flush() {
         writeQueue.sync {
             ensureDirectoryAndActiveFile()
+            try? cachedHandle?.synchronize()
         }
+    }
+
+    private func closeCachedHandle() {
+        try? cachedHandle?.close()
+        cachedHandle = nil
+        cachedFileInode = nil
     }
 
     private func ensureDirectoryAndActiveFile() {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
-            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try? fm.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         }
         if !fm.fileExists(atPath: activeFileURL.path) {
-            fm.createFile(atPath: activeFileURL.path, contents: nil)
+            closeCachedHandle()
+            fm.createFile(
+                atPath: activeFileURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
+        } else {
+            _ = Darwin.chmod(activeFileURL.path, 0o600)
         }
     }
 
@@ -191,35 +223,61 @@ public final class RollingDiagnosticFileLogger: @unchecked Sendable {
 
         let maxActiveBytes = max(512, maxTotalBytes / 2)
         let incomingSize = UInt64(data.count)
-        let currentSize = Self.fileSize(at: activeFileURL, fileManager: fm)
+        let meta = Self.fileMetadata(at: activeFileURL, fileManager: fm)
 
-        if currentSize > 0 && currentSize + incomingSize > maxActiveBytes {
+        if meta.size > 0 && meta.size + incomingSize > maxActiveBytes {
+            closeCachedHandle()
             if fm.fileExists(atPath: rotatedFileURL.path) {
                 try? fm.removeItem(at: rotatedFileURL)
             }
             try? fm.moveItem(at: activeFileURL, to: rotatedFileURL)
-            fm.createFile(atPath: activeFileURL.path, contents: nil)
+            fm.createFile(
+                atPath: activeFileURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
         }
 
         if incomingSize > maxActiveBytes {
+            closeCachedHandle()
             let suffix = data.suffix(Int(maxActiveBytes))
             try? suffix.write(to: activeFileURL, options: .atomic)
+            _ = Darwin.chmod(activeFileURL.path, 0o600)
             return
         }
 
-        if let handle = try? FileHandle(forWritingTo: activeFileURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
+        let currentInode = Self.fileMetadata(at: activeFileURL, fileManager: fm).inode
+        if cachedHandle == nil || currentInode == nil || cachedFileInode != currentInode {
+            closeCachedHandle()
+            if let opened = try? FileHandle(forWritingTo: activeFileURL) {
+                _ = try? opened.seekToEnd()
+                cachedHandle = opened
+                cachedFileInode = currentInode
+            }
+        }
+
+        if let handle = cachedHandle {
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                closeCachedHandle()
+                if let reopened = try? FileHandle(forWritingTo: activeFileURL) {
+                    _ = try? reopened.seekToEnd()
+                    cachedHandle = reopened
+                    cachedFileInode = Self.fileMetadata(at: activeFileURL, fileManager: fm).inode
+                    try? reopened.write(contentsOf: data)
+                }
+            }
         }
     }
 
-    private static func fileSize(at url: URL, fileManager: FileManager) -> UInt64 {
-        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-              let number = attrs[.size] as? NSNumber else {
-            return 0
+    private static func fileMetadata(at url: URL, fileManager: FileManager) -> (size: UInt64, inode: UInt64?) {
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path) else {
+            return (0, nil)
         }
-        return number.uint64Value
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        return (size, inode)
     }
 }
 
@@ -238,37 +296,43 @@ public struct OpenStageLogger: Sendable {
     public func debug(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.debug("\(redacted, privacy: .public)")
-        fileLogger.append(level: "DEBUG", category: category, message: redacted)
+        #if DEBUG
+        fileLogger.appendPreRedacted(level: "DEBUG", category: category, sanitizedMessage: redacted)
+        #else
+        if ProcessInfo.processInfo.environment["OPENSTAGE_DEBUG_LOG"] == "1" {
+            fileLogger.appendPreRedacted(level: "DEBUG", category: category, sanitizedMessage: redacted)
+        }
+        #endif
     }
 
     public func info(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.info("\(redacted, privacy: .public)")
-        fileLogger.append(level: "INFO", category: category, message: redacted)
+        fileLogger.appendPreRedacted(level: "INFO", category: category, sanitizedMessage: redacted)
     }
 
     public func notice(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.notice("\(redacted, privacy: .public)")
-        fileLogger.append(level: "NOTICE", category: category, message: redacted)
+        fileLogger.appendPreRedacted(level: "NOTICE", category: category, sanitizedMessage: redacted)
     }
 
     public func warning(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.warning("\(redacted, privacy: .public)")
-        fileLogger.append(level: "WARN", category: category, message: redacted)
+        fileLogger.appendPreRedacted(level: "WARN", category: category, sanitizedMessage: redacted)
     }
 
     public func error(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.error("\(redacted, privacy: .public)")
-        fileLogger.append(level: "ERROR", category: category, message: redacted)
+        fileLogger.appendPreRedacted(level: "ERROR", category: category, sanitizedMessage: redacted)
     }
 
     public func fault(_ message: OpenStageLogMessage) {
         let redacted = fileLogger.redactor.redact(message.rawText)
         osLogger.fault("\(redacted, privacy: .public)")
-        fileLogger.append(level: "FAULT", category: category, message: redacted)
+        fileLogger.appendPreRedacted(level: "FAULT", category: category, sanitizedMessage: redacted)
     }
 }
 

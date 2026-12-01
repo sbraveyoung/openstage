@@ -55,7 +55,7 @@ public struct DurableFile: Sendable {
         let tempURL = parentDir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)", isDirectory: false)
         let tempPath = tempURL.path
 
-        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
         if fd < 0 {
             throw DurableFileError.openFailed(path: tempPath, errno: Darwin.errno)
         }

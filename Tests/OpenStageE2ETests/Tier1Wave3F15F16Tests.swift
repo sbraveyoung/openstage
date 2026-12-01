@@ -66,7 +66,7 @@ struct Tier1Wave3F15F16Tests {
                 expectedShortcut = action
             case .bentoPreset:
                 expectedShortcut = .setModeBentoBox
-            case .moveToStage, .switchStage, .userAction, .moveToPane, .togglePaneZoom, .moveToDisplay, .openWindowBehaviorPopover, .openWindowStagesPicker, .submenuOnly:
+            case .moveToStage, .switchStage, .userAction, .moveToPane, .togglePaneZoom, .toggleNativeFullscreen, .moveToDisplay, .openWindowBehaviorPopover, .openWindowStagesPicker, .submenuOnly:
                 expectedShortcut = nil
             }
             #expect(harness.actionDispatcher.dispatchedActions == (expectedShortcut.map { [$0] } ?? []))

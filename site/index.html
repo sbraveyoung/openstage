@@ -4,8 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenStage v0.0.1 — 原生 macOS 多屏工作台与平铺窗口管理器</title>
-  <meta name="description" content="OpenStage (v0.0.1) 是一款免费、开源（GNU GPL-3.0）的原生 macOS 多屏工作台与平铺窗口管理器，支持 TabStack、NativeStack、环形 Snap Wheel、⌘Tab 切换器、Saved Workspaces 与 BYO-Key AI 编排。">
+  <meta name="description" content="OpenStage (v0.0.1) 是一款免费、开源（GNU GPL-3.0）的原生 macOS 多屏工作台与平铺窗口管理器，支持 TabStack、NativeStack、矩形快捷面板（SnapDeck）、⌘Tab 切换器、Saved Workspaces 与 BYO-Key AI 编排。">
+  <meta name="theme-color" content="#0b1020" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="OpenStage v0.0.1 — Native macOS Multi-Display Stage & Window Manager">
+  <meta property="og:description" content="Free, open-source (GPL-3.0) native Swift macOS Stage, TabStack, NativeStack, SnapDeck, and ⌘Tab Switcher workspace manager.">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" type="image/svg+xml" href="assets/openstage-logo.svg">
+  <script>
+    (function(){try{var t=localStorage.getItem('openstage.site.theme');if(t==='auto'||t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);var q=new URLSearchParams(location.search).get('lang');var l=q||(localStorage.getItem('openstage.site.lang'));if(l==='en'||l==='zh-Hans')document.documentElement.setAttribute('lang',l);}catch(_){}})();
+  </script>
   <link rel="stylesheet" href="styles.css">
   <script defer src="i18n.js"></script>
   <script defer src="sandboxes.js"></script>
@@ -34,7 +43,7 @@
           <kbd class="nav-key">⌥3</kbd>
         </a>
         <a class="nav-pill" href="#controls" data-section-target="4">
-          <span class="nav-label" data-i18n="nav.controls">轮盘与切换器</span>
+          <span class="nav-label" data-i18n="nav.controls">面板与切换器</span>
           <kbd class="nav-key">⌥4</kbd>
         </a>
         <a class="nav-pill" href="#compare" data-section-target="5">
@@ -69,7 +78,7 @@
             <span class="badge" data-i18n="hero.badge_sip">全程保持 SIP 开启</span>
           </div>
           <h1 class="hero-title" data-i18n="hero.title">为多屏 macOS 打造的精密工作台与光学玻璃窗口空间</h1>
-          <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置 TabStack 多应用分屏标签、NativeStack 浮动叠组、双环 Snap Wheel、Stage 感知 ⌘Tab 切换器与 BYO-Key / 本地 AI 编排。</p>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置 TabStack 多应用分屏标签、NativeStack 浮动叠组、矩形快捷面板（SnapDeck）、Stage 感知 ⌘Tab 切换器与 BYO-Key / 本地 AI 编排。</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="https://github.com/sbraveyoung/openstage" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta_github">GitHub 源码仓库</a>
             <a class="btn" href="docs.html" data-i18n="hero.cta_docs">快捷键与文档</a>
@@ -90,7 +99,7 @@
             </li>
             <li class="spec-item">
               <span class="spec-label" data-i18n="hero.spec_modes_k">窗口模式</span>
-              <span class="spec-val" data-i18n="hero.spec_modes_v">Enhanced Native · TabStack · Bento</span>
+              <span class="spec-val" data-i18n="hero.spec_modes_v">Enhanced Native · TabStack · TileGrid</span>
             </li>
             <li class="spec-item">
               <span class="spec-label" data-i18n="hero.spec_browsers_k">工作区标签恢复</span>
@@ -129,7 +138,7 @@
       <div class="section-head">
         <div>
           <h2 data-i18n="stages.title">多显示器工作台（Stages）：全屏同步瞬切</h2>
-          <p class="section-lead" data-i18n="stages.lead">按 ⌥1–9 在工作台之间瞬间切换，所有已连接显示器同时响应且无 Spaces 滑屏动画。未激活窗口稳妥暂存于私有 Space（崩溃自救守护），绝不堆叠在屏幕角落。</p>
+          <p class="section-lead" data-i18n="stages.lead">按 ⌥1–5（默认 5 组，可扩展绑定 1–9）在工作台之间瞬间切换，所有已连接显示器同时响应且无 Spaces 滑屏动画。未激活窗口稳妥暂存于私有 Space（崩溃自救守护），绝不堆叠在屏幕角落。</p>
         </div>
         <span class="section-shortcut-hint"><kbd>⌥2</kbd></span>
       </div>
@@ -144,7 +153,7 @@
             </span>
             <h3 data-i18n="stages.sb_title">互动沙盒 #1 · 双屏 Stage 瞬切与跨 Stage 共享</h3>
           </div>
-          <span class="badge badge-accent">Live Interactive</span>
+          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
         </div>
         <div id="sandbox-stages"></div>
       </div>
@@ -156,7 +165,7 @@
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="stages.f2_t">单窗口跨 Stage 独立坐标</h3>
-          <p data-i18n="stages.f2_d">通过 Show in Stages / All Stages 或在 Stages Bar 按住 ⌥ 拖拽，让 Claude、微信或终端在多个工作台中各自记住专属尺寸与位置。</p>
+          <p data-i18n="stages.f2_d">通过 Show in Stages / All Stages 或在工作台栏（StageStrip）按住 ⌥ 拖拽，让 Claude、微信或终端在多个工作台中各自记住专属尺寸与位置。</p>
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="stages.f3_t">兼容原生 Spaces 与固定显示器</h3>
@@ -185,7 +194,7 @@
             </span>
             <h3 data-i18n="layouts.sb_title">互动沙盒 #2 · TabStack 分屏、标签栏停靠与绿灯悬停菜单</h3>
           </div>
-          <span class="badge badge-accent">Live Interactive</span>
+          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
         </div>
         <div id="sandbox-tabstack"></div>
       </div>
@@ -206,12 +215,12 @@
       </div>
     </section>
 
-    <!-- Section 4: Snap Wheel & Cmd+Tab Switcher (⌥4) -->
+    <!-- Section 4: SnapDeck & Cmd+Tab Switcher (⌥4) -->
     <section id="controls" class="page-section" data-section-index="4">
       <div class="section-head">
         <div>
-          <h2 data-i18n="controls.title">双环 Snap Wheel 与 Stage 感知 ⌘Tab 切换器</h2>
-          <p class="section-lead" data-i18n="controls.lead">无需死记数十个快捷键：四指轻点或 ⌃⌥; 唤出双环光学玻璃轮盘，在 TabStack 下自动切为 8 向移入窗格；按住 ⌘Tab（或改绑 ⌃Tab）即可按 Stage 实时搜索、跨台调取并检测未保存文档。</p>
+          <h2 data-i18n="controls.title">矩形快捷面板（SnapDeck）与 Stage 感知 ⌘Tab 切换器</h2>
+          <p class="section-lead" data-i18n="controls.lead">无需死记数十个快捷键：四指轻点或 ⌃⌥; 唤出矩形屏幕矩阵卡片流（SnapDeck），在 TabStack 下自动切为 8 向移入窗格；按住 ⌘Tab（或改绑 ⌃Tab）即可按 Stage 实时搜索、跨台调取并检测未保存文档。</p>
         </div>
         <span class="section-shortcut-hint"><kbd>⌥4</kbd></span>
       </div>
@@ -224,9 +233,9 @@
               <span class="tl-dot tl-yellow"></span>
               <span class="tl-dot tl-green"></span>
             </span>
-            <h3 data-i18n="controls.sb3_title">互动沙盒 #3 · 环形 Snap Wheel（Native / TabStack 上下文自适应）</h3>
+            <h3 data-i18n="controls.sb3_title">互动沙盒 #3 · 矩形快捷面板 SnapDeck（Native / TabStack 上下文自适应）</h3>
           </div>
-          <span class="badge badge-accent">Live Interactive</span>
+          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
         </div>
         <div id="sandbox-snapwheel"></div>
       </div>
@@ -241,7 +250,7 @@
             </span>
             <h3 data-i18n="controls.sb4_title">互动沙盒 #4 · ⌘Tab 切换器实时搜索、分组与 Needs attention 保护</h3>
           </div>
-          <span class="badge badge-accent">Live Interactive</span>
+          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
         </div>
         <div id="sandbox-switcher"></div>
       </div>
@@ -280,10 +289,10 @@
               <td data-i18n="compare.r_lic_rect">开源 (MIT) + Pro</td>
               <td data-i18n="compare.r_lic_mit">免费开源 (MIT)</td>
               <td data-i18n="compare.r_lic_mit">免费开源 (MIT)</td>
-              <td data-i18n="compare.r_lic_gpl">开源 (GPL-3.0) + Pro</td>
+              <td data-i18n="compare.r_lic_gpl">免费开源 (GPL-3.0)</td>
             </tr>
             <tr>
-              <td data-i18n="compare.r_stages">命名工作台 (⌥1–9)</td>
+              <td data-i18n="compare.r_stages">命名工作台 (⌥1–5 默认，可绑 1–9)</td>
               <td class="cell-yes" data-i18n="compare.r_stages_os">● 支持 (9+ Stages)</td>
               <td class="cell-no" data-i18n="compare.r_stages_sm">○ 否 (最近应用组)</td>
               <td class="cell-no" data-i18n="compare.r_stages_mc">○ 否 (桌面 1, 2…)</td>
@@ -333,8 +342,8 @@
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
             </tr>
             <tr>
-              <td data-i18n="compare.r_wheel">17 吸附热区 & 环形轮盘</td>
-              <td class="cell-yes" data-i18n="compare.r_wheel_os">● 热区 + Snap Wheel</td>
+              <td data-i18n="compare.r_wheel">17 吸附热区 & 快捷面板</td>
+              <td class="cell-yes" data-i18n="compare.r_wheel_os">● 热区 + 快捷面板</td>
               <td class="cell-partial" data-i18n="compare.r_wheel_sm">◐ 基础系统吸附</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-yes" data-i18n="compare.r_wheel_rect">● 专注热区吸附</td>
@@ -410,7 +419,7 @@
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p2_t">屏幕录制（Screen Recording）— 可选</h3>
-            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器与 Stages Bar 打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
+            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器与工作台栏（StageStrip）打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p3_t">自动化（Automation）— 可选 & 零遥测</h3>
@@ -471,7 +480,7 @@ codesign --verify --deep --strict build/OpenStage.app
               <span data-i18n="faq.q1">使用 OpenStage 需要关闭系统完整性保护（SIP）吗？</span>
               <span class="faq-glyph" aria-hidden="true">−</span>
             </button>
-            <div id="faq-a1" class="faq-body" data-i18n="faq.a1">不需要。OpenStage 在完全开启 SIP 的标准 macOS（14.0 Sonoma 至 macOS 26 Tahoe）上即可完成工作台瞬切、TabStack 分屏标签、Snap Wheel 与 ⌘Tab 切换器全部功能；当私有 Space API 受环境限制时会自动降级并由 Watchdog 守护窗口安全。</div>
+            <div id="faq-a1" class="faq-body" data-i18n="faq.a1">不需要。OpenStage 在完全开启 SIP 的标准 macOS（14.0 Sonoma 至 macOS 26 Tahoe）上即可完成工作台瞬切、TabStack 分屏标签、快捷面板（SnapDeck）与 ⌘Tab 切换器全部功能；当私有 Space API 受环境限制时会自动降级并由 Watchdog 守护窗口安全。</div>
           </div>
           <div class="faq-item">
             <button class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a2">

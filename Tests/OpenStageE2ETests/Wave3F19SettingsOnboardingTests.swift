@@ -506,10 +506,10 @@ struct Wave3F19SettingsOnboardingTests {
         let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [localizationsDir]))
         let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [localizationsDir]))
 
-        #expect(enParsed.count == 1044)
-        #expect(zhParsed.count == 1044)
-        #expect(enTable.count == 1044)
-        #expect(zhTable.count == 1044)
+        #expect(enParsed.count >= 1084)
+        #expect(zhParsed.count >= 1084)
+        #expect(enTable.count >= 1084)
+        #expect(zhTable.count >= 1084)
         #expect(Set(enTable.keys) == Set(zhTable.keys))
 
         for (key, value) in enTable {

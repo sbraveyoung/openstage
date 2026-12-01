@@ -186,11 +186,17 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         var lastPublishedActive: Bool = false
         var observers: [UUID: @Sendable (Bool) -> Void] = [:]
         var isMonitoring: Bool = false
+        var isPausedForSleep: Bool = false
         var activePollIntervalMs: Int = 200
         var idlePollIntervalMs: Int = 1500
         var currentTimerIntervalMs: Int = 200
         var timer: DispatchSourceTimer?
         var workspaceObserver: WorkspaceObserverBox?
+        var sleepObservers: [WorkspaceObserverBox] = []
+    }
+
+    public var isPausedForSleep: Bool {
+        lock.withLock { $0.isPausedForSleep }
     }
 
     private let sampler: any DesktopExposureSampling
@@ -268,7 +274,8 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         guard !alreadyMonitoring else { return }
 
         if observeWorkspaceNotifications {
-            let token = NSWorkspace.shared.notificationCenter.addObserver(
+            let center = NSWorkspace.shared.notificationCenter
+            let token = center.addObserver(
                 forName: NSWorkspace.activeSpaceDidChangeNotification,
                 object: nil,
                 queue: nil
@@ -276,16 +283,55 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
                 self?.notifyActiveSpaceDidChange()
             }
             let boxed = WorkspaceObserverBox(token: token)
-            lock.withLock { $0.workspaceObserver = boxed }
+            let sleepTokens = [
+                center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.setPausedForSleep(true)
+                },
+                center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.setPausedForSleep(true)
+                },
+                center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.setPausedForSleep(false)
+                },
+                center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.setPausedForSleep(false)
+                }
+            ].map(WorkspaceObserverBox.init(token:))
+            lock.withLock {
+                $0.workspaceObserver = boxed
+                $0.sleepObservers = sleepTokens
+            }
         }
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(idleMs), leeway: .milliseconds(min(250, idleMs / 4)))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(idleMs), leeway: .milliseconds(min(500, max(50, idleMs / 3))))
         timer.setEventHandler { [weak self] in
             _ = self?.evaluateNow()
         }
         lock.withLock { $0.timer = timer }
         timer.resume()
+    }
+
+    public func setPausedForSleep(_ paused: Bool) {
+        let timerToUpdate = lock.withLock { state -> (DispatchSourceTimer, Int?)? in
+            state.isPausedForSleep = paused
+            guard let timer = state.timer else { return nil }
+            return (timer, paused ? nil : state.currentTimerIntervalMs)
+        }
+        if let (timer, intervalMs) = timerToUpdate {
+            if let intervalMs {
+                timer.schedule(
+                    deadline: .now() + .milliseconds(intervalMs),
+                    repeating: .milliseconds(intervalMs),
+                    leeway: .milliseconds(min(500, max(50, intervalMs / 3)))
+                )
+            } else {
+                timer.schedule(deadline: .distantFuture)
+            }
+        }
+        if !paused {
+            requestOnDemandPoll()
+        }
     }
 
     /// Triggers an immediate on-demand exposure poll on the monitor's background queue.
@@ -296,23 +342,32 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
     }
 
     public func stopMonitoring() {
-        let (timer, observerBox) = lock.withLock { state -> (DispatchSourceTimer?, WorkspaceObserverBox?) in
+        let (timer, observerBox, sleepObserverBoxes) = lock.withLock { state -> (DispatchSourceTimer?, WorkspaceObserverBox?, [WorkspaceObserverBox]) in
             state.isMonitoring = false
+            state.isPausedForSleep = false
             let t = state.timer
             state.timer = nil
             let tok = state.workspaceObserver
             state.workspaceObserver = nil
-            return (t, tok)
+            let sleepToks = state.sleepObservers
+            state.sleepObservers = []
+            return (t, tok, sleepToks)
         }
         timer?.cancel()
         if let observerBox {
             NSWorkspace.shared.notificationCenter.removeObserver(observerBox.token)
+        }
+        for box in sleepObserverBoxes {
+            NSWorkspace.shared.notificationCenter.removeObserver(box.token)
         }
     }
 
     /// Evaluates current Dock overlay & Space settle state synchronously and notifies observers on transitions.
     @discardableResult
     public func evaluateNow() -> Bool {
+        if lock.withLock({ $0.isPausedForSleep }) {
+            return isExposureActive
+        }
         let sampled = sampler.sampleExposureState()
         let currentDate = now()
 
@@ -320,7 +375,7 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
             state.dockState = sampled
             let active = state.dockState != .none || currentDate < state.spaceTransitionUntil
             var timerReschedule: (DispatchSourceTimer, Int)?
-            if let timer = state.timer {
+            if !state.isPausedForSleep, let timer = state.timer {
                 let desiredMs = active ? state.activePollIntervalMs : state.idlePollIntervalMs
                 if desiredMs != state.currentTimerIntervalMs {
                     state.currentTimerIntervalMs = desiredMs
@@ -338,7 +393,7 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
             timer.schedule(
                 deadline: .now() + .milliseconds(intervalMs),
                 repeating: .milliseconds(intervalMs),
-                leeway: .milliseconds(min(250, max(10, intervalMs / 4)))
+                leeway: .milliseconds(min(500, max(50, intervalMs / 3)))
             )
         }
 

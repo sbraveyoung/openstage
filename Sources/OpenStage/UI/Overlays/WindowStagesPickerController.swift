@@ -37,8 +37,17 @@ private final class WindowStagesPickerResources: @unchecked Sendable {
     }
 
     nonisolated static func removeMonitors(_ boxes: [WindowStagesPickerMonitorBox]) {
-        for box in boxes {
-            NSEvent.removeMonitor(box.monitor)
+        guard !boxes.isEmpty else { return }
+        if Thread.isMainThread {
+            for box in boxes {
+                NSEvent.removeMonitor(box.monitor)
+            }
+        } else {
+            DispatchQueue.main.async {
+                for box in boxes {
+                    NSEvent.removeMonitor(box.monitor)
+                }
+            }
         }
     }
 

@@ -134,7 +134,7 @@ struct SingleInstanceCoordinatorTests {
             tempDirectory: longTempDir
         )
         #expect(boundedFallback.path.utf8.count <= UnixSocketSingleInstanceTransport.maxSunPathBytes)
-        #expect(boundedFallback.deletingLastPathComponent().path == "/tmp")
+        #expect(boundedFallback.deletingLastPathComponent().path == "/tmp/os-\(Darwin.geteuid())")
         #expect(throws: Never.self) {
             try UnixSocketSingleInstanceTransport.validateSocketPath(boundedFallback)
         }

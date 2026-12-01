@@ -17,7 +17,7 @@ struct UISharedAndLifecycleTests {
 
         if #available(macOS 26.0, *) {
             #expect(primaryView.activeBackend == .liquidGlass)
-            #expect(primaryView.underlyingEffectView is NSGlassEffectView)
+            #expect(NSStringFromClass(type(of: primaryView.underlyingEffectView)) == "NSGlassEffectView")
             #expect(primaryView.glassContentContainer === content)
         } else {
             #expect(primaryView.activeBackend == .visualEffect)

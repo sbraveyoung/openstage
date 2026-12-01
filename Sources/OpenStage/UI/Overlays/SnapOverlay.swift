@@ -180,6 +180,7 @@ public final class SnapOverlayController {
     }
 
     private func present(model: SnapOverlayModel) {
+        guard activePanel == nil || activeModel != model else { return }
         let panel: LiquidGlassPanel
         if let existing = activePanel {
             panel = existing
@@ -201,6 +202,7 @@ public final class SnapOverlayController {
             )
             created.ignoresMouseEvents = true
             created.level = .floating
+            created.collectionBehavior = [.ignoresCycle, .transient]
             let hostingView = NSHostingView(rootView: SnapOverlayView(model: model))
             hostingView.sizingOptions = []
             created.setGlassContent(hostingView)

@@ -56,6 +56,22 @@ public final class FakeMultitouchDeviceWatcher: MultitouchDeviceWatching, @unche
     }
 }
 
+public final class FakeAppNotificationBadgeProvider: AppNotificationBadgeProviding, @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<[String: String]>
+
+    public init(initialBadges: [String: String] = [:]) {
+        self.lock = OSAllocatedUnfairLock(initialState: initialBadges)
+    }
+
+    public func setBadges(_ badges: [String: String]) {
+        lock.withLock { $0 = badges }
+    }
+
+    public func fetchBadgesByBundleID() -> [String: String] {
+        lock.withLock { $0 }
+    }
+}
+
 @MainActor
 public final class M8AppTestHarness {
     public let rootURL: URL
@@ -85,6 +101,7 @@ public final class M8AppTestHarness {
     public let multitouchFrameProvider: FakeMultitouchFrameProvider
     public let multitouchWatcher: FakeMultitouchDeviceWatcher
     public let runningAppProvider: FakeRunningApplicationProvider
+    public let notificationBadgeProvider: FakeAppNotificationBadgeProvider
     public let container: AppContainer
 
     public init(
@@ -174,6 +191,8 @@ public final class M8AppTestHarness {
         self.multitouchFrameProvider = FakeMultitouchFrameProvider()
         self.multitouchWatcher = FakeMultitouchDeviceWatcher(initialDeviceCount: 1)
         self.runningAppProvider = FakeRunningApplicationProvider()
+        let badgeProvider = FakeAppNotificationBadgeProvider()
+        self.notificationBadgeProvider = badgeProvider
 
         let repoCustomSymbols = Self.repositoryResourcesURL().appendingPathComponent("CustomSymbols", isDirectory: true)
         let symbolLoader = CustomSymbolLoader(searchDirectories: [repoCustomSymbols])
@@ -210,7 +229,8 @@ public final class M8AppTestHarness {
             eventTapManager: eventTapManager,
             multitouchFrameProvider: multitouchFrameProvider,
             multitouchWatcher: multitouchWatcher,
-            runningAppProvider: runningAppProvider
+            runningAppProvider: runningAppProvider,
+            notificationBadgeProvider: badgeProvider
         )
     }
 

@@ -176,7 +176,9 @@ struct Phase16SwitcherE2ETests {
         #expect(event == .jumpToStage(2))
         #expect(switcher.handleKeyEvent(event, modifiers: [.command]) == true)
 
-        try await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<100 where switcher.isShowing || harness.container.stageManager.activeStageID != stage3.id {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(harness.container.stageManager.activeStageID == stage3.id)
         #expect(switcher.isShowing == false)
     }
@@ -699,7 +701,9 @@ struct Phase16SwitcherE2ETests {
 
         // Release ⌘
         switcher.handleModifierFlagsChanged([])
-        try await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<100 where switcher.isShowing || !harness.axClient.focusedWindows.contains(expectedTarget) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
 
         #expect(switcher.isShowing == false)
         if expectedTarget == win2 {

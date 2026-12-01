@@ -334,7 +334,7 @@ struct M5Phase6AlignmentTests {
         #expect(firstPlan?.summary == "Initial Plan")
         #expect(localVM.chatTurnCount == 1)
 
-        localVM.changeRequestText = "Switch Stage 1 to Bento Box instead"
+        localVM.changeRequestText = "Switch Stage 1 to TileGrid instead"
         let refinedPlan = await localVM.submitChangeRequest()
         #expect(refinedPlan?.summary == "Refined Plan")
         #expect(localVM.chatTurnCount == 2)
@@ -396,7 +396,7 @@ struct M5Phase6AlignmentTests {
         for lang in [AppLanguage.english, .simplifiedChinese] {
             let notes = L10n.string("settings.update_support.release_notes_body", language: lang, searchDirectories: [localizationsDir])
             #expect(notes.contains("v0.0.1"))
-            #expect(!notes.localizedCaseInsensitiveContains("OpenStage"))
+            #expect(!notes.localizedCaseInsensitiveContains("paddle.com"))
         }
     }
 
@@ -590,7 +590,7 @@ struct M5Phase6AlignmentTests {
 
         // 3. Failed submitChangeRequest preserves existing pendingPlan and leaves zero streaming/empty assistant messages
         transport.shouldFailNext = true
-        vm.changeRequestText = "Switch to Bento Box"
+        vm.changeRequestText = "Switch to TileGrid"
         let failedRefine = await vm.submitChangeRequest()
         #expect(failedRefine == nil)
         #expect(vm.pendingPlan?.summary == "Plan V2")

@@ -114,8 +114,12 @@ public struct LiveTCCPermissionChecker: TCCPermissionChecking {
                 targetsToProbe = [trimmedTarget]
             } else {
                 var runningBrowsers: [String] = []
-                for candidate in Self.candidateBrowserBundleIDs where !NSRunningApplication.runningApplications(withBundleIdentifier: candidate).isEmpty {
+                for candidate in Self.candidateBrowserBundleIDs
+                where NSRunningApplication.runningApplications(withBundleIdentifier: candidate).contains(where: { !$0.isTerminated }) {
                     runningBrowsers.append(candidate)
+                }
+                if runningBrowsers.isEmpty && customProber == nil {
+                    return .targetNotRunning
                 }
                 targetsToProbe = runningBrowsers.isEmpty ? Self.candidateBrowserBundleIDs : runningBrowsers
             }

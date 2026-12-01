@@ -5,7 +5,44 @@ import OpenStageSystem
 import Observation
 import SwiftUI
 
-/// Splits a `ShortcutKeyCombo` into individual keycap tokens (`["⌃", "⌥", "←"]`) for the SnapWheel capsule (#15).
+@MainActor
+private enum SnapDeckAppIconCache {
+    private static let maxCachedIcons = 64
+    private static let maxMissingEntries = 128
+    private static var icons: [String: NSImage] = [:]
+    private static var order: [String] = []
+    private static var missingBundleIDs: Set<String> = []
+
+    static func icon(for bundleIdentifier: String?) -> NSImage? {
+        guard let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        if let cached = icons[raw] {
+            return cached
+        }
+        if missingBundleIDs.contains(raw) {
+            return nil
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: raw) else {
+            if missingBundleIDs.count >= maxMissingEntries {
+                missingBundleIDs.removeAll(keepingCapacity: true)
+            }
+            missingBundleIDs.insert(raw)
+            return nil
+        }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        if icons.count >= maxCachedIcons, !order.isEmpty {
+            let evicted = order.removeFirst()
+            icons.removeValue(forKey: evicted)
+        }
+        icons[raw] = icon
+        order.append(raw)
+        return icon
+    }
+}
+
+/// Splits a `ShortcutKeyCombo` into individual keycap tokens (`["⌃", "⌥", "←"]`) for keycap badges (#15).
 public enum SnapWheelCapsuleKeycaps: Sendable {
     public static func tokens(
         for combo: ShortcutKeyCombo,
@@ -27,14 +64,17 @@ public enum SnapWheelCapsuleKeycaps: Sendable {
     }
 }
 
-/// View model bridging `SnapWheelView` to `SnapWheelController` via a weak reference
-/// so `LiquidGlassPanel` -> `NSHostingView` -> `SnapWheelView` never retains the controller.
+/// View model bridging `SnapWheelView` (rectangular `SnapDeck` UI) to `SnapWheelController`
+/// via a weak reference so `LiquidGlassPanel` -> `NSHostingView` -> `SnapWheelView` never retains the controller.
 @MainActor
 @Observable
 public final class SnapWheelViewModel {
     public internal(set) var configuration: SnapWheelConfiguration
     public internal(set) var selectionState: SnapWheelSelectionState = .deadZone
     public internal(set) var hoveredLocalPoint: CGPoint?
+    public internal(set) var targetWindowInfo: SnapDeckTargetWindowInfo?
+    public internal(set) var activeDeckSubmenuParent: SnapDeckSubmenuParent?
+    public internal(set) var pinnedDeckSubmenuParent: SnapDeckSubmenuParent?
 
     @ObservationIgnored
     internal weak var controller: SnapWheelController?
@@ -54,6 +94,42 @@ public final class SnapWheelViewModel {
         controller?.handlePointerMoved(localAppKitPoint: point)
     }
 
+    public func handleDeckHover(
+        at deckLocalPoint: CGPoint,
+        timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if let controller {
+            controller.handleDeckLocalPointerMoved(deckLocalPoint: deckLocalPoint, timestamp: timestamp)
+            return
+        }
+        let hit = SnapDeckLayoutGeometry.hitTest(
+            deckLocalPoint: deckLocalPoint,
+            configuration: configuration,
+            activeSubmenuParent: activeDeckSubmenuParent
+        )
+        applyStandaloneHit(hit, timestamp: timestamp)
+    }
+
+    public func selectDeckState(
+        _ nextState: SnapWheelSelectionState,
+        stickySubmenuParent: SnapDeckSubmenuParent?
+    ) {
+        if let controller {
+            controller.selectDeckState(nextState, stickySubmenuParent: stickySubmenuParent)
+        } else {
+            selectionState = nextState
+            activeDeckSubmenuParent = stickySubmenuParent
+        }
+    }
+
+    public func commitDeckState(_ nextState: SnapWheelSelectionState) {
+        if let controller {
+            controller.commitDeckState(nextState)
+        } else {
+            selectionState = nextState
+        }
+    }
+
     public func commitSelection() {
         Task { @MainActor [weak controller] in
             _ = await controller?.commitSelection()
@@ -63,63 +139,75 @@ public final class SnapWheelViewModel {
     public func dismiss() {
         controller?.dismiss()
     }
-}
 
-/// Annular sector `Shape` centered in its bounding rect using 12-o'clock clockwise angles.
-private struct SnapWheelAnnularSectorShape: Shape {
-    let innerRadius: CGFloat
-    let outerRadius: CGFloat
-    let startAngleRadians: Double
-    let endAngleRadians: Double
-
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let swiftUIStart = Angle.radians(startAngleRadians - .pi / 2.0)
-        let swiftUIEnd = Angle.radians(endAngleRadians - .pi / 2.0)
-
-        var path = Path()
-        path.addArc(
-            center: center,
-            radius: outerRadius,
-            startAngle: swiftUIStart,
-            endAngle: swiftUIEnd,
-            clockwise: false
-        )
-        path.addArc(
-            center: center,
-            radius: innerRadius,
-            startAngle: swiftUIEnd,
-            endAngle: swiftUIStart,
-            clockwise: true
-        )
-        path.closeSubpath()
-        return path
+    private func applyStandaloneHit(_ hit: SnapDeckHitResult, timestamp: TimeInterval) {
+        switch hit {
+        case .closeButton, .cancelCenter, .background:
+            selectionState = .deadZone
+            if case .cancelCenter = hit {
+                activeDeckSubmenuParent = nil
+            }
+        case .drawerBridge:
+            break
+        case let .innerTile(idx):
+            guard configuration.sectors.indices.contains(idx) else { return }
+            let hasSub = !configuration.sectors[idx].subItems.isEmpty
+            selectionState = .innerSector(index: idx, enteredAt: timestamp, submenuArmed: hasSub)
+            activeDeckSubmenuParent = hasSub ? .inner(idx) : nil
+        case let .outerTile(idx):
+            guard configuration.outerSectors.indices.contains(idx) else { return }
+            let hasSub = !configuration.outerSectors[idx].subItems.isEmpty
+            selectionState = .outerRing(index: idx, enteredAt: timestamp, submenuArmed: hasSub)
+            activeDeckSubmenuParent = hasSub ? .outer(idx) : nil
+        case let .submenuItem(parent, subIdx):
+            switch parent {
+            case let .inner(parentIdx):
+                selectionState = .outerSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: timestamp)
+            case let .outer(parentIdx):
+                selectionState = .outerRingSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: timestamp)
+            }
+            activeDeckSubmenuParent = parent
+        }
     }
 }
 
-/// Multi-ring radial glass SnapWheel view with inner sectors, outer submenu fan-out, and center cancel zone.
+/// Geometry descriptor for legacy caption capsule placement APIs.
+public struct SnapWheelCapsulePlacement: Sendable, Equatable {
+    public let centerY: CGFloat
+    public let maxWidth: CGFloat
+    public let isTopAnchored: Bool
+    public let chordWidthAtCapsuleEdge: CGFloat
+}
+
+/// Rectangular screen-matrix liquid glass SnapDeck (`快捷面板`) view with live target header,
+/// 3×3 spatial snap grid, 2×4 quick action dock, and inline fixed-height submenu drawer.
 public struct SnapWheelView: View {
     @Environment(\.openStageForceVisualEffectFallback) private var envForceVisualEffectFallback
     @State private var languageRevision: UInt64 = 0
+    @State private var standaloneSubmenuParent: SnapDeckSubmenuParent?
 
     public let configuration: SnapWheelConfiguration
     public let selectionState: SnapWheelSelectionState
     public let symbolLoader: CustomSymbolLoader
+    public let showsEmbeddedCapsule: Bool
     private let viewModel: SnapWheelViewModel?
     internal let shortcutLookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)?
     internal let onHoverLocalPoint: ((CGPoint) -> Void)?
     internal let onSelectSector: ((SnapWheelSelectionState) -> Void)?
 
     public static let wheelPadding: CGFloat = 32.0
+    public typealias SnapWheelCapsulePlacement = OpenStageUI.SnapWheelCapsulePlacement
 
     public init(
         viewModel: SnapWheelViewModel,
-        symbolLoader: CustomSymbolLoader = CustomSymbolLoader()
+        symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        showsEmbeddedCapsule: Bool = true
     ) {
         self.viewModel = viewModel
         self.configuration = viewModel.configuration
         self.selectionState = viewModel.selectionState
         self.symbolLoader = symbolLoader
+        self.showsEmbeddedCapsule = showsEmbeddedCapsule
         self.shortcutLookup = viewModel.shortcutLookup
         if viewModel.controller != nil {
             self.onHoverLocalPoint = nil
@@ -138,6 +226,7 @@ public struct SnapWheelView: View {
         configuration: SnapWheelConfiguration,
         selectionState: SnapWheelSelectionState,
         symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        showsEmbeddedCapsule: Bool = true,
         shortcutLookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)? = nil,
         onHoverLocalPoint: ((CGPoint) -> Void)? = nil,
         onSelectSector: ((SnapWheelSelectionState) -> Void)? = nil
@@ -146,6 +235,7 @@ public struct SnapWheelView: View {
         self.configuration = configuration
         self.selectionState = selectionState
         self.symbolLoader = symbolLoader
+        self.showsEmbeddedCapsule = showsEmbeddedCapsule
         self.shortcutLookup = shortcutLookup
         self.onHoverLocalPoint = onHoverLocalPoint
         self.onSelectSector = onSelectSector
@@ -159,149 +249,105 @@ public struct SnapWheelView: View {
         viewModel?.selectionState ?? selectionState
     }
 
-    private var totalDiameter: CGFloat {
-        let config = activeConfig
-        return SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: config.baseRingRadius,
-            submenuBandWidth: config.outerSectors.isEmpty ? max(0, config.outerRingRadius - config.innerRingRadius) : config.submenuBandWidth,
-            padding: Self.wheelPadding * 0.5
-        )
+    private var effectiveSubmenuParent: SnapDeckSubmenuParent? {
+        if let vmParent = viewModel?.activeDeckSubmenuParent {
+            return vmParent
+        }
+        switch activeSelection {
+        case let .innerSector(idx, _, armed) where armed:
+            if activeConfig.sectors.indices.contains(idx), !activeConfig.sectors[idx].subItems.isEmpty {
+                return .inner(idx)
+            }
+        case let .outerSubmenu(parentIdx, _, _):
+            if activeConfig.sectors.indices.contains(parentIdx), !activeConfig.sectors[parentIdx].subItems.isEmpty {
+                return .inner(parentIdx)
+            }
+        case let .outerRing(idx, _, armed) where armed:
+            if activeConfig.outerSectors.indices.contains(idx), !activeConfig.outerSectors[idx].subItems.isEmpty {
+                return .outer(idx)
+            }
+        case let .outerRingSubmenu(parentIdx, _, _):
+            if activeConfig.outerSectors.indices.contains(parentIdx), !activeConfig.outerSectors[parentIdx].subItems.isEmpty {
+                return .outer(parentIdx)
+            }
+        default:
+            break
+        }
+        return standaloneSubmenuParent
     }
 
-    private func resolvedAccentColor(for config: SnapWheelConfiguration) -> Color {
-        if let palette = config.customPalette {
+    private var language: AppLanguage? {
+        L10n.activeLanguageOverride
+    }
+
+    private var accentColor: Color {
+        if let palette = activeConfig.customPalette {
             return SnapWheelCustomPalette.color(fromHex: palette.accentHighlightHex, fallback: .accentColor)
         }
-        return .accentColor
+        return Color(red: 0.36, green: 0.78, blue: 1.0)
     }
 
-    private func resolvedInnerFill(for config: SnapWheelConfiguration, isClassic: Bool) -> Color {
-        if let palette = config.customPalette {
-            return SnapWheelCustomPalette.color(fromHex: palette.innerRingHex, fallback: .black).opacity(isClassic ? 0.85 : 0.45)
-        }
-        return isClassic ? Color.white.opacity(0.08) : Color.white.opacity(0.08)
-    }
-
-    private func resolvedOuterFill(for config: SnapWheelConfiguration, isClassic: Bool) -> Color {
-        if let palette = config.customPalette {
-            return SnapWheelCustomPalette.color(fromHex: palette.outerRingHex, fallback: .black).opacity(isClassic ? 0.88 : 0.50)
-        }
-        return isClassic ? Color.white.opacity(0.06) : Color.white.opacity(0.05)
+    private var studioPrismRimGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.45, green: 0.85, blue: 1.0).opacity(0.58),
+                Color(red: 0.48, green: 0.52, blue: 0.98).opacity(0.36),
+                Color.white.opacity(0.28)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
     }
 
     public var body: some View {
         let _ = languageRevision
         let config = activeConfig
         let selection = activeSelection
-        let isHostedLive = (viewModel?.controller != nil)
-        let isSubmenuExpanded = selection.isSubmenuExpanded(for: config)
-        let diameter = totalDiameter
-        let baseBackdropDiameter = config.baseRingRadius * 2.0 + 16.0
-        let center = CGPoint(x: diameter / 2.0, y: diameter / 2.0)
-
+        let submenuParent = effectiveSubmenuParent
+        let layout = SnapDeckLayoutGeometry.layout(for: config, activeSubmenuParent: submenuParent)
         let isClassic = config.stylePreset == .classic
+        let isHostedLive = viewModel?.controller != nil
+        let deckSize = layout.deckSize
 
-        ZStack {
-            // Circular backdrop:
-            // - Classic: obsidian disc sized tightly to the base wheel
-            // - Glass standalone (e.g., Layout Editor): single SystemGlassBackground sized to base wheel
-            // - Glass live hosted inside LiquidGlassPanel: no nested SystemGlassBackground (panel owns single root glass)
-            Group {
-                if isClassic {
-                    Circle()
-                        .fill(Color.black.opacity(0.84))
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
-                        )
-                        .frame(width: baseBackdropDiameter, height: baseBackdropDiameter)
-                } else if !isHostedLive {
-                    SystemGlassBackground(
-                        style: .hud,
-                        cornerRadius: baseBackdropDiameter / 2.0,
-                        forceVisualEffectFallback: envForceVisualEffectFallback
-                    )
-                    .clipShape(Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                    )
-                    .frame(width: baseBackdropDiameter, height: baseBackdropDiameter)
-                } else {
-                    let ringOutlineDiameter = isSubmenuExpanded ? max(baseBackdropDiameter, diameter - 16.0) : baseBackdropDiameter
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                        .frame(width: ringOutlineDiameter, height: ringOutlineDiameter)
-                }
+        ZStack(alignment: .topLeading) {
+            backdropLayer(isClassic: isClassic, isHostedLive: isHostedLive, size: deckSize)
+
+            targetWindowHeader(layout: layout, isClassic: isClassic)
+
+            screenMatrixGrid(layout: layout, config: config, selection: selection, isClassic: isClassic)
+
+            if layout.actionDockRect != nil {
+                actionDockGrid(layout: layout, config: config, selection: selection, isClassic: isClassic)
             }
 
-            // Inner ring sectors
-            innerSectorsLayer(config: config, selection: selection, center: center)
-
-            // Crisp divider between inner and outer rings
-            if !config.outerSectors.isEmpty {
-                Circle()
-                    .stroke(Color.white.opacity(isClassic ? 0.20 : 0.16), lineWidth: 0.75)
-                    .frame(
-                        width: (config.innerRingRadius + 1.5) * 2.0,
-                        height: (config.innerRingRadius + 1.5) * 2.0
-                    )
-
-                outerRingLayer(config: config, selection: selection, center: center)
-                if let parentIndex = Self.activeOuterRingSubmenuParent(config: config, selection: selection) {
-                    Circle()
-                        .stroke(Color.white.opacity(isClassic ? 0.22 : 0.18), lineWidth: 0.75)
-                        .frame(
-                            width: (config.outerRingRadius + 2.0) * 2.0,
-                            height: (config.outerRingRadius + 2.0) * 2.0
-                        )
-                    outerRingSubmenuLayer(
-                        config: config,
-                        parentIndex: parentIndex,
-                        selection: selection,
-                        center: center
-                    )
-                    .transition(.scale(scale: 0.90).combined(with: .opacity))
-                }
-            }
-
-            // Outer ring submenu wedges (single-ring mode when a sector with subItems is active)
-            if config.outerSectors.isEmpty,
-               let parentIndex = Self.activeSubmenuParentIndex(config: config, selection: selection) {
-                outerSubmenuLayer(
-                    config: config,
-                    parentIndex: parentIndex,
-                    selection: selection,
-                    center: center
-                )
-                .transition(.scale(scale: 0.90).combined(with: .opacity))
-            }
-
-            // Center dead-zone cancel hub
-            centerHub(config: config, selection: selection)
-
-            // Bottom floating real-time action description & shortcut keycap capsule (#15)
-            bottomActionCapsule(config: config, selection: selection, diameter: diameter, center: center)
-                .zIndex(20)
+            bottomDrawer(layout: layout, config: config, selection: selection, submenuParent: submenuParent, isClassic: isClassic)
         }
-        .frame(width: diameter, height: diameter)
-        .animation(.easeOut(duration: 0.14), value: selection)
-        .animation(
-            .spring(response: 0.22, dampingFraction: 0.84),
-            value: Self.activeOuterRingSubmenuParent(config: config, selection: selection)
-        )
-        .animation(
-            .spring(response: 0.22, dampingFraction: 0.84),
-            value: Self.activeSubmenuParentIndex(config: config, selection: selection)
-        )
-        .contentShape(Circle())
+        .frame(width: deckSize.width, height: deckSize.height)
+        .clipShape(RoundedRectangle(cornerRadius: SnapDeckLayoutGeometry.cornerRadius, style: .continuous))
         .modifier(
-            SnapWheelConditionalPointerModifier(
-                center: center,
-                isEnabled: viewModel?.controller == nil && onHoverLocalPoint != nil,
-                onHoverLocalPoint: onHoverLocalPoint,
-                onSelectSector: (viewModel?.controller == nil) ? onSelectSector : nil,
-                activeSelection: activeSelection
+            SnapDeckPointerModifier(
+                deckSize: deckSize,
+                isInteractiveStandalone: !isHostedLive && (onHoverLocalPoint != nil || onSelectSector != nil || viewModel != nil),
+                onHoverDeckLocal: { deckPoint in
+                    if let vm = viewModel {
+                        vm.handleDeckHover(at: deckPoint)
+                    } else if let onHoverLocalPoint {
+                        // Map top-left deck coords into legacy center-origin AppKit coords when caller expects polar hover.
+                        let legacyPoint = CGPoint(
+                            x: deckPoint.x - deckSize.width * 0.5,
+                            y: deckSize.height * 0.5 - deckPoint.y
+                        )
+                        onHoverLocalPoint(legacyPoint)
+                    }
+                },
+                onTapDeckLocal: { deckPoint in
+                    let hit = SnapDeckLayoutGeometry.hitTest(
+                        deckLocalPoint: deckPoint,
+                        configuration: config,
+                        activeSubmenuParent: submenuParent
+                    )
+                    handleStandaloneTap(hit: hit, config: config)
+                }
             )
         )
         .onReceive(NotificationCenter.default.publisher(for: L10n.languageDidChangeNotification)) { _ in
@@ -310,360 +356,726 @@ public struct SnapWheelView: View {
     }
 
     @ViewBuilder
-    private func innerSectorsLayer(
-        config: SnapWheelConfiguration,
-        selection: SnapWheelSelectionState,
-        center: CGPoint
-    ) -> some View {
-        let sectors = config.sectors
-        let count = sectors.count
-        let innerR = config.deadZoneRadius
-        let outerR = config.innerRingRadius
-        let midR = (innerR + outerR) / 2.0
+    private func backdropLayer(isClassic: Bool, isHostedLive: Bool, size: CGSize) -> some View {
+        let shape = RoundedRectangle(cornerRadius: SnapDeckLayoutGeometry.cornerRadius, style: .continuous)
+        if isClassic {
+            shape
+                .fill(Color.black.opacity(0.86))
+                .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 1))
+                .frame(width: size.width, height: size.height)
+        } else if !isHostedLive {
+            SystemGlassBackground(
+                style: .hud,
+                cornerRadius: SnapDeckLayoutGeometry.cornerRadius,
+                forceVisualEffectFallback: envForceVisualEffectFallback
+            )
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(studioPrismRimGradient, lineWidth: 1.15))
+            .frame(width: size.width, height: size.height)
+        } else {
+            shape
+                .strokeBorder(studioPrismRimGradient, lineWidth: 1.15)
+                .frame(width: size.width, height: size.height)
+        }
+    }
 
-        let isClassic = config.stylePreset == .classic
+    @ViewBuilder
+    private func targetWindowHeader(layout: SnapDeckComputedLayout, isClassic: Bool) -> some View {
+        let info = viewModel?.targetWindowInfo
+        let appIcon = resolvedAppIcon(bundleIdentifier: info?.bundleIdentifier)
+        let titleText: String = {
+            if let info, !info.appName.isEmpty {
+                return info.appName
+            }
+            return L10n.string("snapdeck.header.no_window", language: language, fallback: "No Active Window")
+        }()
+        let subtitleText: String = {
+            guard let info else { return "" }
+            let trimmedTitle = info.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTitle.isEmpty || trimmedTitle == info.appName {
+                return ""
+            }
+            return trimmedTitle
+        }()
+        let rect = layout.headerRect
 
-        ZStack {
-            ForEach(Array(sectors.enumerated()), id: \.element.id) { index, sector in
-                let range = SnapWheelGeometry.sectorAngleRange(index: index, totalSectors: count)
-                let midAngle = SnapWheelGeometry.sectorCenterAngle(index: index, totalSectors: count)
-                let isSelected = selection.activeInnerIndex == index
-                let isOuterActive = selection.activeSubIndex != nil && isSelected
-                let isArmed: Bool = {
-                    if case let .innerSector(idx, _, armed) = selection, idx == index {
-                        return armed
-                    }
-                    return false
-                }()
+        HStack(spacing: 8) {
+            if let appIcon {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 20, height: 20)
+                    .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            } else {
+                Image(systemName: "macwindow")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .frame(width: 20, height: 20)
+            }
 
-                let accent = resolvedAccentColor(for: config)
-                let highlightActive = isSelected && sector.isEnabled
-                SnapWheelAnnularSectorShape(
-                    innerRadius: innerR,
-                    outerRadius: outerR,
-                    startAngleRadians: range.startAngle + 0.012,
-                    endAngleRadians: range.endAngle - 0.012
-                )
-                .fill(
-                    highlightActive
-                        ? accent.opacity(isOuterActive ? 0.30 : (isClassic ? 0.65 : 0.45))
-                        : (isSelected && !sector.isEnabled
-                            ? Color.white.opacity(0.10)
-                            : resolvedInnerFill(for: config, isClassic: isClassic))
-                )
-                .overlay(
-                    SnapWheelAnnularSectorShape(
-                        innerRadius: innerR,
-                        outerRadius: outerR,
-                        startAngleRadians: range.startAngle + 0.012,
-                        endAngleRadians: range.endAngle - 0.012
-                    )
-                    .stroke(
-                        highlightActive ? accent.opacity(0.92) : Color.white.opacity(isClassic ? 0.20 : 0.14),
-                        lineWidth: highlightActive ? 1.5 : 0.75
-                    )
-                )
-                .overlay {
-                    if highlightActive {
-                        SpecularArcEdgeShape(
-                            startAngle: .radians(range.startAngle + 0.02 - .pi / 2.0),
-                            endAngle: .radians(range.endAngle - 0.02 - .pi / 2.0),
-                            radius: outerR - 1.0
-                        )
-                        .stroke(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    }
+            HStack(spacing: 6) {
+                Text(L10n.string("snapdeck.header.target_prefix", language: language, fallback: "Target"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+
+                Text(titleText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.96))
+                    .lineLimit(1)
+
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.62))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
-                // Minimal pure-white linear glyph centered in the inner wedge (#15)
-                let iconPos = pointOnCircle(center: center, radius: midR, angleRadians: midAngle)
-                sectorBadge(sector: sector, isSelected: highlightActive, isArmed: isArmed, isClassic: isClassic)
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 1.0 : 0.36))
-                    .position(iconPos)
+                if let stageName = info?.stageName, !stageName.isEmpty {
+                    Text(stageName)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(accentColor.opacity(0.16))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(accentColor.opacity(0.36), lineWidth: 0.75)
+                        )
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Text(L10n.string("snapdeck.header.esc_hint", language: language, fallback: "Esc"))
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .foregroundStyle(Color.white.opacity(0.60))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white.opacity(isClassic ? 0.10 : 0.08))
+                )
+
+            Button {
+                viewModel?.dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.82))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .compactHoverTooltip(L10n.string("snapdeck.header.close", language: language, fallback: "Close SnapDeck"), placement: .bottom)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: rect.width, height: rect.height)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(isClassic ? 0.06 : 0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                )
+        )
+        .position(x: rect.midX, y: rect.midY)
+    }
+
+    @ViewBuilder
+    private func screenMatrixGrid(
+        layout: SnapDeckComputedLayout,
+        config: SnapWheelConfiguration,
+        selection: SnapWheelSelectionState,
+        isClassic: Bool
+    ) -> some View {
+        let bezelRect = layout.screenGridRect
+
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(Color.black.opacity(isClassic ? 0.34 : 0.22))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                accentColor.opacity(0.32),
+                                Color.white.opacity(0.14)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.0
+                    )
+            )
+            .frame(width: bezelRect.width, height: bezelRect.height)
+            .position(x: bezelRect.midX, y: bezelRect.midY)
+
+        ForEach(Array(config.sectors.enumerated()), id: \.element.id) { index, sector in
+            if let tileRect = layout.innerTileRects[index] {
+                let isSelected = isInnerTileSelected(index: index, selection: selection)
+                let tileState = SnapWheelSelectionState.innerSector(
+                    index: index,
+                    enteredAt: 0,
+                    submenuArmed: !sector.subItems.isEmpty
+                )
+                deckActionTile(
+                    sector: sector,
+                    rect: tileRect,
+                    isSelected: isSelected,
+                    isPinned: viewModel?.pinnedDeckSubmenuParent == .inner(index),
+                    isClassic: isClassic,
+                    compactStyle: config.sectors.count > 8,
+                    onHover: {
+                        if let viewModel {
+                            viewModel.selectDeckState(
+                                tileState,
+                                stickySubmenuParent: sector.subItems.isEmpty ? nil : .inner(index)
+                            )
+                        } else {
+                            standaloneSubmenuParent = sector.subItems.isEmpty ? nil : .inner(index)
+                        }
+                    },
+                    onClick: {
+                        if let viewModel {
+                            viewModel.commitDeckState(tileState)
+                        } else {
+                            handleStandaloneTap(hit: .innerTile(index), config: config)
+                        }
+                    }
+                )
+            }
+        }
+
+        let centerRect = layout.centerCancelRect
+        let isCenterActive = selection.isDeadZone
+        Button {
+            if let viewModel {
+                viewModel.dismiss()
+            } else {
+                handleStandaloneTap(hit: .cancelCenter, config: config)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isCenterActive ? "xmark.circle.fill" : "xmark.circle")
+                    .font(.system(size: 13.5, weight: .medium))
+                Text(L10n.string("snapdeck.grid.cancel_center", language: language, fallback: "Cancel"))
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white.opacity(isCenterActive ? 0.92 : 0.68))
+            .frame(width: centerRect.width, height: centerRect.height)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.white.opacity(isCenterActive ? 0.14 : 0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(
+                                Color.white.opacity(isCenterActive ? 0.34 : 0.14),
+                                lineWidth: isCenterActive ? 1.1 : 0.75
+                            )
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .position(x: centerRect.midX, y: centerRect.midY)
+    }
+
+    @ViewBuilder
+    private func actionDockGrid(
+        layout: SnapDeckComputedLayout,
+        config: SnapWheelConfiguration,
+        selection: SnapWheelSelectionState,
+        isClassic: Bool
+    ) -> some View {
+        ForEach(Array(config.outerSectors.enumerated()), id: \.element.id) { index, sector in
+            if let cardRect = layout.outerTileRects[index] {
+                let isSelected = isOuterCardSelected(index: index, selection: selection)
+                let cardState = SnapWheelSelectionState.outerRing(
+                    index: index,
+                    enteredAt: 0,
+                    submenuArmed: !sector.subItems.isEmpty
+                )
+                deckActionTile(
+                    sector: sector,
+                    rect: cardRect,
+                    isSelected: isSelected,
+                    isPinned: viewModel?.pinnedDeckSubmenuParent == .outer(index),
+                    isClassic: isClassic,
+                    compactStyle: true,
+                    onHover: {
+                        if let viewModel {
+                            viewModel.selectDeckState(
+                                cardState,
+                                stickySubmenuParent: sector.subItems.isEmpty ? nil : .outer(index)
+                            )
+                        } else {
+                            standaloneSubmenuParent = sector.subItems.isEmpty ? nil : .outer(index)
+                        }
+                    },
+                    onClick: {
+                        if let viewModel {
+                            viewModel.commitDeckState(cardState)
+                        } else {
+                            handleStandaloneTap(hit: .outerTile(index), config: config)
+                        }
+                    }
+                )
             }
         }
     }
 
     @ViewBuilder
-    private func outerRingLayer(
+    private func deckActionTile(
+        sector: SnapWheelSector,
+        rect: CGRect,
+        isSelected: Bool,
+        isPinned: Bool,
+        isClassic: Bool,
+        compactStyle: Bool,
+        onHover: @escaping () -> Void,
+        onClick: @escaping () -> Void
+    ) -> some View {
+        let baseFill: Color = {
+            if isSelected {
+                return accentColor.opacity(isClassic ? 0.36 : 0.28)
+            }
+            if isPinned {
+                return accentColor.opacity(isClassic ? 0.20 : 0.16)
+            }
+            return Color.white.opacity(isClassic ? 0.09 : 0.08)
+        }()
+        let borderColor: Color = {
+            if isSelected {
+                return Color(red: 0.52, green: 0.88, blue: 1.0).opacity(0.85)
+            }
+            if isPinned {
+                return accentColor.opacity(0.60)
+            }
+            return Color.white.opacity(isClassic ? 0.16 : 0.13)
+        }()
+
+        Button(action: onClick) {
+            HStack(spacing: compactStyle ? 6 : 8) {
+                Self.symbolView(
+                    for: sector,
+                    symbolLoader: symbolLoader,
+                    pointSize: compactStyle ? 13 : 15
+                )
+                .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.96 : 0.42))
+                .frame(width: compactStyle ? 18 : 20, height: compactStyle ? 18 : 20)
+
+                Text(sector.localizedLabel())
+                    .font(.system(size: compactStyle ? 11.5 : 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.96 : 0.45))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 2)
+
+                if !sector.subItems.isEmpty {
+                    Image(systemName: isPinned ? "chevron.down.circle.fill" : "chevron.down")
+                        .font(.system(size: isPinned ? 10.5 : 9.5, weight: .semibold))
+                        .foregroundStyle((isSelected || isPinned) ? accentColor : Color.white.opacity(0.55))
+                }
+            }
+            .padding(.horizontal, compactStyle ? 8 : 10)
+            .frame(width: rect.width, height: rect.height)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(baseFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(borderColor, lineWidth: isSelected ? 1.25 : 0.75)
+                    )
+            )
+            .scaleEffect(isSelected ? 1.015 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: isSelected)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering && viewModel?.controller == nil {
+                onHover()
+            }
+        }
+        .position(x: rect.midX, y: rect.midY)
+    }
+
+    @ViewBuilder
+    private func bottomDrawer(
+        layout: SnapDeckComputedLayout,
         config: SnapWheelConfiguration,
         selection: SnapWheelSelectionState,
-        center: CGPoint
+        submenuParent: SnapDeckSubmenuParent?,
+        isClassic: Bool
     ) -> some View {
-        let sectors = config.outerSectors
-        let count = sectors.count
-        let innerR = config.innerRingRadius + 3.0
-        let outerR = config.outerRingRadius
-        let midR = (innerR + outerR) / 2.0
+        let drawerRect = layout.submenuDrawerRect
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(Color.black.opacity(isClassic ? 0.30 : 0.20))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+            )
+            .frame(width: drawerRect.width, height: drawerRect.height)
+            .position(x: drawerRect.midX, y: drawerRect.midY)
 
-        let isClassic = config.stylePreset == .classic
-
-        ZStack {
-            ForEach(Array(sectors.enumerated()), id: \.element.id) { index, sector in
-                let range = SnapWheelGeometry.sectorAngleRange(index: index, totalSectors: count)
-                let midAngle = SnapWheelGeometry.sectorCenterAngle(index: index, totalSectors: count)
-                let isSelected = selection.activeOuterRingIndex == index
-                let isArmed: Bool = {
-                    if case let .outerRing(idx, _, armed) = selection, idx == index {
-                        return armed
-                    }
-                    return false
-                }()
-
-                let accent = resolvedAccentColor(for: config)
-                let highlightActive = isSelected && sector.isEnabled
-                SnapWheelAnnularSectorShape(
-                    innerRadius: innerR,
-                    outerRadius: outerR,
-                    startAngleRadians: range.startAngle + 0.012,
-                    endAngleRadians: range.endAngle - 0.012
-                )
-                .fill(
-                    highlightActive
-                        ? accent.opacity(isClassic ? 0.65 : 0.45)
-                        : (isSelected && !sector.isEnabled
-                            ? Color.white.opacity(0.10)
-                            : resolvedOuterFill(for: config, isClassic: isClassic))
-                )
-                .overlay(
-                    SnapWheelAnnularSectorShape(
-                        innerRadius: innerR,
-                        outerRadius: outerR,
-                        startAngleRadians: range.startAngle + 0.012,
-                        endAngleRadians: range.endAngle - 0.012
+        if let submenuParent,
+           let parentSector = submenuParent.parentSector(in: config),
+           !parentSector.subItems.isEmpty {
+            submenuHeaderView(
+                parent: parentSector,
+                headerRect: layout.submenuHeaderRect,
+                isClassic: isClassic
+            )
+            let subItems = parentSector.subItems
+            let compactSub = subItems.count > 8
+            ForEach(Array(subItems.enumerated()), id: \.element.id) { subIdx, subSector in
+                if let subRect = layout.submenuItemRects[subIdx] {
+                    let subState: SnapWheelSelectionState = {
+                        switch submenuParent {
+                        case let .inner(parentIdx):
+                            return .outerSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: 0)
+                        case let .outer(parentIdx):
+                            return .outerRingSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: 0)
+                        }
+                    }()
+                    let isSubSelected = isSubmenuItemSelected(
+                        parent: submenuParent,
+                        subIndex: subIdx,
+                        selection: selection
                     )
-                    .stroke(
-                        highlightActive ? accent.opacity(0.92) : Color.white.opacity(isClassic ? 0.20 : 0.14),
-                        lineWidth: highlightActive ? 1.5 : 0.75
+                    submenuPillTile(
+                        sector: subSector,
+                        rect: subRect,
+                        isSelected: isSubSelected,
+                        isClassic: isClassic,
+                        compact: compactSub,
+                        shortcutLookup: viewModel?.shortcutLookup ?? shortcutLookup,
+                        onHover: {
+                            if let viewModel {
+                                viewModel.selectDeckState(subState, stickySubmenuParent: submenuParent)
+                            }
+                        },
+                        onClick: {
+                            if let viewModel {
+                                viewModel.commitDeckState(subState)
+                            } else {
+                                handleStandaloneTap(hit: .submenuItem(parent: submenuParent, subIndex: subIdx), config: config)
+                            }
+                        }
                     )
-                )
-                .overlay {
-                    if highlightActive {
-                        SpecularArcEdgeShape(
-                            startAngle: .radians(range.startAngle + 0.02 - .pi / 2.0),
-                            endAngle: .radians(range.endAngle - 0.02 - .pi / 2.0),
-                            radius: outerR - 1.0
-                        )
-                        .stroke(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    }
                 }
-
-                let iconPos = pointOnCircle(center: center, radius: midR, angleRadians: midAngle)
-                VStack(spacing: 2) {
-                    sectorBadge(sector: sector, isSelected: highlightActive, isArmed: isArmed, isClassic: isClassic)
-                    Text(sector.localizedLabel())
-                        .font(.system(size: 8, weight: highlightActive ? .semibold : .regular))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .frame(maxWidth: 58)
-                }
-                .foregroundStyle(Color.white.opacity(sector.isEnabled ? 1.0 : 0.36))
-                .position(iconPos)
             }
+        } else {
+            idleOrHoveredSummaryView(
+                drawerRect: drawerRect,
+                config: config,
+                selection: selection,
+                isClassic: isClassic
+            )
         }
     }
 
     @ViewBuilder
-    private func outerRingSubmenuLayer(
-        config: SnapWheelConfiguration,
-        parentIndex: Int,
-        selection: SnapWheelSelectionState,
-        center: CGPoint
+    private func submenuHeaderView(
+        parent: SnapWheelSector,
+        headerRect: CGRect,
+        isClassic _: Bool
     ) -> some View {
-        let parent = config.outerSectors[parentIndex]
-        let subItems = parent.subItems
-        let innerR = config.outerRingRadius + 4.0
-        let outerR = config.outerRingRadius + config.submenuBandWidth
-        let midR = (innerR + outerR) / 2.0
+        HStack(spacing: 6) {
+            Self.symbolView(for: parent, symbolLoader: symbolLoader, pointSize: 12)
+                .foregroundStyle(accentColor)
+            Text(parent.localizedLabel())
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.94))
+                .lineLimit(1)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.45))
+            Text(L10n.string("snapdeck.drawer.submenu_hint", language: language, fallback: "Submenu"))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.55))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+        }
+        .frame(width: headerRect.width, height: headerRect.height)
+        .position(x: headerRect.midX, y: headerRect.midY)
+    }
 
-        let isClassic = config.stylePreset == .classic
-
-        ZStack {
-            ForEach(Array(subItems.enumerated()), id: \.element.id) { subIndex, subItem in
-                let range = SnapWheelGeometry.outerSubItemAngleRange(
-                    parentIndex: parentIndex,
-                    parentCount: config.outerSectors.count,
-                    subIndex: subIndex,
-                    subCount: subItems.count
-                )
-                let isSubSelected = selection.activeSubIndex == subIndex
-                let highlightActive = isSubSelected && subItem.isEnabled
-                let accent = resolvedAccentColor(for: config)
-
-                SnapWheelAnnularSectorShape(
-                    innerRadius: innerR,
-                    outerRadius: outerR,
-                    startAngleRadians: range.startAngle + 0.012,
-                    endAngleRadians: range.endAngle - 0.012
-                )
-                .fill(
-                    highlightActive
-                        ? accent.opacity(isClassic ? 0.76 : 0.58)
-                        : (isClassic ? Color.black.opacity(0.78) : Color.white.opacity(0.10))
-                )
-                .overlay(
-                    SnapWheelAnnularSectorShape(
-                        innerRadius: innerR,
-                        outerRadius: outerR,
-                        startAngleRadians: range.startAngle + 0.012,
-                        endAngleRadians: range.endAngle - 0.012
-                    )
-                    .stroke(
-                        highlightActive ? Color.white.opacity(0.9) : Color.white.opacity(isClassic ? 0.25 : 0.18),
-                        lineWidth: highlightActive ? 1.75 : 0.75
-                    )
-                )
-
-                let pos = pointOnCircle(center: center, radius: midR, angleRadians: range.midAngle)
-                VStack(spacing: 1) {
-                    symbolImage(for: subItem, pointSize: 11)
-                    Text(subItem.localizedLabel())
-                        .font(.system(size: 8, weight: highlightActive ? .semibold : .regular))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                .foregroundStyle(Color.white.opacity(subItem.isEnabled ? 1.0 : 0.36))
-                .frame(maxWidth: 52)
-                .position(pos)
+    @ViewBuilder
+    private func submenuPillTile(
+        sector: SnapWheelSector,
+        rect: CGRect,
+        isSelected: Bool,
+        isClassic: Bool,
+        compact: Bool,
+        shortcutLookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)?,
+        onHover: @escaping () -> Void,
+        onClick: @escaping () -> Void
+    ) -> some View {
+        let tokens: [String] = {
+            guard !compact,
+                  sector.isEnabled,
+                  let combo = shortcutLookup?(sector.action) else {
+                return []
             }
+            return SnapWheelCapsuleKeycaps.tokens(for: combo)
+        }()
+
+        Button(action: onClick) {
+            HStack(spacing: 5) {
+                Self.symbolView(for: sector, symbolLoader: symbolLoader, pointSize: compact ? 11 : 12.5)
+                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.94 : 0.42))
+                    .frame(width: 15, height: 15)
+
+                Text(sector.localizedLabel())
+                    .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.94 : 0.42))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 2)
+
+                if !tokens.isEmpty && rect.width >= 115 {
+                    Text(tokens.joined())
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.white.opacity(0.70))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 7)
+            .frame(width: rect.width, height: rect.height)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? accentColor.opacity(isClassic ? 0.36 : 0.28)
+                            : Color.white.opacity(isClassic ? 0.08 : 0.07)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                isSelected
+                                    ? Color(red: 0.52, green: 0.88, blue: 1.0).opacity(0.85)
+                                    : Color.white.opacity(0.12),
+                                lineWidth: isSelected ? 1.15 : 0.65
+                            )
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering && viewModel?.controller == nil {
+                onHover()
+            }
+        }
+        .position(x: rect.midX, y: rect.midY)
+    }
+
+    @ViewBuilder
+    private func idleOrHoveredSummaryView(
+        drawerRect: CGRect,
+        config: SnapWheelConfiguration,
+        selection: SnapWheelSelectionState,
+        isClassic: Bool
+    ) -> some View {
+        let hovered = Self.activeSelectedSector(config: config, selection: selection)
+        let effectiveShortcutLookup = viewModel?.shortcutLookup ?? shortcutLookup
+        let keycapTokens: [String] = {
+            guard let hovered,
+                  hovered.isEnabled,
+                  let combo = effectiveShortcutLookup?(hovered.action) else {
+                return []
+            }
+            return SnapWheelCapsuleKeycaps.tokens(for: combo)
+        }()
+
+        HStack(spacing: 12) {
+            if let hovered {
+                Self.symbolView(for: hovered, symbolLoader: symbolLoader, pointSize: 18)
+                    .foregroundStyle(hovered.isEnabled ? accentColor : Color.white.opacity(0.45))
+                    .frame(width: 34, height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(accentColor.opacity(isClassic ? 0.20 : 0.14))
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(hovered.localizedLabel())
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(hovered.isEnabled ? 0.96 : 0.52))
+                        .lineLimit(1)
+
+                    if let reason = hovered.disabledReason, !reason.isEmpty, !hovered.isEnabled {
+                        Text(reason)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                            .lineLimit(2)
+                    } else {
+                        Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.60))
+                            .lineLimit(1)
+                    }
+                }
+            } else {
+                Image(systemName: "rectangle.grid.3x2")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(accentColor.opacity(0.88))
+                    .frame(width: 34, height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.string("snapdeck.drawer.idle_title", language: language, fallback: "Select a screen tile or command card"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .lineLimit(1)
+                    Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.60))
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !keycapTokens.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(Array(keycapTokens.enumerated()), id: \.offset) { _, token in
+                        Text(token)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.white.opacity(0.14))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
+                            )
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(width: drawerRect.width, height: drawerRect.height)
+        .position(x: drawerRect.midX, y: drawerRect.midY)
+    }
+
+    private func handleStandaloneTap(hit: SnapDeckHitResult, config: SnapWheelConfiguration) {
+        switch hit {
+        case .closeButton, .cancelCenter:
+            standaloneSubmenuParent = nil
+            onSelectSector?(.deadZone)
+        case let .innerTile(idx):
+            guard config.sectors.indices.contains(idx) else { return }
+            let sector = config.sectors[idx]
+            let hasSub = !sector.subItems.isEmpty
+            if sector.action == .submenuOnly && hasSub {
+                standaloneSubmenuParent = .inner(idx)
+            } else {
+                onSelectSector?(.innerSector(index: idx, enteredAt: 0, submenuArmed: hasSub))
+            }
+        case let .outerTile(idx):
+            guard config.outerSectors.indices.contains(idx) else { return }
+            let sector = config.outerSectors[idx]
+            let hasSub = !sector.subItems.isEmpty
+            if sector.action == .submenuOnly && hasSub {
+                standaloneSubmenuParent = .outer(idx)
+            } else {
+                onSelectSector?(.outerRing(index: idx, enteredAt: 0, submenuArmed: hasSub))
+            }
+        case let .submenuItem(parent, subIdx):
+            switch parent {
+            case let .inner(parentIdx):
+                onSelectSector?(.outerSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: 0))
+            case let .outer(parentIdx):
+                onSelectSector?(.outerRingSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: 0))
+            }
+        case .drawerBridge, .background:
+            break
         }
     }
 
-    private static func activeOuterRingSubmenuParent(
-        config: SnapWheelConfiguration,
-        selection: SnapWheelSelectionState
-    ) -> Int? {
+    private func isInnerTileSelected(index: Int, selection: SnapWheelSelectionState) -> Bool {
         switch selection {
-        case let .outerRing(index, _, armed):
-            guard armed, config.outerSectors.indices.contains(index), !config.outerSectors[index].subItems.isEmpty else {
-                return nil
-            }
-            return index
-        case let .outerRingSubmenu(parentIndex, _, _):
-            guard config.outerSectors.indices.contains(parentIndex), !config.outerSectors[parentIndex].subItems.isEmpty else {
-                return nil
-            }
-            return parentIndex
+        case let .innerSector(idx, _, _), let .outerSubmenu(idx, _, _):
+            return idx == index
         default:
-            return nil
+            return false
         }
     }
 
-    @ViewBuilder
-    private func outerSubmenuLayer(
-        config: SnapWheelConfiguration,
-        parentIndex: Int,
-        selection: SnapWheelSelectionState,
-        center: CGPoint
-    ) -> some View {
-        let parent = config.sectors[parentIndex]
-        let subItems = parent.subItems
-        let innerR = config.innerRingRadius + 4.0
-        let outerR = config.outerRingRadius
-        let midR = (innerR + outerR) / 2.0
-
-        ZStack {
-            ForEach(Array(subItems.enumerated()), id: \.element.id) { subIndex, subItem in
-                let range = SnapWheelGeometry.outerSubItemAngleRange(
-                    parentIndex: parentIndex,
-                    parentCount: config.sectors.count,
-                    subIndex: subIndex,
-                    subCount: subItems.count
-                )
-                let isSubSelected = selection.activeSubIndex == subIndex
-                let highlightActive = isSubSelected && subItem.isEnabled
-
-                SnapWheelAnnularSectorShape(
-                    innerRadius: innerR,
-                    outerRadius: outerR,
-                    startAngleRadians: range.startAngle + 0.012,
-                    endAngleRadians: range.endAngle - 0.012
-                )
-                .fill(
-                    highlightActive
-                        ? resolvedAccentColor(for: config).opacity(0.58)
-                        : Color.white.opacity(0.10)
-                )
-                .overlay(
-                    SnapWheelAnnularSectorShape(
-                        innerRadius: innerR,
-                        outerRadius: outerR,
-                        startAngleRadians: range.startAngle + 0.012,
-                        endAngleRadians: range.endAngle - 0.012
-                    )
-                    .stroke(
-                        highlightActive ? Color.white.opacity(0.9) : Color.white.opacity(0.20),
-                        lineWidth: highlightActive ? 1.75 : 0.75
-                    )
-                )
-
-                let pos = pointOnCircle(center: center, radius: midR, angleRadians: range.midAngle)
-                VStack(spacing: 2) {
-                    symbolImage(for: subItem, pointSize: 13)
-                    Text(subItem.localizedLabel())
-                        .font(.system(size: 10, weight: highlightActive ? .semibold : .medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                }
-                .foregroundStyle(Color.white.opacity(subItem.isEnabled ? 1.0 : 0.36))
-                .frame(maxWidth: 64)
-                .position(pos)
-            }
+    private func isOuterCardSelected(index: Int, selection: SnapWheelSelectionState) -> Bool {
+        switch selection {
+        case let .outerRing(idx, _, _), let .outerRingSubmenu(idx, _, _):
+            return idx == index
+        default:
+            return false
         }
     }
 
-    @ViewBuilder
-    private func centerHub(
-        config: SnapWheelConfiguration,
+    private func isSubmenuItemSelected(
+        parent: SnapDeckSubmenuParent,
+        subIndex: Int,
         selection: SnapWheelSelectionState
-    ) -> some View {
-        let radius = max(16, config.deadZoneRadius - 3)
-        let isCancel = selection.isDeadZone
-        let isClassic = config.stylePreset == .classic
-
-        ZStack {
-            Circle()
-                .fill(
-                    isCancel
-                        ? (isClassic ? Color.white.opacity(0.16) : Color.white.opacity(0.14))
-                        : resolvedAccentColor(for: config).opacity(isClassic ? 0.35 : 0.26)
-                )
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(isClassic ? 0.32 : 0.24), lineWidth: 1)
-                )
-            Image(systemName: isCancel ? "xmark" : "scope")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(Color.white)
+    ) -> Bool {
+        switch (parent, selection) {
+        case let (.inner(p), .outerSubmenu(selP, selSub, _)):
+            return p == selP && selSub == subIndex
+        case let (.outer(p), .outerRingSubmenu(selP, selSub, _)):
+            return p == selP && selSub == subIndex
+        default:
+            return false
         }
-        .frame(width: radius * 2, height: radius * 2)
     }
 
-    public struct SnapWheelCapsulePlacement: Sendable, Equatable {
-        public let centerY: CGFloat
-        public let maxWidth: CGFloat
-        public let isTopAnchored: Bool
-        public let chordWidthAtCapsuleEdge: CGFloat
+    private func resolvedAppIcon(bundleIdentifier: String?) -> NSImage? {
+        SnapDeckAppIconCache.icon(for: bundleIdentifier)
     }
 
+    /// Preserved capsule placement metric helper for layout compatibility tests.
     public static func capsulePlacement(
         for config: SnapWheelConfiguration,
         selection: SnapWheelSelectionState,
         hasDisabledReason: Bool = false
     ) -> SnapWheelCapsulePlacement {
-        let bandWidth = config.outerSectors.isEmpty
+        let padding = wheelPadding * 0.5
+        let submenuBand = config.outerSectors.isEmpty
             ? max(0, config.outerRingRadius - config.innerRingRadius)
             : config.submenuBandWidth
         let diameter = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
             baseRingRadius: config.baseRingRadius,
-            submenuBandWidth: bandWidth,
-            padding: wheelPadding * 0.5
+            submenuBandWidth: submenuBand,
+            padding: padding
         )
         let radius = diameter / 2.0
-        let center = CGPoint(x: radius, y: radius)
         let centerY = radius
+        let center = CGPoint(x: radius, y: radius)
+        let capsuleHalfHeight: CGFloat = hasDisabledReason ? 20.0 : 15.0
 
         let expandedSubmenuWedge: (startAngle: Double, endAngle: Double, innerRadius: CGFloat, outerRadius: CGFloat)? = {
-            if let parentIndex = activeOuterRingSubmenuParent(config: config, selection: selection) {
+            let outerParentIndex: Int? = {
+                switch selection {
+                case let .outerRing(idx, _, armed) where armed:
+                    return config.outerSectors.indices.contains(idx) && !config.outerSectors[idx].subItems.isEmpty ? idx : nil
+                case let .outerRingSubmenu(parentIdx, _, _):
+                    return config.outerSectors.indices.contains(parentIdx) && !config.outerSectors[parentIdx].subItems.isEmpty ? parentIdx : nil
+                default:
+                    return nil
+                }
+            }()
+            if let parentIndex = outerParentIndex {
                 let range = SnapWheelGeometry.sectorAngleRange(
                     index: parentIndex,
                     totalSectors: config.outerSectors.count
@@ -675,8 +1087,18 @@ public struct SnapWheelView: View {
                     config.outerRingRadius + config.submenuBandWidth
                 )
             }
-            if config.outerSectors.isEmpty,
-               let parentIndex = Self.activeSubmenuParentIndex(config: config, selection: selection) {
+            let innerParentIndex: Int? = {
+                guard config.outerSectors.isEmpty else { return nil }
+                switch selection {
+                case let .innerSector(idx, _, armed) where armed:
+                    return config.sectors.indices.contains(idx) && !config.sectors[idx].subItems.isEmpty ? idx : nil
+                case let .outerSubmenu(parentIdx, _, _):
+                    return config.sectors.indices.contains(parentIdx) && !config.sectors[parentIdx].subItems.isEmpty ? parentIdx : nil
+                default:
+                    return nil
+                }
+            }()
+            if let parentIndex = innerParentIndex {
                 let range = SnapWheelGeometry.sectorAngleRange(
                     index: parentIndex,
                     totalSectors: config.sectors.count
@@ -691,7 +1113,6 @@ public struct SnapWheelView: View {
             return nil
         }()
 
-        let capsuleHalfHeight: CGFloat = hasDisabledReason ? 20.0 : 15.0
         let bottomCapsuleY = min(diameter - 22.0, centerY + config.baseRingRadius + 22.0)
         let bottomDy = abs(bottomCapsuleY - centerY) + capsuleHalfHeight
         let bottomRawChord = 2.0 * sqrt(max(0.0, radius * radius - bottomDy * bottomDy))
@@ -781,12 +1202,9 @@ public struct SnapWheelView: View {
             )
         }
 
-        // 1. Any rect corner inside the annular sector.
         if corners.contains(where: pointInSector) {
             return true
         }
-
-        // 2. Any sector corner or cardinal point along the arcs inside the rect.
         let sampleAngles: [Double] = [startAngle, endAngle, 0.0, .pi * 0.5, .pi, .pi * 1.5]
         for angle in sampleAngles where angleInSector(angle) {
             if rect.contains(pointOnRadius(innerRadius, angle: angle))
@@ -794,8 +1212,6 @@ public struct SnapWheelView: View {
                 return true
             }
         }
-
-        // 3. Either radial boundary segment intersects the rect.
         if segmentIntersectsRect(
             pointOnRadius(innerRadius, angle: startAngle),
             pointOnRadius(outerRadius, angle: startAngle),
@@ -808,7 +1224,6 @@ public struct SnapWheelView: View {
             return true
         }
 
-        // 4. Inner or outer arc intersects any edge of the rect.
         for r in [innerRadius, outerRadius] {
             let radiusDouble = Double(r)
             for y in [rect.minY, rect.maxY] {
@@ -834,7 +1249,6 @@ public struct SnapWheelView: View {
                 }
             }
         }
-
         return false
     }
 
@@ -865,105 +1279,7 @@ public struct SnapWheelView: View {
         return true
     }
 
-    @ViewBuilder
-    private func bottomActionCapsule(
-        config: SnapWheelConfiguration,
-        selection: SnapWheelSelectionState,
-        diameter: CGFloat,
-        center: CGPoint
-    ) -> some View {
-        let sector = activeSelectedSector(config: config, selection: selection)
-        let title: String = {
-            if let sector {
-                return sector.localizedLabel()
-            }
-            return L10n.string("snapwheel.capsule.cancel", fallback: "Cancel")
-        }()
-        let symbolName: String = sector?.effectiveSymbolName ?? "xmark.circle"
-        let disabledReason: String? = (sector?.isEnabled == false) ? sector?.disabledReason : nil
-        let effectiveShortcutLookup = viewModel?.shortcutLookup ?? shortcutLookup
-        let keycapTokens: [String] = {
-            guard let sector,
-                  sector.isEnabled,
-                  let combo = effectiveShortcutLookup?(sector.action) else {
-                return []
-            }
-            return SnapWheelCapsuleKeycaps.tokens(for: combo)
-        }()
-        let placement = Self.capsulePlacement(
-            for: config,
-            selection: selection,
-            hasDisabledReason: disabledReason.map { !$0.isEmpty } ?? false
-        )
-        let isCompactWidth = placement.maxWidth < 200.0
-
-        HStack(spacing: isCompactWidth ? 4 : 6) {
-            if let sector {
-                symbolImage(for: sector, pointSize: 11)
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.95 : 0.48))
-            } else {
-                Image(systemName: symbolName)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.72))
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity((sector?.isEnabled ?? true) ? 0.96 : 0.56))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .truncationMode(.tail)
-                if let disabledReason, !disabledReason.isEmpty {
-                    Text(disabledReason)
-                        .font(.system(size: 9.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.68))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .truncationMode(.tail)
-                }
-            }
-
-            if !keycapTokens.isEmpty {
-                HStack(spacing: 2.5) {
-                    ForEach(Array(keycapTokens.enumerated()), id: \.offset) { _, token in
-                        Text(token)
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                            .foregroundStyle(Color.white.opacity(0.92))
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.16))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
-                            )
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, isCompactWidth ? 8 : 11)
-        .padding(.vertical, 5.5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(.regularMaterial)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(Color.black.opacity(config.stylePreset == .classic ? 0.56 : 0.34))
-                )
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-        )
-        .frame(maxWidth: placement.maxWidth)
-        .position(x: center.x, y: placement.centerY)
-        .allowsHitTesting(false)
-    }
-
-    private func activeSelectedSector(
+    internal static func activeSelectedSector(
         config: SnapWheelConfiguration,
         selection: SnapWheelSelectionState
     ) -> SnapWheelSector? {
@@ -994,36 +1310,14 @@ public struct SnapWheelView: View {
     }
 
     @ViewBuilder
-    private func sectorBadge(
-        sector: SnapWheelSector,
-        isSelected: Bool,
-        isArmed: Bool = false,
-        isClassic: Bool
+    internal static func symbolView(
+        for sector: SnapWheelSector,
+        symbolLoader: CustomSymbolLoader,
+        pointSize: CGFloat
     ) -> some View {
-        VStack(spacing: 1) {
-            symbolImage(for: sector, pointSize: 13)
-            if !sector.subItems.isEmpty {
-                Circle()
-                    .fill(
-                        isArmed
-                            ? Color.accentColor
-                            : ((isSelected || isClassic) ? Color.white : Color.white.opacity(0.72))
-                    )
-                    .frame(width: isArmed ? 5 : 4, height: isArmed ? 5 : 4)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.white.opacity(isArmed ? 0.9 : 0), lineWidth: 0.75)
-                    )
-            }
-        }
-        .foregroundStyle(Color.white.opacity(sector.isEnabled ? 1.0 : 0.36))
-    }
-
-    @ViewBuilder
-    private func symbolImage(for sector: SnapWheelSector, pointSize: CGFloat) -> some View {
         if let nsImage = symbolLoader.loadSymbol(
             named: sector.effectiveSymbolName,
-            fallbackSystemSymbol: Self.resolvedFallbackSymbol(for: sector),
+            fallbackSystemSymbol: resolvedFallbackSymbol(for: sector),
             accessibilityDescription: sector.localizedLabel(),
             pointSize: pointSize
         ) {
@@ -1033,79 +1327,186 @@ public struct SnapWheelView: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: pointSize + 2, height: pointSize + 2)
         } else {
-            Image(systemName: Self.resolvedFallbackSymbol(for: sector))
+            Image(systemName: resolvedFallbackSymbol(for: sector))
                 .font(.system(size: pointSize, weight: .regular))
         }
     }
 
-    /// Prefers the sector's own SF Symbol name (used by the two-ring preset) before the generic action glyph.
-    private static func resolvedFallbackSymbol(for sector: SnapWheelSector) -> String {
+    internal static func resolvedFallbackSymbol(for sector: SnapWheelSector) -> String {
         if let name = sector.iconName, !name.isEmpty,
            NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil {
             return name
         }
         return sector.action.defaultSymbolName
     }
-
-    private static func activeSubmenuParentIndex(
-        config: SnapWheelConfiguration,
-        selection: SnapWheelSelectionState
-    ) -> Int? {
-        switch selection {
-        case .deadZone:
-            return nil
-        case let .innerSector(index, _, armed):
-            guard armed, config.sectors.indices.contains(index), !config.sectors[index].subItems.isEmpty else {
-                return nil
-            }
-            return index
-        case let .outerSubmenu(parentIndex, _, _):
-            guard config.sectors.indices.contains(parentIndex), !config.sectors[parentIndex].subItems.isEmpty else {
-                return nil
-            }
-            return parentIndex
-        case .outerRing, .outerRingSubmenu:
-            return nil
-        }
-    }
-
-    private func pointOnCircle(center: CGPoint, radius: CGFloat, angleRadians: Double) -> CGPoint {
-        let swiftUIAngle = angleRadians - .pi / 2.0
-        return CGPoint(
-            x: center.x + radius * CGFloat(cos(swiftUIAngle)),
-            y: center.y + radius * CGFloat(sin(swiftUIAngle))
-        )
-    }
 }
 
-private struct SnapWheelConditionalPointerModifier: ViewModifier {
-    let center: CGPoint
-    let isEnabled: Bool
-    let onHoverLocalPoint: ((CGPoint) -> Void)?
-    let onSelectSector: ((SnapWheelSelectionState) -> Void)?
-    let activeSelection: SnapWheelSelectionState
+private struct SnapDeckPointerModifier: ViewModifier {
+    let deckSize: CGSize
+    let isInteractiveStandalone: Bool
+    let onHoverDeckLocal: (CGPoint) -> Void
+    let onTapDeckLocal: (CGPoint) -> Void
+
+    @State private var lastLocation: CGPoint?
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if isEnabled {
+        if isInteractiveStandalone {
             content
                 .onContinuousHover { phase in
                     switch phase {
-                    case let .active(swiftUILocation):
-                        let localAppKit = CGPoint(
-                            x: swiftUILocation.x - center.x,
-                            y: center.y - swiftUILocation.y
-                        )
-                        onHoverLocalPoint?(localAppKit)
+                    case let .active(loc):
+                        lastLocation = loc
+                        onHoverDeckLocal(loc)
                     case .ended:
-                        break
+                        lastLocation = nil
                     }
                 }
                 .onTapGesture {
-                    onSelectSector?(activeSelection)
+                    if let lastLocation {
+                        onTapDeckLocal(lastLocation)
+                    } else {
+                        onTapDeckLocal(CGPoint(x: deckSize.width * 0.5, y: deckSize.height * 0.5))
+                    }
                 }
         } else {
             content
+        }
+    }
+}
+
+/// Detached or embedded real-time SnapDeck action description and shortcut keycap pill.
+public struct SnapWheelActionCapsuleView: View {
+    @State private var languageRevision: UInt64 = 0
+
+    private let viewModel: SnapWheelViewModel?
+    public let configuration: SnapWheelConfiguration
+    public let selectionState: SnapWheelSelectionState
+    public let shortcutLookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)?
+    public let symbolLoader: CustomSymbolLoader
+    public let maxWidth: CGFloat?
+
+    public init(
+        viewModel: SnapWheelViewModel,
+        symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        maxWidth: CGFloat? = nil
+    ) {
+        self.viewModel = viewModel
+        self.configuration = viewModel.configuration
+        self.selectionState = viewModel.selectionState
+        self.shortcutLookup = viewModel.shortcutLookup
+        self.symbolLoader = symbolLoader
+        self.maxWidth = maxWidth
+    }
+
+    public init(
+        configuration: SnapWheelConfiguration,
+        selectionState: SnapWheelSelectionState,
+        shortcutLookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)? = nil,
+        symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
+        maxWidth: CGFloat? = 280
+    ) {
+        self.viewModel = nil
+        self.configuration = configuration
+        self.selectionState = selectionState
+        self.shortcutLookup = shortcutLookup
+        self.symbolLoader = symbolLoader
+        self.maxWidth = maxWidth
+    }
+
+    public var body: some View {
+        let _ = languageRevision
+        let config = viewModel?.configuration ?? configuration
+        let selection = viewModel?.selectionState ?? selectionState
+        let effectiveShortcutLookup = viewModel?.shortcutLookup ?? shortcutLookup
+        let sector = SnapWheelView.activeSelectedSector(config: config, selection: selection)
+        let title: String = {
+            if let sector {
+                return sector.localizedLabel()
+            }
+            return L10n.string(
+                "snapwheel.capsule.cancel",
+                language: L10n.activeLanguageOverride,
+                fallback: "Cancel"
+            )
+        }()
+        let symbolName: String = sector?.effectiveSymbolName ?? "xmark.circle"
+        let disabledReason: String? = (sector?.isEnabled == false) ? sector?.disabledReason : nil
+        let keycapTokens: [String] = {
+            guard let sector,
+                  sector.isEnabled,
+                  let combo = effectiveShortcutLookup?(sector.action) else {
+                return []
+            }
+            return SnapWheelCapsuleKeycaps.tokens(for: combo)
+        }()
+        let isCompactWidth = (maxWidth ?? 280) < 200.0
+
+        HStack(spacing: isCompactWidth ? 5 : 7) {
+            if let sector {
+                SnapWheelView.symbolView(for: sector, symbolLoader: symbolLoader, pointSize: 14)
+                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.95 : 0.48))
+            } else {
+                Image(systemName: symbolName)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.72))
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity((sector?.isEnabled ?? true) ? 0.96 : 0.56))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .truncationMode(.tail)
+                if let disabledReason, !disabledReason.isEmpty {
+                    Text(disabledReason)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .truncationMode(.tail)
+                }
+            }
+
+            if !keycapTokens.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(Array(keycapTokens.enumerated()), id: \.offset) { _, token in
+                        Text(token)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.white.opacity(0.16))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
+                            )
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, isCompactWidth ? 10 : 14)
+        .padding(.vertical, 7)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.regularMaterial)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .fill(Color.black.opacity(config.stylePreset == .classic ? 0.68 : 0.46))
+                )
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
+        )
+        .frame(maxWidth: maxWidth)
+        .allowsHitTesting(false)
+        .onReceive(NotificationCenter.default.publisher(for: L10n.languageDidChangeNotification)) { _ in
+            languageRevision &+= 1
         }
     }
 }

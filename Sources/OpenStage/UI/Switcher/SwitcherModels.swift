@@ -532,3 +532,43 @@ public struct SwitcherAppItem: Identifiable, Sendable, Equatable, Hashable {
         self.matchedNameIndices = matchedNameIndices
     }
 }
+
+/// Live browser tab item shown inside Switcher's split preview pane (#5).
+public struct SwitcherBrowserTabItem: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let browserName: String
+    public let bundleIdentifier: String
+    public let windowIndex: Int
+    public let tabIndex: Int
+    public let title: String
+    public let urlString: String
+    public let isActive: Bool
+
+    public init(
+        id: String,
+        browserName: String,
+        bundleIdentifier: String,
+        windowIndex: Int,
+        tabIndex: Int,
+        title: String,
+        urlString: String,
+        isActive: Bool
+    ) {
+        self.id = id
+        self.browserName = browserName
+        self.bundleIdentifier = bundleIdentifier
+        self.windowIndex = windowIndex
+        self.tabIndex = tabIndex
+        self.title = title
+        self.urlString = urlString
+        self.isActive = isActive
+    }
+}
+
+public enum SwitcherBrowserTabsState: Sendable, Equatable {
+    case idle
+    case loading
+    case loaded([SwitcherBrowserTabItem])
+    case permissionDenied
+    case unsupported
+}

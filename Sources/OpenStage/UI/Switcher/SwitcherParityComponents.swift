@@ -191,7 +191,10 @@ public struct SwitcherFooterView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help(L10n.string("switcher.footer.bring_here_shortcut", language: language, fallback: "Bring Here (⌘⌥B)"))
+                .compactHoverTooltip(
+                    L10n.string("switcher.footer.bring_here_shortcut", language: language, fallback: "Bring Here (⌘⌥B)"),
+                    placement: .top
+                )
             }
         }
         .padding(.horizontal, 14)
@@ -222,24 +225,33 @@ public struct SwitcherListPreviewPane: View {
     public let selectedItem: SwitcherWindowItem?
     public let thumbnail: CGImage?
     public let language: AppLanguage
+    public let browserTabsState: SwitcherBrowserTabsState
     public let onCommit: () -> Void
     public let onBringToActiveStage: () -> Void
     public let onCloseWindow: () -> Void
+    public let onActivateBrowserTab: ((SwitcherBrowserTabItem) -> Void)?
+    public let onOpenAutomationSettings: (() -> Void)?
 
     public init(
         selectedItem: SwitcherWindowItem?,
         thumbnail: CGImage?,
         language: AppLanguage = L10n.activeLanguageOverride,
+        browserTabsState: SwitcherBrowserTabsState = .idle,
         onCommit: @escaping () -> Void,
         onBringToActiveStage: @escaping () -> Void,
-        onCloseWindow: @escaping () -> Void
+        onCloseWindow: @escaping () -> Void,
+        onActivateBrowserTab: ((SwitcherBrowserTabItem) -> Void)? = nil,
+        onOpenAutomationSettings: (() -> Void)? = nil
     ) {
         self.selectedItem = selectedItem
         self.thumbnail = thumbnail
         self.language = language
+        self.browserTabsState = browserTabsState
         self.onCommit = onCommit
         self.onBringToActiveStage = onBringToActiveStage
         self.onCloseWindow = onCloseWindow
+        self.onActivateBrowserTab = onActivateBrowserTab
+        self.onOpenAutomationSettings = onOpenAutomationSettings
     }
 
     public var body: some View {
@@ -248,23 +260,33 @@ public struct SwitcherListPreviewPane: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color.primary.opacity(0.06))
-                    if let thumbnail {
-                        Image(decorative: thumbnail, scale: 1.0)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .padding(8)
-                    } else {
-                        VStack(spacing: 6) {
-                            Image(systemName: "macwindow")
-                                .font(.system(size: 36, weight: .light))
-                                .foregroundStyle(.secondary)
-                            Text(item.appName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    Group {
+                        if let thumbnail {
+                            Image(decorative: thumbnail, scale: 1.0)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                                )
+                                .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 2)
+                                .padding(8)
+                        } else {
+                            VStack(spacing: 6) {
+                                Image(systemName: "macwindow")
+                                    .font(.system(size: 36, weight: .light))
+                                    .foregroundStyle(.secondary)
+                                Text(item.appName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    .id(item.windowID)
+                    .transition(.opacity)
                 }
+                .animation(.easeOut(duration: 0.14), value: item.windowID)
                 .frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -310,6 +332,14 @@ public struct SwitcherListPreviewPane: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .compactHoverTooltip(
+                        L10n.string("stagesbar.tooltip.close_window", language: language, fallback: "Close Window"),
+                        placement: .top
+                    )
+                }
+
+                if browserTabsState != .idle && browserTabsState != .unsupported {
+                    browserTabsPreviewSection
                 }
             } else {
                 ContentUnavailableView(
@@ -320,6 +350,105 @@ public struct SwitcherListPreviewPane: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var browserTabsPreviewSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "safari")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(L10n.string("switcher.browser_tabs.title", language: language, fallback: "Browser Tabs"))
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                if case let .loaded(tabs) = browserTabsState {
+                    Text("\(tabs.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            switch browserTabsState {
+            case .idle, .unsupported:
+                EmptyView()
+            case .loading:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.string("settings.browser_tabs.loading", language: language, fallback: "Reading browser tabs…"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            case .permissionDenied:
+                HStack(spacing: 8) {
+                    Text(L10n.string("settings.browser_tabs.permission_required", language: language, fallback: "Grant Automation permission to preview and switch browser tabs."))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    if let onOpenAutomationSettings {
+                        Button(L10n.string("workspace_restore.automation.open_settings", language: language)) {
+                            onOpenAutomationSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            case let .loaded(tabs):
+                if tabs.isEmpty {
+                    Text(L10n.string("settings.browser_tabs.empty", language: language, fallback: "No open tabs found."))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            ForEach(tabs) { tab in
+                                Button {
+                                    onActivateBrowserTab?(tab)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(tab.isActive ? Color.accentColor : Color.secondary.opacity(0.35))
+                                            .frame(width: 5, height: 5)
+                                        Text(tab.title)
+                                            .font(.caption2.weight(tab.isActive ? .semibold : .regular))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        if let host = URL(string: tab.urlString)?.host {
+                                            Text(host)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(tab.isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 130)
+                }
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                )
+        )
     }
 }
 

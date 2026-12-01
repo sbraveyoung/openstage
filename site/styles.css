@@ -1134,6 +1134,23 @@ main {
   height: 76px;
 }
 
+.tabstack-grid.is-col .ts-splitter {
+  width: 100%;
+  height: 14px;
+  cursor: row-resize;
+}
+
+.tabstack-grid.is-col .ts-splitter::after {
+  width: 44px;
+  height: 4px;
+}
+
+.tabstack-grid.is-col .ts-splitter:hover::after,
+.tabstack-grid.is-col .ts-splitter.is-dragging::after {
+  width: 76px;
+  height: 4px;
+}
+
 .ghost-frame-pill {
   position: absolute;
   top: 10px;
@@ -1208,61 +1225,140 @@ main {
 }
 
 /* ==========================================================================
-   Sandbox #3: Radial Snap Wheel
+   Sandbox #3: Rectangular SnapDeck
    ========================================================================== */
 
 .snapwheel-layout {
   display: grid;
-  grid-template-columns: minmax(320px, 430px) minmax(0, 1fr);
+  grid-template-columns: minmax(340px, 460px) minmax(0, 1fr);
   gap: 24px;
   align-items: center;
 }
 
 .wheel-stage {
   position: relative;
-  width: min(390px, 100%);
-  aspect-ratio: 1 / 1;
+  width: min(460px, 100%);
   margin-inline: auto;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
 }
 
-.wheel-svg {
+.snapdeck-panel {
   width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  transition: filter 160ms ease;
+  border-radius: 18px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: box-shadow 160ms ease, background 160ms ease;
 }
 
-.wheel-stage.style-glass .wheel-svg {
-  filter: drop-shadow(0 18px 36px rgba(15, 23, 42, 0.22));
+.wheel-stage.style-glass .snapdeck-panel {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.20), rgba(226, 232, 240, 0.12));
+  backdrop-filter: blur(22px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow: 0 20px 44px rgba(15, 23, 42, 0.24);
 }
 
-.wheel-stage.style-classic .wheel-svg {
-  filter: drop-shadow(0 20px 42px rgba(0, 0, 0, 0.55));
+.wheel-stage.style-classic .snapdeck-panel {
+  background: rgba(15, 19, 28, 0.90);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.52);
+  color: #f8fafc;
 }
 
-.wheel-sector {
+.snapdeck-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 0.78rem;
+}
+
+.snapdeck-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.snapdeck-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+}
+
+.snapdeck-dock {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.snapdeck-tile,
+.snapdeck-cancel,
+.snapdeck-card {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  font-size: 0.73rem;
+  font-weight: 560;
   cursor: pointer;
-  transition: fill 120ms ease, stroke 120ms ease;
+  transition: transform 110ms ease, background 120ms ease, border-color 120ms ease;
 }
 
-.wheel-sector-label {
-  font-family: var(--font-sans);
-  font-size: 10.5px;
-  font-weight: 650;
-  pointer-events: none;
-  text-anchor: middle;
-  dominant-baseline: central;
+.snapdeck-cancel {
+  justify-content: center;
+  opacity: 0.82;
+}
+
+.snapdeck-tile:hover,
+.snapdeck-card:hover,
+.snapdeck-tile.is-active,
+.snapdeck-card.is-active {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.78);
+  transform: translateY(-1px);
+}
+
+.snapdeck-tile .sd-title,
+.snapdeck-card .sd-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .wheel-submenu-bar {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 12px;
-  min-height: 36px;
+  margin-top: 2px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  min-height: 44px;
+  align-items: center;
 }
 
 .wheel-preview-desktop {

@@ -230,6 +230,13 @@ public final class DriftRepairScheduler: @unchecked Sendable {
         }
     }
 
+    public func removeExpectedFrame(for windowID: WindowID) {
+        lock.withLock { state in
+            _ = state.lastExpectedFrames.removeValue(forKey: windowID)
+            _ = state.attemptCounts.removeValue(forKey: windowID)
+        }
+    }
+
     public func clear() {
         lock.withLock { state in
             state.attemptCounts.removeAll()

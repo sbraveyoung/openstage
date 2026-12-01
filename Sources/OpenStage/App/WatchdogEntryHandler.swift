@@ -7,11 +7,23 @@ public struct WatchdogCLIArguments: Sendable, Equatable {
     public let parentPID: Int32?
     public let journalURL: URL
     public let lockURL: URL
+    public let symbolicHotKeysURL: URL?
 
-    public init(parentPID: Int32?, journalURL: URL, lockURL: URL) {
+    public init(
+        parentPID: Int32?,
+        journalURL: URL,
+        lockURL: URL,
+        symbolicHotKeysURL: URL? = nil
+    ) {
         self.parentPID = parentPID
         self.journalURL = journalURL
         self.lockURL = lockURL
+        self.symbolicHotKeysURL = symbolicHotKeysURL
+    }
+
+    public var resolvedSymbolicHotKeysURL: URL {
+        symbolicHotKeysURL
+            ?? journalURL.deletingLastPathComponent().appendingPathComponent("symbolic-hotkey-guard.json", isDirectory: false)
     }
 
     public static func parse(
@@ -21,6 +33,7 @@ public struct WatchdogCLIArguments: Sendable, Equatable {
         var parentPID: Int32?
         var journalURL = defaultPaths.windowStashJournalURL
         var lockURL = defaultPaths.windowStashLockURL
+        var symbolicHotKeysURL: URL?
 
         var index = 0
         while index < arguments.count {
@@ -44,13 +57,24 @@ public struct WatchdogCLIArguments: Sendable, Equatable {
                     index += 2
                     continue
                 }
+            case "--symbolic-hotkeys", "--symbolic-hotkeys-path":
+                if index + 1 < arguments.count {
+                    symbolicHotKeysURL = URL(fileURLWithPath: arguments[index + 1], isDirectory: false)
+                    index += 2
+                    continue
+                }
             default:
                 break
             }
             index += 1
         }
 
-        return WatchdogCLIArguments(parentPID: parentPID, journalURL: journalURL, lockURL: lockURL)
+        return WatchdogCLIArguments(
+            parentPID: parentPID,
+            journalURL: journalURL,
+            lockURL: lockURL,
+            symbolicHotKeysURL: symbolicHotKeysURL
+        )
     }
 }
 
@@ -59,17 +83,20 @@ public struct WatchdogRescueReport: Sendable, Equatable {
     public let failedWindowIDs: [WindowID]
     public let destroyedStashSpaceID: CGSSpaceID?
     public let wasJournalMissingOrEmpty: Bool
+    public let restoredSymbolicHotKeys: Bool
 
     public init(
         rescuedWindowIDs: [WindowID],
         failedWindowIDs: [WindowID],
         destroyedStashSpaceID: CGSSpaceID?,
-        wasJournalMissingOrEmpty: Bool
+        wasJournalMissingOrEmpty: Bool,
+        restoredSymbolicHotKeys: Bool = false
     ) {
         self.rescuedWindowIDs = rescuedWindowIDs
         self.failedWindowIDs = failedWindowIDs
         self.destroyedStashSpaceID = destroyedStashSpaceID
         self.wasJournalMissingOrEmpty = wasJournalMissingOrEmpty
+        self.restoredSymbolicHotKeys = restoredSymbolicHotKeys
     }
 }
 
@@ -83,6 +110,7 @@ public enum WatchdogEntryHandler {
         skyLight: any SkyLightBridging = SkyLightBridge(),
         fileLockFactory: @Sendable (URL) -> any FileLocking = { POSIXFileLock(lockURL: $0) },
         frameParker: (any WindowFrameParking)? = LiveWindowFrameParker(axClient: LiveAXClient()),
+        symbolicHotKeyDriver: (any SymbolicHotKeyDriving)? = LiveSymbolicHotKeyDriver(),
         waitForLock: Bool = true
     ) -> Int32 {
         do {
@@ -93,13 +121,16 @@ public enum WatchdogEntryHandler {
                 skyLight: skyLight,
                 fileLock: lock,
                 frameParker: frameParker,
+                symbolicHotKeyDriver: symbolicHotKeyDriver,
                 waitForLock: waitForLock
             )
             if report.wasJournalMissingOrEmpty {
-                OpenStageLog.app.info("Watchdog observed clean parent exit with empty stash journal.")
+                OpenStageLog.app.info(
+                    "Watchdog observed clean parent exit with empty stash journal (restoredHotKeys=\(report.restoredSymbolicHotKeys))."
+                )
             } else {
                 OpenStageLog.app.warning(
-                    "Watchdog rescued \(report.rescuedWindowIDs.count) stashed window(s); failed=\(report.failedWindowIDs.count)."
+                    "Watchdog rescued \(report.rescuedWindowIDs.count) stashed window(s); failed=\(report.failedWindowIDs.count), restoredHotKeys=\(report.restoredSymbolicHotKeys)."
                 )
             }
             return report.failedWindowIDs.isEmpty ? 0 : 1
@@ -115,6 +146,8 @@ public enum WatchdogEntryHandler {
         fileLock: any FileLocking,
         durableFile: DurableFile = DurableFile(),
         frameParker: (any WindowFrameParking)? = LiveWindowFrameParker(axClient: LiveAXClient()),
+        symbolicHotKeyDriver: (any SymbolicHotKeyDriving)? = nil,
+        restoreSystemSwitcherHotKeys: Bool = true,
         waitForLock: Bool = true
     ) throws -> WatchdogRescueReport {
         if waitForLock {
@@ -125,6 +158,27 @@ public enum WatchdogEntryHandler {
             }
         }
         defer { fileLock.release() }
+
+        var restoredSymbolicHotKeys = false
+        if let symbolicHotKeyDriver {
+            let guardURL = config.resolvedSymbolicHotKeysURL
+            let hadPersistedGuard = FileManager.default.fileExists(atPath: guardURL.path)
+            let hadDisabledSwitcherKey = restoreSystemSwitcherHotKeys
+                && SymbolicHotKeyGuard.systemSwitcherHotKeyIDs.contains { symbolicHotKeyDriver.isEnabled($0) == false }
+            let hotKeyGuard = SymbolicHotKeyGuard(
+                driver: symbolicHotKeyDriver,
+                observeAppTermination: false,
+                persistenceURL: guardURL,
+                guaranteedEnabledOnRestoreIDs: restoreSystemSwitcherHotKeys
+                    ? SymbolicHotKeyGuard.systemSwitcherHotKeyIDs
+                    : []
+            )
+            hotKeyGuard.recoverFromUncleanExitIfNeeded()
+            if restoreSystemSwitcherHotKeys {
+                hotKeyGuard.ensureGuaranteedHotKeysEnabled()
+            }
+            restoredSymbolicHotKeys = hadPersistedGuard || hadDisabledSwitcherKey
+        }
 
         let journal = WindowStashJournal(
             journalURL: config.journalURL,
@@ -138,7 +192,8 @@ public enum WatchdogEntryHandler {
                 rescuedWindowIDs: [],
                 failedWindowIDs: [],
                 destroyedStashSpaceID: nil,
-                wasJournalMissingOrEmpty: true
+                wasJournalMissingOrEmpty: true,
+                restoredSymbolicHotKeys: restoredSymbolicHotKeys
             )
         }
 
@@ -168,19 +223,7 @@ public enum WatchdogEntryHandler {
                     if entry.pid > 0, let app = NSRunningApplication(processIdentifier: entry.pid) {
                         app.unhide()
                     }
-                    if let originalFrame = entry.originalFrame,
-                       originalFrame.x.isFinite,
-                       originalFrame.y.isFinite,
-                       originalFrame.width.isFinite,
-                       originalFrame.height.isFinite,
-                       originalFrame.width > 0,
-                       originalFrame.height > 0 {
-                        if entry.pid > 0, let liveParker = frameParker as? LiveWindowFrameParker {
-                            _ = liveParker.restoreFrame(windowID: entry.windowID, pid: entry.pid, originalFrame: originalFrame)
-                        } else {
-                            _ = frameParker?.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
-                        }
-                    }
+                    Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
                     let alphaRestored = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
                     if alphaRestored {
                         rescued.append(entry.windowID)
@@ -189,10 +232,11 @@ public enum WatchdogEntryHandler {
                     }
 
                 case .miniaturizeHide:
-                    // Un-hide any hidden application on crash rescue; avoid blocking AX calls inside watchdog.
+                    // Un-hide any hidden application on crash rescue; also restore corner-parked frames when recorded.
                     if entry.pid > 0, let app = NSRunningApplication(processIdentifier: entry.pid) {
                         app.unhide()
                     }
+                    Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
                     if spaceBridge.capabilities.windowAlpha {
                         _ = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
                     }
@@ -218,8 +262,29 @@ public enum WatchdogEntryHandler {
             rescuedWindowIDs: rescued,
             failedWindowIDs: failed,
             destroyedStashSpaceID: destroyedSpaceID,
-            wasJournalMissingOrEmpty: false
+            wasJournalMissingOrEmpty: false,
+            restoredSymbolicHotKeys: restoredSymbolicHotKeys
         )
+    }
+
+    private static func restoreOriginalFrameIfValid(
+        for entry: StashedWindowRecord,
+        frameParker: (any WindowFrameParking)?
+    ) {
+        guard let originalFrame = entry.originalFrame,
+              originalFrame.x.isFinite,
+              originalFrame.y.isFinite,
+              originalFrame.width.isFinite,
+              originalFrame.height.isFinite,
+              originalFrame.width > 0,
+              originalFrame.height > 0 else {
+            return
+        }
+        if entry.pid > 0, let liveParker = frameParker as? LiveWindowFrameParker {
+            _ = liveParker.restoreFrame(windowID: entry.windowID, pid: entry.pid, originalFrame: originalFrame)
+        } else {
+            _ = frameParker?.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
+        }
     }
 
     private static func resolveRescueSpace(

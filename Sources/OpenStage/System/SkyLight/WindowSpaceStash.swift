@@ -199,12 +199,16 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 )
             }
 
-            // Update journal with finalized method and stash space ID.
-            try journal.recordStashedWindows(
-                execution.records,
-                stashSpaceID: execution.stashSpaceID,
-                method: execution.methodUsed
-            )
+            // Update journal only if stash execution changed the planned method, space ID, or per-record metadata.
+            if execution.methodUsed != initialPlan.method
+                || execution.stashSpaceID != nil
+                || execution.records != snapshotRecords {
+                try journal.recordStashedWindows(
+                    execution.records,
+                    stashSpaceID: execution.stashSpaceID,
+                    method: execution.methodUsed
+                )
+            }
 
             stateLock.withLock { state in
                 state.activeDegradationMode = execution.methodUsed
@@ -289,6 +293,26 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             _ = spaceBridge.destroySpace(stashSID)
         }
         return deadIDs
+    }
+
+    @discardableResult
+    public func pruneStashedWindows(_ windowIDs: [WindowID]) throws -> [WindowID] {
+        let targetSet = Set(windowIDs)
+        guard !targetSet.isEmpty else { return [] }
+        let journalRecord = try journal.readJournal()
+        let entries = journalRecord?.entries ?? []
+        let matchedIDs = entries.map(\.windowID).filter { targetSet.contains($0) }
+        guard !matchedIDs.isEmpty else { return [] }
+
+        try journal.removeRestoredWindows(matchedIDs)
+        visibilityContextUpdater?.pruneTrackedWindows(matchedIDs)
+
+        let remaining = try journal.pendingRescueEntries()
+        if remaining.isEmpty,
+           let stashSID = journalRecord?.stashSpaceID ?? spaceBridge.ownedStashSpaceID {
+            _ = spaceBridge.destroySpace(stashSID)
+        }
+        return matchedIDs
     }
 
     public func shutdownCleanly() {
@@ -400,7 +424,16 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 var miniaturizedIDs: [WindowID] = []
                 var anyFailed = false
                 for record in records {
-                    if miniaturizer.miniaturize(windowID: record.windowID) {
+                    let hidden: Bool
+                    if let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
+                        hidden = liveVisibility.miniaturize(
+                            windowID: record.windowID,
+                            fallbackOriginalFrame: record.originalFrame
+                        )
+                    } else {
+                        hidden = miniaturizer.miniaturize(windowID: record.windowID)
+                    }
+                    if hidden {
                         miniaturizedIDs.append(record.windowID)
                     } else {
                         anyFailed = true

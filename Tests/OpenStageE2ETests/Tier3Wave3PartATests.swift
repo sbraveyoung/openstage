@@ -1025,7 +1025,7 @@ struct Tier3Wave3PartATests {
         try harness.stageManager.renameStage(id: bspStage.id, name: "BSP Tiling")
         try harness.stageManager.setStageMode(id: bspStage.id, mode: .tabbedLayout)
         let bentoStage = try await harness.stageManager.createStage(
-            name: "Bento Box",
+            name: "TileGrid",
             mode: .bentoBox,
             primaryDisplayKey: monitor.stableKey,
             switchToNewStage: false

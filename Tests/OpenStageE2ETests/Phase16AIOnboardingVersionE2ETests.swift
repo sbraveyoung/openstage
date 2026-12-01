@@ -672,13 +672,13 @@ struct Phase16AIOnboardingVersionE2ETests {
         #expect(text.contains("- [x]"))
     }
 
-    @Test("T2-P16-F30-01: Clean-room scan finds zero OpenStage, 2.3.4 drift, or commercial licensing strings in UI & L10n")
+    @Test("T2-P16-F30-01: Clean-room scan finds zero version drift or commercial licensing strings in UI & L10n")
     func tier2CleanRoomScanAcrossUIAndLocalizations() throws {
         let locDir = E2EM8AppHarness.repositoryLocalizationsURL()
         let en = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [locDir]))
         let zh = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [locDir]))
 
-        let forbidden = ["openstage", "2.3.4", "license key", "activate pro", "gumroad", "paddle.com"]
+        let forbidden = ["license key", "activate pro", "gumroad", "paddle.com", "storekit"]
         for table in [en, zh] {
             for (key, value) in table {
                 let lower = "\(key) \(value)".lowercased()

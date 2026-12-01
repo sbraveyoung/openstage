@@ -602,8 +602,8 @@ struct M4AGlassOnboardingSettingsTests {
                 String(zhVal[Range($0.range, in: zhVal)!])
             }
             #expect(enSpecs == zhSpecs, "Printf specifier mismatch for key \(key): en=\(enSpecs) vs zh=\(zhSpecs)")
-            #expect(!enVal.localizedCaseInsensitiveContains("OpenStage"), "Unexpected commercial brand in en key \(key)")
-            #expect(!zhVal.localizedCaseInsensitiveContains("OpenStage"), "Unexpected commercial brand in zh key \(key)")
+            #expect(!enVal.localizedCaseInsensitiveContains("paddle.com"), "Unexpected commercial marker in en key \(key)")
+            #expect(!zhVal.localizedCaseInsensitiveContains("paddle.com"), "Unexpected commercial marker in zh key \(key)")
         }
 
         // Verify all 65 ShortcutAction cases, 38 TrackpadGesture cases, and 16 SnapZone cases have bilingual keys

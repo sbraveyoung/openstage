@@ -3,6 +3,45 @@ import OpenStagePersistence
 import CoreGraphics
 import SwiftUI
 
+@MainActor
+private enum SwitcherAppIconCache {
+    private static var iconByPath: [String: NSImage] = [:]
+    private static var iconByBundleID: [String: NSImage] = [:]
+    private static var missingBundleIDs: Set<String> = []
+
+    static func icon(forFile path: String) -> NSImage {
+        if let cached = iconByPath[path] {
+            return cached
+        }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        if iconByPath.count > 256 {
+            iconByPath.removeAll()
+        }
+        iconByPath[path] = image
+        return image
+    }
+
+    static func icon(forBundleIdentifier bundleIdentifier: String?) -> NSImage? {
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
+        if let cached = iconByBundleID[bundleIdentifier] {
+            return cached
+        }
+        if missingBundleIDs.contains(bundleIdentifier) {
+            return nil
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+            missingBundleIDs.insert(bundleIdentifier)
+            return nil
+        }
+        let image = icon(forFile: url.path)
+        if iconByBundleID.count > 256 {
+            iconByBundleID.removeAll()
+        }
+        iconByBundleID[bundleIdentifier] = image
+        return image
+    }
+}
+
 /// Glass Window Switcher UI supporting Grid & List layouts, Stage grouping, live SCK thumbnails
 /// (with graceful app-icon placeholder fallback), highlighted fuzzy search, and quick close.
 public struct SwitcherView: View {
@@ -11,6 +50,7 @@ public struct SwitcherView: View {
     @FocusState private var isSearchFieldFocused: Bool
     @State private var isSearchTextFieldMounted: Bool = false
     @State private var languageRevision: UInt64 = 0
+    @Namespace private var selectionNamespace
 
     public init(viewModel: SwitcherViewModel) {
         self.viewModel = viewModel
@@ -47,12 +87,19 @@ public struct SwitcherView: View {
                     SwitcherListPreviewPane(
                         selectedItem: selectedItem,
                         thumbnail: selectedItem.flatMap { viewModel.thumbnails[$0.windowID] },
+                        browserTabsState: viewModel.selectedBrowserTabsState,
                         onCommit: { viewModel.commitSelection() },
                         onBringToActiveStage: { viewModel.bringSelectedWindowToActiveStage() },
                         onCloseWindow: {
                             if let wid = selectedItem?.windowID {
                                 viewModel.closeWindow(wid)
                             }
+                        },
+                        onActivateBrowserTab: { tab in
+                            viewModel.activateBrowserTab(tab)
+                        },
+                        onOpenAutomationSettings: {
+                            viewModel.openAutomationSettings()
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -166,7 +213,10 @@ public struct SwitcherView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help(L10n.string("switcher.action.clear_search", fallback: "Clear Search"))
+                    .compactHoverTooltip(
+                        L10n.string("switcher.action.clear_search", fallback: "Clear Search"),
+                        placement: .bottom
+                    )
                 }
             }
             .padding(.horizontal, 10)
@@ -206,7 +256,10 @@ public struct SwitcherView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .frame(width: 84)
-            .help(L10n.string("settings.switcher.layout_mode", fallback: "Layout Mode"))
+            .compactHoverTooltip(
+                L10n.string("settings.switcher.layout_mode", fallback: "Layout Mode"),
+                placement: .bottom
+            )
 
             Picker(
                 L10n.string("settings.switcher.grouping_mode", fallback: "Grouping"),
@@ -224,7 +277,10 @@ public struct SwitcherView: View {
             .pickerStyle(.segmented)
             .frame(minWidth: 210)
             .fixedSize()
-            .help(L10n.string("switcher.grouping.tooltip", fallback: "Grouping (⌘⌥G)"))
+            .compactHoverTooltip(
+                L10n.string("switcher.grouping.tooltip", fallback: "Grouping (⌘⌥G)"),
+                placement: .bottom
+            )
 
             Menu {
                 ForEach(SwitcherSortOrder.allCases, id: \.self) { order in
@@ -245,7 +301,10 @@ public struct SwitcherView: View {
             }
             .menuStyle(.borderlessButton)
             .frame(width: 28)
-            .help(L10n.string("settings.switcher.sort_order", fallback: "Sort Order"))
+            .compactHoverTooltip(
+                L10n.string("settings.switcher.sort_order", fallback: "Sort Order"),
+                placement: .bottom
+            )
         }
     }
 
@@ -304,6 +363,7 @@ public struct SwitcherView: View {
                                             item: item,
                                             thumbnail: viewModel.thumbnails[item.windowID],
                                             isSelected: viewModel.selectedItemKey == item.selectionKey,
+                                            selectionNamespace: selectionNamespace,
                                             onHoverSelect: {
                                                 viewModel.controller?.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
                                                 viewModel.selectItemFromHover(item.selectionKey)
@@ -326,6 +386,7 @@ public struct SwitcherView: View {
                                             item: item,
                                             thumbnail: viewModel.thumbnails[item.windowID],
                                             isSelected: viewModel.selectedItemKey == item.selectionKey,
+                                            selectionNamespace: selectionNamespace,
                                             onHoverSelect: {
                                                 viewModel.controller?.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
                                                 viewModel.selectItemFromHover(item.selectionKey)
@@ -369,6 +430,7 @@ public struct SwitcherView: View {
                                     SwitcherAppRowView(
                                         app: app,
                                         isSelected: viewModel.selectedAppBundleID == app.bundleIdentifier,
+                                        selectionNamespace: selectionNamespace,
                                         onHoverSelect: {
                                             viewModel.controller?.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
                                             viewModel.selectAppFromHover(app.bundleIdentifier)
@@ -385,6 +447,8 @@ public struct SwitcherView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .animation(.spring(response: 0.22, dampingFraction: 0.84), value: viewModel.selectedItemKey)
+                .animation(.spring(response: 0.22, dampingFraction: 0.84), value: viewModel.selectedAppBundleID)
             }
             .scrollIndicators(.automatic)
             .onChange(of: viewModel.keyboardSelectionGeneration) { _, _ in
@@ -507,10 +571,74 @@ public struct SwitcherView: View {
     }
 }
 
+private struct SwitcherSelectableChromeModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let isSelected: Bool
+    let isHovered: Bool
+    let idleFillOpacity: Double
+    let hoverFillOpacity: Double
+    let idleBorderOpacity: Double
+    let hoverBorderOpacity: Double
+    let selectedBorderWidth: CGFloat
+    let selectedShadowOpacity: Double
+    let selectedShadowRadius: CGFloat
+    let hoverShadowRadius: CGFloat
+    let idleShadowOpacity: Double
+    let idleShadowRadius: CGFloat
+    let applyHoverScale: Bool
+    let selectionNamespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let baseFillOpacity = isHovered ? hoverFillOpacity : idleFillOpacity
+        let baseBorderOpacity = isHovered ? hoverBorderOpacity : idleBorderOpacity
+        let shadowColor: Color = isSelected
+            ? Color.accentColor.opacity(selectedShadowOpacity)
+            : Color.black.opacity(isHovered ? 0.14 : idleShadowOpacity)
+        let shadowRadius: CGFloat = isSelected
+            ? selectedShadowRadius
+            : (isHovered ? hoverShadowRadius : idleShadowRadius)
+        let shadowY: CGFloat = (isSelected || isHovered) ? 2 : (idleShadowRadius > 0 ? 1 : 0)
+        let scaleValue: CGFloat = applyHoverScale
+            ? (isSelected ? 1.015 : (isHovered ? 1.008 : 1.0))
+            : 1.0
+
+        return content
+            .background(shape.fill(Color.primary.opacity(baseFillOpacity)))
+            .background(selectionFillLayer(shape: shape))
+            .overlay(shape.strokeBorder(Color.white.opacity(baseBorderOpacity), lineWidth: 0.75))
+            .overlay(selectionBorderLayer(shape: shape))
+            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
+            .scaleEffect(scaleValue)
+            .contentShape(shape)
+            .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.85), value: isHovered)
+            .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.85), value: isSelected)
+    }
+
+    @ViewBuilder
+    private func selectionFillLayer(shape: RoundedRectangle) -> some View {
+        if isSelected {
+            shape
+                .fill(Color.accentColor.opacity(0.24))
+                .matchedGeometryEffect(id: "switcherSelectionFill", in: selectionNamespace)
+        }
+    }
+
+    @ViewBuilder
+    private func selectionBorderLayer(shape: RoundedRectangle) -> some View {
+        if isSelected {
+            shape
+                .strokeBorder(Color.accentColor, lineWidth: selectedBorderWidth)
+                .matchedGeometryEffect(id: "switcherSelectionBorder", in: selectionNamespace)
+        }
+    }
+}
+
 private struct SwitcherGridCardView: View {
     let item: SwitcherWindowItem
     let thumbnail: CGImage?
     let isSelected: Bool
+    let selectionNamespace: Namespace.ID
     let onHoverSelect: () -> Void
     let onSelectAndCommit: () -> Void
     let onClose: () -> Void
@@ -518,7 +646,6 @@ private struct SwitcherGridCardView: View {
     @State private var isHovered = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topTrailing) {
                 SwitcherThumbnailView(item: item, thumbnail: thumbnail, iconSize: 34)
@@ -546,7 +673,10 @@ private struct SwitcherGridCardView: View {
                 .buttonStyle(.plain)
                 .opacity(isHovered || isSelected ? 1 : 0)
                 .allowsHitTesting(isHovered || isSelected)
-                .help(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
+                .compactHoverTooltip(
+                    L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
+                    placement: .top
+                )
                 .padding(6)
             }
 
@@ -562,30 +692,25 @@ private struct SwitcherGridCardView: View {
             }
         }
         .padding(8)
-        .background(
-            shape.fill(
-                isSelected
-                    ? Color.accentColor.opacity(0.24)
-                    : (isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.06))
+        .modifier(
+            SwitcherSelectableChromeModifier(
+                cornerRadius: 12,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                idleFillOpacity: 0.06,
+                hoverFillOpacity: 0.10,
+                idleBorderOpacity: 0.12,
+                hoverBorderOpacity: 0.22,
+                selectedBorderWidth: 2,
+                selectedShadowOpacity: 0.28,
+                selectedShadowRadius: 8,
+                hoverShadowRadius: 5,
+                idleShadowOpacity: 0.05,
+                idleShadowRadius: 2,
+                applyHoverScale: true,
+                selectionNamespace: selectionNamespace
             )
         )
-        .overlay(
-            shape.strokeBorder(
-                isSelected
-                    ? Color.accentColor
-                    : (isHovered ? Color.white.opacity(0.22) : Color.white.opacity(0.12)),
-                lineWidth: isSelected ? 2 : 0.75
-            )
-        )
-        .shadow(
-            color: isSelected ? Color.accentColor.opacity(0.28) : Color.black.opacity(isHovered ? 0.14 : 0.05),
-            radius: isSelected ? 8 : (isHovered ? 5 : 2),
-            x: 0,
-            y: isSelected || isHovered ? 2 : 1
-        )
-        .contentShape(shape)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
-        .animation(.easeOut(duration: 0.14), value: isSelected)
         .onHover { hovering in
             isHovered = hovering
             if hovering { onHoverSelect() }
@@ -598,6 +723,7 @@ private struct SwitcherListRowView: View {
     let item: SwitcherWindowItem
     let thumbnail: CGImage?
     let isSelected: Bool
+    let selectionNamespace: Namespace.ID
     let onHoverSelect: () -> Void
     let onSelectAndCommit: () -> Void
     let onClose: () -> Void
@@ -605,7 +731,6 @@ private struct SwitcherListRowView: View {
     @State private var isHovered = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         HStack(spacing: 10) {
             SwitcherThumbnailView(item: item, thumbnail: thumbnail, iconSize: 24)
                 .frame(width: 56, height: 38)
@@ -660,34 +785,32 @@ private struct SwitcherListRowView: View {
             .buttonStyle(.plain)
             .opacity(isHovered || isSelected ? 1 : 0)
             .allowsHitTesting(isHovered || isSelected)
-            .help(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
+            .compactHoverTooltip(
+                L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
+                placement: .top
+            )
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(
-            shape.fill(
-                isSelected
-                    ? Color.accentColor.opacity(0.24)
-                    : (isHovered ? Color.primary.opacity(0.09) : Color.primary.opacity(0.05))
+        .modifier(
+            SwitcherSelectableChromeModifier(
+                cornerRadius: 10,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                idleFillOpacity: 0.05,
+                hoverFillOpacity: 0.09,
+                idleBorderOpacity: 0.10,
+                hoverBorderOpacity: 0.20,
+                selectedBorderWidth: 1.5,
+                selectedShadowOpacity: 0.24,
+                selectedShadowRadius: 6,
+                hoverShadowRadius: 0,
+                idleShadowOpacity: 0,
+                idleShadowRadius: 0,
+                applyHoverScale: false,
+                selectionNamespace: selectionNamespace
             )
         )
-        .overlay(
-            shape.strokeBorder(
-                isSelected
-                    ? Color.accentColor
-                    : (isHovered ? Color.white.opacity(0.20) : Color.white.opacity(0.10)),
-                lineWidth: isSelected ? 1.5 : 0.75
-            )
-        )
-        .shadow(
-            color: isSelected ? Color.accentColor.opacity(0.24) : .clear,
-            radius: isSelected ? 6 : 0,
-            x: 0,
-            y: isSelected ? 2 : 0
-        )
-        .contentShape(shape)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
-        .animation(.easeOut(duration: 0.14), value: isSelected)
         .onHover { hovering in
             isHovered = hovering
             if hovering { onHoverSelect() }
@@ -699,15 +822,15 @@ private struct SwitcherListRowView: View {
 private struct SwitcherAppRowView: View {
     let app: SwitcherAppItem
     let isSelected: Bool
+    let selectionNamespace: Namespace.ID
     let onHoverSelect: () -> Void
     let onSelectAndLaunch: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.bundleURL.path))
+            Image(nsImage: SwitcherAppIconCache.icon(forFile: app.bundleURL.path))
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 28, height: 28)
@@ -743,30 +866,25 @@ private struct SwitcherAppRowView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(
-            shape.fill(
-                isSelected
-                    ? Color.accentColor.opacity(0.24)
-                    : (isHovered ? Color.primary.opacity(0.09) : Color.primary.opacity(0.05))
+        .modifier(
+            SwitcherSelectableChromeModifier(
+                cornerRadius: 10,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                idleFillOpacity: 0.05,
+                hoverFillOpacity: 0.09,
+                idleBorderOpacity: 0.10,
+                hoverBorderOpacity: 0.20,
+                selectedBorderWidth: 1.5,
+                selectedShadowOpacity: 0.24,
+                selectedShadowRadius: 6,
+                hoverShadowRadius: 0,
+                idleShadowOpacity: 0,
+                idleShadowRadius: 0,
+                applyHoverScale: false,
+                selectionNamespace: selectionNamespace
             )
         )
-        .overlay(
-            shape.strokeBorder(
-                isSelected
-                    ? Color.accentColor
-                    : (isHovered ? Color.white.opacity(0.20) : Color.white.opacity(0.10)),
-                lineWidth: isSelected ? 1.5 : 0.75
-            )
-        )
-        .shadow(
-            color: isSelected ? Color.accentColor.opacity(0.24) : .clear,
-            radius: isSelected ? 6 : 0,
-            x: 0,
-            y: isSelected ? 2 : 0
-        )
-        .contentShape(shape)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
-        .animation(.easeOut(duration: 0.14), value: isSelected)
         .onHover { hovering in
             isHovered = hovering
             if hovering { onHoverSelect() }
@@ -782,9 +900,19 @@ private struct SwitcherThumbnailView: View {
 
     var body: some View {
         if let cgImage = thumbnail {
-            Image(decorative: cgImage, scale: 1.0)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
+            ZStack {
+                Color.black.opacity(0.16)
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .shadow(color: Color.black.opacity(0.28), radius: 4, x: 0, y: 2)
+                    .padding(4)
+            }
         } else {
             ZStack {
                 LinearGradient(
@@ -807,10 +935,6 @@ private struct SwitcherThumbnailView: View {
     }
 
     private func resolvedAppIcon(bundleIdentifier: String?) -> NSImage? {
-        guard let bundleIdentifier,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
-            return nil
-        }
-        return NSWorkspace.shared.icon(forFile: url.path)
+        SwitcherAppIconCache.icon(forBundleIdentifier: bundleIdentifier)
     }
 }

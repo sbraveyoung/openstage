@@ -242,6 +242,7 @@ public enum AIStagingManagerError: Error, Sendable, Equatable, LocalizedError {
     case emptyPrompt
     case noPendingPlan
     case noSelectedExecutableSteps
+    case executionAlreadyInProgress
     case nothingToUndo
     case executionFailed(stepIndex: Int, reason: String)
 
@@ -253,6 +254,8 @@ public enum AIStagingManagerError: Error, Sendable, Equatable, LocalizedError {
             return "There is no pending AI Staging plan to confirm."
         case .noSelectedExecutableSteps:
             return "No valid steps are selected for execution."
+        case .executionAlreadyInProgress:
+            return "An AI Staging execution is already in progress."
         case .nothingToUndo:
             return "There is no executed AI Staging plan to undo."
         case let .executionFailed(stepIndex, reason):
@@ -283,6 +286,11 @@ public final class AIStagingManager {
         undoHistory.count
     }
 
+    public var isExecuting: Bool {
+        if case .executing = phase { return true }
+        return false
+    }
+
     public let stageManager: StageManager
     public let windowTracker: any WindowTrackingProviding
     public let topologyProvider: any DisplayTopologyProviding
@@ -299,6 +307,9 @@ public final class AIStagingManager {
     public var privacyOptions: AIStagingPrivacyOptions
     public var urlContextProvider: (@MainActor (TrackedWindow) -> (documentURL: String?, contentURL: String?))?
     public var excludedBundleIDsProvider: (@MainActor () -> (stageExcluded: Set<String>, popup: Set<String>))?
+    public var onDidApplyBentoPreset: (@MainActor (_ stageID: StageID, _ displayKey: String, _ preset: BentoPreset, _ paneStates: [UUID: BentoPaneRuntimeState]) -> Void)?
+    public var onDidApplyTileTree: (@MainActor (_ stageID: StageID, _ displayKey: String, _ tree: TileTreeRoot) -> Void)?
+    public var onDidCompleteLayoutMutation: (@MainActor () -> Void)?
 
     private let maxUndoHistory: Int
     private let now: @Sendable () -> Date
@@ -637,6 +648,9 @@ public final class AIStagingManager {
 
     @discardableResult
     public func confirmAndExecutePendingPlan() async throws -> AIStagingExecutionResult {
+        guard !isExecuting else {
+            throw AIStagingManagerError.executionAlreadyInProgress
+        }
         guard let plan = pendingPlan else {
             throw AIStagingManagerError.noPendingPlan
         }
@@ -696,6 +710,7 @@ public final class AIStagingManager {
         pendingPlan = nil
         lastExecutionResult = result
         phase = .completed(result)
+        onDidCompleteLayoutMutation?()
         return result
     }
 
@@ -708,6 +723,7 @@ public final class AIStagingManager {
         }
         let undoResult = try await applyUndoTransaction(transaction)
         phase = .idle
+        onDidCompleteLayoutMutation?()
         return undoResult
     }
 
@@ -872,6 +888,7 @@ public final class AIStagingManager {
                         )
                     }
                 }
+                onDidApplyBentoPreset?(stage.id, monitor.stableKey, preset, paneStates)
             }
             return "Applied Bento preset '\(preset.name)' to \(stage.name)"
 
@@ -917,6 +934,7 @@ public final class AIStagingManager {
                     )
                 }
             }
+            onDidApplyTileTree?(targetStage.id, monitor.stableKey, tree)
             return "Split windows #\(primary.rawValue) and #\(secondary.rawValue)"
 
         case let .tileBalance(stageID, stageName, displayKey):
@@ -955,6 +973,7 @@ public final class AIStagingManager {
                     )
                 }
             }
+            onDidApplyTileTree?(stage.id, monitor.stableKey, tree)
             return "Balanced \(mutations.count) windows in \(stage.name)"
 
         case let .launchApp(bundleIdentifier, targetStageID, targetStageName):
@@ -1056,9 +1075,17 @@ public final class AIStagingManager {
             )
         }
 
+        let displayBounds = topologyProvider.connectedMonitors().map(\.frame)
         var frames: [WindowID: CGRect] = [:]
         for tracked in windowTracker.windows {
-            frames[tracked.windowID] = tracked.frame
+            let isStashedOrParked = stageManager.isWindowStashedOrHidden(tracked.windowID)
+                || (!displayBounds.isEmpty && LiveWindowFrameParker.isFrameCornerParked(tracked.frame, in: displayBounds))
+            if isStashedOrParked,
+               let persisted = stageManager.stageContaining(windowID: tracked.windowID)?.windowRecords[tracked.windowID]?.lastKnownFrame {
+                frames[tracked.windowID] = persisted.cgRect
+            } else {
+                frames[tracked.windowID] = tracked.frame
+            }
         }
         let showInAllIDs = Set(
             windowTracker.windows.map(\.windowID).filter { stageManager.isWindowShownInAllStages($0) }

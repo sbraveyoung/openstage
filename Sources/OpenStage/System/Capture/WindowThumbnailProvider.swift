@@ -65,6 +65,8 @@ private actor ShareableContentCache {
     private var cachedContent: SCShareableContent?
     private var cachedAt: Date = .distantPast
     private let cacheLifetime: TimeInterval
+    private var isRefreshing: Bool = false
+    private var refreshWaiters: [CheckedContinuation<SCShareableContent, Error>] = []
 
     init(cacheLifetime: TimeInterval = 0.25) {
         self.cacheLifetime = max(0, cacheLifetime)
@@ -78,9 +80,14 @@ private actor ShareableContentCache {
         let scWindow = try await resolveWindow(for: windowID)
 
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let targetPixelSize = WindowThumbnailProvider.resolvedCapturePixelSize(
+            windowFrame: scWindow.frame,
+            maxPixelSize: pixelSize,
+            preservesAspectRatio: options.preservesAspectRatio
+        )
         let config = SCStreamConfiguration()
-        config.width = clampedThumbnailPixelDimension(pixelSize.width)
-        config.height = clampedThumbnailPixelDimension(pixelSize.height)
+        config.width = clampedThumbnailPixelDimension(targetPixelSize.width)
+        config.height = clampedThumbnailPixelDimension(targetPixelSize.height)
         config.scalesToFit = options.scalesToFit
         config.preservesAspectRatio = options.preservesAspectRatio
         config.showsCursor = options.showsCursor
@@ -103,18 +110,45 @@ private actor ShareableContentCache {
             return matched
         }
 
+        if isRefreshing {
+            let refreshed: SCShareableContent
+            do {
+                refreshed = try await withCheckedThrowingContinuation { continuation in
+                    refreshWaiters.append(continuation)
+                }
+            } catch {
+                throw Self.mapScreenCaptureError(error, windowID: windowID)
+            }
+            guard let matched = refreshed.windows.first(where: { $0.windowID == targetRawID }) else {
+                throw ScreenCaptureError.windowNotFound(windowID)
+            }
+            return matched
+        }
+
+        isRefreshing = true
         let refreshed: SCShareableContent
         do {
             refreshed = try await SCShareableContent.excludingDesktopWindows(
                 true,
                 onScreenWindowsOnly: false
             )
+            cachedContent = refreshed
+            cachedAt = Date()
+            isRefreshing = false
+            let waiters = refreshWaiters
+            refreshWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume(returning: refreshed)
+            }
         } catch {
+            isRefreshing = false
+            let waiters = refreshWaiters
+            refreshWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume(throwing: error)
+            }
             throw Self.mapScreenCaptureError(error, windowID: windowID)
         }
-
-        cachedContent = refreshed
-        cachedAt = Date()
 
         guard let matched = refreshed.windows.first(where: { $0.windowID == targetRawID }) else {
             throw ScreenCaptureError.windowNotFound(windowID)
@@ -209,6 +243,32 @@ public extension WindowThumbnailProviding {
 /// Thread-safe actor providing LRU + TTL window thumbnails, in-flight request deduplication,
 /// invalidation-generation guards, and graceful `nil` fallback on TCC denial or capture errors.
 public actor WindowThumbnailProvider: WindowThumbnailProviding {
+    /// Computes aspect-preserving capture pixel dimensions fitting inside `maxPixelSize` so tall,
+    /// narrow, or ultra-wide windows are never cropped or letterboxed during ScreenCaptureKit capture.
+    public nonisolated static func resolvedCapturePixelSize(
+        windowFrame: CGRect,
+        maxPixelSize: CGSize,
+        preservesAspectRatio: Bool
+    ) -> CGSize {
+        let clampedMaxW = CGFloat(clampedThumbnailPixelDimension(maxPixelSize.width))
+        let clampedMaxH = CGFloat(clampedThumbnailPixelDimension(maxPixelSize.height))
+        guard preservesAspectRatio,
+              windowFrame.width.isFinite, windowFrame.height.isFinite,
+              windowFrame.width > 0, windowFrame.height > 0 else {
+            return CGSize(width: clampedMaxW, height: clampedMaxH)
+        }
+        let scale = min(clampedMaxW / windowFrame.width, clampedMaxH / windowFrame.height)
+        guard scale.isFinite, scale > 0 else {
+            return CGSize(width: clampedMaxW, height: clampedMaxH)
+        }
+        let targetW = max(1, (windowFrame.width * scale).rounded())
+        let targetH = max(1, (windowFrame.height * scale).rounded())
+        return CGSize(
+            width: min(clampedMaxW, targetW),
+            height: min(clampedMaxH, targetH)
+        )
+    }
+
     private struct ThumbnailCacheKey: Hashable, Sendable {
         let windowID: WindowID
         let bucketWidth: Int

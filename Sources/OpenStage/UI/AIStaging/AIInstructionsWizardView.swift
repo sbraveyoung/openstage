@@ -104,7 +104,7 @@ public struct AIInstructionsWizardView: View {
                         LabeledContent(L10n.string("aistaging.wizard.primary_mode", language: language, fallback: "Primary Mode")) {
                             Picker("", selection: $preferredCodingMode) {
                                 Text(L10n.string("mode.native", language: language, fallback: "macOS Native")).tag(DefaultWindowMode.native)
-                                Text(L10n.string("mode.bento_box", language: language, fallback: "Bento Box")).tag(DefaultWindowMode.bentoBox)
+                                Text(L10n.string("mode.bento_box", language: language, fallback: "TileGrid")).tag(DefaultWindowMode.bentoBox)
                                 Text(L10n.string("mode.tabstack", language: language, fallback: "TabStack")).tag(DefaultWindowMode.tabbedLayout)
                             }
                             .pickerStyle(.segmented)

@@ -98,7 +98,7 @@ public struct BentoBoxSettingsPanel: View {
                                 )
                                 .frame(width: 56, height: 36)
 
-                                Text(preset.name)
+                                Text(L10n.localizedPresetName(id: preset.id, fallbackName: preset.name, language: language))
                                     .font(.headline)
                                     .lineLimit(1)
                                 GlassStatusBadge(
@@ -554,8 +554,20 @@ public struct BentoBoxSettingsPanel: View {
                     .frame(maxWidth: 260)
                 }
 
+                Toggle(
+                    L10n.string("settings.bento_box.single_pane_vertical_tabs", language: language),
+                    isOn: Binding(
+                        get: { viewModel.preferencesStore.bentoSinglePaneVerticalTabs },
+                        set: {
+                            viewModel.preferencesStore.bentoSinglePaneVerticalTabs = $0
+                            viewModel.notifyTilingSettingsChanged()
+                        }
+                    )
+                )
+
                 if viewModel.preferencesStore.bentoTabBarPlacement == .left
-                    || viewModel.preferencesStore.bentoTabBarPlacement == .right {
+                    || viewModel.preferencesStore.bentoTabBarPlacement == .right
+                    || viewModel.preferencesStore.bentoSinglePaneVerticalTabs {
                     LabeledContent(L10n.string("settings.bento_box.tab_bar_display_mode", language: language)) {
                         Picker(
                             "",

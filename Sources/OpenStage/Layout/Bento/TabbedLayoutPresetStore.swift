@@ -90,7 +90,7 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
             ),
             BentoPreset(
                 id: bentoTrioPresetID,
-                name: "Bento Trio (1+2)",
+                name: "Grid Trio (1+2)",
                 isBuiltIn: true,
                 isLockedStructure: false,
                 rootNode: .split(

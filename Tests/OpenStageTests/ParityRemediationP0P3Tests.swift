@@ -1337,7 +1337,7 @@ struct ParityRemediationP0P3Tests {
         #expect(harness.container.presetPaneTabOverlayController.isShowing == false)
     }
 
-    @Test("Round2 #4: BentoPreset canvasBounds supports centered regions, curated OpenStage presets, and legacy decode fallback")
+    @Test("Round2 #4: BentoPreset canvasBounds supports centered regions, curated presets, and legacy decode fallback")
     func feedbackRound2TabbedCanvasBoundsAndCenteredPresets() throws {
         let storeIDs = Set(TabbedLayoutPresetStore.builtInPresets.map(\.id))
         #expect(storeIDs.contains(TabbedLayoutPresetStore.centeredFocusPresetID))
@@ -1602,6 +1602,11 @@ struct ParityRemediationP0P3Tests {
         let paneA = try #require(dualPreset.rootNode.allPaneIDs.first)
         let paneB = try #require(dualPreset.rootNode.allPaneIDs.last)
         #expect(paneA != paneB)
+        harness.container.bentoPaneStatesByStageDisplay[sdKey1] = [
+            paneA: BentoPaneRuntimeState(id: paneA, title: "Pane 1", windowIDs: [w1], activeTabIndex: 0),
+            paneB: BentoPaneRuntimeState(id: paneB, title: "Pane 2", windowIDs: [w2], activeTabIndex: 0)
+        ]
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
 
         // Zoom paneA: expands to single zoomed overlay pane, hides paneB's window, then unzooms on second click
         let overlayPaneA = harness.container.overlayToRealPaneID.first(where: { $0.value.realPaneID == paneA })?.key ?? paneA

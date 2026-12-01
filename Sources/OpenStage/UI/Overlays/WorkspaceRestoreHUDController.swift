@@ -426,7 +426,7 @@ private struct WorkspaceRestoreHUDView: View {
                         .background(Color.primary.opacity(0.08), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help(L10n.string("common.close", language: language))
+                .compactHoverTooltip(L10n.string("common.close", language: language), placement: .bottom)
             }
 
             if let progress, progress.phase != .completed && progress.phase != .deferred {

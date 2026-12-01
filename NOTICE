@@ -1,0 +1,29 @@
+OpenStage — Open-Source Notice & Third-Party Acknowledgements
+================================================================
+
+Copyright (C) 2026 OpenStage Contributors
+
+OpenStage is free, clean-room open-source software licensed under the
+GNU General Public License v3.0 or later (GPL-3.0-or-later).
+You should have received a copy of the GNU General Public License along with
+this program in the `LICENSE` file; if not, see <https://www.gnu.org/licenses/>.
+
+Dependency & Runtime Notice
+---------------------------
+- OpenStage builds with **zero third-party SwiftPM dependencies**.
+- All runtime functionality links solely against standard Apple macOS system
+  frameworks (SwiftUI, AppKit, Combine, ApplicationServices, ScreenCaptureKit,
+  Carbon, ServiceManagement, OSLog) and optional runtime `dlopen`/`dlsym`
+  queries against macOS system private frameworks with safe public-API
+  fallbacks when unavailable or restricted.
+- All UI artwork, SF-compatible zone glyph SVGs, website assets, and app/menu
+  iconography in `Resources/` and `site/` were authored cleanly for OpenStage.
+
+Independent Project & Trademark Disclaimer
+------------------------------------------
+OpenStage is an independent open-source macOS workspace and window manager.
+It is not affiliated with, endorsed by, or derived from any commercial macOS
+utility. Apple, macOS, Stage Manager, Mission Control, Safari, Finder, and Swift
+are trademarks or registered trademarks of Apple Inc. All other product names
+and browser names mentioned solely for interoperability compatibility remain
+the property of their respective owners.

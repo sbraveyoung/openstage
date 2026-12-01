@@ -708,13 +708,13 @@ struct M4Feature22to24Tests {
     func menuBarHoverTooltipLocalizedSummary() {
         let presenter = MenuBarHoverTooltipPresenter(orderPanelsOnScreen: false, forceVisualEffectFallback: true, language: .english)
         presenter.show(
-            snapshot: MenuBarHoverTooltipSnapshot(stageName: "Coding", stageIndex: 0, totalStages: 3, modeTitle: "Bento Box", windowCount: 4),
+            snapshot: MenuBarHoverTooltipSnapshot(stageName: "Coding", stageIndex: 0, totalStages: 3, modeTitle: "TileGrid", windowCount: 4),
             anchorAppKitFrame: CGRect(x: 900, y: 1050, width: 32, height: 24),
             language: .simplifiedChinese
         )
         #expect(presenter.isShowing == true)
-        let zhExpected = String(format: L10n.string("menubar.hover_tooltip.summary_format", language: .simplifiedChinese), "Bento Box", 4)
-        let enExpected = String(format: L10n.string("menubar.hover_tooltip.summary_format", language: .english), "Bento Box", 4)
+        let zhExpected = String(format: L10n.string("menubar.hover_tooltip.summary_format", language: .simplifiedChinese), "TileGrid", 4)
+        let enExpected = String(format: L10n.string("menubar.hover_tooltip.summary_format", language: .english), "TileGrid", 4)
         #expect(zhExpected.contains("4 个窗口"))
         #expect(enExpected.contains("4 windows"))
         #expect(zhExpected != enExpected)

@@ -267,14 +267,11 @@ struct M4BOperatingSurfacesIconsTests {
         #expect(SnapWheelConfiguration.defaultPreset.baseRingRadius == 72)
 
         #expect(controller.show(atAppKitPoint: CGPoint(x: 800, y: 500), monitor: monitor) == true)
-        // P2-2: Fixed outer bounds prevent panel resize/jitter when expanding or collapsing submenus.
-        let expectedFixedDiameter = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: twoRing.baseRingRadius,
-            submenuBandWidth: twoRing.submenuBandWidth,
-            padding: SnapWheelView.wheelPadding * 0.5
-        )
-        #expect(abs(controller.wheelFrame.width - expectedFixedDiameter) < 0.5)
-        #expect(abs(controller.wheelFrame.height - expectedFixedDiameter) < 0.5)
+        // Rectangular SnapDeck uses fixed bounds per preset to prevent resize/jitter on submenu changes.
+        let expectedDeckSize = SnapDeckLayoutGeometry.deckSize(for: twoRing)
+        #expect(abs(controller.wheelFrame.width - expectedDeckSize.width) < 0.5)
+        #expect(abs(controller.wheelFrame.height - expectedDeckSize.height) < 0.5)
+        #expect(controller.wheelFrame.width > controller.wheelFrame.height)
         #expect(countSystemGlassViews(in: controller.activePanel?.contentView) == 1)
 
         // Hover outer sector 1 ("More Actions…", 45°) and dwell past antiMisfireDwellMilliseconds (90ms)
@@ -285,14 +282,14 @@ struct M4BOperatingSurfacesIconsTests {
         timeLock.withLock { $0 += 0.15 }
         controller.handlePointerMoved(localAppKitPoint: outerPt)
         #expect(controller.selectionState.isSubmenuExpanded(for: twoRing) == true)
-        #expect(abs(controller.wheelFrame.width - expectedFixedDiameter) < 0.5)
-        #expect(abs(controller.wheelFrame.height - expectedFixedDiameter) < 0.5)
+        #expect(abs(controller.wheelFrame.width - expectedDeckSize.width) < 0.5)
+        #expect(abs(controller.wheelFrame.height - expectedDeckSize.height) < 0.5)
 
         // Return to deadZone -> submenu collapses cleanly while outer frame stays rock-steady (zero jitter)
         timeLock.withLock { $0 += 0.05 }
         controller.handlePointerMoved(localAppKitPoint: .zero)
         #expect(controller.selectionState.isSubmenuExpanded(for: twoRing) == false)
-        #expect(abs(controller.wheelFrame.width - expectedFixedDiameter) < 0.5)
+        #expect(abs(controller.wheelFrame.width - expectedDeckSize.width) < 0.5)
 
         // Standalone preview renders one SystemGlassBackground; hosted view renders none (panel provides it)
         let standaloneHosting = NSHostingView(
@@ -450,7 +447,7 @@ struct M4BOperatingSurfacesIconsTests {
         let snapWheelItem = menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }
         let aiStagingItem = menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }
         #expect(switcherItem?.title == "Open Switcher")
-        #expect(snapWheelItem?.title == "Open SnapWheel")
+        #expect(snapWheelItem?.title == "Open SnapDeck")
         #expect(aiStagingItem?.title == "AI Staging…")
 
         menuBar.triggerOpenSwitcher()
@@ -461,7 +458,7 @@ struct M4BOperatingSurfacesIconsTests {
         L10n.activeLanguageOverride = .simplifiedChinese
         menuBar.refresh()
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSwitcher.rawValue }?.title == "打开窗口切换器")
-        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开快捷面板")
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI 智能编排…")
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.quit.rawValue }?.title == "退出 OpenStage")
 

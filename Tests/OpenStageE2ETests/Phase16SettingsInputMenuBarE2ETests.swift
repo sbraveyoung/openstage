@@ -256,12 +256,12 @@ struct Phase16SettingsInputMenuBarE2ETests {
         #expect(harness.container.stageWindowPolicy.shouldManageWindow(candidate) == false)
     }
 
-    @Test("T2-P16-F25-05: Settings group/panel/Apps tab localizations contain zero OpenStage or paywall residue")
-    func tier2ZeroCommercialOrOpenStageInSettingsL10n() async throws {
+    @Test("T2-P16-F25-05: Settings group/panel/Apps tab localizations contain zero commercial or paywall residue")
+    func tier2ZeroCommercialPaywallInSettingsL10n() async throws {
         let harness = E2EM8AppHarness(prefix: "t2-f25-05")
         defer { harness.teardown() }
 
-        let forbidden = ["openstage", "license key", "buy pro", "free trial"]
+        let forbidden = ["paddle.com", "license key", "buy pro", "free trial"]
         for lang in [AppLanguage.english, AppLanguage.simplifiedChinese] {
             for group in SettingsSidebarGroup.allCases {
                 let title = L10n.string("settings.group.\(group.rawValue)", language: lang, searchDirectories: harness.localizationSearchDirectories).lowercased()

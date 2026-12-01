@@ -7,15 +7,62 @@ import OpenStagePersistence
 import OpenStageSystem
 import OpenStageUI
 
+public struct PersistedPaneTabSlot: Codable, Sendable, Equatable {
+    public var windowID: WindowID
+    public var bundleIdentifier: String
+    public var appName: String
+    public var title: String?
+    public var windowIndexHint: Int?
+    public var lastKnownFrame: PersistedRect?
+    public var isActiveTab: Bool
+
+    public init(
+        windowID: WindowID,
+        bundleIdentifier: String,
+        appName: String,
+        title: String? = nil,
+        windowIndexHint: Int? = nil,
+        lastKnownFrame: PersistedRect? = nil,
+        isActiveTab: Bool = false
+    ) {
+        self.windowID = windowID
+        self.bundleIdentifier = bundleIdentifier
+        self.appName = appName
+        self.title = title
+        self.windowIndexHint = windowIndexHint
+        self.lastKnownFrame = lastKnownFrame
+        self.isActiveTab = isActiveTab
+    }
+}
+
+public struct PersistedPaneTabBlueprint: Codable, Sendable, Equatable {
+    public var paneID: UUID
+    public var slots: [PersistedPaneTabSlot]
+    public var activeTabIndex: Int
+
+    public init(paneID: UUID, slots: [PersistedPaneTabSlot], activeTabIndex: Int = 0) {
+        self.paneID = paneID
+        self.slots = slots
+        self.activeTabIndex = activeTabIndex
+    }
+}
+
 public struct PersistedBentoPaneEntry: Codable, Sendable, Equatable {
     public var stageID: StageID
     public var displayKey: String
     public var paneStates: [BentoPaneRuntimeState]
+    public var tabBlueprints: [PersistedPaneTabBlueprint]?
 
-    public init(stageID: StageID, displayKey: String, paneStates: [BentoPaneRuntimeState]) {
+    public init(
+        stageID: StageID,
+        displayKey: String,
+        paneStates: [BentoPaneRuntimeState],
+        tabBlueprints: [PersistedPaneTabBlueprint]? = nil
+    ) {
         self.stageID = stageID
         self.displayKey = displayKey
         self.paneStates = paneStates
+        self.tabBlueprints = tabBlueprints
     }
 }
 
@@ -135,6 +182,56 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
 }
 
 extension AppContainer {
+    private static func isUnmanageableCompactBubble(
+        subrole: String?,
+        bundleIdentifier: String?,
+        frame: CGRect?,
+        isMinimized: Bool,
+        isFullscreen: Bool,
+        liveWindow: TrackedWindow? = nil
+    ) -> Bool {
+        guard let effectiveFrame = liveWindow?.frame ?? frame else {
+            return false
+        }
+        let isMain = liveWindow.map { $0.isMain || $0.isFocused } ?? false
+        return LiveAXClient.isSmallTransientDialogOrBubble(
+            subrole: liveWindow?.fingerprint.subrole ?? subrole,
+            bundleIdentifier: liveWindow?.bundleIdentifier ?? bundleIdentifier,
+            frame: effectiveFrame,
+            isMain: isMain,
+            isMinimized: liveWindow?.isMinimized ?? isMinimized,
+            isFullscreen: liveWindow?.isFullscreen ?? isFullscreen
+        )
+    }
+
+    private static func isUnmanageablePersistedBubble(
+        _ rec: WindowIdentityRecord,
+        liveWindow: TrackedWindow? = nil
+    ) -> Bool {
+        isUnmanageableCompactBubble(
+            subrole: rec.subrole,
+            bundleIdentifier: rec.bundleIdentifier,
+            frame: rec.lastKnownFrame?.cgRect,
+            isMinimized: rec.isMinimized,
+            isFullscreen: rec.isNativeFullScreen,
+            liveWindow: liveWindow
+        )
+    }
+
+    private static func isUnmanageableBlueprintSlot(
+        _ slot: PersistedPaneTabSlot,
+        liveWindow: TrackedWindow? = nil
+    ) -> Bool {
+        isUnmanageableCompactBubble(
+            subrole: nil,
+            bundleIdentifier: slot.bundleIdentifier,
+            frame: slot.lastKnownFrame?.cgRect,
+            isMinimized: false,
+            isFullscreen: false,
+            liveWindow: liveWindow
+        )
+    }
+
     private static func remapTileNode(_ node: TileNode, windowMap: [WindowID: WindowID]) -> TileNode {
         switch node {
         case let .leaf(leaf):
@@ -153,10 +250,22 @@ extension AppContainer {
         }
     }
 
+    private func pruneExpiredPendingRebootBlueprintsIfNeeded() {
+        if let expiresAt = pendingRebootBlueprintExpiresAt, Date() > expiresAt {
+            pendingPaneTabBlueprintsBySDKey.removeAll()
+            pendingStageWindowBlueprintsByStageID.removeAll()
+            claimedRebootLiveWindowIDs.removeAll()
+            pendingRebootBlueprintExpiresAt = nil
+        }
+    }
+
     public func captureWorkspaceLayoutRecord() -> RuntimeWorkspaceLayoutRecord {
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        pruneExpiredPendingRebootBlueprintsIfNeeded()
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
         let stageSnapshots: [PersistedStageLayoutSnapshot] = stageManager.stages.map { stage in
-            let orderedRecords: [WindowIdentityRecord] = stage.windows.compactMap { wid in
+            var seenRecordIDs = Set<WindowID>()
+            var orderedRecords: [WindowIdentityRecord] = stage.windows.compactMap { wid in
+                seenRecordIDs.insert(wid)
                 if var rec = stage.windowRecords[wid] {
                     if let tracked = windowTracker.window(for: wid),
                        !stashedIDs.contains(wid) {
@@ -170,6 +279,9 @@ extension AppContainer {
                             rec.lastKnownFrame = PersistedRect(tracked.frame)
                             rec.displayKey = tracked.displayStableKey ?? rec.displayKey
                         }
+                        if !tracked.title.isEmpty {
+                            rec.title = tracked.title
+                        }
                     }
                     return rec
                 }
@@ -177,6 +289,11 @@ extension AppContainer {
                     return Stage.identityRecord(from: tracked)
                 }
                 return nil
+            }
+            if let pendingRecords = pendingStageWindowBlueprintsByStageID[stage.id] {
+                for pendingRec in pendingRecords where seenRecordIDs.insert(pendingRec.windowID).inserted {
+                    orderedRecords.append(pendingRec)
+                }
             }
             var perDisplayBounds: [String: PersistedRect] = [:]
             for (sdKey, rect) in canvasBoundsOverrideByStageDisplay where sdKey.stageID == stage.id {
@@ -192,12 +309,71 @@ extension AppContainer {
             )
         }
 
-        let bentoPaneEntries: [PersistedBentoPaneEntry] = bentoPaneStatesByStageDisplay
-            .map { key, paneMap in
-                PersistedBentoPaneEntry(
+        let allSDKeys = Set(bentoPaneStatesByStageDisplay.keys).union(pendingPaneTabBlueprintsBySDKey.keys)
+        let bentoPaneEntries: [PersistedBentoPaneEntry] = allSDKeys
+            .map { key in
+                let paneMap = bentoPaneStatesByStageDisplay[key] ?? [:]
+                let pendingByPane = pendingPaneTabBlueprintsBySDKey[key] ?? [:]
+                let ownerStage = stageManager.stage(for: key.stageID)
+                let isStageActiveOnDisplay = stageManager.activeStageID(forDisplayKey: key.displayKey) == key.stageID
+                    || (stageManager.activeStageID == key.stageID)
+                let allPaneIDs = Set(paneMap.keys).union(pendingByPane.keys).sorted { $0.uuidString < $1.uuidString }
+                var blueprints: [PersistedPaneTabBlueprint] = []
+                for paneID in allPaneIDs {
+                    let paneState = paneMap[paneID]
+                    let activeWID = paneState?.activeWindowID
+                    var slots: [PersistedPaneTabSlot] = []
+                    var seenSlotIDs = Set<WindowID>()
+                    if let paneState {
+                        for (tabIndex, wid) in paneState.windowIDs.enumerated() {
+                            seenSlotIDs.insert(wid)
+                            let rec = ownerStage?.windowRecords[wid]
+                            let tracked = windowTracker.window(for: wid)
+                            let frame: PersistedRect? = {
+                                if let tracked, !stashedIDs.contains(wid), isStageActiveOnDisplay {
+                                    return PersistedRect(tracked.frame)
+                                }
+                                return rec?.lastKnownFrame ?? tracked.map { PersistedRect($0.frame) }
+                            }()
+                            slots.append(
+                                PersistedPaneTabSlot(
+                                    windowID: wid,
+                                    bundleIdentifier: tracked?.bundleIdentifier ?? rec?.bundleIdentifier ?? "",
+                                    appName: tracked?.appName ?? rec?.appName ?? "",
+                                    title: (tracked?.title.isEmpty == false ? tracked?.title : nil) ?? rec?.title,
+                                    windowIndexHint: tabIndex,
+                                    lastKnownFrame: frame,
+                                    isActiveTab: activeWID == wid
+                                )
+                            )
+                        }
+                    }
+                    if let pendingSlots = pendingByPane[paneID] {
+                        for pendingSlot in pendingSlots where seenSlotIDs.insert(pendingSlot.windowID).inserted {
+                            var copy = pendingSlot
+                            copy.windowIndexHint = slots.count
+                            if slots.contains(where: \.isActiveTab) {
+                                copy.isActiveTab = false
+                            }
+                            slots.append(copy)
+                        }
+                    }
+                    if !slots.isEmpty {
+                        let activeIdx = slots.firstIndex(where: \.isActiveTab) ?? paneState?.activeTabIndex ?? 0
+                        blueprints.append(
+                            PersistedPaneTabBlueprint(
+                                paneID: paneID,
+                                slots: slots,
+                                activeTabIndex: min(max(0, activeIdx), slots.count - 1)
+                            )
+                        )
+                    }
+                }
+                return PersistedBentoPaneEntry(
                     stageID: key.stageID,
                     displayKey: key.displayKey,
-                    paneStates: paneMap.values.sorted { $0.id.uuidString < $1.id.uuidString }
+                    paneStates: paneMap.values.sorted { $0.id.uuidString < $1.id.uuidString },
+                    tabBlueprints: blueprints.isEmpty ? nil : blueprints
                 )
             }
             .sorted { ($0.stageID.rawValue.uuidString, $0.displayKey) < ($1.stageID.rawValue.uuidString, $1.displayKey) }
@@ -233,18 +409,135 @@ extension AppContainer {
         )
     }
 
+    private static func workspaceLayoutSemanticDigest(for record: RuntimeWorkspaceLayoutRecord) -> Data? {
+        var normalized = record
+        normalized.savedAt = Date(timeIntervalSince1970: 0)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(normalized)
+    }
+
     @discardableResult
     public func saveWorkspaceLayoutNow(reason: CheckpointReason = .periodic) -> Bool {
         let record = captureWorkspaceLayoutRecord()
-        do {
-            try paths.ensureDirectoriesExist()
-            try durableFile.writeAtomically(record, to: paths.workspaceLayoutURL)
-            _ = try? continuityCoordinator.captureCheckpoint(reason: reason)
+        let digest = Self.workspaceLayoutSemanticDigest(for: record)
+        let fileURL = paths.workspaceLayoutURL
+        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
+        if reason == .periodic,
+           fileExists,
+           let digest,
+           digest == lastPersistedWorkspaceLayoutDigest {
             return true
-        } catch {
-            OpenStageLog.persistence.warning("Failed to persist workspace layout snapshot: \(error.localizedDescription)")
-            return false
         }
+        let file = durableFile
+        var writeSucceeded = false
+        workspaceSaveWriteQueue.sync {
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try file.writeAtomically(record, to: fileURL)
+                writeSucceeded = true
+            } catch {
+                OpenStageLog.persistence.warning("Failed to persist workspace layout snapshot: \(error.localizedDescription)")
+            }
+        }
+        guard writeSucceeded else { return false }
+        lastPersistedWorkspaceLayoutDigest = digest
+        workspaceLayoutDiskWriteCount &+= 1
+        _ = try? continuityCoordinator.captureCheckpoint(reason: reason)
+        return true
+    }
+
+    public func saveWorkspaceLayoutIfDirtyAsync(reason: CheckpointReason = .periodic) {
+        guard !isShutDown else { return }
+        let record = captureWorkspaceLayoutRecord()
+        let digest = Self.workspaceLayoutSemanticDigest(for: record)
+        let fileURL = paths.workspaceLayoutURL
+        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
+        if reason == .periodic,
+           fileExists,
+           let digest,
+           digest == lastPersistedWorkspaceLayoutDigest {
+            return
+        }
+        let file = durableFile
+        let writeQueue = workspaceSaveWriteQueue
+        writeQueue.async { [weak self] in
+            var writeSucceeded = false
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try file.writeAtomically(record, to: fileURL)
+                writeSucceeded = true
+            } catch {
+                OpenStageLog.persistence.warning("Failed to async-persist periodic workspace layout snapshot: \(error.localizedDescription)")
+            }
+            guard writeSucceeded else { return }
+            Task { @MainActor [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.lastPersistedWorkspaceLayoutDigest = digest
+                self.workspaceLayoutDiskWriteCount &+= 1
+                _ = try? self.continuityCoordinator.captureCheckpoint(reason: reason)
+            }
+        }
+    }
+
+    public func scheduleWorkspaceLayoutSave(
+        reason: CheckpointReason = .periodic,
+        delayMilliseconds: Int = 180
+    ) {
+        workspaceLayoutSaveDebounceTask?.cancel()
+        workspaceLayoutSaveDebounceTask = nil
+        guard !isShutDown else { return }
+        if !runtimeConfiguration.orderPanelsOnScreen {
+            _ = saveWorkspaceLayoutNow(reason: reason)
+            return
+        }
+        workspaceLayoutSaveDebounceTask = Task { @MainActor [weak self] in
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            }
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            self.workspaceLayoutSaveDebounceTask = nil
+            let record = self.captureWorkspaceLayoutRecord()
+            let digest = Self.workspaceLayoutSemanticDigest(for: record)
+            let fileURL = self.paths.workspaceLayoutURL
+            let file = self.durableFile
+            let writeQueue = self.workspaceSaveWriteQueue
+            writeQueue.async { [weak self] in
+                var writeSucceeded = false
+                do {
+                    try FileManager.default.createDirectory(
+                        at: fileURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try file.writeAtomically(record, to: fileURL)
+                    writeSucceeded = true
+                } catch {
+                    OpenStageLog.persistence.warning("Failed to async-persist workspace layout snapshot: \(error.localizedDescription)")
+                }
+                if writeSucceeded {
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isShutDown else { return }
+                        self.lastPersistedWorkspaceLayoutDigest = digest
+                        self.workspaceLayoutDiskWriteCount &+= 1
+                    }
+                }
+            }
+            if reason == .manual {
+                _ = try? self.continuityCoordinator.captureCheckpoint(reason: reason)
+            }
+        }
+    }
+
+    public func flushPendingWorkspaceLayoutSave() {
+        workspaceLayoutSaveDebounceTask?.cancel()
+        workspaceLayoutSaveDebounceTask = nil
+        _ = saveWorkspaceLayoutNow(reason: .manual)
     }
 
     public func loadWorkspaceLayoutRecord() -> RuntimeWorkspaceLayoutRecord? {
@@ -263,9 +556,9 @@ extension AppContainer {
         workspaceAutoSaveTask?.cancel()
         workspaceAutoSaveTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
+                try? await Task.sleep(for: .seconds(25), tolerance: .seconds(5))
                 guard let self, !Task.isCancelled, self.isStarted else { break }
-                _ = self.saveWorkspaceLayoutNow(reason: .periodic)
+                self.saveWorkspaceLayoutIfDirtyAsync(reason: .periodic)
             }
         }
     }
@@ -273,6 +566,10 @@ extension AppContainer {
     func restoreWorkspaceLayoutAndIsolateStagesOnLaunch(savedLayout: RuntimeWorkspaceLayoutRecord?) async {
         isSuppressingAssignmentLayoutSync = true
         defer { isSuppressingAssignmentLayoutSync = false }
+        pendingPaneTabBlueprintsBySDKey.removeAll()
+        pendingStageWindowBlueprintsByStageID.removeAll()
+        claimedRebootLiveWindowIDs.removeAll()
+        pendingRebootBlueprintExpiresAt = nil
         let liveWindows = windowTracker.windows
         let liveByID = Dictionary(uniqueKeysWithValues: liveWindows.map { ($0.windowID, $0) })
         var remappedWindowIDs: [WindowID: WindowID] = [:]
@@ -313,6 +610,9 @@ extension AppContainer {
                     canvasBoundsOverrideByStage[snapshot.stageID] = BentoPreset.clampCanvasBounds(overrideBounds)
                 }
                 for rec in snapshot.windowRecords {
+                    if Self.isUnmanageablePersistedBubble(rec, liveWindow: liveByID[rec.windowID]) {
+                        continue
+                    }
                     var list = persistedStagesByOldID[rec.windowID] ?? []
                     if !list.contains(snapshot.stageID) {
                         list.append(snapshot.stageID)
@@ -327,6 +627,7 @@ extension AppContainer {
                 guard let stageList = persistedStagesByOldID[liveWin.windowID] else { continue }
                 let validList = stageList.filter { stageManager.stage(for: $0) != nil }
                 guard !validList.isEmpty else { continue }
+                claimedRebootLiveWindowIDs.insert(liveWin.windowID)
                 let showInAll = savedAllStagesOldIDs.contains(liveWin.windowID)
                 if showInAll || validList.count > 1 {
                     try? await stageManager.setWindowStages(
@@ -369,6 +670,7 @@ extension AppContainer {
             for snapshot in savedLayout.stageSnapshots {
                 guard stageManager.stage(for: snapshot.stageID) != nil else { continue }
                 for rec in snapshot.windowRecords where liveByID[rec.windowID] == nil {
+                    guard !Self.isUnmanageablePersistedBubble(rec) else { continue }
                     guard matchedLiveByOldID[rec.windowID] == nil else { continue }
                     let targetBundle = rec.bundleIdentifier.lowercased()
                     let candidateIndices = remainingLive.indices.filter {
@@ -388,6 +690,7 @@ extension AppContainer {
                         let matched = remainingLive.remove(at: bestIdx)
                         matchedLiveByOldID[rec.windowID] = matched
                         remappedWindowIDs[rec.windowID] = matched.windowID
+                        claimedRebootLiveWindowIDs.insert(matched.windowID)
                     }
                 }
             }
@@ -418,26 +721,149 @@ extension AppContainer {
                 }
             }
 
+            // Preserve unmatched dead window records as pending post-reboot blueprints so apps that finish
+            // reopening seconds after OpenStage starts are routed back to their exact Stage and pane (#1).
+            for snapshot in savedLayout.stageSnapshots where stageManager.stage(for: snapshot.stageID) != nil {
+                let unmatchedRecords = snapshot.windowRecords.filter {
+                    liveByID[$0.windowID] == nil
+                        && matchedLiveByOldID[$0.windowID] == nil
+                        && !Self.isUnmanageablePersistedBubble($0)
+                }
+                if !unmatchedRecords.isEmpty {
+                    pendingStageWindowBlueprintsByStageID[snapshot.stageID] = unmatchedRecords
+                }
+            }
+
             // Restore Bento / Tabbed pane states and AutoBSP tile trees (applying any remapped WindowIDs).
             for entry in savedLayout.bentoPaneEntries {
                 guard let stage = stageManager.stage(for: entry.stageID) else { continue }
                 let stageWindows = Set(stage.windows)
                 let sdKey = StageDisplayKey(stageID: entry.stageID, displayKey: entry.displayKey)
+                let blueprintByPaneID = Dictionary(
+                    uniqueKeysWithValues: (entry.tabBlueprints ?? []).map { ($0.paneID, $0) }
+                )
                 var paneMap: [UUID: BentoPaneRuntimeState] = [:]
+                var pendingSlotsByPaneID: [UUID: [PersistedPaneTabSlot]] = [:]
+
                 for var pane in entry.paneStates {
-                    pane.windowIDs = pane.windowIDs.compactMap { wid in
-                        let mapped = remappedWindowIDs[wid] ?? wid
-                        return stageWindows.contains(mapped) ? mapped : nil
-                    }
-                    if pane.windowIDs.isEmpty {
-                        pane.activeTabIndex = 0
+                    let originalIDs = pane.windowIDs
+                    let originalActiveWID = pane.activeWindowID
+                    if let blueprint = blueprintByPaneID[pane.id] {
+                        var restoredIDs: [WindowID] = []
+                        var restoredActiveWID: WindowID?
+                        var unmatchedSlots: [PersistedPaneTabSlot] = []
+                        for slot in blueprint.slots {
+                            let mapped = remappedWindowIDs[slot.windowID] ?? slot.windowID
+                            if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
+                                continue
+                            }
+                            if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                                if !restoredIDs.contains(mapped) {
+                                    restoredIDs.append(mapped)
+                                }
+                                if slot.isActiveTab {
+                                    restoredActiveWID = mapped
+                                }
+                            } else {
+                                unmatchedSlots.append(slot)
+                            }
+                        }
+                        for wid in originalIDs {
+                            let mapped = remappedWindowIDs[wid] ?? wid
+                            if liveByID[mapped] != nil && stageWindows.contains(mapped) && !restoredIDs.contains(mapped) {
+                                restoredIDs.append(mapped)
+                            }
+                        }
+                        pane.windowIDs = restoredIDs
+                        if let restoredActiveWID, let idx = restoredIDs.firstIndex(of: restoredActiveWID) {
+                            pane.activeTabIndex = idx
+                        } else if !restoredIDs.isEmpty {
+                            pane.activeTabIndex = min(max(0, blueprint.activeTabIndex), restoredIDs.count - 1)
+                        } else {
+                            pane.activeTabIndex = 0
+                        }
+                        if !unmatchedSlots.isEmpty {
+                            pendingSlotsByPaneID[pane.id] = unmatchedSlots
+                        }
                     } else {
-                        pane.activeTabIndex = min(max(0, pane.activeTabIndex), pane.windowIDs.count - 1)
+                        var unmatchedSlots: [PersistedPaneTabSlot] = []
+                        var restoredIDs: [WindowID] = []
+                        for (oldIdx, wid) in originalIDs.enumerated() {
+                            let mapped = remappedWindowIDs[wid] ?? wid
+                            if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                                if !restoredIDs.contains(mapped) {
+                                    restoredIDs.append(mapped)
+                                }
+                            } else if let rec = perStageSavedRecordByOldID[entry.stageID]?[wid] {
+                                unmatchedSlots.append(
+                                    PersistedPaneTabSlot(
+                                        windowID: wid,
+                                        bundleIdentifier: rec.bundleIdentifier,
+                                        appName: rec.appName ?? "",
+                                        title: rec.title,
+                                        windowIndexHint: oldIdx,
+                                        lastKnownFrame: rec.lastKnownFrame,
+                                        isActiveTab: originalActiveWID == wid
+                                    )
+                                )
+                            }
+                        }
+                        pane.windowIDs = restoredIDs
+                        if pane.windowIDs.isEmpty {
+                            pane.activeTabIndex = 0
+                        } else {
+                            pane.activeTabIndex = min(max(0, pane.activeTabIndex), pane.windowIDs.count - 1)
+                        }
+                        if !unmatchedSlots.isEmpty {
+                            pendingSlotsByPaneID[pane.id] = unmatchedSlots
+                        }
                     }
                     pane.syncLauncherState()
                     paneMap[pane.id] = pane
                 }
+
+                for (paneID, blueprint) in blueprintByPaneID where paneMap[paneID] == nil {
+                    var pane = BentoPaneRuntimeState(id: paneID)
+                    var restoredIDs: [WindowID] = []
+                    var restoredActiveWID: WindowID?
+                    var unmatchedSlots: [PersistedPaneTabSlot] = []
+                    for slot in blueprint.slots {
+                        let mapped = remappedWindowIDs[slot.windowID] ?? slot.windowID
+                        if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
+                            continue
+                        }
+                        if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                            if !restoredIDs.contains(mapped) {
+                                restoredIDs.append(mapped)
+                            }
+                            if slot.isActiveTab {
+                                restoredActiveWID = mapped
+                            }
+                        } else {
+                            unmatchedSlots.append(slot)
+                        }
+                    }
+                    pane.windowIDs = restoredIDs
+                    if let restoredActiveWID, let idx = restoredIDs.firstIndex(of: restoredActiveWID) {
+                        pane.activeTabIndex = idx
+                    } else if !restoredIDs.isEmpty {
+                        pane.activeTabIndex = min(max(0, blueprint.activeTabIndex), restoredIDs.count - 1)
+                    }
+                    pane.syncLauncherState()
+                    paneMap[paneID] = pane
+                    if !unmatchedSlots.isEmpty {
+                        pendingSlotsByPaneID[paneID] = unmatchedSlots
+                    }
+                }
+
                 bentoPaneStatesByStageDisplay[sdKey] = paneMap
+                if !pendingSlotsByPaneID.isEmpty {
+                    pendingPaneTabBlueprintsBySDKey[sdKey] = pendingSlotsByPaneID
+                }
+            }
+
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+                pendingRebootBlueprintExpiresAt = Date().addingTimeInterval(30 * 60)
             }
 
             for entry in savedLayout.tileTreeEntries {
@@ -485,6 +911,227 @@ extension AppContainer {
         }
     }
 
+    @discardableResult
+    func claimPendingRebootBlueprintsIfNeeded(for windows: [TrackedWindow]) async -> Bool {
+        guard !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty else {
+            return false
+        }
+        pruneExpiredPendingRebootBlueprintsIfNeeded()
+        guard !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty else {
+            return false
+        }
+        let candidates = windows.filter {
+            !claimedRebootLiveWindowIDs.contains($0.windowID)
+                && !$0.isFullscreen
+                && stageWindowPolicy.shouldManageWindow($0)
+        }
+        guard !candidates.isEmpty else { return false }
+
+        var didClaimAny = false
+        var needsBackgroundIsolation = false
+
+        for liveWin in candidates {
+            let liveBundle = (liveWin.bundleIdentifier ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !liveBundle.isEmpty else { continue }
+
+            // 1. Find best matching unclaimed stage window record across all pending stages.
+            var bestStageMatch: (stageID: StageID, record: WindowIdentityRecord, score: Double)?
+            for (stageID, records) in pendingStageWindowBlueprintsByStageID where stageManager.stage(for: stageID) != nil {
+                for rec in records where rec.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == liveBundle {
+                    let score = scoreLaunchWindowMatch(rec, against: liveWin)
+                    if bestStageMatch == nil || score > bestStageMatch!.score {
+                        bestStageMatch = (stageID, rec, score)
+                    }
+                }
+            }
+
+            // 2. Determine target stage IDs and remove consumed pending stage records.
+            var matchedOldID = bestStageMatch?.record.windowID
+            var targetStageIDs: [StageID] = []
+            var savedFrameByStage: [StageID: (frame: PersistedRect, displayKey: String?)] = [:]
+            if let matchedOldID {
+                for stageID in Array(pendingStageWindowBlueprintsByStageID.keys) {
+                    guard stageManager.stage(for: stageID) != nil else { continue }
+                    if let idx = pendingStageWindowBlueprintsByStageID[stageID]?.firstIndex(where: { $0.windowID == matchedOldID }),
+                       var list = pendingStageWindowBlueprintsByStageID[stageID] {
+                        let rec = list.remove(at: idx)
+                        if list.isEmpty {
+                            pendingStageWindowBlueprintsByStageID.removeValue(forKey: stageID)
+                        } else {
+                            pendingStageWindowBlueprintsByStageID[stageID] = list
+                        }
+                        targetStageIDs.append(stageID)
+                        if let frame = rec.lastKnownFrame {
+                            savedFrameByStage[stageID] = (frame, rec.displayKey)
+                        }
+                    }
+                }
+            }
+
+            // 3. Find matching pane tab slots across pendingPaneTabBlueprintsBySDKey.
+            var claimedPaneSlots: [(sdKey: StageDisplayKey, paneID: UUID, slot: PersistedPaneTabSlot)] = []
+            for sdKey in Array(pendingPaneTabBlueprintsBySDKey.keys) {
+                guard stageManager.stage(for: sdKey.stageID) != nil else { continue }
+                guard var byPane = pendingPaneTabBlueprintsBySDKey[sdKey] else { continue }
+                for paneID in Array(byPane.keys) {
+                    guard var slots = byPane[paneID] else { continue }
+                    let matchIdx: Int?
+                    if let matchedOldID {
+                        matchIdx = slots.firstIndex(where: { $0.windowID == matchedOldID })
+                    } else {
+                        matchIdx = slots.indices.max { lhs, rhs in
+                            let lhsBundle = slots[lhs].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let rhsBundle = slots[rhs].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let lhsMatches = lhsBundle == liveBundle
+                            let rhsMatches = rhsBundle == liveBundle
+                            if lhsMatches != rhsMatches { return !lhsMatches && rhsMatches }
+                            guard lhsMatches else { return false }
+                            let lRec = WindowIdentityRecord(
+                                windowID: slots[lhs].windowID,
+                                pid: 0,
+                                bundleIdentifier: slots[lhs].bundleIdentifier,
+                                appName: slots[lhs].appName,
+                                title: slots[lhs].title,
+                                displayKey: sdKey.displayKey,
+                                lastKnownFrame: slots[lhs].lastKnownFrame
+                            )
+                            let rRec = WindowIdentityRecord(
+                                windowID: slots[rhs].windowID,
+                                pid: 0,
+                                bundleIdentifier: slots[rhs].bundleIdentifier,
+                                appName: slots[rhs].appName,
+                                title: slots[rhs].title,
+                                displayKey: sdKey.displayKey,
+                                lastKnownFrame: slots[rhs].lastKnownFrame
+                            )
+                            return scoreLaunchWindowMatch(lRec, against: liveWin) < scoreLaunchWindowMatch(rRec, against: liveWin)
+                        }.flatMap { idx in
+                            slots[idx].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == liveBundle ? idx : nil
+                        }
+                    }
+                    if let matchIdx {
+                        let slot = slots.remove(at: matchIdx)
+                        if matchedOldID == nil {
+                            matchedOldID = slot.windowID
+                        }
+                        if !targetStageIDs.contains(sdKey.stageID) {
+                            targetStageIDs.append(sdKey.stageID)
+                        }
+                        if savedFrameByStage[sdKey.stageID] == nil, let slotFrame = slot.lastKnownFrame {
+                            savedFrameByStage[sdKey.stageID] = (slotFrame, sdKey.displayKey)
+                        }
+                        claimedPaneSlots.append((sdKey, paneID, slot))
+                        if slots.isEmpty {
+                            byPane.removeValue(forKey: paneID)
+                        } else {
+                            byPane[paneID] = slots
+                        }
+                    }
+                }
+                if byPane.isEmpty {
+                    pendingPaneTabBlueprintsBySDKey.removeValue(forKey: sdKey)
+                } else {
+                    pendingPaneTabBlueprintsBySDKey[sdKey] = byPane
+                }
+            }
+
+            let validTargetStages = targetStageIDs.filter { stageManager.stage(for: $0) != nil }
+            guard !validTargetStages.isEmpty || !claimedPaneSlots.isEmpty else { continue }
+
+            didClaimAny = true
+            claimedRebootLiveWindowIDs.insert(liveWin.windowID)
+
+            isSuppressingAssignmentLayoutSync = true
+            if validTargetStages.count > 1 {
+                try? await stageManager.setWindowStages(liveWin.windowID, stageIDs: validTargetStages, showInAllStages: false)
+            } else if let onlyStageID = validTargetStages.first {
+                try? await stageManager.setWindowStages(liveWin.windowID, stageIDs: [onlyStageID], showInAllStages: false)
+            }
+            for sid in validTargetStages {
+                if let matchedOldID,
+                   matchedOldID != liveWin.windowID,
+                   windowTracker.window(for: matchedOldID) == nil {
+                    _ = try? await stageManager.removeWindow(matchedOldID, fromStageID: sid)
+                }
+                if let saved = savedFrameByStage[sid] {
+                    stageManager.updateWindowFrameRecord(
+                        liveWin.windowID,
+                        inStageID: sid,
+                        frame: saved.frame,
+                        displayKey: saved.displayKey
+                    )
+                }
+            }
+            isSuppressingAssignmentLayoutSync = false
+
+            // Remove `liveWin` (and any replaced dead ID) from non-owning Stage/Panes, then insert into exact saved pane & tab slot.
+            let targetStageSet = Set(validTargetStages)
+            for key in Array(bentoPaneStatesByStageDisplay.keys) where !targetStageSet.contains(key.stageID) {
+                if var map = bentoPaneStatesByStageDisplay[key] {
+                    var changed = false
+                    for pid in Array(map.keys) {
+                        if var st = map[pid], st.windowIDs.contains(liveWin.windowID) {
+                            st.removeWindowsWithMRUFallback([liveWin.windowID])
+                            map[pid] = st
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        bentoPaneStatesByStageDisplay[key] = map
+                    }
+                }
+            }
+
+            for claimed in claimedPaneSlots {
+                var map = bentoPaneStatesByStageDisplay[claimed.sdKey] ?? [:]
+                for otherPID in Array(map.keys) where otherPID != claimed.paneID {
+                    if var otherState = map[otherPID], otherState.windowIDs.contains(liveWin.windowID) {
+                        otherState.removeWindowsWithMRUFallback([liveWin.windowID])
+                        map[otherPID] = otherState
+                    }
+                }
+                var state = map[claimed.paneID] ?? BentoPaneRuntimeState(id: claimed.paneID)
+                let previousActiveWID = state.activeWindowID
+                state.windowIDs.removeAll { wid in
+                    wid == liveWin.windowID || (wid == claimed.slot.windowID && windowTracker.window(for: wid) == nil)
+                }
+                let insertIdx = min(max(0, claimed.slot.windowIndexHint ?? state.windowIDs.count), state.windowIDs.count)
+                state.windowIDs.insert(liveWin.windowID, at: insertIdx)
+                if claimed.slot.isActiveTab {
+                    state.activeTabIndex = insertIdx
+                    state.recordMRUFocus(liveWin.windowID)
+                } else if let previousActiveWID,
+                          let preservedIdx = state.windowIDs.firstIndex(of: previousActiveWID) {
+                    state.activeTabIndex = preservedIdx
+                } else {
+                    state.activeTabIndex = min(max(0, state.activeTabIndex), max(0, state.windowIDs.count - 1))
+                }
+                state.syncLauncherState()
+                map[claimed.paneID] = state
+                bentoPaneStatesByStageDisplay[claimed.sdKey] = map
+            }
+
+            if !validTargetStages.contains(where: { stageManager.isStageVisibleOnAnyDisplay($0) }) {
+                needsBackgroundIsolation = true
+            }
+        }
+
+        if pendingPaneTabBlueprintsBySDKey.isEmpty && pendingStageWindowBlueprintsByStageID.isEmpty {
+            pendingRebootBlueprintExpiresAt = nil
+        }
+
+        if needsBackgroundIsolation {
+            _ = stageManager.enforceInactiveStageIsolationAfterLaunch()
+        }
+        if didClaimAny {
+            refreshStagesBarThumbnailsAndState()
+            scheduleWorkspaceLayoutSave(reason: .periodic, delayMilliseconds: 250)
+        }
+        return didClaimAny
+    }
+
     private func scoreLaunchWindowMatch(_ saved: WindowIdentityRecord, against live: TrackedWindow) -> Double {
         var score = 0.0
         if let savedTitle = saved.title, !savedTitle.isEmpty, savedTitle == live.title {
@@ -511,7 +1158,7 @@ extension AppContainer {
 
     func restoreSavedNativeFramesSynchronouslyOnQuit() {
         guard !savedNativeFramesByStage.isEmpty else { return }
-        let stashedIDs = Set(((try? stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
         let orderedStages = stageManager.stages.sorted { lhs, rhs in
             let lhsActive = stageManager.isStageVisibleOnAnyDisplay(lhs.id) ? 1 : 0
             let rhsActive = stageManager.isStageVisibleOnAnyDisplay(rhs.id) ? 1 : 0

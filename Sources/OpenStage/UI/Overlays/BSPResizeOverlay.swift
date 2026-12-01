@@ -111,11 +111,56 @@ public struct BSPJunctionHandleView: View {
     }
 }
 
+/// Coordinates reference-counted `NSCursor` push/pop across multiple BSP divider handles
+/// so rapidly moving between handles never corrupts the AppKit cursor stack.
+@MainActor
+private final class BSPResizeCursorCoordinator {
+    private var activeAxesBySplitID: [UUID: TileSplitAxis] = [:]
+    private var pushedAxis: TileSplitAxis?
+
+    func updateHover(splitID: UUID, axis: TileSplitAxis, hovering: Bool) {
+        if hovering {
+            activeAxesBySplitID[splitID] = axis
+            if pushedAxis == nil {
+                Self.cursor(for: axis).push()
+                pushedAxis = axis
+            } else if pushedAxis != axis {
+                Self.cursor(for: axis).set()
+                pushedAxis = axis
+            }
+        } else {
+            guard activeAxesBySplitID.removeValue(forKey: splitID) != nil else { return }
+            if let nextAxis = activeAxesBySplitID.values.first {
+                if pushedAxis != nextAxis {
+                    Self.cursor(for: nextAxis).set()
+                    pushedAxis = nextAxis
+                }
+            } else if pushedAxis != nil {
+                NSCursor.pop()
+                pushedAxis = nil
+            }
+        }
+    }
+
+    func reset() {
+        activeAxesBySplitID.removeAll()
+        if pushedAxis != nil {
+            NSCursor.pop()
+            pushedAxis = nil
+        }
+    }
+
+    private static func cursor(for axis: TileSplitAxis) -> NSCursor {
+        axis == .horizontal ? .resizeLeftRight : .resizeUpDown
+    }
+}
+
 /// Interactive stealth pill handle rendered along a BSP split divider (invisible when idle, appears on hover/drag).
 public struct BSPResizeHandleView: View {
     public let model: BSPResizeHandleModel
     public let onDragChanged: @MainActor (CGSize) -> Void
     public let onDragEnded: @MainActor (CGSize) -> Void
+    private let onHoverChanged: (@MainActor (UUID, TileSplitAxis, Bool) -> Void)?
 
     @State private var isHovered: Bool = false
     @State private var cursorPushed: Bool = false
@@ -123,11 +168,13 @@ public struct BSPResizeHandleView: View {
     public init(
         model: BSPResizeHandleModel,
         onDragChanged: @escaping @MainActor (CGSize) -> Void,
-        onDragEnded: @escaping @MainActor (CGSize) -> Void
+        onDragEnded: @escaping @MainActor (CGSize) -> Void,
+        onHoverChanged: (@MainActor (UUID, TileSplitAxis, Bool) -> Void)? = nil
     ) {
         self.model = model
         self.onDragChanged = onDragChanged
         self.onDragEnded = onDragEnded
+        self.onHoverChanged = onHoverChanged
     }
 
     public var body: some View {
@@ -153,7 +200,9 @@ public struct BSPResizeHandleView: View {
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering
-            if hovering && !cursorPushed {
+            if let onHoverChanged {
+                onHoverChanged(model.splitID, model.axis, hovering)
+            } else if hovering && !cursorPushed {
                 (model.axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
                 cursorPushed = true
             } else if !hovering && cursorPushed {
@@ -162,7 +211,9 @@ public struct BSPResizeHandleView: View {
             }
         }
         .onDisappear {
-            if cursorPushed {
+            if let onHoverChanged {
+                onHoverChanged(model.splitID, model.axis, false)
+            } else if cursorPushed {
                 NSCursor.pop()
                 cursorPushed = false
             }
@@ -208,7 +259,8 @@ public final class BSPResizeOverlayController {
     public private(set) var activeModels: [UUID: BSPResizeHandleModel] = [:]
     public private(set) var activeJunctionPanels: [String: LiquidGlassPanel] = [:]
     public private(set) var activeJunctionModels: [String: BSPJunctionHandleModel] = [:]
-    public private(set) var draggingSplitID: UUID?
+    public private(set) var draggingSplitIDs: Set<UUID> = []
+    public var draggingSplitID: UUID? { draggingSplitIDs.first }
 
     public var isShowing: Bool {
         !activePanels.isEmpty
@@ -273,16 +325,18 @@ public final class BSPResizeOverlayController {
     @ObservationIgnored
     private var initialRatiosBySplitID: [UUID: CGFloat] = [:]
     @ObservationIgnored
-    private var activeHostingViews: [UUID: NSHostingView<BSPResizeHandleView>] = [:]
+    private var activeHostingViews: [UUID: FirstMouseHostingView<BSPResizeHandleView>] = [:]
     @ObservationIgnored
-    private var activeJunctionHostingViews: [String: NSHostingView<BSPJunctionHandleView>] = [:]
+    private var activeJunctionHostingViews: [String: FirstMouseHostingView<BSPJunctionHandleView>] = [:]
+    @ObservationIgnored
+    private let cursorCoordinator = BSPResizeCursorCoordinator()
 
     public var activeDividerCGFrames: [CGRect] {
         activeModels.values.map(\.handleCGFrame)
     }
 
     public var isResizingDivider: Bool {
-        draggingSplitID != nil
+        !draggingSplitIDs.isEmpty
     }
 
     public init(
@@ -330,6 +384,7 @@ public final class BSPResizeOverlayController {
             activeHostingViews.removeValue(forKey: splitID)
             activeModels.removeValue(forKey: splitID)
             initialRatiosBySplitID.removeValue(forKey: splitID)
+            draggingSplitIDs.remove(splitID)
         }
 
         for handle in handles {
@@ -350,7 +405,7 @@ public final class BSPResizeOverlayController {
                 containerCGFrame: handle.containerFrame,
                 handleCGFrame: pillCGFrame,
                 appKitFrame: appKitFrame,
-                isDragging: draggingSplitID == handle.splitID,
+                isDragging: draggingSplitIDs.contains(handle.splitID),
                 isLocked: false,
                 visibleThickness: clampedThickness
             )
@@ -376,7 +431,7 @@ public final class BSPResizeOverlayController {
     /// Programmatically begins a divider drag (also used by pointer/gesture handlers and deterministic tests).
     public func beginDrag(splitID: UUID) {
         guard let model = activeModels[splitID], !model.isLocked else { return }
-        draggingSplitID = splitID
+        draggingSplitIDs.insert(splitID)
         initialRatiosBySplitID[splitID] = model.ratio
         updateModel(splitID: splitID, ratio: model.ratio, isDragging: true)
         onDragBegan?(splitID, model.axis, model.ratio)
@@ -386,7 +441,7 @@ public final class BSPResizeOverlayController {
     @discardableResult
     public func updateDrag(splitID: UUID, cgDelta: CGSize) -> CGFloat? {
         guard let model = activeModels[splitID], !model.isLocked else { return nil }
-        if draggingSplitID != splitID {
+        if !draggingSplitIDs.contains(splitID) {
             beginDrag(splitID: splitID)
         }
         let baseRatio = initialRatiosBySplitID[splitID] ?? model.ratio
@@ -409,7 +464,7 @@ public final class BSPResizeOverlayController {
         } else {
             finalRatio = existing.ratio
         }
-        draggingSplitID = nil
+        draggingSplitIDs.remove(splitID)
         initialRatiosBySplitID.removeValue(forKey: splitID)
         updateModel(splitID: splitID, ratio: finalRatio, isDragging: false)
         onDragEnded?(splitID, finalRatio)
@@ -430,7 +485,8 @@ public final class BSPResizeOverlayController {
         activeJunctionHostingViews.removeAll()
         activeJunctionModels.removeAll()
         initialRatiosBySplitID.removeAll()
-        draggingSplitID = nil
+        draggingSplitIDs.removeAll()
+        cursorCoordinator.reset()
         resources.setPanels([])
     }
 
@@ -500,6 +556,9 @@ public final class BSPResizeOverlayController {
                     splitID: splitID,
                     cgDelta: CGSize(width: translation.width, height: translation.height)
                 )
+            },
+            onHoverChanged: { [weak self] hoveredID, axis, hovering in
+                self?.cursorCoordinator.updateHover(splitID: hoveredID, axis: axis, hovering: hovering)
             }
         )
     }
@@ -513,7 +572,7 @@ public final class BSPResizeOverlayController {
             if let existingHostingView = activeHostingViews[model.splitID] {
                 existingHostingView.rootView = handleView
             } else {
-                let hostingView = NSHostingView(rootView: handleView)
+                let hostingView = FirstMouseHostingView(rootView: handleView)
                 hostingView.sizingOptions = []
                 panel.contentView = hostingView
                 activeHostingViews[model.splitID] = hostingView
@@ -531,7 +590,7 @@ public final class BSPResizeOverlayController {
             created.backgroundColor = .clear
             created.level = .floating
             created.collectionBehavior = [.ignoresCycle, .transient]
-            let hostingView = NSHostingView(rootView: handleView)
+            let hostingView = FirstMouseHostingView(rootView: handleView)
             hostingView.sizingOptions = []
             created.contentView = hostingView
             activePanels[model.splitID] = created
@@ -574,7 +633,7 @@ public final class BSPResizeOverlayController {
             if let existingHosting = activeJunctionHostingViews[model.id] {
                 existingHosting.rootView = junctionView
             } else {
-                let hostingView = NSHostingView(rootView: junctionView)
+                let hostingView = FirstMouseHostingView(rootView: junctionView)
                 hostingView.sizingOptions = []
                 panel.contentView = hostingView
                 activeJunctionHostingViews[model.id] = hostingView
@@ -592,7 +651,7 @@ public final class BSPResizeOverlayController {
             created.backgroundColor = .clear
             created.level = .floating
             created.collectionBehavior = [.ignoresCycle, .transient]
-            let hostingView = NSHostingView(rootView: junctionView)
+            let hostingView = FirstMouseHostingView(rootView: junctionView)
             hostingView.sizingOptions = []
             created.contentView = hostingView
             activeJunctionPanels[model.id] = created

@@ -319,7 +319,12 @@ public final class UserActionRunner: @unchecked Sendable {
 
         let executablePath: String
         let arguments: [String]
-        if expandedTarget.hasPrefix("/") && !expandedTarget.contains(" ") {
+        var isDirectory: ObjCBool = false
+        let isExistingExecutable = expandedTarget.hasPrefix("/")
+            && FileManager.default.fileExists(atPath: expandedTarget, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+            && FileManager.default.isExecutableFile(atPath: expandedTarget)
+        if isExistingExecutable || (expandedTarget.hasPrefix("/") && !expandedTarget.contains(" ")) {
             executablePath = expandedTarget
             arguments = action.arguments
         } else {

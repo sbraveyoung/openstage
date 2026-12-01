@@ -102,24 +102,50 @@ public final class StageStoreJournal: @unchecked Sendable {
         to record: inout StageStoreJournalRecord,
         autoCompact: Bool = true
     ) throws -> Bool {
+        try appendBatch([operation], to: &record, autoCompact: autoCompact)
+    }
+
+    /// Appends multiple operations to `record` in sequence and performs at most ONE atomic disk write.
+    /// Returns `true` if threshold compaction occurred.
+    @discardableResult
+    public func appendBatch(
+        _ operations: [StageJournalOperation],
+        to record: inout StageStoreJournalRecord,
+        autoCompact: Bool = true
+    ) throws -> Bool {
+        guard !operations.isEmpty else { return false }
         var candidate = record
-        let timestamp = now()
-        let entry = StageJournalEntry(
-            sequence: candidate.nextSequenceNumber,
-            timestamp: timestamp,
-            operation: operation
-        )
-        candidate.nextSequenceNumber &+= 1
-        candidate.entries.append(entry)
-
-        if autoCompact && candidate.entries.count >= configuration.compactionThresholdEntries {
-            try compact(&candidate)
-            record = candidate
-            return true
-        }
-
+        let compacted = prepareAppendBatch(operations, to: &candidate, autoCompact: autoCompact)
         try durableFile.writeAtomically(candidate, to: fileURL)
         record = candidate
+        return compacted
+    }
+
+    /// Mutates `record` in memory for `operations` (folding into `record.snapshot` if compaction threshold is met)
+    /// without performing disk I/O so callers can coalesce background flushes.
+    @discardableResult
+    public func prepareAppendBatch(
+        _ operations: [StageJournalOperation],
+        to record: inout StageStoreJournalRecord,
+        autoCompact: Bool = true
+    ) -> Bool {
+        guard !operations.isEmpty else { return false }
+        let timestamp = now()
+        for operation in operations {
+            let entry = StageJournalEntry(
+                sequence: record.nextSequenceNumber,
+                timestamp: timestamp,
+                operation: operation
+            )
+            record.nextSequenceNumber &+= 1
+            record.entries.append(entry)
+        }
+        if autoCompact && record.entries.count >= configuration.compactionThresholdEntries {
+            record.snapshot = Self.replay(snapshot: record.snapshot, entries: record.entries)
+            record.entries.removeAll(keepingCapacity: false)
+            record.lastCompactedAt = timestamp
+            return true
+        }
         return false
     }
 

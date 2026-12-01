@@ -175,6 +175,9 @@ struct Phase16ScenariosTier4E2ETests {
         #expect(splitRes.highlight == .split)
         #expect(splitRes.splitZonePercent == 25)
 
+        if let safariIdx = harness.container.bentoPaneStatesByStageDisplay[sdKey]?[paneTL]?.windowIDs.firstIndex(of: wSafari) {
+            await harness.container.handlePresetSelectTab(paneID: paneTL, index: safariIdx)
+        }
         harness.container.previewSplitResizeGhost(splitID: rootSplitID, ratio: 0.65)
         let ghosts = harness.container.bspResizeGhostOverlayController.activeModels
         #expect(!ghosts.isEmpty)
@@ -185,9 +188,13 @@ struct Phase16ScenariosTier4E2ETests {
         // Stack [wSafari, wTerm, wClaude] in paneTL -> visit Safari -> Terminal -> Claude -> prune Claude ghost -> MRU falls back to Terminal
         await harness.container.handlePresetMergeDrop(windowID: wTerm, sourcePaneID: paneTR, targetPaneID: paneTL)
         await harness.container.handlePresetMergeDrop(windowID: wClaude, sourcePaneID: nil, targetPaneID: paneTL)
-        await harness.container.handlePresetSelectTab(paneID: paneTL, index: 0)
-        await harness.container.handlePresetSelectTab(paneID: paneTL, index: 1)
-        await harness.container.handlePresetSelectTab(paneID: paneTL, index: 2)
+        let paneTLWindows = try #require(harness.container.bentoPaneStatesByStageDisplay[sdKey]?[paneTL]?.windowIDs)
+        let safariIdx = try #require(paneTLWindows.firstIndex(of: wSafari))
+        let termIdx = try #require(paneTLWindows.firstIndex(of: wTerm))
+        let claudeIdx = try #require(paneTLWindows.firstIndex(of: wClaude))
+        await harness.container.handlePresetSelectTab(paneID: paneTL, index: safariIdx)
+        await harness.container.handlePresetSelectTab(paneID: paneTL, index: termIdx)
+        await harness.container.handlePresetSelectTab(paneID: paneTL, index: claudeIdx)
         #expect(harness.container.bentoPaneStatesByStageDisplay[sdKey]?[paneTL]?.activeWindowID == wClaude)
 
         harness.axClient.setWindows([], for: claudePID)
@@ -1256,7 +1263,7 @@ struct Phase16ScenariosTier4E2ETests {
         #expect(Set(en.keys) == Set(zh.keys))
 
         let specRegex = try NSRegularExpression(pattern: #"%(\d+\$)?[-+# 0]*\d*(\.\d+)?(hh|h|ll|l|q|z|t|j)?[@dDuUxXoOfeEgGcCsSp]"#)
-        let forbiddenMarkers = ["openstage", "2.3.4", "license key", "buy pro", "gumroad", "paddle.com"]
+        let forbiddenMarkers = ["license key", "buy pro", "gumroad", "paddle.com", "storekit"]
         for key in en.keys.sorted() {
             let enVal = try #require(en[key])
             let zhVal = try #require(zh[key])
@@ -1381,7 +1388,7 @@ struct Phase16ScenariosTier4E2ETests {
 
             let stringsRes = try E2EProcessRunner.runSync(executable: "/usr/bin/strings", arguments: [appBinaryURL.path])
             #expect(stringsRes.terminationStatus == 0)
-            let forbiddenRegex = try NSRegularExpression(pattern: #"Paddle|StoreKit|LicenseKey|Paywall|ReceiptValidation|OpenStage"#)
+            let forbiddenRegex = try NSRegularExpression(pattern: #"Paddle|StoreKit|LicenseKey|Paywall|ReceiptValidation"#)
             #expect(forbiddenRegex.firstMatch(in: stringsRes.stdout, range: NSRange(stringsRes.stdout.startIndex..., in: stringsRes.stdout)) == nil)
 
             // 3. DMG package + hdiutil verify + isolated launch smoke (>= 2.2s) + --watchdog inside E2ETempWorkspace
@@ -1455,7 +1462,7 @@ struct Phase16ScenariosTier4E2ETests {
                 .lowercased()
                 .replacingOccurrences(of: "no license keys", with: "")
                 .replacingOccurrences(of: "no license key", with: "")
-            for forbidden in ["openstage", "paddle.com", "gumroad", "license key", "buy pro"] {
+            for forbidden in ["paddle.com", "gumroad", "license key", "buy pro"] {
                 #expect(!normalized.contains(forbidden))
             }
         }

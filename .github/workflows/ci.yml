@@ -1,0 +1,62 @@
+name: OpenStage CI
+
+on:
+  push:
+    branches:
+      - main
+      - opensource-release
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build, Unit & E2E Tests, Bundle & Static Checks
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Swift and Xcode versions
+        run: |
+          swift --version
+          xcodebuild -version || true
+
+      - name: Build with warnings as errors
+        run: swift build --build-tests -Xswiftc -warnings-as-errors
+
+      - name: Run unit tests
+        run: swift test --skip-build --no-parallel --filter OpenStageTests
+
+      - name: Build release app bundle
+        run: ./scripts/build_app.sh --configuration release
+
+      - name: Package DMG artifact
+        run: ./scripts/package_dmg.sh
+
+      - name: Verify app bundle, L10n parity, SVGs & clean-room gates
+        run: ./scripts/verify_e2e.sh --strict-m8 --skip-build --skip-smoke
+
+      - name: Run E2E tests
+        run: swift test --skip-build --no-parallel --filter OpenStageE2ETests
+
+      - name: Validate localization property lists
+        run: |
+          plutil -lint Resources/Localizations/en.lproj/Localizable.strings
+          plutil -lint Resources/Localizations/zh-Hans.lproj/Localizable.strings
+
+      - name: Validate static website scripts
+        run: |
+          for js in site/*.js; do
+            node --check "$js"
+          done

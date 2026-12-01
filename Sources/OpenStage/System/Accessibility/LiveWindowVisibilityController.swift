@@ -57,6 +57,12 @@ public struct LiveAppVisibilityDriver: AppVisibilityControlling, Sendable {
 /// When the same application owns windows in BOTH outgoing and incoming stages (or when single-window
 /// unhide must isolate inactive-stage siblings), falls back to per-window `kAXMinimizedAttribute`.
 public final class LiveWindowVisibilityController: WindowVisibilityContextUpdating, @unchecked Sendable {
+    private struct PendingDeclinedHide: Sendable {
+        let windowID: WindowID
+        let expectedEpoch: UInt64
+        let fallbackOriginalFrame: PersistedRect?
+    }
+
     private struct State: Sendable {
         var windowToPID: [WindowID: pid_t] = [:]
         var incomingWindowIDs: Set<WindowID> = []
@@ -65,6 +71,11 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         var minimizedWindows: Set<WindowID> = []
         var parkedFramesByWindowID: [WindowID: PersistedRect] = [:]
         var actionEpochByWindowID: [WindowID: UInt64] = [:]
+        var pendingRestoreTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
+        var pendingHideRetryTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
+        var pendingDeclinedHideByPID: [pid_t: PendingDeclinedHide] = [:]
+        var declinedHideRetryDelaysMs: [Int] = [60, 120, 220, 350]
+        var unhideRestoreRetryDelaysMs: [Int] = [140, 180, 280, 450]
         var synchronousRestoreMode: Bool = false
     }
 
@@ -88,6 +99,100 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         self.axThreadRegistry = axThreadRegistry
         self.frameParker = frameParker
         self.originalFrameProvider = originalFrameProvider
+    }
+
+    internal func setRetryDelaysForTesting(
+        declinedHideMs: [Int]? = nil,
+        unhideRestoreMs: [Int]? = nil
+    ) {
+        lock.withLock { state in
+            if let declinedHideMs {
+                state.declinedHideRetryDelaysMs = declinedHideMs
+            }
+            if let unhideRestoreMs {
+                state.unhideRestoreRetryDelaysMs = unhideRestoreMs
+            }
+        }
+    }
+
+    public func retryDeclinedHidesAfterIncomingActivation() {
+        let candidates = lock.withLock { state -> [(pid: pid_t, entry: PendingDeclinedHide)] in
+            state.pendingDeclinedHideByPID.compactMap { pid, entry in
+                guard state.actionEpochByWindowID[entry.windowID] == entry.expectedEpoch,
+                      state.hiddenPIDs.contains(pid),
+                      !state.incomingWindowIDs.contains(entry.windowID) else {
+                    return nil
+                }
+                return (pid: pid, entry: entry)
+            }
+        }
+        guard !candidates.isEmpty else { return }
+
+        let driver = self.appVisibilityDriver
+        let outcomes: [(pid: pid_t, entry: PendingDeclinedHide, status: AppVisibilityStatus)] = Self.performOnMainSync {
+            candidates.map { item in
+                switch driver.visibilityStatus(for: item.pid) {
+                case .notRunningOrNonRegular:
+                    return (item.pid, item.entry, .notRunningOrNonRegular)
+                case .hidden:
+                    return (item.pid, item.entry, .hidden)
+                case .visible:
+                    let hid = driver.hideApplication(pid: item.pid)
+                    return (item.pid, item.entry, hid ? .hidden : .visible)
+                }
+            }
+        }
+
+        let (cancelledTasks, axRetryPIDs) = lock.withLock { state -> ([Task<Void, Never>], [(pid: pid_t, wid: WindowID, epoch: UInt64)]) in
+            var cancelled: [Task<Void, Never>] = []
+            var retries: [(pid: pid_t, wid: WindowID, epoch: UInt64)] = []
+            for item in outcomes {
+                guard state.actionEpochByWindowID[item.entry.windowID] == item.entry.expectedEpoch,
+                      state.hiddenPIDs.contains(item.pid) else {
+                    continue
+                }
+                switch item.status {
+                case .hidden:
+                    state.pendingDeclinedHideByPID.removeValue(forKey: item.pid)
+                    if let task = state.pendingHideRetryTasksByWindowID.removeValue(forKey: item.entry.windowID) {
+                        cancelled.append(task)
+                    }
+                case .notRunningOrNonRegular:
+                    state.pendingDeclinedHideByPID.removeValue(forKey: item.pid)
+                    if let task = state.pendingHideRetryTasksByWindowID.removeValue(forKey: item.entry.windowID) {
+                        cancelled.append(task)
+                    }
+                    state.hiddenWindowsByPID[item.pid]?.remove(item.entry.windowID)
+                    if state.hiddenWindowsByPID[item.pid]?.isEmpty == true {
+                        state.hiddenWindowsByPID.removeValue(forKey: item.pid)
+                        state.hiddenPIDs.remove(item.pid)
+                    }
+                case .visible:
+                    retries.append((item.pid, item.entry.windowID, item.entry.expectedEpoch))
+                }
+            }
+            return (cancelled, retries)
+        }
+        for task in cancelledTasks {
+            task.cancel()
+        }
+        if !axRetryPIDs.isEmpty && axClient.isProcessTrusted() {
+            for item in axRetryPIDs {
+                if shouldRouteAXAsynchronously {
+                    dispatchAX(for: item.pid) { [weak self, axClient] in
+                        guard let self else { return }
+                        let stillPending = self.lock.withLock { state in
+                            state.actionEpochByWindowID[item.wid] == item.epoch
+                                && state.hiddenPIDs.contains(item.pid)
+                        }
+                        guard stillPending else { return }
+                        try? axClient.setApplicationHidden(true, pid: item.pid)
+                    }
+                } else {
+                    try? axClient.setApplicationHidden(true, pid: item.pid)
+                }
+            }
+        }
     }
 
     public func setSynchronousRestoreMode(_ enabled: Bool) {
@@ -220,12 +325,22 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
 
     public func pruneTrackedWindows(_ windowIDs: [WindowID]) {
         guard !windowIDs.isEmpty else { return }
-        lock.withLock { state in
+        let cancelledTasks = lock.withLock { state -> [Task<Void, Never>] in
+            var tasks: [Task<Void, Never>] = []
             for wid in windowIDs {
                 state.incomingWindowIDs.remove(wid)
                 state.minimizedWindows.remove(wid)
                 state.parkedFramesByWindowID.removeValue(forKey: wid)
+                if let task = state.pendingRestoreTasksByWindowID.removeValue(forKey: wid) {
+                    tasks.append(task)
+                }
+                if let hideTask = state.pendingHideRetryTasksByWindowID.removeValue(forKey: wid) {
+                    tasks.append(hideTask)
+                }
                 if let pid = state.windowToPID.removeValue(forKey: wid) {
+                    if state.pendingDeclinedHideByPID[pid]?.windowID == wid {
+                        state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                    }
                     state.hiddenWindowsByPID[pid]?.remove(wid)
                     if state.hiddenWindowsByPID[pid]?.isEmpty == true {
                         state.hiddenWindowsByPID.removeValue(forKey: pid)
@@ -233,16 +348,38 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                     }
                 }
             }
+            return tasks
+        }
+        for task in cancelledTasks {
+            task.cancel()
         }
     }
 
     public func miniaturize(windowID: WindowID) -> Bool {
+        miniaturize(windowID: windowID, fallbackOriginalFrame: nil)
+    }
+
+    public func miniaturize(windowID: WindowID, fallbackOriginalFrame: PersistedRect?) -> Bool {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         guard let pid = resolvePID(for: windowID), pid > 0, pid != selfPID else {
             return true
         }
 
-        let (incomingCopy, pidMapCopy) = lock.withLock { ($0.incomingWindowIDs, $0.windowToPID) }
+        // Always advance action epoch and cancel any delayed unminiaturize/hide-retry task BEFORE hiding so rapid
+        // A -> B -> C switches can never let a stale B task fire while Stage C is active.
+        let (incomingCopy, pidMapCopy, taskToCancel, retryTaskToCancel, expectedEpoch) = lock.withLock { state -> (Set<WindowID>, [WindowID: pid_t], Task<Void, Never>?, Task<Void, Never>?, UInt64) in
+            let nextEpoch = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            state.actionEpochByWindowID[windowID] = nextEpoch
+            let cancelledRestore = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
+            let cancelledHideRetry = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+            if state.pendingDeclinedHideByPID[pid]?.windowID == windowID {
+                state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+            }
+            return (state.incomingWindowIDs, state.windowToPID, cancelledRestore, cancelledHideRetry, nextEpoch)
+        }
+        taskToCancel?.cancel()
+        retryTaskToCancel?.cancel()
+
         let sharesAppWithIncomingStage = incomingCopy.contains { otherID in
             otherID != windowID && pidMapCopy[otherID] == pid
         }
@@ -270,21 +407,52 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             case .nonRegularOrTerminated:
                 return true
             case .hidden:
-                lock.withLock { state in
-                    state.hiddenPIDs.insert(pid)
-                    state.hiddenWindowsByPID[pid, default: []].insert(windowID)
-                }
+                markPIDHidden(pid, windowID: windowID)
                 return true
             case .declined:
-                // Fall through cleanly to per-window AX minimize without stealing activation or spinning RunLoop.
+                if frameParker != nil, axClient.isProcessTrusted() {
+                    if !shouldRouteAXAsynchronously {
+                        let axHid: Bool
+                        do {
+                            try axClient.setApplicationHidden(true, pid: pid)
+                            axHid = true
+                        } catch {
+                            axHid = false
+                        }
+                        let driverNowHidden = Self.performOnMainSync {
+                            driver.visibilityStatus(for: pid) == .hidden || driver.hideApplication(pid: pid)
+                        }
+                        if axHid || driverNowHidden {
+                            markPIDHidden(pid, windowID: windowID)
+                            return true
+                        }
+                    } else {
+                        let preResolvedOriginalFrame = resolveFallbackOriginalFrame(
+                            windowID: windowID,
+                            explicitFallback: fallbackOriginalFrame
+                        )
+                        scheduleDeclinedHideAXAndRetry(
+                            windowID: windowID,
+                            pid: pid,
+                            expectedEpoch: expectedEpoch,
+                            fallbackOriginalFrame: preResolvedOriginalFrame
+                        )
+                        return true
+                    }
+                }
+                // Fall through cleanly to per-window park/minimize without stealing activation or spinning RunLoop.
                 break
             }
         }
 
         // Same app owns windows in both stages (or app.hide() declined):
         // Prefer instant off-screen corner parking (`positionHidden`) to avoid macOS Dock minimize animations under SIP;
-        // fall back to `kAXMinimizedAttribute` only when no frame parker is configured or parking fails.
-        if hideSingleWindowViaParkOrMinimize(windowID: windowID, pid: pid) {
+        // fall back to `kAXMinimizedAttribute` only when no frame parker is configured.
+        if hideSingleWindowViaParkOrMinimize(
+            windowID: windowID,
+            pid: pid,
+            fallbackOriginalFrame: fallbackOriginalFrame
+        ) {
             return true
         }
 
@@ -295,37 +463,145 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         return false
     }
 
-    private func hideSingleWindowViaParkOrMinimize(windowID: WindowID, pid: pid_t) -> Bool {
+    private func hideSingleWindowViaParkOrMinimize(
+        windowID: WindowID,
+        pid: pid_t,
+        fallbackOriginalFrame: PersistedRect? = nil,
+        allowOutgoingRetryOnClampReject: Bool = false,
+        expectedEpoch: UInt64? = nil
+    ) -> Bool {
         if let frameParker {
+            if let expectedEpoch {
+                let stillEligible = lock.withLock { state in
+                    state.actionEpochByWindowID[windowID] == expectedEpoch
+                        && !state.incomingWindowIDs.contains(windowID)
+                }
+                guard stillEligible else {
+                    return true
+                }
+            }
             let mainProvidedFrame: PersistedRect? = originalFrameProvider.flatMap { provider in
                 guard Thread.isMainThread else { return nil }
                 return MainActor.assumeIsolated { provider(windowID) }
             }
+            let liveParker = frameParker as? LiveWindowFrameParker
+            let readLiveFrame = frameParker.readFrame(of: windowID)
+            let cleanMainProvided = mainProvidedFrame.flatMap { rect in
+                (liveParker?.isFrameCornerParked(rect.cgRect) == true) ? nil : rect
+            }
+            let cleanFallback = fallbackOriginalFrame.flatMap { rect in
+                (liveParker?.isFrameCornerParked(rect.cgRect) == true) ? nil : rect
+            }
+            let preferredNonLive = cleanMainProvided ?? cleanFallback
+            let cleanLiveFrame: PersistedRect? = {
+                guard let readLiveFrame else { return nil }
+                if let liveParker {
+                    if liveParker.isFrameCornerParked(readLiveFrame.cgRect) {
+                        return nil
+                    }
+                    if liveParker.isFrameClampedToBottomRightCorner(readLiveFrame.cgRect),
+                       let preferredNonLive,
+                       !liveParker.isFrameClampedToBottomRightCorner(preferredNonLive.cgRect) {
+                        return nil
+                    }
+                }
+                return readLiveFrame
+            }()
+            let epochSnapshot = lock.withLock { state -> UInt64 in
+                state.actionEpochByWindowID[windowID] ?? 0
+            }
             let capturedOriginalFrame = lock.withLock { $0.parkedFramesByWindowID[windowID] }
+                ?? cleanMainProvided
+                ?? cleanFallback
+                ?? cleanLiveFrame
                 ?? mainProvidedFrame
-                ?? frameParker.readFrame(of: windowID)
+                ?? fallbackOriginalFrame
+                ?? readLiveFrame
             if let capturedOriginalFrame {
+                let rejectedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
                 let parked: Bool
-                if let liveParker = frameParker as? LiveWindowFrameParker {
+                if let liveParker {
+                    let driver = self.appVisibilityDriver
+                    let client = self.axClient
                     parked = liveParker.parkOffscreen(
                         windowID: windowID,
                         pid: pid,
                         originalFrame: capturedOriginalFrame,
-                        avoidAdjacentDisplaySpill: true
+                        avoidAdjacentDisplaySpill: true,
+                        onRejectedByClamp: { [weak self] rejectedWID, rejectedPID in
+                            guard let self else {
+                                rejectedLock.withLock { $0 = true }
+                                return
+                            }
+                            let shouldRetryHide = self.lock.withLock { state -> Bool in
+                                rejectedLock.withLock { $0 = true }
+                                guard (state.actionEpochByWindowID[rejectedWID] ?? 0) == epochSnapshot else {
+                                    return false
+                                }
+                                state.parkedFramesByWindowID.removeValue(forKey: rejectedWID)
+                                guard allowOutgoingRetryOnClampReject,
+                                      Self.shouldAllowClampHideRetry(
+                                          state: state,
+                                          rejectedWID: rejectedWID,
+                                          rejectedPID: rejectedPID,
+                                          expectedEpoch: epochSnapshot
+                                      ) else {
+                                    return false
+                                }
+                                state.hiddenPIDs.insert(rejectedPID)
+                                state.hiddenWindowsByPID[rejectedPID, default: []].insert(rejectedWID)
+                                return true
+                            }
+                            guard shouldRetryHide else { return }
+                            let isRetryStillValid: @Sendable () -> Bool = { [weak self] in
+                                guard let self else { return false }
+                                return self.lock.withLock { state in
+                                    Self.shouldAllowClampHideRetry(
+                                        state: state,
+                                        rejectedWID: rejectedWID,
+                                        rejectedPID: rejectedPID,
+                                        expectedEpoch: epochSnapshot
+                                    )
+                                }
+                            }
+                            if Thread.isMainThread {
+                                MainActor.assumeIsolated { _ = driver.hideApplication(pid: rejectedPID) }
+                            } else {
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated {
+                                        guard isRetryStillValid() else { return }
+                                        _ = driver.hideApplication(pid: rejectedPID)
+                                    }
+                                }
+                            }
+                            if isRetryStillValid() && client.isProcessTrusted() {
+                                try? client.setApplicationHidden(true, pid: rejectedPID)
+                            }
+                        }
                     )
                 } else {
                     parked = frameParker.parkOffscreen(windowID: windowID, originalFrame: capturedOriginalFrame)
                 }
                 if parked {
-                    lock.withLock { state in
+                    let didRecordPark = lock.withLock { state -> Bool in
+                        guard !rejectedLock.withLock({ $0 }) else {
+                            return false
+                        }
+                        if let expectedEpoch, state.actionEpochByWindowID[windowID] != expectedEpoch {
+                            return false
+                        }
                         state.parkedFramesByWindowID[windowID] = capturedOriginalFrame
                         state.minimizedWindows.remove(windowID)
                         state.hiddenWindowsByPID[pid]?.remove(windowID)
                         if state.hiddenWindowsByPID[pid]?.isEmpty == true {
                             state.hiddenWindowsByPID.removeValue(forKey: pid)
+                            state.hiddenPIDs.remove(pid)
                         }
+                        return true
                     }
-                    return true
+                    if didRecordPark {
+                        return true
+                    }
                 }
             }
             // Zero Dock occupation rule: when frameParker is present (live macOS runtime),
@@ -345,6 +621,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 state.hiddenWindowsByPID[pid]?.remove(windowID)
                 if state.hiddenWindowsByPID[pid]?.isEmpty == true {
                     state.hiddenWindowsByPID.removeValue(forKey: pid)
+                    state.hiddenPIDs.remove(pid)
                 }
                 return next
             }
@@ -373,6 +650,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 state.hiddenWindowsByPID[pid]?.remove(windowID)
                 if state.hiddenWindowsByPID[pid]?.isEmpty == true {
                     state.hiddenWindowsByPID.removeValue(forKey: pid)
+                    state.hiddenPIDs.remove(pid)
                 }
             }
             return true
@@ -391,11 +669,16 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             return true
         }
 
-        let (wasMinimized, parkedFrame, siblingsToHide, syncRestore, expectedEpoch) = lock.withLock { state -> (Bool, PersistedRect?, [WindowID], Bool, UInt64) in
+        let (wasMinimized, parkedFrame, siblingsToHide, syncRestore, expectedEpoch, priorRestoreTask, priorHideRetryTask, wasTrackedHidden) = lock.withLock { state -> (Bool, PersistedRect?, [WindowID], Bool, UInt64, Task<Void, Never>?, Task<Void, Never>?, Bool) in
             let nextEpoch = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
             state.actionEpochByWindowID[windowID] = nextEpoch
+            let prevTask = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
+            let prevHideRetryTask = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
             let wasMin = state.minimizedWindows.remove(windowID) != nil
             let parked = state.parkedFramesByWindowID.removeValue(forKey: windowID)
+            let trackedHidden = state.hiddenPIDs.contains(pid)
+                || (state.hiddenWindowsByPID[pid]?.contains(windowID) == true)
             state.hiddenWindowsByPID[pid]?.remove(windowID)
             if state.hiddenWindowsByPID[pid]?.isEmpty == true {
                 state.hiddenWindowsByPID.removeValue(forKey: pid)
@@ -405,8 +688,10 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             if remainingHidden.isEmpty || siblings.isEmpty {
                 state.hiddenPIDs.remove(pid)
             }
-            return (wasMin, parked, siblings.sorted { $0.rawValue < $1.rawValue }, state.synchronousRestoreMode, nextEpoch)
+            return (wasMin, parked, siblings.sorted { $0.rawValue < $1.rawValue }, state.synchronousRestoreMode, nextEpoch, prevTask, prevHideRetryTask, trackedHidden)
         }
+        priorRestoreTask?.cancel()
+        priorHideRetryTask?.cancel()
 
         let driver = self.appVisibilityDriver
         let wasAppHidden = Self.performOnMainSync { () -> Bool in
@@ -416,9 +701,14 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
             return false
         }
-        if wasAppHidden && axClient.isProcessTrusted() && shouldRouteAXAsynchronously {
+        if (wasAppHidden || wasTrackedHidden) && axClient.isProcessTrusted() && shouldRouteAXAsynchronously {
             dispatchAX(for: pid) { [weak self, axClient] in
-                guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                guard let self else { return }
+                let canUnhide = self.lock.withLock { state in
+                    state.actionEpochByWindowID[windowID] == expectedEpoch
+                        && !state.hiddenPIDs.contains(pid)
+                }
+                guard canUnhide else {
                     return
                 }
                 try? axClient.setApplicationHidden(false, pid: pid)
@@ -426,7 +716,12 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         }
 
         for sibling in siblingsToHide {
-            _ = hideSingleWindowViaParkOrMinimize(windowID: sibling, pid: pid)
+            let siblingFallback = resolveFallbackOriginalFrame(windowID: sibling, explicitFallback: nil)
+            _ = hideSingleWindowViaParkOrMinimize(
+                windowID: sibling,
+                pid: pid,
+                fallbackOriginalFrame: siblingFallback
+            )
         }
 
         lock.withLock { state in
@@ -436,6 +731,10 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         }
 
         var restoredParkRect: PersistedRect?
+        let fallbackRect = resolveFallbackOriginalFrame(
+            windowID: windowID,
+            explicitFallback: fallbackOriginalFrame
+        )
         if let frameParker {
             let restoreWithParker: (PersistedRect) -> Void = { rect in
                 if let liveParker = frameParker as? LiveWindowFrameParker {
@@ -448,13 +747,13 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 restoredParkRect = parkedFrame
                 restoreWithParker(parkedFrame)
             } else if let liveParker = frameParker as? LiveWindowFrameParker,
-                      let liveFrame = frameParker.readFrame(of: windowID)?.cgRect,
-                      liveParker.isFrameCornerParked(liveFrame) {
-                let mainProvidedFrame: PersistedRect? = originalFrameProvider.flatMap { provider in
-                    guard Thread.isMainThread else { return nil }
-                    return MainActor.assumeIsolated { provider(windowID) }
-                }
-                if let recoveryFrame = fallbackOriginalFrame ?? mainProvidedFrame {
+                      let liveFrame = frameParker.readFrame(of: windowID)?.cgRect {
+                let needsBottomRightRescue = fallbackRect.map { recovery in
+                    liveParker.isFrameClampedToBottomRightCorner(liveFrame)
+                        && !liveParker.isFrameClampedToBottomRightCorner(recovery.cgRect)
+                } ?? false
+                if (liveParker.isFrameCornerParked(liveFrame) || needsBottomRightRescue),
+                   let recoveryFrame = fallbackRect {
                     restoredParkRect = recoveryFrame
                     restoreWithParker(recoveryFrame)
                 }
@@ -487,39 +786,309 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
         } else if axClient.isProcessTrusted() && shouldRouteAXAsynchronously {
             // Rescue windows left minimized on disk/Dock from earlier sessions, and re-apply parked-frame
-            // recovery once an unhidden process finishes rebuilding its AX tree.
-            let delayMs = wasAppHidden ? 140 : 0
+            // recovery once an unhidden process finishes rebuilding its AX tree across bounded retries.
+            let configuredUnhideDelays = lock.withLock { $0.unhideRestoreRetryDelaysMs }
+            let retryDelaysMs: [Int] = (wasAppHidden || wasTrackedHidden || restoredParkRect != nil)
+                ? (configuredUnhideDelays.isEmpty ? [140, 180, 280, 450] : configuredUnhideDelays)
+                : (fallbackRect != nil ? [0, 140] : [0])
             let finalRestoredParkRect = restoredParkRect
+            let fallbackRecoveryRect = fallbackRect
+            let liveParkerForCheck = frameParker as? LiveWindowFrameParker
             let registry = axThreadRegistry
             let client = self.axClient
             let stateLock = self.lock
-            Task.detached(priority: .userInitiated) { [weak self] in
-                if delayMs > 0 {
-                    try? await Task.sleep(for: .milliseconds(delayMs))
+            let delayedTask = Task.detached(priority: .userInitiated) { [weak self] in
+                enum StepOutcome: Sendable {
+                    case completed
+                    case retryNeeded
                 }
-                let operation: @Sendable () -> Void = {
-                    guard stateLock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
-                        return
+
+                for delayMs in retryDelaysMs {
+                    if delayMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
                     }
-                    if let snapshot = try? client.readWindowSnapshot(pid: pid, windowID: windowID) {
+                    guard !Task.isCancelled else { break }
+                    let canContinue = stateLock.withLock { state in
+                        state.actionEpochByWindowID[windowID] == expectedEpoch
+                            && !state.hiddenPIDs.contains(pid)
+                    }
+                    guard canContinue else { break }
+
+                    let performStep: @Sendable () -> StepOutcome = {
+                        let canApply = stateLock.withLock { state in
+                            state.actionEpochByWindowID[windowID] == expectedEpoch
+                                && !state.hiddenPIDs.contains(pid)
+                        }
+                        guard canApply else {
+                            return .completed
+                        }
+                        guard let snapshot = try? client.readWindowSnapshot(pid: pid, windowID: windowID) else {
+                            return .retryNeeded
+                        }
                         if snapshot.isMinimized {
                             try? client.setMinimized(false, pid: pid, windowID: windowID)
                         }
+                        let targetRect: CGRect?
                         if let rect = finalRestoredParkRect {
-                            _ = try? client.setWindowFrame(rect.cgRect, pid: pid, windowID: windowID)
+                            targetRect = rect.cgRect
+                        } else if let fallbackRecoveryRect, let liveParkerForCheck {
+                            let isStuckParked = liveParkerForCheck.isFrameCornerParked(snapshot.frame)
+                                || (liveParkerForCheck.isFrameClampedToBottomRightCorner(snapshot.frame)
+                                    && !liveParkerForCheck.isFrameClampedToBottomRightCorner(fallbackRecoveryRect.cgRect))
+                            targetRect = isStuckParked ? fallbackRecoveryRect.cgRect : nil
+                        } else {
+                            targetRect = nil
                         }
+                        if let targetRect {
+                            let needsMove = abs(snapshot.frame.origin.x - targetRect.origin.x) > 2.0
+                                || abs(snapshot.frame.origin.y - targetRect.origin.y) > 2.0
+                                || abs(snapshot.frame.width - targetRect.width) > 2.0
+                                || abs(snapshot.frame.height - targetRect.height) > 2.0
+                            if needsMove {
+                                guard let applied = try? client.setWindowFrame(targetRect, pid: pid, windowID: windowID) else {
+                                    return .retryNeeded
+                                }
+                                let closeEnough = abs(applied.origin.x - targetRect.origin.x) <= 4.0
+                                    && abs(applied.origin.y - targetRect.origin.y) <= 4.0
+                                    && abs(applied.width - targetRect.width) <= 4.0
+                                    && abs(applied.height - targetRect.height) <= 4.0
+                                return closeEnough ? .completed : .retryNeeded
+                            }
+                        }
+                        return .completed
+                    }
+
+                    let outcome: StepOutcome
+                    if let registry {
+                        do {
+                            outcome = try await registry.schedule(for: pid) {
+                                performStep()
+                            }
+                        } catch AXClientError.processInCooldown, AXClientError.threadStopped, AXClientError.accessibilityNotTrusted {
+                            outcome = .completed
+                        } catch {
+                            outcome = .retryNeeded
+                        }
+                    } else if let self {
+                        outcome = await withCheckedContinuation { cont in
+                            self.fallbackAXQueue.async {
+                                cont.resume(returning: performStep())
+                            }
+                        }
+                    } else {
+                        outcome = .completed
+                    }
+
+                    if outcome == .completed {
+                        break
                     }
                 }
-                if let registry {
-                    _ = try? await registry.schedule(for: pid) {
-                        operation()
+                self?.lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
                     }
-                } else if let self {
-                    self.fallbackAXQueue.async(execute: operation)
+                }
+            }
+            let prev = lock.withLock { state -> Task<Void, Never>? in
+                guard state.actionEpochByWindowID[windowID] == expectedEpoch else {
+                    return delayedTask
+                }
+                let previous = state.pendingRestoreTasksByWindowID[windowID]
+                state.pendingRestoreTasksByWindowID[windowID] = delayedTask
+                return previous
+            }
+            prev?.cancel()
+        }
+        return true
+    }
+
+    private func resolveFallbackOriginalFrame(
+        windowID: WindowID,
+        explicitFallback: PersistedRect?
+    ) -> PersistedRect? {
+        if let explicitFallback {
+            return explicitFallback
+        }
+        guard let provider = originalFrameProvider, Thread.isMainThread else {
+            return nil
+        }
+        return MainActor.assumeIsolated { provider(windowID) }
+    }
+
+    private func markPIDHidden(_ pid: pid_t, windowID: WindowID) {
+        let extraCancelledTasks = lock.withLock { state -> [Task<Void, Never>] in
+            state.hiddenPIDs.insert(pid)
+            state.hiddenWindowsByPID[pid, default: []].insert(windowID)
+            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+            var tasks: [Task<Void, Never>] = []
+            if let retryTask = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID) {
+                tasks.append(retryTask)
+            }
+            for (otherWID, otherPID) in state.windowToPID where otherPID == pid && otherWID != windowID && !state.incomingWindowIDs.contains(otherWID) {
+                state.actionEpochByWindowID[otherWID] = (state.actionEpochByWindowID[otherWID] ?? 0) &+ 1
+                if let task = state.pendingRestoreTasksByWindowID.removeValue(forKey: otherWID) {
+                    tasks.append(task)
+                }
+                if let retry = state.pendingHideRetryTasksByWindowID.removeValue(forKey: otherWID) {
+                    tasks.append(retry)
+                }
+            }
+            return tasks
+        }
+        for task in extraCancelledTasks {
+            task.cancel()
+        }
+    }
+
+    private func scheduleDeclinedHideAXAndRetry(
+        windowID: WindowID,
+        pid: pid_t,
+        expectedEpoch: UInt64,
+        fallbackOriginalFrame: PersistedRect?
+    ) {
+        markPIDHidden(pid, windowID: windowID)
+        let delays = lock.withLock { state -> [Int] in
+            state.pendingDeclinedHideByPID[pid] = PendingDeclinedHide(
+                windowID: windowID,
+                expectedEpoch: expectedEpoch,
+                fallbackOriginalFrame: fallbackOriginalFrame
+            )
+            return state.declinedHideRetryDelaysMs.isEmpty ? [60, 120, 220, 350] : state.declinedHideRetryDelaysMs
+        }
+        let axClient = self.axClient
+        let driver = self.appVisibilityDriver
+        dispatchAX(for: pid) { [weak self, axClient] in
+            guard let self else { return }
+            let stillPendingHide = self.lock.withLock { state in
+                state.actionEpochByWindowID[windowID] == expectedEpoch
+                    && state.hiddenPIDs.contains(pid)
+            }
+            guard stillPendingHide else { return }
+            try? axClient.setApplicationHidden(true, pid: pid)
+        }
+        let retryTask = Task.detached(priority: .userInitiated) { [weak self] in
+            enum RetryStatus: Sendable {
+                case hidden
+                case notRunningOrNonRegular
+                case stillVisible
+            }
+
+            for (idx, delayMs) in delays.enumerated() {
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+                guard let self, !Task.isCancelled else { return }
+                let shouldProceed = self.lock.withLock { state in
+                    state.actionEpochByWindowID[windowID] == expectedEpoch
+                        && state.hiddenPIDs.contains(pid)
+                        && !state.incomingWindowIDs.contains(windowID)
+                }
+                guard shouldProceed else {
+                    self.lock.withLock { state in
+                        if state.pendingDeclinedHideByPID[pid]?.windowID == windowID
+                            && state.pendingDeclinedHideByPID[pid]?.expectedEpoch == expectedEpoch {
+                            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                        }
+                    }
+                    return
+                }
+
+                let status = await MainActor.run { () -> RetryStatus in
+                    switch driver.visibilityStatus(for: pid) {
+                    case .notRunningOrNonRegular:
+                        return .notRunningOrNonRegular
+                    case .hidden:
+                        return .hidden
+                    case .visible:
+                        return driver.hideApplication(pid: pid) ? .hidden : .stillVisible
+                    }
+                }
+
+                enum StepAction: Sendable {
+                    case finishWithoutParking
+                    case retryNext
+                    case parkFallback
+                }
+
+                let action = self.lock.withLock { state -> StepAction in
+                    let isFinalStep = (idx + 1) >= delays.count
+                    let validEpoch = state.actionEpochByWindowID[windowID] == expectedEpoch
+                    switch status {
+                    case .hidden:
+                        if validEpoch {
+                            state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                        }
+                        if state.pendingDeclinedHideByPID[pid]?.expectedEpoch == expectedEpoch {
+                            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                        }
+                        return .finishWithoutParking
+                    case .notRunningOrNonRegular:
+                        if validEpoch {
+                            state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                        }
+                        if state.pendingDeclinedHideByPID[pid]?.expectedEpoch == expectedEpoch {
+                            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                        }
+                        state.hiddenWindowsByPID[pid]?.remove(windowID)
+                        if state.hiddenWindowsByPID[pid]?.isEmpty == true {
+                            state.hiddenWindowsByPID.removeValue(forKey: pid)
+                            state.hiddenPIDs.remove(pid)
+                        }
+                        return .finishWithoutParking
+                    case .stillVisible:
+                        guard validEpoch,
+                              state.hiddenPIDs.contains(pid),
+                              !state.incomingWindowIDs.contains(windowID) else {
+                            if state.pendingDeclinedHideByPID[pid]?.expectedEpoch == expectedEpoch {
+                                state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                            }
+                            return .finishWithoutParking
+                        }
+                        if !isFinalStep {
+                            return .retryNext
+                        }
+                        state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                        if state.pendingDeclinedHideByPID[pid]?.expectedEpoch == expectedEpoch {
+                            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                        }
+                        return .parkFallback
+                    }
+                }
+
+                switch action {
+                case .finishWithoutParking:
+                    return
+                case .retryNext:
+                    self.dispatchAX(for: pid) { [weak self, axClient] in
+                        guard let self else { return }
+                        let stillPending = self.lock.withLock { state in
+                            state.actionEpochByWindowID[windowID] == expectedEpoch
+                                && state.hiddenPIDs.contains(pid)
+                        }
+                        guard stillPending else { return }
+                        try? axClient.setApplicationHidden(true, pid: pid)
+                    }
+                case .parkFallback:
+                    _ = self.hideSingleWindowViaParkOrMinimize(
+                        windowID: windowID,
+                        pid: pid,
+                        fallbackOriginalFrame: fallbackOriginalFrame,
+                        allowOutgoingRetryOnClampReject: true,
+                        expectedEpoch: expectedEpoch
+                    )
+                    return
                 }
             }
         }
-        return true
+        let previousRetry = lock.withLock { state -> Task<Void, Never>? in
+            guard state.actionEpochByWindowID[windowID] == expectedEpoch else {
+                return retryTask
+            }
+            let prev = state.pendingHideRetryTasksByWindowID[windowID]
+            state.pendingHideRetryTasksByWindowID[windowID] = retryTask
+            return prev
+        }
+        previousRetry?.cancel()
     }
 
     private var shouldRouteAXAsynchronously: Bool {
@@ -547,6 +1116,24 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             return lookedUp
         }
         return nil
+    }
+
+    private static func shouldAllowClampHideRetry(
+        state: State,
+        rejectedWID: WindowID,
+        rejectedPID: pid_t,
+        expectedEpoch: UInt64
+    ) -> Bool {
+        guard (state.actionEpochByWindowID[rejectedWID] ?? 0) == expectedEpoch else {
+            return false
+        }
+        guard !state.incomingWindowIDs.contains(rejectedWID),
+              !state.incomingWindowIDs.contains(where: { otherWID in
+                  otherWID != rejectedWID && state.windowToPID[otherWID] == rejectedPID
+              }) else {
+            return false
+        }
+        return true
     }
 
     @discardableResult

@@ -119,7 +119,7 @@ public struct StagesSettingsPanel: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(index == 0)
-                                .help(L10n.string("settings.stages.move_up", language: language))
+                                .compactHoverTooltip(L10n.string("settings.stages.move_up", language: language), placement: .top)
 
                                 Button {
                                     viewModel.moveStage(id: stage.id, delta: 1)
@@ -129,7 +129,7 @@ public struct StagesSettingsPanel: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .disabled(index >= stages.count - 1)
-                                .help(L10n.string("settings.stages.move_down", language: language))
+                                .compactHoverTooltip(L10n.string("settings.stages.move_down", language: language), placement: .top)
 
                                 Picker(
                                     "",
@@ -211,10 +211,12 @@ public struct StagesSettingsPanel: View {
                             .tag(StagesBarPreviewStyle.list)
                         Text(L10n.string("settings.stages.bar_preview_thumbnails", language: language))
                             .tag(StagesBarPreviewStyle.thumbnails)
+                        Text(L10n.string("stagesbar.preview_style.collage", language: language))
+                            .tag(StagesBarPreviewStyle.collage)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 220)
+                    .frame(maxWidth: 280)
                 }
 
                 Toggle(
@@ -460,6 +462,10 @@ public struct WorkspacesSettingsPanel: View {
                         }
                     )
                 )
+
+                BrowserTabsLivePreviewCard(language: language) {
+                    viewModel.openAutomationSystemSettings()
+                }
 
                 Toggle(
                     L10n.string("settings.workspaces.launch_missing_apps", language: language),

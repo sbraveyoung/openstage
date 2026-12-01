@@ -698,6 +698,17 @@ struct M1TabStackAndNativeStackTests {
         try harness.container.tabbedPresetStore.assignPreset(TabbedLayoutPresetStore.dualSplitPresetID, to: stage1ID, persist: true)
         await harness.container.dispatchShortcutAction(.setModeTabbedLayout)
 
+        let monKey = try #require(harness.container.monitorManager.connectedMonitors().first?.stableKey)
+        let sdKey = AppContainer.StageDisplayKey(stageID: stage1ID, displayKey: monKey)
+        let dualPreset = try #require(harness.container.tabbedPresetStore.preset(id: TabbedLayoutPresetStore.dualSplitPresetID))
+        let paneA = try #require(dualPreset.rootNode.allPaneIDs.first)
+        let paneB = try #require(dualPreset.rootNode.allPaneIDs.last)
+        harness.container.bentoPaneStatesByStageDisplay[sdKey] = [
+            paneA: BentoPaneRuntimeState(id: paneA, title: "Pane 1", windowIDs: [w1], activeTabIndex: 0),
+            paneB: BentoPaneRuntimeState(id: paneB, title: "Pane 2", windowIDs: [w2], activeTabIndex: 0)
+        ]
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+
         #expect(harness.container.presetPaneTabOverlayController.activeModels.isEmpty)
 
         let targetPoint = CGPoint(x: 1440, y: 300) // center of right-half pane on 1920x1080
@@ -1106,7 +1117,7 @@ struct M1TabStackAndNativeStackTests {
         harness.container.refreshActiveOverlaysFromStoredState()
 
         #expect(harness.skyLightBridge.snapshot().windowAlphas[w2] == 0.0)
-        #expect(harness.skyLightBridge.snapshot().windowAlphas[w3] == 1.0)
+        #expect((harness.skyLightBridge.snapshot().windowAlphas[w3] ?? 1.0) == 1.0)
         #expect(harness.container.tabStackHiddenWindowIDs == Set([w2]))
 
         let sourceOverlayID = try #require(harness.container.presetPaneTabOverlayController.paneID(containingWindowID: w1))

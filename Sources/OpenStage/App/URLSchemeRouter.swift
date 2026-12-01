@@ -28,12 +28,12 @@ public enum SettingsPanelRoute: String, CaseIterable, Codable, Sendable {
 
         switch normalized {
         case "general", "core": return .general
-        case "stages": return .stages
+        case "stages", "stagestrip": return .stages
         case "workspaces", "automation": return .workspaces
-        case "snapwheel": return .snapWheel
+        case "snapwheel", "snapdeck": return .snapWheel
         case "switcher": return .switcher
-        case "bentobox": return .bentoBox
-        case "tiling": return .tiling
+        case "bentobox", "tabstack": return .bentoBox
+        case "tiling", "tilegrid": return .tiling
         case "aistaging": return .aiStaging
         case "apps": return .apps
         case "excludeapps", "exceptions": return .excludeApps
@@ -181,7 +181,7 @@ public struct URLSchemeRouter: Sendable {
             return try parseSettings(pathSegments: pathSegments, query: query)
         case "stage":
             return try parseStage(pathSegments: pathSegments, query: query)
-        case "stages-bar", "stagesbar":
+        case "stages-bar", "stagesbar", "stage-strip", "stagestrip":
             return try parseStagesBar(pathSegments: pathSegments)
         case "workspace":
             return try parseWorkspace(pathSegments: pathSegments, query: query)
@@ -189,13 +189,13 @@ public struct URLSchemeRouter: Sendable {
             return try parseSnap(pathSegments: pathSegments, query: query)
         case "tile":
             return try parseTile(pathSegments: pathSegments)
-        case "tiling":
+        case "tiling", "tile-grid", "tilegrid":
             return try parseTiling(pathSegments: pathSegments)
         case "layout":
             return try parseLayout(pathSegments: pathSegments, query: query)
         case "switcher":
             return try parseSwitcher(pathSegments: pathSegments, query: query)
-        case "snap-wheel", "snapwheel":
+        case "snap-wheel", "snapwheel", "snap-deck", "snapdeck":
             return try parseSnapWheel(pathSegments: pathSegments)
         case "ai-staging", "aistaging":
             return try parseAIStaging(pathSegments: pathSegments, query: query)
@@ -504,9 +504,9 @@ public struct URLSchemeRouter: Sendable {
         switch normalized {
         case "native":
             return .native
-        case "bentobox", "bento":
+        case "bentobox", "bento", "tilegrid":
             return .bentoBox
-        case "tabbedlayout", "tabbed":
+        case "tabbedlayout", "tabbed", "tabstack":
             return .tabbedLayout
         default:
             return nil

@@ -783,7 +783,7 @@ struct M2CoreVisibilityLayoutHardeningTests {
         }
         #expect(harness.container.tileAnimator.isAnimating == false)
 
-        for _ in 0..<120 where harness.axClient.raisedWindows.count < raisesBeforeConverge + 2 {
+        for _ in 0..<120 where harness.axClient.raisedWindows.count < raisesBeforeConverge + 2 || harness.axClient.raisedWindows.last != w3 {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(harness.axClient.raisedWindows.count >= raisesBeforeConverge + 2)
@@ -797,7 +797,7 @@ struct M2CoreVisibilityLayoutHardeningTests {
             await Task.yield()
         }
         #expect(harness.container.tileAnimator.isAnimating == false)
-        for _ in 0..<120 where harness.axClient.raisedWindows.count < tabbedRaisesBefore + 2 {
+        for _ in 0..<120 where harness.axClient.raisedWindows.count < tabbedRaisesBefore + 2 || harness.axClient.raisedWindows.last != w3 {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(harness.axClient.raisedWindows.count >= tabbedRaisesBefore + 2)

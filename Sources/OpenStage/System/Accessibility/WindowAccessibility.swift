@@ -27,6 +27,10 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         self.pidLookup = pidLookup
     }
 
+    public var usesLiveAXClient: Bool {
+        axClient is LiveAXClient
+    }
+
     public func registerWindows(_ snapshots: [AXWindowSnapshot]) {
         windowToPIDLock.withLock { map in
             for snapshot in snapshots {
@@ -53,6 +57,16 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         }
         registerWindows(snapshots)
         return snapshots
+    }
+
+    public func readWindowSnapshot(windowID: WindowID, pid explicitPID: pid_t? = nil) async throws -> AXWindowSnapshot? {
+        let pid = try explicitPID ?? resolvePID(for: windowID)
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        registerWindow(windowID, pid: pid)
+        let client = self.axClient
+        return try await scheduler.schedule(for: pid) {
+            try client.readWindowSnapshot(pid: pid, windowID: windowID)
+        }
     }
 
     public func applyFrame(_ frame: CGRect, to windowID: WindowID, animated: Bool = false) async throws -> AXMutationResult {

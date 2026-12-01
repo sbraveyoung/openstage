@@ -6,6 +6,7 @@ APP_PATH="$ROOT_DIR/build/OpenStage.app"
 OUTPUT_PATH="$ROOT_DIR/build/OpenStage.dmg"
 VOL_NAME="OpenStage"
 REBUILD_APP=0
+CUSTOM_APP_PATH=0
 
 usage() {
     cat <<'EOF'
@@ -21,6 +22,7 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             APP_PATH="$2"
+            CUSTOM_APP_PATH=1
             shift 2
             ;;
         --output|-o)
@@ -55,7 +57,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$REBUILD_APP" == "1" || ! -d "$APP_PATH" ]]; then
+if [[ "$REBUILD_APP" == "1" || ( "$CUSTOM_APP_PATH" == "0" && ! -d "$APP_PATH" ) ]]; then
     echo "==> OpenStage.app missing or --rebuild requested; invoking scripts/build_app.sh..."
     "$ROOT_DIR/scripts/build_app.sh"
 fi
@@ -106,5 +108,22 @@ fi
 
 echo "==> Verifying DMG image integrity..."
 hdiutil verify "$OUTPUT_PATH"
+
+DMG_SIGNING_IDENTITY="${OPENSTAGE_SIGNING_IDENTITY:-}"
+if [[ -z "$DMG_SIGNING_IDENTITY" ]]; then
+    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Development:'; do
+        LINE="$(printf '%s\n' "$IDENTITIES" | grep -F "$pattern" | head -n 1 || true)"
+        if [[ -n "$LINE" ]]; then
+            DMG_SIGNING_IDENTITY="$(printf '%s\n' "$LINE" | awk '{ print $2 }')"
+            break
+        fi
+    done
+fi
+if [[ -n "$DMG_SIGNING_IDENTITY" && "$DMG_SIGNING_IDENTITY" != "-" ]]; then
+    echo "==> Signing DMG with identity $DMG_SIGNING_IDENTITY..."
+    codesign --force --timestamp --sign "$DMG_SIGNING_IDENTITY" "$OUTPUT_PATH"
+    codesign --verify --strict "$OUTPUT_PATH"
+fi
 
 echo "==> Packaged and verified: $OUTPUT_PATH"

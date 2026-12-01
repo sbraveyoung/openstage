@@ -622,7 +622,7 @@ public final class WindowBehaviorRules: WindowLayoutEligibility, @unchecked Send
             case .regex:
                 if rule.titlePattern.isEmpty {
                     matchesTitle = false
-                } else if let regex = try? NSRegularExpression(pattern: rule.titlePattern, options: []) {
+                } else if let regex = Self.compiledRegex(for: rule.titlePattern) {
                     let range = NSRange(candidate.title.startIndex..<candidate.title.endIndex, in: candidate.title)
                     matchesTitle = regex.firstMatch(in: candidate.title, options: [], range: range) != nil
                 } else {
@@ -651,6 +651,22 @@ public final class WindowBehaviorRules: WindowLayoutEligibility, @unchecked Send
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
+    }
+
+    private static let compiledRegexCache = OSAllocatedUnfairLock<[String: NSRegularExpression?]>(initialState: [:])
+
+    private static func compiledRegex(for pattern: String) -> NSRegularExpression? {
+        if let cached = compiledRegexCache.withLock({ $0[pattern] }) {
+            return cached
+        }
+        let compiled = try? NSRegularExpression(pattern: pattern, options: [])
+        compiledRegexCache.withLock { cache in
+            if cache.count >= 128 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[pattern] = compiled
+        }
+        return compiled
     }
 
     private static func matchKindRank(_ kind: WindowTitleMatchKindRecord) -> Int {

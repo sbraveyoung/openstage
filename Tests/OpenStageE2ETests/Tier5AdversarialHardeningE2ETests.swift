@@ -248,7 +248,7 @@ struct Tier5AdversarialHardeningE2ETests {
             let bodyData = try #require(req.httpBody)
             let bodyDict = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
             #expect(bodyDict["input"] as? String == "ping")
-            #expect(bodyDict["max_output_tokens"] as? Int == 1)
+            #expect(bodyDict["max_output_tokens"] as? Int == 16)
             #expect(bodyDict["messages"] == nil)
             #expect(bodyDict["max_tokens"] == nil)
         }

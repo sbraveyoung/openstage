@@ -26,15 +26,15 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 
 ---
 
-## Core Features (Phases 1–6)
+## Core Features
 
 ### 1. Stages & Multi-Display Switching
-- **Instant Multi-Monitor Stages (`⌥1–9`)**: Named workspaces spanning all connected displays at once with zero slide animation.
+- **Instant Multi-Monitor Stages (`⌥1–5` default, `1–9` configurable)**: Named workspaces spanning all connected displays at once with zero slide animation.
 - **Clean Window Stashing**: Inactive windows wait in private macOS Spaces (with automatic graceful degradation fallback and `WindowStashWatchdog` crash rescue) rather than parking at screen corners.
 - **Native Spaces Compatibility**: Supports native macOS Spaces inside a Stage, plus **Pinned Displays** that stay visible across Stage switches.
-- **Cross-Stage Window Sharing**: Per-window `Show in Stages / All Stages` membership with independent per-stage frames, plus `⌥`-drag sharing directly on the **Stages Bar** (`⌥↑`).
+- **Cross-Stage Window Sharing**: Per-window `Show in Stages / All Stages` membership with independent per-stage frames, plus `⌥`-drag sharing directly on the **StageStrip** (`⌥↑`).
 
-### 2. Per-Monitor Window Modes (`Enhanced Native` / `TabStack` / `Bento Box`)
+### 2. Per-Monitor Window Modes (`Enhanced Native` / `TabStack` / `TileGrid`)
 - **TabStack**: Resizable BSP/preset pane tree with multi-app tabbed panes:
   - Full-pane frosted placeholder for empty panes (`Drag a window here` + `Launch app here`).
   - Dual-target drag overlay (`Join as Tab`, dashed `Drop to Swap`, live edge `Split %` preview, and `Source: Pane Closes` hint).
@@ -46,17 +46,17 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 - **NativeStack**: `⌥`-drag or hover-delay floating tab stacks inside `Enhanced Native`, 2-tab in-stack `Split View` with ratio resize, and lossless `TabStack ↔ Native` mode switching.
 - **Layout Picker & New Window Placement**: Wireframe previews with per-layout shortcuts and configurable placement (`Automatic`, `Active Pane`, `Adjacent Pane`, `Own Pane`).
 
-### 3. Snap Zones, Radial Snap Wheel & Window Behavior
+### 3. Snap Zones, Rectangular SnapDeck & Window Behavior
 - **17 Snap Zones**: Halves, quarters, thirds, two-thirds (`⌃⌥Q` / `⌃⌥Y` / `⌃⌥W`), center (`⌃⌥C`), maximize (`⌃⌥↩`), and almost maximize (`⌃⌥R`).
-- **Radial Snap Wheel (`⌃⌥;` / 4-finger tap / middle-click)**:
-  - Dual-ring frosted glass (or Classic obsidian) wheel with crisp pure-white linear icons, Force Touch haptics, and a live bottom action description + shortcut keycap capsule.
-  - Adapts automatically in **TabStack** mode: inner ring switches to 8-way directional move-into-pane arrows, and 12 o'clock `Maximize` becomes reversible `Zoom / Restore Pane`.
-  - Merged `Send to…` sector combining Stages and connected displays.
+- **Rectangular SnapDeck (`⌃⌥;` / 4-finger tap / middle-click)**:
+  - Liquid-glass (or Classic obsidian) rectangular matrix card panel (screen 3×3 spatial grid + 2×4 quick-action dock + inline bottom submenu drawer) with a live target-window & Stage header, crisp linear icons, Force Touch haptics, and shortcut keycap pills.
+  - Adapts automatically in **TabStack** mode: the screen matrix switches to 8-way directional move-into-pane arrows, and top-center becomes reversible `Zoom / Restore Pane`.
+  - Merged `Send to…` drawer combining Stages and connected displays.
 - **Window Behavior Rules**: Floating per-window popover (`Automatic`, `Manage in Layout`, `Keep Floating`) with persistent app/window rules.
 
 ### 4. Stage-Aware `⌘Tab` Switcher (Optional)
 - Off by default; cleanly intercepts and restores native `⌘Tab` via `SymbolicHotKeyGuard`, or rebinds to any Tab combo (such as `⌃Tab`).
-- Groups windows by Stage in Stages Bar order; live fuzzy search across window titles, running apps, and non-running apps (`Open in <Stage>`).
+- Groups windows by Stage in StageStrip order; live fuzzy search across window titles, running apps, and non-running apps (`Open in <Stage>`).
 - `⌘⌥B` **Bring Here**, `⌘1–9` direct Stage jump, `⌘⌥G` grouping (`All` / `Stage` / `App` / `Display`), `Visible Spaces Only`, launch thumbnail pre-warming, `Background tint` slider, `Keep Open (⌥)` pin, and `Needs attention` badge when closing unsaved documents.
 
 ### 5. Multi-Display Continuity & Saved Workspaces
@@ -77,7 +77,7 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 | Permission | Requirement | Purpose |
 |---|---|---|
 | **Accessibility** | **Required** | Inspect, move, resize, and organize windows into Stages, Snap Zones, and TabStack panes (`didBecomeActiveNotification` auto-refresh + ad-hoc TCC reset helper). |
-| **Screen Recording** | **Optional** | Live `ScreenCaptureKit` thumbnails in the Switcher and Stages Bar. Kept in memory only; never written to disk or transmitted. Falls back cleanly to app icons. |
+| **Screen Recording** | **Optional** | Live `ScreenCaptureKit` thumbnails in the Switcher and StageStrip. Kept in memory only; never written to disk or transmitted. Falls back cleanly to app icons. |
 | **Automation** | **Optional** | Save/restore browser tabs across the 7 supported browsers and run visible Terminal commands in Custom Actions. |
 
 - **Not Required**: No SIP disabling, no Input Monitoring permission, no user accounts, no telemetry, no analytics cookies.
@@ -129,12 +129,21 @@ OpenStagePersistence  (Sources/OpenStage/Persistence)
      OpenStage        (Sources/OpenStage/App — executable)
 ```
 
-- **Tests**: `Tests/OpenStageTests/` (unit tests) & `Tests/OpenStageE2ETests/` (E2E suite)
+- **Tests**: `Tests/OpenStageTests/` (unit tests) & `Tests/OpenStageE2ETests/` (E2E suite), plus [CI workflow](.github/workflows/ci.yml)
 - **Checklists & Hardware Acceptance**: [`docs/DEVELOPMENT_CHECKLIST.md`](docs/DEVELOPMENT_CHECKLIST.md) · [`docs/HARDWARE_TCC_ACCEPTANCE.md`](docs/HARDWARE_TCC_ACCEPTANCE.md)
+- **Governance & Policies**: [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`PRIVACY.md`](PRIVACY.md) · [`NOTICE`](NOTICE)
 - **Website Source**: [`site/`](site/) (pure static HTML/CSS/JS, deployed via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml))
+
+---
+
+## Security, SIP & Distribution
+
+- **Works with SIP Enabled**: OpenStage never asks you to disable macOS System Integrity Protection (SIP), install kernel extensions, or inject code into other processes. Optional runtime `dlopen`/`dlsym` window-server helpers in [`Sources/OpenStage/System/`](Sources/OpenStage/System/) automatically fall back to public Accessibility and `NSRunningApplication` APIs whenever restricted. See [`SECURITY.md`](SECURITY.md) for the full threat model.
+- **Zero Telemetry & Local-First Privacy**: All Stage data stays on your Mac; optional AI provider credentials stay in macOS Keychain. See [`PRIVACY.md`](PRIVACY.md).
+- **Independent Distribution**: Because system-wide window and Accessibility/Automation orchestration exceeds Mac App Store sandbox rules, OpenStage is distributed directly via source builds (`swift build`), signed `.app`/`.dmg` releases, and Homebrew.
 
 ---
 
 ## License
 
-OpenStage is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [`LICENSE`](LICENSE) for the full license text.
+OpenStage is free software licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for full license terms and third-party acknowledgements.

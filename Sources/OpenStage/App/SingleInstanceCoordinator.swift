@@ -114,6 +114,7 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
     private struct ListenerState {
         var listeningFD: Int32 = -1
         var readSource: DispatchSourceRead?
+        var didBindSocket: Bool = false
     }
 
     public init(socketURL: URL) {
@@ -121,7 +122,7 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
     }
 
     /// Returns `preferred` when within `sun_path` limits, otherwise deterministically shortens into `tempDirectory`
-    /// (falling back to `/tmp` if `tempDirectory` itself would exceed `maxSunPathBytes`).
+    /// (falling back to per-user `/tmp/os-<uid>` if `tempDirectory` itself would exceed `maxSunPathBytes`).
     public static func resolvedSocketURL(
         preferred: URL,
         tempDirectory: URL = FileManager.default.temporaryDirectory
@@ -134,7 +135,7 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
         if candidate.path.utf8.count <= maxSunPathBytes {
             return candidate
         }
-        return URL(fileURLWithPath: "/tmp", isDirectory: true)
+        return URL(fileURLWithPath: "/tmp/os-\(Darwin.geteuid())", isDirectory: true)
             .appendingPathComponent(filename, isDirectory: false)
     }
 
@@ -156,7 +157,27 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
         stopListening()
 
         let parentDir = socketURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let perUserFallbackName = "os-\(Darwin.geteuid())"
+        if parentDir.lastPathComponent == perUserFallbackName {
+            try FileManager.default.createDirectory(
+                at: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            var dirStat = Darwin.stat()
+            guard Darwin.lstat(parentDir.path, &dirStat) == 0,
+                  (dirStat.st_mode & S_IFMT) == S_IFDIR,
+                  dirStat.st_uid == Darwin.geteuid() else {
+                throw SingleInstanceError.socketBindFailed(errno: EACCES)
+            }
+            _ = Darwin.chmod(parentDir.path, 0o700)
+        } else {
+            try FileManager.default.createDirectory(
+                at: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
         _ = Darwin.unlink(socketURL.path)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -178,6 +199,7 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
             _ = Darwin.close(fd)
             throw SingleInstanceError.socketBindFailed(errno: code)
         }
+        _ = Darwin.chmod(socketURL.path, 0o600)
 
         if Darwin.listen(fd, 16) != 0 {
             let code = Darwin.errno
@@ -202,19 +224,24 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
         stateLock.withLock { state in
             state.listeningFD = fd
             state.readSource = source
+            state.didBindSocket = true
         }
         source.resume()
     }
 
     public func stopListening() {
-        let source = stateLock.withLock { state -> DispatchSourceRead? in
+        let (source, shouldUnlink) = stateLock.withLock { state -> (DispatchSourceRead?, Bool) in
             let existing = state.readSource
+            let ownedSocket = state.didBindSocket || state.listeningFD >= 0 || existing != nil
             state.readSource = nil
             state.listeningFD = -1
-            return existing
+            state.didBindSocket = false
+            return (existing, ownedSocket)
         }
         source?.cancel()
-        _ = Darwin.unlink(socketURL.path)
+        if shouldUnlink {
+            _ = Darwin.unlink(socketURL.path)
+        }
     }
 
     public func send(_ message: SingleInstanceMessage) throws -> SingleInstanceReply {
@@ -292,6 +319,14 @@ public final class UnixSocketSingleInstanceTransport: SingleInstanceTransporting
         onMessage: @escaping @Sendable (SingleInstanceMessage) -> SingleInstanceReply
     ) {
         defer { _ = Darwin.close(clientFD) }
+
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard Darwin.getpeereid(clientFD, &peerUID, &peerGID) == 0,
+              peerUID == Darwin.geteuid() else {
+            OpenStageLog.app.warning("Rejected single-instance IPC connection from unauthorized peer UID \(peerUID).")
+            return
+        }
 
         // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the listening socket.
         let flags = Darwin.fcntl(clientFD, F_GETFL, 0)
@@ -398,6 +433,11 @@ public final class SingleInstanceCoordinator: @unchecked Sendable {
     private let maxPingRetries: Int
     private let pingRetryPause: @Sendable () -> Void
     private let pingHealthCheck: (@Sendable () -> Bool)?
+    private let staleRecoveryLock = OSAllocatedUnfairLock(initialState: false)
+
+    public var didRecoverFromStaleLock: Bool {
+        staleRecoveryLock.withLock { $0 }
+    }
 
     public init(
         lock: any SingleInstanceLocking,
@@ -429,6 +469,7 @@ public final class SingleInstanceCoordinator: @unchecked Sendable {
         launchURLs: [URL],
         onIncomingMessage: (@Sendable (SingleInstanceMessage) -> Void)? = nil
     ) throws -> SingleInstanceAcquisitionResult {
+        staleRecoveryLock.withLock { $0 = false }
         let handler: @Sendable (SingleInstanceMessage) -> SingleInstanceReply = { [currentPID, pingHealthCheck] message in
             if case .ping = message, let pingHealthCheck, !pingHealthCheck() {
                 return SingleInstanceReply(pid: -1)
@@ -460,6 +501,7 @@ public final class SingleInstanceCoordinator: @unchecked Sendable {
         }
 
         OpenStageLog.app.warning("Detected unresponsive/stale single-instance lock; attempting recovery.")
+        staleRecoveryLock.withLock { $0 = true }
         try lock.breakStaleLock()
         guard lock.tryAcquire() else {
             throw SingleInstanceError.staleLockUnrecoverable

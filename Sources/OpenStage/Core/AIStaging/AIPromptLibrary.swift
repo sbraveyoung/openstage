@@ -543,7 +543,7 @@ public final class AIPromptLibrary: @unchecked Sendable {
                 id: focusCodingPromptID,
                 name: "Focus Coding",
                 systemPrompt: "Prioritize code editor and terminal visibility; minimize distracting chat windows.",
-                userPrompt: "Arrange my coding editor and terminal side by side in the active Stage, apply a balanced or Bento Trio layout if appropriate, and minimize distracting windows.",
+                userPrompt: "Arrange my coding editor and terminal side by side in the active Stage, apply a balanced or Grid Trio layout if appropriate, and minimize distracting windows.",
                 isBuiltIn: true,
                 updatedAt: epoch
             ),

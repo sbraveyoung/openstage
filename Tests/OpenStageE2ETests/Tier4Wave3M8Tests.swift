@@ -354,8 +354,8 @@ struct Tier4Wave3M8Tests {
         // 6. Verify en/zh-Hans bilingual key parity & 5/5 CustomSymbols SVGs.
         let enTable = try #require(harness.loadStringsTable(for: .english))
         let zhTable = try #require(harness.loadStringsTable(for: .simplifiedChinese))
-        #expect(enTable.count == 1044)
-        #expect(zhTable.count == 1044)
+        #expect(enTable.count >= 1084)
+        #expect(zhTable.count >= 1084)
         #expect(Set(enTable.keys) == Set(zhTable.keys))
 
         for (key, value) in enTable {

@@ -26,15 +26,15 @@ OpenStage 将窗口组织为跨所有显示器的命名工作台（**Stages**）
 
 ---
 
-## 核心特性（Phase 1 – Phase 6）
+## 核心特性
 
 ### 1. 工作台（Stages）与多显示器同步切换
-- **多屏瞬间切换（`⌥1–9`）**：命名工作台覆盖全部已连接显示器，切换时零 Spaces 滑屏动画。
+- **多屏瞬间切换（默认 `⌥1–5`，支持配置 `1–9`）**：命名工作台覆盖全部已连接显示器，切换时零 Spaces 滑屏动画。
 - **纯净窗口暂存**：非当前工作台窗口收纳至私有 macOS Space（附带自动优雅降级回退与 `WindowStashWatchdog` 崩溃自救，绝不把窗口塞到屏幕角落）。
 - **兼容系统原生 Spaces**：支持在单个 Stage 内继续使用 macOS 原生 Spaces，并支持**固定显示器（Pinned Display）**跨工作台常驻。
-- **跨 Stage 共享窗口**：支持单窗口 `Show in Stages / All Stages` 多工作台独立坐标记忆，以及在 **Stages Bar**（`⌥↑`）上按住 `⌥` 拖拽共享。
+- **跨 Stage 共享窗口**：支持单窗口 `Show in Stages / All Stages` 多工作台独立坐标记忆，以及在 **工作台栏（StageStrip）**（`⌥↑`）上按住 `⌥` 拖拽共享。
 
-### 2. 分屏与窗口模式（`Enhanced Native` / `TabStack` / `Bento Box`）
+### 2. 分屏与窗口模式（`Enhanced Native` / `TabStack` / `分格布局`）
 - **TabStack**：可自由调整分割比例的 BSP / 预设窗格树，支持跨应用标签页合并：
   - 空窗格全尺寸毛玻璃占位窗（`Drag a window here` + `Launch app here` 快速启动）。
   - 双目标拖拽热区覆盖（`Join as Tab` 合并为标签、虚线 `Drop to Swap` 交换、边缘 `Split %` 实时预览与 `Source: Pane Closes` 提示）。
@@ -46,17 +46,17 @@ OpenStage 将窗口组织为跨所有显示器的命名工作台（**Stages**）
 - **NativeStack**：在 `Enhanced Native` 模式下支持 `⌥` 拖拽或悬停叠组、双标签页内 `Split View` 并排分屏与比例调节，以及 `TabStack ↔ Native` 无损双向切换。
 - **布局选择器与新窗口落位**：屏幕线框预览 + 单布局快捷键，支持配置新窗口落位策略（`Automatic` / `Active Pane` / `Adjacent Pane` / `Own Pane`）。
 
-### 3. 17 个吸附热区、环形 Snap Wheel 与窗口规则
+### 3. 17 个吸附热区、矩形快捷面板（SnapDeck）与窗口规则
 - **17 个吸附热区**：二分屏、四分屏、三分屏、三分之二屏（`⌃⌥Q` / `⌃⌥Y` / `⌃⌥W`）、居中（`⌃⌥C`）、最大化（`⌃⌥↩`）与近似最大化（`⌃⌥R`）。
-- **环形 Snap Wheel（`⌃⌥;` / 四指轻点 / 鼠标中键）**：
-  - 双环磨砂玻璃（或经典曜石黑）视觉，纯白线性图标、Force Touch 触觉反馈，以及底部实时动作说明与快捷键键帽胶囊。
-  - 在 **TabStack** 模式下自动切换上下文：内环切换为 8 方向移入相邻窗格箭头，12 点 `Maximize` 自动转为可逆 `Zoom / Restore Pane`。
-  - 合并 `Send to…` 扇区，一站直达目标 Stage 与外接显示器。
+- **矩形快捷面板 SnapDeck（`⌃⌥;` / 四指轻点 / 鼠标中键）**：
+  - 液态玻璃（或经典曜石黑）屏幕矩阵卡片流（顶部目标窗口与 Stage 栏 + 3×3 空间位置矩阵 + 2×4 动作指令栏 + 底部内联子菜单抽屉），搭配纯白线性图标、Force Touch 触觉反馈与快捷键键帽显示。
+  - 在 **TabStack** 模式下自动切换上下文：空间矩阵切换为 8 方向移入相邻窗格箭头，顶部居中转为可逆 `Zoom / Restore Pane`。
+  - 合并 `Send to…` 子菜单抽屉，一站直达目标 Stage 与外接显示器。
 - **Window Behavior 规则**：单窗口规则浮窗（`Automatic` / `Manage in Layout` / `Keep Floating`）与持久化应用/窗口规则。
 
 ### 4. Stage 感知 `⌘Tab` 窗口切换器（可选）
 - 默认关闭；开启后通过 `SymbolicHotKeyGuard` 接管并支持随时无损归还系统原生 `⌘Tab`，亦可改绑为任意 Tab 组合（如 `⌃Tab`）。
-- 按 Stages Bar 顺序分组展示窗口；支持跨标题、运行中应用与未运行应用（`Open in <Stage>`）实时模糊搜索。
+- 按工作台栏（StageStrip）顺序分组展示窗口；支持跨标题、运行中应用与未运行应用（`Open in <Stage>`）实时模糊搜索。
 - 支持 `⌘⌥B` 移至当前工作台、`⌘1–9` 直跳 Stage、`⌘⌥G` 实时切换分组（`All` / `Stage` / `App` / `Display`）、`Visible Spaces Only`、启动预采集缩略图、`Background tint` 滑块、`Keep Open (⌥)` 锁定，以及关闭未保存文档时自动标注 **`Needs attention`** 徽章。
 
 ### 5. 多屏连续性与 Saved Workspaces 工作区快照
@@ -77,7 +77,7 @@ OpenStage 将窗口组织为跨所有显示器的命名工作台（**Stages**）
 | 系统权限 | 是否必需 | 用途说明 |
 |---|---|---|
 | **辅助功能（Accessibility）** | **必需** | 读取窗口尺寸并在工作台、吸附热区与 TabStack 窗格中移动/调整窗口（切回应用自动刷新状态，并内置自签名重建 TCC 重置入口）。 |
-| **屏幕录制（Screen Recording）** | **可选** | 仅用于在切换器与 Stages Bar 中通过 `ScreenCaptureKit` 实时采集内存缩略图；绝不落盘或上传；未授权时自动降级为应用图标。 |
+| **屏幕录制（Screen Recording）** | **可选** | 仅用于在切换器与工作台栏（StageStrip）中通过 `ScreenCaptureKit` 实时采集内存缩略图；绝不落盘或上传；未授权时自动降级为应用图标。 |
 | **自动化（Automation）** | **可选** | 仅用于 Saved Workspaces 保存/恢复 7 款浏览器标签页，以及执行自定义终端动作。 |
 
 - **无需权限**：无需关闭 SIP、无需输入监控（Input Monitoring）、无账号登录、无任何网络遥测或分析 Cookie。
@@ -129,12 +129,21 @@ OpenStagePersistence  (Sources/OpenStage/Persistence)
      OpenStage        (Sources/OpenStage/App — 可执行目标)
 ```
 
-- **测试套件**：`Tests/OpenStageTests/`（单元测试）与 `Tests/OpenStageE2ETests/`（E2E 测试）
+- **测试与 CI**：`Tests/OpenStageTests/`（单元测试）与 `Tests/OpenStageE2ETests/`（E2E 测试），以及 [CI 工作流](.github/workflows/ci.yml)
 - **开发检查清单与硬件/权限验收**：[`docs/DEVELOPMENT_CHECKLIST.md`](docs/DEVELOPMENT_CHECKLIST.md) · [`docs/HARDWARE_TCC_ACCEPTANCE.md`](docs/HARDWARE_TCC_ACCEPTANCE.md)
+- **项目治理与政策文档**：[`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`PRIVACY.md`](PRIVACY.md) · [`NOTICE`](NOTICE)
 - **官网源码**：[`site/`](site/)（纯静态 HTML/CSS/JS，通过 [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) 自动部署至 GitHub Pages）
+
+---
+
+## 安全性、SIP 与分发方式
+
+- **无需关闭 SIP**：OpenStage 全程在 macOS 系统完整性保护（SIP）开启状态下运行，不安装内核扩展、不提权也不向第三方进程注入代码。[`Sources/OpenStage/System/`](Sources/OpenStage/System/) 中通过 `dlopen`/`dlsym` 运行时探测的私有窗口服务符号，在受限时会自动回退至公共 Accessibility 与 `NSRunningApplication` API，详见 [`SECURITY.md`](SECURITY.md)。
+- **零遥测与本地优先隐私**：全部工作台数据仅存储在本地 Mac，可选 AI 服务密钥仅保存在 macOS 钥匙串中，详见 [`PRIVACY.md`](PRIVACY.md)。
+- **独立开源分发**：由于全局窗口管理与辅助功能/自动化能力超出 Mac App Store 沙盒权限边界，OpenStage 通过源码构建（`swift build`）、签名 `.app`/`.dmg` 与 Homebrew 直接分发。
 
 ---
 
 ## 开源协议
 
-OpenStage 采用 **GNU General Public License v3.0 (GPL-3.0)** 开源发布，完整协议文本见 [`LICENSE`](LICENSE)。
+OpenStage 基于 **GNU General Public License v3.0 or later (GPL-3.0-or-later)** 开源协议发布，完整条款与声明见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。

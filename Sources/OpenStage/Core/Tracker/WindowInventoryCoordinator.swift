@@ -610,8 +610,19 @@ public actor WindowInventoryCoordinator {
             return
         }
 
-        let seenIDs = Set(snapshots.map(\.windowID))
-        for snapshot in snapshots {
+        let manageableSnapshots = snapshots.filter { snapshot in
+            !LiveAXClient.isSmallTransientDialogOrBubble(
+                subrole: snapshot.subrole,
+                bundleIdentifier: app.bundleIdentifier,
+                frame: snapshot.frame,
+                isMain: snapshot.isMain,
+                isMinimized: snapshot.isMinimized,
+                isFullscreen: snapshot.isFullscreen,
+                isResizable: snapshot.isResizable
+            )
+        }
+        let seenIDs = Set(manageableSnapshots.map(\.windowID))
+        for snapshot in manageableSnapshots {
             pendingCloses.removeValue(forKey: snapshot.windowID)
             let tracked = makeTrackedWindow(from: snapshot, app: app)
             let previous = windowsByID[snapshot.windowID]
@@ -624,9 +635,9 @@ public actor WindowInventoryCoordinator {
             }
         }
 
-        // Hidden macOS apps (Electron/Chrome/WeChat) frequently return [] from kAXWindowsAttribute while hidden;
-        // preserve their existing tracked windows and mark them hidden instead of scheduling close confirmation.
-        if app.isHidden && snapshots.isEmpty {
+        // Hidden macOS apps (Electron/Chrome/WeChat) frequently return [] from kAXWindowsAttribute while hidden,
+        // or expose only a transient permission bubble; preserve their existing tracked windows and mark them hidden.
+        if app.isHidden && manageableSnapshots.isEmpty {
             for (wid, existing) in windowsByID where existing.pid == app.pid {
                 pendingCloses.removeValue(forKey: wid)
                 if !existing.isHiddenByApp {

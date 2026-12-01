@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a reproducible bug, crash, or window-management regression in OpenStage
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in **OpenStage** (`com.openstage.macos`). Please include your macOS version and display setup so we can reproduce accurately.
+  - type: input
+    id: version
+    attributes:
+      label: OpenStage Version & Build
+      placeholder: "v0.0.1 (build_app.sh / DMG)"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "macOS 15.x / macOS 26 Tahoe (Apple Silicon arm64 / Intel x86_64)"
+    validations:
+      required: true
+  - type: textarea
+    id: displays
+    attributes:
+      label: Display & Mode Setup
+      description: Connected displays, Stage Window Modes (Native / TabStack / TileGrid), SIP status, and whether macOS Stage Manager is off.
+      placeholder: "Single / Dual monitor, TabStack enabled on primary display..."
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps or shortcut sequence leading to the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Diagnostic Logs (optional)
+      description: Output from MenuBar -> Reveal Diagnostic Log… (~/Library/Logs/OpenStage/OpenStage.log). Never paste secrets.

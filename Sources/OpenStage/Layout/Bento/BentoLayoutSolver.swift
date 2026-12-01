@@ -1273,6 +1273,7 @@ public struct BentoLayoutSolver: Sendable, Equatable {
         }
 
         var assignedWindows = Set(preset.rootNode.allPaneIDs.flatMap { paneStates[$0]?.windowIDs ?? [] })
+        let hadExistingPaneAssignments = !assignedWindows.isEmpty
         for item in eligibleWindows {
             guard assignedWindows.insert(item.windowID).inserted else {
                 continue
@@ -1292,22 +1293,19 @@ public struct BentoLayoutSolver: Sendable, Equatable {
             }
 
             let targetPaneID: UUID?
+            let resolvedActiveOrFirst = (activePaneID.flatMap { paneOrder.contains($0) ? $0 : nil }) ?? paneOrder.first
             switch newWindowPlacement {
             case .automatic:
-                targetPaneID = paneOrder.min(by: { lhs, rhs in
-                    (paneStates[lhs]?.windowIDs.count ?? 0) < (paneStates[rhs]?.windowIDs.count ?? 0)
-                })
-            case .activePane:
-                if let activePaneID, paneOrder.contains(activePaneID) {
-                    targetPaneID = activePaneID
+                if !hadExistingPaneAssignments,
+                   let emptyPane = paneOrder.first(where: { (paneStates[$0]?.windowIDs.isEmpty ?? true) }) {
+                    targetPaneID = emptyPane
                 } else {
-                    targetPaneID = paneOrder.min(by: { lhs, rhs in
-                        (paneStates[lhs]?.windowIDs.count ?? 0) < (paneStates[rhs]?.windowIDs.count ?? 0)
-                    })
+                    targetPaneID = resolvedActiveOrFirst
                 }
+            case .activePane:
+                targetPaneID = resolvedActiveOrFirst
             case .adjacentPane:
-                let anchorID = (activePaneID.flatMap { paneOrder.contains($0) ? $0 : nil }) ?? paneOrder.first
-                if let anchorID,
+                if let anchorID = resolvedActiveOrFirst,
                    let neighbor = Self.findAdjacentPane(
                        from: anchorID,
                        direction: adjacentDirection,
@@ -1315,16 +1313,14 @@ public struct BentoLayoutSolver: Sendable, Equatable {
                        paneFrames: currentSolvedFrames
                    ) {
                     targetPaneID = neighbor
-                } else if let anchorID {
-                    targetPaneID = anchorID
                 } else {
-                    targetPaneID = paneOrder.first
+                    targetPaneID = resolvedActiveOrFirst
                 }
             case .ownPane:
                 if let emptyPane = paneOrder.first(where: { (paneStates[$0]?.windowIDs.isEmpty ?? true) }) {
                     targetPaneID = emptyPane
                 } else if !preset.isLockedStructure,
-                          let splitAnchor = (activePaneID.flatMap { paneOrder.contains($0) ? $0 : nil }) ?? paneOrder.first {
+                          let splitAnchor = resolvedActiveOrFirst {
                     let axis: BentoSplitAxisRecord = (adjacentDirection == .above || adjacentDirection == .below) ? .vertical : .horizontal
                     let slot: TileChildSlot = (adjacentDirection == .left || adjacentDirection == .above) ? .first : .second
                     targetPaneID = try? splitPane(
@@ -1336,9 +1332,7 @@ public struct BentoLayoutSolver: Sendable, Equatable {
                         paneStates: &paneStates
                     )
                 } else {
-                    targetPaneID = paneOrder.min(by: { lhs, rhs in
-                        (paneStates[lhs]?.windowIDs.count ?? 0) < (paneStates[rhs]?.windowIDs.count ?? 0)
-                    })
+                    targetPaneID = resolvedActiveOrFirst
                 }
             }
 
@@ -1722,5 +1716,62 @@ public struct BentoLayoutSolver: Sendable, Equatable {
             ? second
             : updateSplitRatio(splitID: splitID, newRatio: newRatio, in: second, didUpdate: &didUpdate)
         return .split(id: id, axis: axis, ratio: ratio, first: updatedFirst, second: updatedSecond)
+    }
+
+    /// Migrates existing pane tab assignments across preset switches without auto-balancing tabs
+    /// across panes. Matches by pane UUID first, then ordinal index clamped to `newPreset`'s pane list;
+    /// newly added panes remain empty unless manually populated.
+    public func migratePaneStates(
+        from oldPaneStates: [UUID: BentoPaneRuntimeState],
+        oldPreset: BentoPreset?,
+        to newPreset: BentoPreset
+    ) -> [UUID: BentoPaneRuntimeState] {
+        var migrated = initialPaneStates(for: newPreset)
+        let newOrder = newPreset.rootNode.allPaneIDs
+        guard !newOrder.isEmpty else { return migrated }
+
+        let oldOrder: [UUID] = oldPreset?.rootNode.allPaneIDs
+            ?? oldPaneStates.keys.sorted { $0.uuidString < $1.uuidString }
+        var seenWindows = Set<WindowID>()
+
+        for (oldIndex, oldPaneID) in oldOrder.enumerated() {
+            guard let oldState = oldPaneStates[oldPaneID] else { continue }
+            let targetPaneID: UUID
+            if migrated[oldPaneID] != nil {
+                targetPaneID = oldPaneID
+            } else {
+                let clampedIndex = min(oldIndex, newOrder.count - 1)
+                targetPaneID = newOrder[clampedIndex]
+            }
+            guard var targetState = migrated[targetPaneID] else { continue }
+            for wid in oldState.windowIDs where seenWindows.insert(wid).inserted {
+                targetState.windowIDs.append(wid)
+            }
+            if let oldActive = oldState.activeWindowID,
+               let activeIdx = targetState.windowIDs.firstIndex(of: oldActive) {
+                targetState.activeTabIndex = activeIdx
+            } else if !targetState.windowIDs.isEmpty {
+                targetState.activeTabIndex = min(targetState.activeTabIndex, targetState.windowIDs.count - 1)
+            }
+            for mruID in oldState.mruWindowIDs.reversed() where targetState.windowIDs.contains(mruID) {
+                targetState.recordMRUFocus(mruID)
+            }
+            targetState.title = targetState.title ?? oldState.title
+            targetState.syncLauncherState()
+            migrated[targetPaneID] = targetState
+        }
+
+        for (oldPaneID, oldState) in oldPaneStates.sorted(by: { $0.key.uuidString < $1.key.uuidString })
+        where !oldOrder.contains(oldPaneID) {
+            let fallbackPaneID = (migrated[oldPaneID] != nil) ? oldPaneID : newOrder[0]
+            guard var targetState = migrated[fallbackPaneID] else { continue }
+            for wid in oldState.windowIDs where seenWindows.insert(wid).inserted {
+                targetState.windowIDs.append(wid)
+            }
+            targetState.syncLauncherState()
+            migrated[fallbackPaneID] = targetState
+        }
+
+        return migrated
     }
 }

@@ -212,37 +212,40 @@ private struct DisconnectedDisplayReminderView: View {
                 Spacer(minLength: 4)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(records) { record in
-                    let days = max(
-                        7,
-                        Int((Date().timeIntervalSince(record.disconnectedAt ?? record.lastSeenAt)) / 86_400)
-                    )
-                    let heldCount = heldCountsByKey[record.displayKey] ?? 0
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(record.displayName)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Text(
-                                String(
-                                    format: L10n.string("monitors.reminder.item_meta_format", language: language),
-                                    days,
-                                    heldCount
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(records) { record in
+                        let days = max(
+                            7,
+                            Int((Date().timeIntervalSince(record.disconnectedAt ?? record.lastSeenAt)) / 86_400)
+                        )
+                        let heldCount = heldCountsByKey[record.displayKey] ?? 0
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(record.displayName)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Text(
+                                    String(
+                                        format: L10n.string("monitors.reminder.item_meta_format", language: language),
+                                        days,
+                                        heldCount
+                                    )
                                 )
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button(L10n.string("monitors.not_connected.forget", language: language)) {
+                                onForgetDisplay(record.displayKey)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        Spacer(minLength: 4)
-                        Button(L10n.string("monitors.not_connected.forget", language: language)) {
-                            onForgetDisplay(record.displayKey)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
             }
+            .frame(maxHeight: 240)
 
             HStack(spacing: 8) {
                 Button(L10n.string("monitors.reminder.open_settings", language: language)) {

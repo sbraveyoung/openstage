@@ -134,10 +134,11 @@ public struct StageCardWindowItem: Identifiable, Sendable, Equatable {
     }
 }
 
-/// How StagesBar cards render their apps: a compact one-row-per-app list or an app thumbnail grid.
+/// How StagesBar cards render their apps: a compact one-row-per-app list, a thumbnail grid, or a 2x2 collage.
 public enum StagesBarPreviewStyle: String, Codable, Sendable, CaseIterable, Hashable {
     case list
     case thumbnails
+    case collage
 
     public static let userDefaultsKey = "com.openstage.stagesBar.previewStyle.v1"
 
@@ -150,7 +151,22 @@ public enum StagesBarPreviewStyle: String, Codable, Sendable, CaseIterable, Hash
     }
 
     public var toggled: StagesBarPreviewStyle {
-        self == .list ? .thumbnails : .list
+        switch self {
+        case .list: return .thumbnails
+        case .thumbnails: return .collage
+        case .collage: return .list
+        }
+    }
+
+    /// Partitions a Stage's app groups for the 2x2 collage card (#7):
+    /// shows up to 4 apps directly when <= 4, or first 3 apps + remaining overflow when > 4.
+    public static func collagePartition(
+        groups: [StageCardAppGroup]
+    ) -> (visible: [StageCardAppGroup], overflow: [StageCardAppGroup]) {
+        guard groups.count > 4 else {
+            return (visible: groups, overflow: [])
+        }
+        return (visible: Array(groups.prefix(3)), overflow: Array(groups.dropFirst(3)))
     }
 }
 

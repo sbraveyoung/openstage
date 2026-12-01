@@ -183,13 +183,10 @@ struct Phase16SnapWheelE2ETests {
         #expect(wheel.viewModel.configuration.outerSectors.count == 8)
         #expect(wheel.viewModel.configuration.sectors.allSatisfy { !$0.effectiveSymbolName.isEmpty })
 
-        let expectedDiameter = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: wheel.viewModel.configuration.baseRingRadius,
-            submenuBandWidth: wheel.viewModel.configuration.submenuBandWidth,
-            padding: SnapWheelView.wheelPadding * 0.5
-        )
-        #expect(wheel.wheelFrame.width == expectedDiameter)
-        #expect(wheel.wheelFrame.height == expectedDiameter)
+        let expectedDeckSize = SnapDeckLayoutGeometry.deckSize(for: wheel.viewModel.configuration)
+        #expect(wheel.wheelFrame.width == expectedDeckSize.width)
+        #expect(wheel.wheelFrame.height == expectedDeckSize.height)
+        #expect(wheel.wheelFrame.width > wheel.wheelFrame.height)
 
         wheel.dismiss()
         var classic = SnapWheelConfiguration.twoRingPreset
@@ -456,7 +453,8 @@ struct Phase16SnapWheelE2ETests {
             config: wheel.viewModel.configuration
         )
         #expect(wheel.wheelFrame == initialFrame)
-        #expect(wheel.wheelFrame.width == wheel.wheelFrame.height)
+        #expect(wheel.wheelFrame.size == SnapDeckLayoutGeometry.deckSize(for: wheel.viewModel.configuration))
+        #expect(wheel.wheelFrame.width > wheel.wheelFrame.height)
     }
 
     @Test("T2-P16-F15-03: SnapWheelConfiguration validate rejects invalid sector counts, radii ordering, negative dwell, empty label, subItems > 16, and nested submenuOnly")

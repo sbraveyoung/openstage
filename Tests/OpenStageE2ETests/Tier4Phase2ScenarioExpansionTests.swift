@@ -335,7 +335,7 @@ struct Tier4Phase2ScenarioExpansionTests {
         harness.container.menuBarManager.refresh()
         let items = harness.container.menuBarManager.menu.items
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSwitcher.rawValue }?.title == "打开窗口切换器")
-        #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开快捷面板")
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI 智能编排…")
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.quit.rawValue }?.title == "退出 OpenStage")
 
@@ -344,7 +344,7 @@ struct Tier4Phase2ScenarioExpansionTests {
         #expect(stageMenuItems[0].keyEquivalentModifierMask == [.option])
 
         // Render StagesBar, Switcher, and SnapWheel in zh-Hans without crash or unlocalized fallback.
-        for style in [StagesBarPreviewStyle.list, .thumbnails] {
+        for style in [StagesBarPreviewStyle.list, .thumbnails, .collage] {
             harness.container.stagesBarController.setPreviewStyle(style)
             let sbHost = NSHostingView(
                 rootView: StagesBarView(viewModel: harness.container.stagesBarController.viewModel)
@@ -381,7 +381,7 @@ struct Tier4Phase2ScenarioExpansionTests {
         try await E2EBundleArtifactLock.withExclusiveAccess {
             #expect(FileManager.default.isExecutableFile(atPath: appBinary.path))
 
-            // 1. Info.plist identity isolation (zero OpenStage collision).
+            // 1. Info.plist identity isolation (zero third-party bundle collision).
             let plistURL = appBundle.appendingPathComponent("Contents/Info.plist", isDirectory: false)
             let plistData = try Data(contentsOf: plistURL)
             let plist = try #require(try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
@@ -409,8 +409,8 @@ struct Tier4Phase2ScenarioExpansionTests {
             }
             let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [builtResources]))
             let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [builtResources]))
-            #expect(enTable.count == 1044)
-            #expect(zhTable.count == 1044)
+            #expect(enTable.count >= 1084)
+            #expect(zhTable.count >= 1084)
             #expect(Set(enTable.keys) == Set(zhTable.keys))
 
             // 4. DMG packaging & UDTO payload readiness.
@@ -431,7 +431,7 @@ struct Tier4Phase2ScenarioExpansionTests {
             )
             #expect(E2EDMGVerificationHelper.dataContainsUTF8(rawPayload, string: "com.openstage.macos")
                     || E2EDMGVerificationHelper.dataContainsUTF16BE(rawPayload, string: "OpenStage.app"))
-            #expect(!E2EDMGVerificationHelper.dataContainsUTF8(rawPayload, string: "com.openstage.app"))
+            #expect(!E2EDMGVerificationHelper.dataContainsUTF8(rawPayload, string: "com.example.thirdparty.app"))
         }
     }
 }

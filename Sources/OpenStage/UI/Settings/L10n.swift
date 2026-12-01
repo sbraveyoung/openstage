@@ -252,15 +252,43 @@ public enum L10n: Sendable {
         string("snap_zone.\(zone.rawValue)", language: language, fallback: zone.displayTitle)
     }
 
+    private static let builtInPresetLocalizationSpecs: [UUID: (key: String, defaultName: String)] = [
+        TabbedLayoutPresetStore.dualSplitPresetID: ("preset.builtin.dual_split", "Dual Split (50/50)"),
+        TabbedLayoutPresetStore.focusSidebarPresetID: ("preset.builtin.focus_sidebar", "Focus + Sidebar (65/35)"),
+        TabbedLayoutPresetStore.bentoTrioPresetID: ("preset.builtin.bento_trio", "Grid Trio (1+2)"),
+        TabbedLayoutPresetStore.threeColumnsPresetID: ("preset.builtin.three_columns", "Three Columns"),
+        TabbedLayoutPresetStore.centeredFocusPresetID: ("preset.builtin.centered_focus", "Centered Focus"),
+        TabbedLayoutPresetStore.centeredDualPresetID: ("preset.builtin.centered_dual", "Centered Dual"),
+        TabbedLayoutPresetStore.topBottomSplitPresetID: ("preset.builtin.top_bottom_split", "Top + Bottom (50/50)"),
+        TabbedLayoutPresetStore.quadGridPresetID: ("preset.builtin.quad_grid", "2×2 Quad Grid"),
+        TabbedLayoutPresetStore.singleFullTabbedPresetID: ("preset.builtin.single_full_tabbed", "Single Tabbed Stack")
+    ]
+
+    public static func localizedPresetName(
+        id: UUID,
+        fallbackName: String,
+        language: AppLanguage? = nil
+    ) -> String {
+        let isLegacyBentoTrio = (id == TabbedLayoutPresetStore.bentoTrioPresetID && fallbackName == "Bento Trio (1+2)")
+        if let spec = builtInPresetLocalizationSpecs[id],
+           fallbackName.isEmpty || fallbackName == spec.defaultName || isLegacyBentoTrio {
+            return string(spec.key, language: language, fallback: spec.defaultName)
+        }
+        return fallbackName
+    }
+
     public static func localizedTitle(for target: SnapWheelActionTarget, language: AppLanguage? = nil) -> String {
         switch target {
         case let .snapZone(zone):
             return localizedTitle(for: zone, language: language)
         case let .shortcut(action):
             return localizedTitle(for: action, language: language)
-        case let .bentoPreset(_, label):
+        case let .bentoPreset(presetID, label):
             if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                return trimmed
+                return localizedPresetName(id: presetID, fallbackName: trimmed, language: language)
+            }
+            if builtInPresetLocalizationSpecs[presetID] != nil {
+                return localizedPresetName(id: presetID, fallbackName: "", language: language)
             }
             return string("snapwheel.target.bento_preset", language: language)
         case let .moveToStage(_, label):
@@ -292,6 +320,8 @@ public enum L10n: Sendable {
             return string(key, language: language, fallback: target.displayTitle)
         case .togglePaneZoom:
             return string("snapwheel.action.zoom_pane", language: language, fallback: "Zoom Pane")
+        case .toggleNativeFullscreen:
+            return string("snapwheel.action.native_fullscreen", language: language, fallback: "macOS Full Screen")
         case let .moveToDisplay(_, label):
             if let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
                 return trimmed

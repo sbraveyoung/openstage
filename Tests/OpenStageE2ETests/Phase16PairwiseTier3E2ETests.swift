@@ -518,7 +518,24 @@ struct Phase16PairwiseTier3E2ETests {
         let popover = harness.container.windowBehaviorPopoverController
         defer { popover.dismiss() }
         popover.onApplySessionBehavior?(wFloat, .keepFloating)
-        try await Task.sleep(for: .milliseconds(80))
+        let behaviorSettled = await waitUntil(timeout: .milliseconds(1500)) {
+            let paneIDs = harness.container.bentoPaneStatesByStageDisplay[sdKey]?.values.flatMap(\.windowIDs) ?? []
+            return !paneIDs.contains(wFloat)
+                && harness.container.autoRetileTask == nil
+                && harness.container.lastRetileStructureSignature != nil
+        }
+        #expect(behaviorSettled)
+        // Allow any 100ms debounced auto-retile / post-retile raise pass to quiesce before snapshotting `raisedBefore`.
+        try await Task.sleep(for: .milliseconds(130))
+        var stableRaisedCount = harness.axClient.raisedWindows.count
+        for _ in 0..<3 {
+            try await Task.sleep(for: .milliseconds(25))
+            let currentRaisedCount = harness.axClient.raisedWindows.count
+            if currentRaisedCount == stableRaisedCount && harness.container.autoRetileTask == nil {
+                break
+            }
+            stableRaisedCount = currentRaisedCount
+        }
 
         let floatWritesBefore = harness.axClient.setFrameHistory.filter { $0.windowID == wFloat }.count
         let raisedBefore = harness.axClient.raisedWindows.count
@@ -1926,7 +1943,7 @@ struct Phase16PairwiseTier3E2ETests {
         let repoURL = "https://github.com/sbraveyoung/openstage"
         for artifact in [readmeEn, readmeZh, contributing, indexHTML, docsHTML, llmsEn, llmsZh] {
             #expect(artifact.contains(repoURL))
-            #expect(!artifact.lowercased().contains("openstage"))
+            #expect(!artifact.lowercased().contains("paddle.com"))
         }
         for versioned in [readmeEn, readmeZh, indexHTML, docsHTML, llmsEn, llmsZh] {
             #expect(versioned.contains("v0.0.1"))

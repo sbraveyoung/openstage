@@ -157,6 +157,8 @@ public final class AIStagingViewModel {
 
     @ObservationIgnored
     private var submitGeneration: UInt64 = 0
+    @ObservationIgnored
+    public var pendingCaretUTF16Offset: Int?
 
     public init(
         controller: AIStagingPanelController? = nil,
@@ -262,16 +264,23 @@ public final class AIStagingViewModel {
     }
 
     public func insertMentionSuggestion(_ suggestion: AIMentionSuggestion) {
+        let nextCaretUTF16: Int
         if let range = activeMentionRange, range.lowerBound >= promptText.startIndex, range.upperBound <= promptText.endIndex {
-            promptText.replaceSubrange(range, with: "\(suggestion.insertText) ")
+            let prefixUTF16Count = promptText[..<range.lowerBound].utf16.count
+            let replacement = "\(suggestion.insertText) "
+            promptText.replaceSubrange(range, with: replacement)
+            nextCaretUTF16 = prefixUTF16Count + replacement.utf16.count
         } else if promptText.isEmpty || promptText.hasSuffix(" ") || promptText.hasSuffix("\n") {
             promptText.append("\(suggestion.insertText) ")
+            nextCaretUTF16 = promptText.utf16.count
         } else {
             promptText.append(" \(suggestion.insertText) ")
+            nextCaretUTF16 = promptText.utf16.count
         }
+        pendingCaretUTF16Offset = nextCaretUTF16
         activeMentionRange = nil
         mentionSuggestions = []
-        refreshMentions(cursorUTF16Offset: promptText.utf16.count)
+        refreshMentions(cursorUTF16Offset: nextCaretUTF16)
     }
 
     public func selectPromptTemplate(_ template: AIPromptTemplateRecord) {
@@ -424,12 +433,17 @@ public final class AIStagingViewModel {
             return false
         }
 
+        let draftKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey: String?
-        do {
-            apiKey = try byoTransport.loadAPIKey(for: selectedProvider)
-        } catch {
-            connectionTestMessage = error.localizedDescription
-            return false
+        if !draftKey.isEmpty {
+            apiKey = draftKey
+        } else {
+            do {
+                apiKey = try byoTransport.loadAPIKey(for: selectedProvider)
+            } catch {
+                connectionTestMessage = error.localizedDescription
+                return false
+            }
         }
 
         if apiKey == nil {
@@ -442,40 +456,14 @@ public final class AIStagingViewModel {
             }
         }
 
-        var urlRequest = URLRequest(url: endpointURL)
-        urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = min(15.0, byoTransport.requestTimeoutSeconds)
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let payload: [String: Any]
-        switch selectedProvider {
-        case .openAI, .openAICompatible:
-            if let apiKey {
-                urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            }
-            if BYOAIStagingTransport.isResponsesEndpoint(endpointURL) {
-                payload = ["model": model, "input": "ping", "max_output_tokens": 1]
-            } else {
-                payload = [
-                    "model": model,
-                    "max_tokens": 1,
-                    "messages": [["role": "user", "content": "ping"]]
-                ]
-            }
-        case .anthropic:
-            if let apiKey {
-                urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-            }
-            urlRequest.setValue(BYOAIStagingTransport.defaultAnthropicVersion, forHTTPHeaderField: "anthropic-version")
-            payload = [
-                "model": model,
-                "max_tokens": 1,
-                "messages": [["role": "user", "content": "ping"]]
-            ]
-        }
-
         do {
-            urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let urlRequest = try BYOAIStagingTransport.makeConnectionTestURLRequest(
+                provider: selectedProvider,
+                endpointURL: endpointURL,
+                model: model,
+                apiKey: apiKey,
+                timeoutSeconds: min(15.0, byoTransport.requestTimeoutSeconds)
+            )
             let (_, response) = try await byoTransport.httpTransport.data(for: urlRequest)
             guard let httpResponse = response as? HTTPURLResponse else {
                 connectionTestMessage = L10n.string("settings.ai_staging.test_invalid_response")
@@ -894,7 +882,14 @@ public final class AIStagingPanelController {
     private func centeredPanelFrame(onDisplayID: CGDirectDisplayID?) -> NSRect {
         let panelSize = NSSize(width: 640, height: 520)
         let monitors = topologyProvider.connectedMonitors()
+        let pointerMonitor: MonitorSnapshot? = {
+            guard onDisplayID == nil, orderPanelsOnScreen else { return nil }
+            let point = NSEvent.mouseLocation
+            return monitors.first(where: { $0.appKitFrame.contains(point) })
+                ?? monitors.first(where: { $0.appKitVisibleFrame.contains(point) })
+        }()
         let monitor = onDisplayID.flatMap { id in monitors.first(where: { $0.displayID == id }) }
+            ?? pointerMonitor
             ?? monitors.first(where: \.isMain)
             ?? monitors.first
 

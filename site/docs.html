@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenStage v0.0.1 — 文档、快捷键预设与 28 家 BYO-Key AI 服务商</title>
   <meta name="description" content="OpenStage (v0.0.1) 官方技术文档：TCC 权限与自签名恢复、Window Modes、TabStack / NativeStack、68 动作快捷键（Standard / European 预设）、38 种触控板手势、17 吸附热区、28 家 BYO-Key AI 服务商与 openstage:// 自动化路由。">
+  <meta name="theme-color" content="#0b1020" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="OpenStage v0.0.1 — Docs, Shortcut Presets & 28 AI Providers">
+  <meta property="og:description" content="Complete reference for OpenStage permissions, Window Modes, 68 shortcuts, 38 trackpad gestures, 17 Snap Zones, and 28 BYO-Key AI Staging providers.">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" type="image/svg+xml" href="assets/openstage-logo.svg">
+  <script>
+    (function(){try{var t=localStorage.getItem('openstage.site.theme');if(t==='auto'||t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);var q=new URLSearchParams(location.search).get('lang');var l=q||(localStorage.getItem('openstage.site.lang'));if(l==='en'||l==='zh-Hans')document.documentElement.setAttribute('lang',l);}catch(_){}})();
+  </script>
   <link rel="stylesheet" href="styles.css">
   <script defer src="i18n.js"></script>
   <script defer src="docs.js"></script>
@@ -265,7 +274,7 @@
           <span class="nav-label" data-i18n="nav.layouts">布局</span>
         </a>
         <a class="nav-pill" href="index.html#controls">
-          <span class="nav-label" data-i18n="nav.controls">轮盘与切换器</span>
+          <span class="nav-label" data-i18n="nav.controls">面板与切换器</span>
         </a>
         <a class="nav-pill" href="index.html#compare">
           <span class="nav-label" data-i18n="nav.compare">对比与隐私</span>
@@ -345,7 +354,7 @@ codesign --verify --deep --strict build/OpenStage.app
                 <span data-docs-i18n="start.tcc2_t">屏幕录制 (Screen Recording)</span>
                 <span class="badge" data-docs-i18n="badge.optional">可选</span>
               </h3>
-              <p data-docs-i18n="start.tcc2_d">仅在打开 ⌘Tab 切换器或 Stages Bar 缩略图时，通过 ScreenCaptureKit 在内存中采集实时窗口预览。永不写盘、不录屏、不联网上传；未授权时自动回退为高清应用图标。</p>
+              <p data-docs-i18n="start.tcc2_d">仅在打开 ⌘Tab 切换器或工作台栏（StageStrip）缩略图时，通过 ScreenCaptureKit 在内存中采集实时窗口预览。永不写盘、不录屏、不联网上传；未授权时自动回退为高清应用图标。</p>
             </article>
             <article class="docs-mini-card">
               <h3>
@@ -373,7 +382,7 @@ codesign --verify --deep --strict build/OpenStage.app
           <div class="docs-section-head">
             <div>
               <h2 data-i18n="docs.modes_title">窗口模式与 TabStack / NativeStack 机制</h2>
-              <p class="docs-section-lead" data-i18n="docs.modes_body">OpenStage 为每个 Stage 的每块显示器独立记忆窗口模式：Enhanced Native（支持 NativeStack ⌥ 拖拽叠组与双标签 Split View）、TabStack（BSP/预设窗格树、四边标签栏、Icons Only 窄条、Auto-hide、Ghost Frame 像素预览）以及 Bento Box（经典网格预设）。</p>
+              <p class="docs-section-lead" data-i18n="docs.modes_body">OpenStage 为每个 Stage 的每块显示器独立记忆窗口模式：Enhanced Native（支持 NativeStack ⌥ 拖拽叠组与双标签 Split View）、TabStack（BSP/预设窗格树、四边标签栏、Icons Only 窄条、Auto-hide、Ghost Frame 像素预览）以及分格布局 TileGrid（经典网格预设）。</p>
             </div>
             <span class="section-shortcut-hint"><kbd>⌥2</kbd></span>
           </div>
@@ -416,8 +425,8 @@ codesign --verify --deep --strict build/OpenStage.app
               <p data-docs-i18n-html="modes.c2_d">按 <kbd>⌘⌥G</kbd> 一键执行 Reflow as Grid 重排为均衡网格；支持 Raise Floats 提升浮动窗、各窗格独立 MRU 标签回退、拖文件悬停后台标签自动激活，以及绿灯缩放按钮悬停菜单（Move &amp; Resize / Fill &amp; Arrange / Zoom Pane）。</p>
             </article>
             <article class="docs-mini-card">
-              <h3 data-docs-i18n="modes.c3_t">安全关闭 · Helper 清理 · Bento Box</h3>
-              <p data-docs-i18n="modes.c3_d">右键标签提供安全 Quit App（按住 ⌥ 变为 Relaunch App），并主动清理 Claude / ChatGPT / Discord / WeChat 等后台 Helper 幽灵残留标签。Bento Box (⌃⌥7) 作为经典传统网格预设继续可选保留。</p>
+              <h3 data-docs-i18n="modes.c3_t">安全关闭 · Helper 清理 · 分格布局 TileGrid</h3>
+              <p data-docs-i18n="modes.c3_d">右键标签提供安全 Quit App（按住 ⌥ 变为 Relaunch App），并主动清理 Claude / ChatGPT / Discord / WeChat 等后台 Helper 幽灵残留标签。分格布局 TileGrid (⌃⌥7) 作为经典传统网格预设继续可选保留。</p>
             </article>
           </div>
         </section>
@@ -462,7 +471,7 @@ codesign --verify --deep --strict build/OpenStage.app
             <div class="docs-section-head" style="margin-bottom: 10px;">
               <div>
                 <h3 style="margin: 0; font-size: 1.08rem;" data-docs-i18n="gestures.title">38 种触控板多点手势总览（TrackpadGesture.swift）</h3>
-                <p class="docs-section-lead" style="font-size: 0.86rem;" data-docs-i18n="gestures.lead">底层通过 MultitouchSupport.framework 识别 7 大类共 38 种手势。默认仅启用「四指轻点 → 呼出 Snap Wheel」，绝不劫持系统三指切换空间或四指捏合启动台。</p>
+                <p class="docs-section-lead" style="font-size: 0.86rem;" data-docs-i18n="gestures.lead">底层通过 MultitouchSupport.framework 识别 7 大类共 38 种手势。默认仅启用「四指轻点 → 呼出快捷面板 SnapDeck」，绝不劫持系统三指切换空间或四指捏合启动台。</p>
               </div>
               <span class="badge badge-ok">38 Gestures</span>
             </div>

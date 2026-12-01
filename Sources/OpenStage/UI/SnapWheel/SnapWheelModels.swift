@@ -30,6 +30,7 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
     case userAction(actionID: UUID, label: String?)
     case moveToPane(direction: TabStackDirection)
     case togglePaneZoom
+    case toggleNativeFullscreen
     case moveToDisplay(displayKey: String, label: String?)
     case openWindowBehaviorPopover
     case openWindowStagesPicker
@@ -77,6 +78,8 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
             return "move-pane:\(direction.rawValue)"
         case .togglePaneZoom:
             return "toggle-pane-zoom"
+        case .toggleNativeFullscreen:
+            return "toggle-native-fullscreen"
         case let .moveToDisplay(displayKey, label):
             let encodedKey = displayKey.addingPercentEncoding(withAllowedCharacters: Self.displayKeyAllowedCharacters) ?? displayKey
             if let label = Self.normalizedLabel(label) {
@@ -103,6 +106,11 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
 
         if trimmed.caseInsensitiveCompare("toggle-pane-zoom") == .orderedSame {
             self = .togglePaneZoom
+            return
+        }
+
+        if trimmed.caseInsensitiveCompare("toggle-native-fullscreen") == .orderedSame {
+            self = .toggleNativeFullscreen
             return
         }
 
@@ -219,7 +227,7 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
         case let .shortcut(action):
             return action.displayTitle
         case let .bentoPreset(_, label):
-            return Self.normalizedLabel(label) ?? "Bento Preset"
+            return Self.normalizedLabel(label) ?? "Grid Preset"
         case let .moveToStage(_, label):
             return Self.normalizedLabel(label) ?? "Move to Stage"
         case let .switchStage(_, label):
@@ -239,6 +247,8 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
             }
         case .togglePaneZoom:
             return "Zoom Pane"
+        case .toggleNativeFullscreen:
+            return "macOS Full Screen"
         case let .moveToDisplay(_, label):
             return Self.normalizedLabel(label) ?? "Move to Display"
         case .openWindowBehaviorPopover:
@@ -277,6 +287,8 @@ public enum SnapWheelActionTarget: Codable, Sendable, Equatable, Hashable {
             }
         case .togglePaneZoom:
             return "arrow.up.left.and.arrow.down.right"
+        case .toggleNativeFullscreen:
+            return "macwindow.on.rectangle"
         case .moveToDisplay:
             return "display"
         case .openWindowBehaviorPopover:
@@ -403,15 +415,45 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
 
     public func localizedLabel(language: AppLanguage? = nil) -> String {
         if let overrideKey = localizationKeyOverride, !overrideKey.isEmpty {
+            if overrideKey.hasPrefix("compound:") {
+                let parts = overrideKey.dropFirst("compound:".count).split(separator: "|", maxSplits: 1)
+                if parts.count == 2 {
+                    let parentTitle = L10n.string(String(parts[0]), language: language)
+                    let modeTitle = L10n.string(String(parts[1]), language: language)
+                    return "\(parentTitle) (\(modeTitle))"
+                }
+            }
             return L10n.string(overrideKey, language: language, fallback: label)
+        }
+        if case let .bentoPreset(presetID, presetLabel) = action {
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("• ") {
+                let rawName = String(trimmed.dropFirst(2))
+                let localized = L10n.localizedPresetName(id: presetID, fallbackName: rawName, language: language)
+                if localized != rawName {
+                    return "• \(localized)"
+                }
+            } else {
+                let candidateName = presetLabel ?? trimmed
+                let localized = L10n.localizedPresetName(id: presetID, fallbackName: candidateName, language: language)
+                if localized != candidateName {
+                    return localized
+                }
+            }
         }
         if localizationKeyOverride == nil,
            let key = Self.builtInLocalizationKeys[id],
-           Self.builtInDefaultLabels[id] == label {
+           Self.builtInDefaultLabels[id] == label || Self.builtInLegacyLabels[id]?.contains(label) == true {
             return L10n.string(key, language: language, fallback: label)
         }
         return label
     }
+
+    private static let builtInLegacyLabels: [UUID: Set<String>] = [
+        UUID(uuidString: "51000000-0000-4000-8000-000000001073")!: ["Stages Bar"],
+        UUID(uuidString: "51000000-0000-4000-8000-000000001082")!: ["Bento Box"],
+        UUID(uuidString: "50000000-0000-4000-8000-000000000402")!: ["Bento Trio"]
+    ]
 
     private static let builtInLocalizationSpecs: [UUID: (key: String, defaultLabel: String)] = {
         func uuid(_ suffix: String, prefix: String = "51000000-0000-4000-8000-") -> UUID {
@@ -447,8 +489,16 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000000104"): ("snapwheel.sector.move_to_stage_menu", "Move to Stage…"),
             uuid("000000001041"): ("snapwheel.sector.next_stage", "Next Stage"),
             uuid("000000001042"): ("snapwheel.sector.prev_stage", "Previous Stage"),
+            uuid("000000001043"): ("snapwheel.sector.stage_1", "Stage 1"),
+            uuid("000000001044"): ("snapwheel.sector.stage_2", "Stage 2"),
+            uuid("000000001045"): ("snapwheel.sector.stage_3", "Stage 3"),
             uuid("000000001046"): ("snapwheel.sector.new_stage", "New Stage"),
             uuid("000000000105"): ("snapwheel.sector.switch_stage_menu", "Switch Stage…"),
+            uuid("000000001051"): ("snapwheel.sector.stage_1", "Stage 1"),
+            uuid("000000001052"): ("snapwheel.sector.stage_2", "Stage 2"),
+            uuid("000000001053"): ("snapwheel.sector.stage_3", "Stage 3"),
+            uuid("000000001054"): ("snapwheel.sector.stage_4", "Stage 4"),
+            uuid("000000001055"): ("snapwheel.sector.stage_5", "Stage 5"),
             uuid("000000001056"): ("snapwheel.sector.next_stage", "Next Stage"),
             uuid("000000001057"): ("snapwheel.sector.prev_stage", "Previous Stage"),
             uuid("000000001058"): ("snapwheel.sector.new_stage", "New Stage"),
@@ -456,11 +506,11 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000000107"): ("snapwheel.sector.workspaces_ai_menu", "Workspaces & AI…"),
             uuid("000000001071"): ("aistaging.title", "AI Staging"),
             uuid("000000001072"): ("snapwheel.sector.save_workspace", "Save Workspace"),
-            uuid("000000001073"): ("snapwheel.sector.stages_bar", "Stages Bar"),
+            uuid("000000001073"): ("snapwheel.sector.stages_bar", "StageStrip"),
             uuid("000000001074"): ("snapwheel.sector.switcher", "Switcher"),
             uuid("000000000108"): ("snapwheel.sector.window_modes_menu", "Window Modes…"),
             uuid("000000001081"): ("mode.native", "macOS Native"),
-            uuid("000000001082"): ("mode.bento_box", "Bento Box"),
+            uuid("000000001082"): ("mode.bento_box", "TileGrid"),
             uuid("000000001083"): ("mode.tabstack", "TabStack"),
             uuid("000000001084"): ("snapwheel.sector.cycle_mode", "Cycle Mode"),
             // defaultPreset sectors & sub-items
@@ -477,7 +527,7 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000000303", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.right_two_thirds", "Right 2/3"),
             uuid("000000000004", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.bottom_right", "Bottom Right"),
             uuid("000000000401", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.bottom_right", "Bottom Right"),
-            uuid("000000000402", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.bento_trio", "Bento Trio"),
+            uuid("000000000402", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.bento_trio", "Grid Trio"),
             uuid("000000000403", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.retile", "Retile"),
             uuid("000000000005", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.bottom_center", "Bottom / Center"),
             uuid("000000000501", prefix: "50000000-0000-4000-8000-"): ("snap_zone.center", "Center"),
@@ -524,7 +574,7 @@ public enum SnapWheelValidationError: Error, Sendable, Equatable, LocalizedError
             return String(
                 format: L10n.string(
                     "snapwheel.error.invalid_sector_count",
-                    fallback: "SnapWheel requires between 2 and 12 inner sectors (found %d)."
+                    fallback: "SnapDeck requires between 2 and 12 primary tiles (found %d)."
                 ),
                 count
             )
@@ -905,7 +955,7 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
         "Center", "Window Mode", "More Actions", "AI Staging"
     ]
 
-    /// Two concentric rings aligned 1:1 with OpenStage (2.3.4-parity): inner ring of 8 primary snap zones and
+    /// Two concentric rings: inner ring of 8 primary snap zones and
     /// outer ring of Maximize, More Actions…, Retile, Move to Stage…, Switch Stage…, Open Settings,
     /// Workspaces & AI…, and Window Modes…. Index 0 is at 12 o'clock, clockwise.
     public static var twoRingPreset: SnapWheelConfiguration {
@@ -1000,7 +1050,7 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
                 subItems: [
                     leaf(1071, "AI Staging", "sparkles", .shortcut(.openAIStaging), order: 0),
                     leaf(1072, "Save Workspace", "bookmark.circle", .shortcut(.saveCurrentWorkspace), order: 1),
-                    leaf(1073, "Stages Bar", "sidebar.left", .shortcut(.toggleStagesBar), order: 2),
+                    leaf(1073, "StageStrip", "sidebar.left", .shortcut(.toggleStagesBar), order: 2),
                     leaf(1074, "Switcher", "rectangle.on.rectangle", .shortcut(.showSwitcher), order: 3)
                 ]
             ),
@@ -1012,7 +1062,7 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
                 action: .submenuOnly,
                 subItems: [
                     leaf(1081, "macOS Native", "macwindow", .shortcut(.setModeNative), order: 0),
-                    leaf(1082, "Bento Box", "rectangle.grid.2x2", .shortcut(.setModeBentoBox), order: 1),
+                    leaf(1082, "TileGrid", "rectangle.grid.2x2", .shortcut(.setModeBentoBox), order: 1),
                     leaf(1083, "TabStack", "rectangle.topthird.inset.filled", .shortcut(.setModeTabbedLayout), order: 2),
                     leaf(1084, "Cycle Mode", "arrow.2.circlepath", .shortcut(.cycleWindowMode), order: 3)
                 ]
@@ -1141,11 +1191,11 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
                     SnapWheelSector(
                         id: UUID(uuidString: "50000000-0000-4000-8000-000000000402")!,
                         orderIndex: 1,
-                        label: "Bento Trio",
+                        label: "Grid Trio",
                         iconName: "rectangle.3.group",
                         action: .bentoPreset(
                             presetID: TabbedLayoutPresetStore.bentoTrioPresetID,
-                            label: "Bento Trio (1+2)"
+                            label: "Grid Trio (1+2)"
                         )
                     ),
                     SnapWheelSector(
@@ -1662,6 +1712,24 @@ public enum SnapWheelSelectionState: Sendable, Equatable {
                 && !configuration.outerSectors[parentIndex].subItems.isEmpty
         }
     }
+
+    /// Compares ring, sector, sub-item, and submenu-armed status while ignoring entry timestamps.
+    public func matchesSelectionIgnoringTimestamp(_ other: SnapWheelSelectionState) -> Bool {
+        switch (self, other) {
+        case (.deadZone, .deadZone):
+            return true
+        case let (.innerSector(lhsIdx, _, lhsArmed), .innerSector(rhsIdx, _, rhsArmed)):
+            return lhsIdx == rhsIdx && lhsArmed == rhsArmed
+        case let (.outerSubmenu(lhsParent, lhsSub, _), .outerSubmenu(rhsParent, rhsSub, _)):
+            return lhsParent == rhsParent && lhsSub == rhsSub
+        case let (.outerRing(lhsIdx, _, lhsArmed), .outerRing(rhsIdx, _, rhsArmed)):
+            return lhsIdx == rhsIdx && lhsArmed == rhsArmed
+        case let (.outerRingSubmenu(lhsParent, lhsSub, _), .outerRingSubmenu(rhsParent, rhsSub, _)):
+            return lhsParent == rhsParent && lhsSub == rhsSub
+        default:
+            return false
+        }
+    }
 }
 
 /// Result produced when releasing / confirming the SnapWheel.
@@ -1681,6 +1749,10 @@ public struct SnapWheelTrajectoryGuard: Sendable {
     private var previousTimestamp: TimeInterval?
 
     public init() {}
+
+    public mutating func setState(_ newState: SnapWheelSelectionState) {
+        state = newState
+    }
 
     public mutating func reset() {
         state = .deadZone
@@ -1912,8 +1984,15 @@ public struct SnapWheelTrajectoryGuard: Sendable {
     }
 
     public func resolveCommit(configuration: SnapWheelConfiguration) -> SnapWheelCommitOutcome {
+        Self.resolveCommit(for: state, configuration: configuration)
+    }
+
+    public static func resolveCommit(
+        for selectionState: SnapWheelSelectionState,
+        configuration: SnapWheelConfiguration
+    ) -> SnapWheelCommitOutcome {
         let sectors = configuration.sectors
-        switch state {
+        switch selectionState {
         case .deadZone:
             return .cancelled
 

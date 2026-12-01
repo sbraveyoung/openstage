@@ -311,6 +311,7 @@ public final class TabStackDropOverlayController {
         )
         panel.ignoresMouseEvents = true
         panel.level = .popUpMenu
+        panel.collectionBehavior = [.ignoresCycle, .transient]
         let hosting = NSHostingView(rootView: TabStackDropOverlayView(model: model))
         hosting.sizingOptions = []
         panel.setGlassContent(hosting)

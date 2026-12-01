@@ -108,11 +108,17 @@ public final class SnapWheelEditorViewModel {
         action: SnapWheelActionTarget? = nil
     ) {
         guard let idx = draft.sectors.firstIndex(where: { $0.id == id }) else { return }
+        let previousAction = draft.sectors[idx].action
         if let label {
             draft.sectors[idx].label = label
         }
         if let iconName {
             draft.sectors[idx].iconName = iconName
+        } else if let action {
+            let currentIcon = draft.sectors[idx].iconName
+            if currentIcon == nil || currentIcon?.isEmpty == true || currentIcon == previousAction.defaultSymbolName {
+                draft.sectors[idx].iconName = action.defaultSymbolName
+            }
         }
         if let action {
             draft.sectors[idx].action = action
@@ -169,11 +175,17 @@ public final class SnapWheelEditorViewModel {
               let subIdx = draft.sectors[sectorIdx].subItems.firstIndex(where: { $0.id == subItemID }) else {
             return
         }
+        let previousAction = draft.sectors[sectorIdx].subItems[subIdx].action
         if let label {
             draft.sectors[sectorIdx].subItems[subIdx].label = label
         }
         if let iconName {
             draft.sectors[sectorIdx].subItems[subIdx].iconName = iconName
+        } else if let action {
+            let currentIcon = draft.sectors[sectorIdx].subItems[subIdx].iconName
+            if currentIcon == nil || currentIcon?.isEmpty == true || currentIcon == previousAction.defaultSymbolName {
+                draft.sectors[sectorIdx].subItems[subIdx].iconName = action.defaultSymbolName
+            }
         }
         if let action {
             draft.sectors[sectorIdx].subItems[subIdx].action = action
@@ -214,6 +226,51 @@ public final class SnapWheelEditorViewModel {
             timestamp: timestamp,
             configuration: draft
         )
+    }
+
+    public func updatePreviewDeckHover(
+        deckLocalPoint: CGPoint,
+        timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        let hit = SnapDeckLayoutGeometry.hitTest(
+            deckLocalPoint: deckLocalPoint,
+            configuration: draft,
+            activeSubmenuParent: {
+                switch previewSelection {
+                case let .innerSector(idx, _, armed) where armed:
+                    return .inner(idx)
+                case let .outerSubmenu(p, _, _):
+                    return .inner(p)
+                case let .outerRing(idx, _, armed) where armed:
+                    return .outer(idx)
+                case let .outerRingSubmenu(p, _, _):
+                    return .outer(p)
+                default:
+                    return nil
+                }
+            }()
+        )
+        switch hit {
+        case .closeButton, .cancelCenter, .background:
+            previewSelection = .deadZone
+        case .drawerBridge:
+            break
+        case let .innerTile(idx):
+            guard draft.sectors.indices.contains(idx) else { return }
+            let hasSub = !draft.sectors[idx].subItems.isEmpty
+            previewSelection = .innerSector(index: idx, enteredAt: timestamp, submenuArmed: hasSub)
+        case let .outerTile(idx):
+            guard draft.outerSectors.indices.contains(idx) else { return }
+            let hasSub = !draft.outerSectors[idx].subItems.isEmpty
+            previewSelection = .outerRing(index: idx, enteredAt: timestamp, submenuArmed: hasSub)
+        case let .submenuItem(parent, subIdx):
+            switch parent {
+            case let .inner(parentIdx):
+                previewSelection = .outerSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: timestamp)
+            case let .outer(parentIdx):
+                previewSelection = .outerRingSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: timestamp)
+            }
+        }
     }
 
     public func resetPreviewSelection() {
@@ -310,7 +367,7 @@ public struct SnapWheelLayoutEditorView: View {
             HStack {
                 Text(
                     String(
-                        format: L10n.string("snapwheel.editor.sectors_header_format", fallback: "SnapWheel Sectors (%d/%d)"),
+                        format: L10n.string("snapwheel.editor.sectors_header_format", fallback: "SnapDeck Tiles (%d/%d)"),
                         viewModel.draft.sectors.count,
                         SnapWheelConfiguration.maxSectorCount
                     )
@@ -331,8 +388,12 @@ public struct SnapWheelLayoutEditorView: View {
             )) {
                 ForEach(viewModel.draft.sectors) { sector in
                     HStack(spacing: 8) {
-                        Image(systemName: sector.action.defaultSymbolName)
-                            .frame(width: 18)
+                        SnapWheelView.symbolView(
+                            for: sector,
+                            symbolLoader: viewModel.symbolLoader,
+                            pointSize: 15
+                        )
+                        .frame(width: 18, height: 18)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(
                                 sector.label.isEmpty
@@ -441,6 +502,15 @@ public struct SnapWheelLayoutEditorView: View {
                 .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            if let saveError = viewModel.lastSaveErrorMessage, !saveError.isEmpty {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             HStack {
                 Button(L10n.string("snapwheel.editor.reset_defaults", fallback: "Reset Defaults")) {
                     try? viewModel.resetToDefaults(persist: false)
@@ -463,15 +533,33 @@ public struct SnapWheelLayoutEditorView: View {
     private var rightPreviewAndDetailPane: some View {
         VStack(spacing: 14) {
             GroupBox(L10n.string("snapwheel.editor.live_preview", fallback: "Live Preview")) {
+                let deckSize = SnapDeckLayoutGeometry.deckSize(for: viewModel.draft)
+                let previewScale: CGFloat = 0.64
                 SnapWheelView(
                     configuration: viewModel.draft,
                     selectionState: viewModel.previewSelection,
                     symbolLoader: viewModel.symbolLoader,
                     onHoverLocalPoint: { point in
-                        viewModel.updatePreviewHover(localAppKitPoint: point)
+                        let deckPoint = CGPoint(
+                            x: point.x + deckSize.width * 0.5,
+                            y: deckSize.height * 0.5 - point.y
+                        )
+                        viewModel.updatePreviewDeckHover(deckLocalPoint: deckPoint)
+                    },
+                    onSelectSector: { newState in
+                        viewModel.previewSelection = newState
+                        if let idx = newState.activeInnerIndex,
+                           viewModel.draft.sectors.indices.contains(idx) {
+                            viewModel.selectedSectorID = viewModel.draft.sectors[idx].id
+                        }
                     }
                 )
-                .frame(maxWidth: .infinity, minHeight: 280)
+                .scaleEffect(previewScale)
+                .frame(
+                    width: deckSize.width * previewScale,
+                    height: deckSize.height * previewScale
+                )
+                .frame(maxWidth: .infinity)
                 .padding(8)
             }
 
@@ -605,7 +693,7 @@ public struct SnapWheelLayoutEditorView: View {
                 Divider()
             }
 
-            Menu(L10n.string("snapwheel.editor.snap_zones_menu", fallback: "Snap Zones (16)")) {
+            Menu(L10n.string("snapwheel.editor.snap_zones_menu", fallback: "Snap Zones (17)")) {
                 ForEach(SnapZone.allCases, id: \.self) { zone in
                     Button(L10n.localizedTitle(for: zone)) {
                         onSelect(.snapZone(zone))
@@ -613,15 +701,20 @@ public struct SnapWheelLayoutEditorView: View {
                 }
             }
 
-            Menu(L10n.string("snapwheel.editor.bento_presets_menu", fallback: "Bento Presets")) {
+            Button(L10n.localizedTitle(for: .toggleNativeFullscreen)) {
+                onSelect(.toggleNativeFullscreen)
+            }
+
+            Menu(L10n.string("snapwheel.editor.bento_presets_menu", fallback: "Grid Presets")) {
                 ForEach(viewModel.availableBentoPresets) { preset in
-                    Button(preset.name) {
+                    let localized = L10n.localizedPresetName(id: preset.id, fallbackName: preset.name)
+                    Button(localized) {
                         onSelect(.bentoPreset(presetID: preset.id, label: preset.name))
                     }
                 }
             }
 
-            Menu(L10n.string("snapwheel.editor.shortcut_actions_menu", fallback: "Shortcut Actions (65)")) {
+            Menu(L10n.string("snapwheel.editor.shortcut_actions_menu", fallback: "Shortcut Actions (68)")) {
                 ForEach(ShortcutActionCategory.allCases, id: \.self) { category in
                     Menu(L10n.string("shortcut.category.\(category.rawValue)", fallback: category.rawValue)) {
                         ForEach(
@@ -653,6 +746,7 @@ private final class SnapWheelEditorTeardownResources: @unchecked Sendable {
     private struct State: Sendable {
         var panel: SnapWheelEditorPanelBox?
         var languageObserver: SnapWheelEditorObserverBox?
+        var windowWillCloseObserver: SnapWheelEditorObserverBox?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -670,9 +764,22 @@ private final class SnapWheelEditorTeardownResources: @unchecked Sendable {
         }
     }
 
-    func takeAll() -> (panel: SnapWheelEditorPanelBox?, languageObserver: SnapWheelEditorObserverBox?) {
+    func setWindowWillCloseObserver(_ observer: NSObjectProtocol?) -> SnapWheelEditorObserverBox? {
+        let wrapped = observer.map(SnapWheelEditorObserverBox.init(observer:))
+        return lock.withLock { state in
+            let prev = state.windowWillCloseObserver
+            state.windowWillCloseObserver = wrapped
+            return prev
+        }
+    }
+
+    func takeAll() -> (
+        panel: SnapWheelEditorPanelBox?,
+        languageObserver: SnapWheelEditorObserverBox?,
+        windowWillCloseObserver: SnapWheelEditorObserverBox?
+    ) {
         lock.withLock { state in
-            let current = (state.panel, state.languageObserver)
+            let current = (state.panel, state.languageObserver, state.windowWillCloseObserver)
             state = State()
             return current
         }
@@ -683,6 +790,7 @@ private final class SnapWheelEditorTeardownResources: @unchecked Sendable {
 @MainActor
 public final class SnapWheelLayoutEditorPresenter {
     public private(set) var activePanel: LiquidGlassPanel?
+    private var activeHostingView: NSHostingView<AnyView>?
     private let forceVisualEffectFallback: Bool
     private let orderPanelsOnScreen: Bool
     private let resources = SnapWheelEditorTeardownResources()
@@ -700,11 +808,15 @@ public final class SnapWheelLayoutEditorPresenter {
         if let observer = taken.languageObserver?.observer {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let closeObserver = taken.windowWillCloseObserver?.observer {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
         if let boxed = taken.panel {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     boxed.panel.detachContentAndClose()
                     activePanel = nil
+                    activeHostingView = nil
                 }
             } else {
                 Task { @MainActor in
@@ -717,8 +829,22 @@ public final class SnapWheelLayoutEditorPresenter {
     @discardableResult
     public func present(viewModel: SnapWheelEditorViewModel) -> LiquidGlassPanel {
         viewModel.refreshLocalization()
+        let rootContent = AnyView(
+            SnapWheelLayoutEditorView(viewModel: viewModel)
+                .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
+        )
         if let existing = activePanel {
-            existing.title = L10n.string("snapwheel.editor.title", fallback: "SnapWheel Layout Editor")
+            existing.level = .normal
+            existing.collectionBehavior = [.moveToActiveSpace]
+            existing.title = L10n.string("snapwheel.editor.title", fallback: "SnapDeck Layout Editor")
+            if let hosting = activeHostingView {
+                hosting.rootView = rootContent
+            } else {
+                let hostingView = NSHostingView(rootView: rootContent)
+                hostingView.sizingOptions = []
+                existing.setGlassContent(hostingView)
+                activeHostingView = hostingView
+            }
             if orderPanelsOnScreen {
                 existing.makeKeyAndOrderFront(nil)
             }
@@ -733,15 +859,15 @@ public final class SnapWheelLayoutEditorPresenter {
             forceVisualEffectFallback: forceVisualEffectFallback
         )
         panel.isReleasedWhenClosed = false
-        panel.title = L10n.string("snapwheel.editor.title", fallback: "SnapWheel Layout Editor")
-        let hostingView = NSHostingView(
-            rootView: SnapWheelLayoutEditorView(viewModel: viewModel)
-                .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
-        )
+        panel.level = .normal
+        panel.collectionBehavior = [.moveToActiveSpace]
+        panel.title = L10n.string("snapwheel.editor.title", fallback: "SnapDeck Layout Editor")
+        let hostingView = NSHostingView(rootView: rootContent)
         hostingView.sizingOptions = []
         panel.setGlassContent(hostingView)
         panel.center()
         activePanel = panel
+        activeHostingView = hostingView
         resources.setPanel(panel)
         let observer = NotificationCenter.default.addObserver(
             forName: L10n.languageDidChangeNotification,
@@ -749,12 +875,30 @@ public final class SnapWheelLayoutEditorPresenter {
             queue: .main
         ) { [weak self, weak viewModel] _ in
             Task { @MainActor [weak self, weak viewModel] in
-                self?.activePanel?.title = L10n.string("snapwheel.editor.title", fallback: "SnapWheel Layout Editor")
+                self?.activePanel?.title = L10n.string("snapwheel.editor.title", fallback: "SnapDeck Layout Editor")
                 viewModel?.refreshLocalization()
             }
         }
         if let stale = resources.setLanguageObserver(observer) {
             NotificationCenter.default.removeObserver(stale.observer)
+        }
+        let closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activePanel = nil
+                self.activeHostingView = nil
+                self.resources.setPanel(nil)
+                if let oldClose = self.resources.setWindowWillCloseObserver(nil) {
+                    NotificationCenter.default.removeObserver(oldClose.observer)
+                }
+            }
+        }
+        if let staleClose = resources.setWindowWillCloseObserver(closeObserver) {
+            NotificationCenter.default.removeObserver(staleClose.observer)
         }
         if orderPanelsOnScreen {
             panel.makeKeyAndOrderFront(nil)
@@ -767,9 +911,16 @@ public final class SnapWheelLayoutEditorPresenter {
         if let observer = taken.languageObserver?.observer {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let closeObserver = taken.windowWillCloseObserver?.observer {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
         if let panel = activePanel ?? taken.panel?.panel {
             activePanel = nil
+            activeHostingView = nil
             panel.detachContentAndClose()
+        } else {
+            activePanel = nil
+            activeHostingView = nil
         }
     }
 }

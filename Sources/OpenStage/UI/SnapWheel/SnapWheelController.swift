@@ -34,6 +34,7 @@ public final class LiveSnapWheelActionExecutor: SnapWheelActionExecuting, @unche
     private let onRunUserAction: (@Sendable (UUID) async -> Bool)?
     private let onMoveWindowInTabStack: (@Sendable (TabStackDirection, WindowID?, MonitorSnapshot?) async -> Bool)?
     private let onTogglePaneZoom: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)?
+    private let onToggleNativeFullscreen: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)?
     private let onMoveWindowToDisplay: (@Sendable (String, WindowID?) async -> Bool)?
     private let onOpenWindowBehavior: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)?
     private let onOpenWindowStagesPicker: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)?
@@ -50,6 +51,7 @@ public final class LiveSnapWheelActionExecutor: SnapWheelActionExecuting, @unche
         onRunUserAction: (@Sendable (UUID) async -> Bool)? = nil,
         onMoveWindowInTabStack: (@Sendable (TabStackDirection, WindowID?, MonitorSnapshot?) async -> Bool)? = nil,
         onTogglePaneZoom: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)? = nil,
+        onToggleNativeFullscreen: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)? = nil,
         onMoveWindowToDisplay: (@Sendable (String, WindowID?) async -> Bool)? = nil,
         onOpenWindowBehavior: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)? = nil,
         onOpenWindowStagesPicker: (@Sendable (WindowID?, MonitorSnapshot?) async -> Bool)? = nil
@@ -65,6 +67,7 @@ public final class LiveSnapWheelActionExecutor: SnapWheelActionExecuting, @unche
         self.onRunUserAction = onRunUserAction
         self.onMoveWindowInTabStack = onMoveWindowInTabStack
         self.onTogglePaneZoom = onTogglePaneZoom
+        self.onToggleNativeFullscreen = onToggleNativeFullscreen
         self.onMoveWindowToDisplay = onMoveWindowToDisplay
         self.onOpenWindowBehavior = onOpenWindowBehavior
         self.onOpenWindowStagesPicker = onOpenWindowStagesPicker
@@ -138,6 +141,12 @@ public final class LiveSnapWheelActionExecutor: SnapWheelActionExecuting, @unche
             }
             return false
 
+        case .toggleNativeFullscreen:
+            if let onToggleNativeFullscreen {
+                return await onToggleNativeFullscreen(targetWindowID, monitor)
+            }
+            return false
+
         case let .moveToDisplay(displayKey, _):
             if let onMoveWindowToDisplay {
                 return await onMoveWindowToDisplay(displayKey, targetWindowID)
@@ -178,15 +187,22 @@ private struct SnapWheelCancellableBox: @unchecked Sendable {
     let cancellable: AnyCancellable
 }
 
+private struct SnapWheelObserverBox: @unchecked Sendable {
+    let observer: NSObjectProtocol
+}
+
 private final class SnapWheelTeardownResources: @unchecked Sendable {
     private struct State: Sendable {
         var panel: SnapWheelPanelBox?
+        var captionPanel: SnapWheelPanelBox?
         var exposureToken: UUID?
         var exposureProvider: SnapWheelExposureBox?
         var exposureTask: Task<Void, Never>?
+        var delayedTriggerTask: Task<Void, Never>?
         var eventMonitors: [SnapWheelEventMonitorBox] = []
         var windowTrackerCancellable: SnapWheelCancellableBox?
         var configStoreCancellable: SnapWheelCancellableBox?
+        var screenParametersObserver: SnapWheelObserverBox?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -211,14 +227,39 @@ private final class SnapWheelTeardownResources: @unchecked Sendable {
         old?.cancellable.cancel()
     }
 
+    func setScreenParametersObserver(_ observer: NSObjectProtocol?) {
+        let wrapped = observer.map(SnapWheelObserverBox.init(observer:))
+        let old = lock.withLock { state -> SnapWheelObserverBox? in
+            let prev = state.screenParametersObserver
+            state.screenParametersObserver = wrapped
+            return prev
+        }
+        if let old {
+            NotificationCenter.default.removeObserver(old.observer)
+        }
+    }
+
     func setPanel(_ panel: LiquidGlassPanel?) {
         lock.withLock { $0.panel = panel.map(SnapWheelPanelBox.init(panel:)) }
+    }
+
+    func setCaptionPanel(_ panel: LiquidGlassPanel?) {
+        lock.withLock { $0.captionPanel = panel.map(SnapWheelPanelBox.init(panel:)) }
     }
 
     func setExposureTask(_ task: Task<Void, Never>?) {
         let old = lock.withLock { state -> Task<Void, Never>? in
             let prev = state.exposureTask
             state.exposureTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func setDelayedTriggerTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.delayedTriggerTask
+            state.delayedTriggerTask = task
             return prev
         }
         old?.cancel()
@@ -250,22 +291,28 @@ private final class SnapWheelTeardownResources: @unchecked Sendable {
 
     func takeAll() -> (
         panel: SnapWheelPanelBox?,
+        captionPanel: SnapWheelPanelBox?,
         exposureToken: UUID?,
         exposureProvider: SnapWheelExposureBox?,
         exposureTask: Task<Void, Never>?,
+        delayedTriggerTask: Task<Void, Never>?,
         eventMonitors: [SnapWheelEventMonitorBox],
         windowTrackerCancellable: SnapWheelCancellableBox?,
-        configStoreCancellable: SnapWheelCancellableBox?
+        configStoreCancellable: SnapWheelCancellableBox?,
+        screenParametersObserver: SnapWheelObserverBox?
     ) {
         lock.withLock { state in
             let captured = (
                 state.panel,
+                state.captionPanel,
                 state.exposureToken,
                 state.exposureProvider,
                 state.exposureTask,
+                state.delayedTriggerTask,
                 state.eventMonitors,
                 state.windowTrackerCancellable,
-                state.configStoreCancellable
+                state.configStoreCancellable,
+                state.screenParametersObserver
             )
             state = State()
             return captured
@@ -306,6 +353,7 @@ public final class SnapWheelController {
     public let viewModel: SnapWheelViewModel
     public private(set) var isShowing: Bool = false
     public private(set) var activePanel: LiquidGlassPanel?
+    public private(set) var captionPanel: LiquidGlassPanel?
     public private(set) var wheelFrame: CGRect = .zero
     public private(set) var wheelCenterAppKitPoint: CGPoint = .zero
     public private(set) var activeMonitor: MonitorSnapshot?
@@ -366,6 +414,10 @@ public final class SnapWheelController {
     @ObservationIgnored
     public var windowHitTester: (any WindowHitTesting)?
     @ObservationIgnored
+    public var fallbackTargetWindowIDProvider: (@MainActor () -> WindowID?)?
+    @ObservationIgnored
+    public var targetWindowInfoProvider: (@MainActor (WindowID?) -> SnapDeckTargetWindowInfo?)?
+    @ObservationIgnored
     public var onWillShow: (@MainActor () -> Void)?
     @ObservationIgnored
     public var onDidDismiss: (@MainActor () -> Void)?
@@ -377,6 +429,14 @@ public final class SnapWheelController {
     private var baseAnchorAppKitPoint: CGPoint = .zero
     @ObservationIgnored
     private var shownAtTime: TimeInterval = 0
+    @ObservationIgnored
+    private var lastDeckHit: SnapDeckHitResult = .background
+    @ObservationIgnored
+    private var pinnedDeckSubmenuParent: SnapDeckSubmenuParent?
+    @ObservationIgnored
+    private var lastDeckLocalPoint: CGPoint?
+    @ObservationIgnored
+    private var deckTileHoverCandidate: (hit: SnapDeckHitResult, enteredAt: TimeInterval)?
     @ObservationIgnored
     private let resources = SnapWheelTeardownResources()
 
@@ -397,6 +457,7 @@ public final class SnapWheelController {
         var triggerMode: SnapWheelTriggerMode = .toggle
         var holdSource: SnapWheelHoldSource = .none
         var wheelCenterAppKit: CGPoint = .zero
+        var panelFrameAppKit: CGRect = .zero
         var outerHitRadius: CGFloat = 180
         var primaryScreenHeight: CGFloat = 900
         var middleClickTriggerEnabled: Bool = true
@@ -512,6 +573,7 @@ public final class SnapWheelController {
             triggerMode: activeTriggerMode,
             holdSource: activeHoldSource,
             wheelCenterAppKit: wheelCenterAppKitPoint,
+            panelFrameAppKit: wheelFrame,
             outerHitRadius: max(120, outerRadius),
             primaryScreenHeight: primaryHeight,
             middleClickTriggerEnabled: config.middleClickTriggerEnabled,
@@ -522,11 +584,31 @@ public final class SnapWheelController {
         eventTapMirror.withLock { $0 = state }
     }
 
-    /// Handles a left mouse down event while the wheel is visible. Clicking outside the wheel's
-    /// outer radius immediately cancels and dismisses the SnapWheel.
+    /// Handles a left mouse down event while the SnapDeck is visible. Clicking outside the panel's
+    /// rectangular frame (or clicking its close button) immediately cancels and dismisses it.
     @discardableResult
     public func handleLeftMouseDown(globalAppKitPoint: CGPoint) -> Bool {
         guard isShowing else { return false }
+        if !wheelFrame.isEmpty {
+            if !wheelFrame.insetBy(dx: -8, dy: -8).contains(globalAppKitPoint) {
+                dismiss()
+                return true
+            }
+            let deckLocal = CGPoint(
+                x: globalAppKitPoint.x - wheelFrame.minX,
+                y: wheelFrame.maxY - globalAppKitPoint.y
+            )
+            let config = activePresentedConfiguration ?? configStore.configuration
+            if SnapDeckLayoutGeometry.hitTest(
+                deckLocalPoint: deckLocal,
+                configuration: config,
+                activeSubmenuParent: viewModel.activeDeckSubmenuParent
+            ) == .closeButton {
+                dismiss()
+                return true
+            }
+            return false
+        }
         let dx = globalAppKitPoint.x - wheelCenterAppKitPoint.x
         let dy = globalAppKitPoint.y - wheelCenterAppKitPoint.y
         let distance = hypot(dx, dy)
@@ -538,106 +620,214 @@ public final class SnapWheelController {
         return false
     }
 
+    private enum EventTapMirrorAction: Sendable {
+        case passThrough
+        case consumeOnly
+        case customTrigger(holdSource: SnapWheelHoldSource, delayMs: Int, blockDefaultClick: Bool)
+        case builtInMouseTrigger(holdSource: SnapWheelHoldSource)
+        case dismiss
+        case activeLeftMouseDown(appKitPoint: CGPoint)
+        case activeLeftMouseUp(appKitPoint: CGPoint)
+        case activeOtherMouseUp(buttonNumber: Int)
+        case activeRightMouseUp
+        case activeCommitKey
+        case activeKeyUp(keyCode: UInt16)
+        case activeFlagsChanged(modifiers: ShortcutModifiers)
+    }
+
     /// High-priority `CGEventTap` pre-filter invoked from `EventTapThread`.
     /// Consumes SnapWheel mouse triggers (middle-click, Ctrl+Opt+Right-click) before they leak to
     /// underlying apps, and consumes active-wheel clicks/keys (including outside-wheel cancel clicks).
     public nonisolated func handleEventTapSnapshot(_ snapshot: EventTapEventSnapshot) -> EventTapDisposition {
-        let state = eventTapMirror.withLock { $0 }
-
-        if !state.isShowing {
-            // 1. Evaluate explicit multi-trigger specs (P2-2: extra mouse buttons, titleBarOnly, blockDefaultClick)
-            let matchingSpecs = state.customTriggers.filter { $0.matches(snapshot: snapshot) }
-            if !matchingSpecs.isEmpty {
-                guard let matchedTrigger = matchingSpecs.first(where: {
-                    !$0.titleBarOnly || state.isPointInVisibleTitleBar(snapshot.mouseLocation)
-                }) else {
-                    return .passThrough
-                }
-                let holdSource: SnapWheelHoldSource = {
-                    switch matchedTrigger.kind {
-                    case .middleMouse:
-                        return .middleMouse
-                    case .extraMouseButton:
-                        return matchedTrigger.buttonNumber == 2
-                            ? .middleMouse
-                            : .extraMouse(buttonNumber: matchedTrigger.buttonNumber)
-                    case .rightMouseWithModifiers:
-                        return .rightMouse
-                    case .keyboardShortcut:
-                        return .keyboard(modifiers: matchedTrigger.modifiers)
-                    }
-                }()
-                let delayMs = matchedTrigger.activationDelayMs
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        if delayMs > 0 {
-                            Task { @MainActor [weak self] in
-                                try? await Task.sleep(for: .milliseconds(delayMs))
-                                guard let self else { return }
-                                _ = self.toggle(
-                                    atAppKitPoint: NSEvent.mouseLocation,
-                                    holdSource: holdSource,
-                                    verifyHoldStillActive: true
-                                )
+        let action: EventTapMirrorAction = eventTapMirror.withLock { state in
+            if !state.isShowing {
+                // 1. Evaluate explicit multi-trigger specs without copying array storage on pass-throughs.
+                var anySpecMatched = false
+                for spec in state.customTriggers where spec.matches(snapshot: snapshot) {
+                    anySpecMatched = true
+                    if !spec.titleBarOnly || state.isPointInVisibleTitleBar(snapshot.mouseLocation) {
+                        let holdSource: SnapWheelHoldSource = {
+                            switch spec.kind {
+                            case .middleMouse:
+                                return .middleMouse
+                            case .extraMouseButton:
+                                return spec.buttonNumber == 2
+                                    ? .middleMouse
+                                    : .extraMouse(buttonNumber: spec.buttonNumber)
+                            case .rightMouseWithModifiers:
+                                return .rightMouse
+                            case .keyboardShortcut:
+                                return .keyboard(modifiers: spec.modifiers)
                             }
-                        } else {
-                            _ = self.toggle(atAppKitPoint: NSEvent.mouseLocation, holdSource: holdSource)
-                        }
-                    }
-                }
-                return matchedTrigger.blockDefaultClick ? .consume : .passThrough
-            }
-
-            // 2. Built-in middle-click & Ctrl+Opt+Right-click toggles
-            let isMiddle = state.middleClickTriggerEnabled
-                && snapshot.kind == .otherMouseDown
-                && snapshot.buttonNumber == 2
-                && snapshot.modifiers.canonicalized.isEmpty
-            let isCtrlOptRight = state.ctrlOptRightClickTriggerEnabled
-                && snapshot.kind == .rightMouseDown
-                && snapshot.modifiers.isSuperset(of: [.control, .option])
-            if isMiddle || isCtrlOptRight {
-                let holdSource: SnapWheelHoldSource = isMiddle ? .middleMouse : .rightMouse
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        _ = self.toggle(
-                            atAppKitPoint: NSEvent.mouseLocation,
-                            holdSource: holdSource
+                        }()
+                        return .customTrigger(
+                            holdSource: holdSource,
+                            delayMs: spec.activationDelayMs,
+                            blockDefaultClick: spec.blockDefaultClick
                         )
                     }
                 }
-                return .consume
+                if anySpecMatched {
+                    return .passThrough
+                }
+
+                // 2. Built-in middle-click & Ctrl+Opt+Right-click toggles
+                let isMiddle = state.middleClickTriggerEnabled
+                    && snapshot.kind == .otherMouseDown
+                    && snapshot.buttonNumber == 2
+                    && snapshot.modifiers.canonicalized.isEmpty
+                let isCtrlOptRight = state.ctrlOptRightClickTriggerEnabled
+                    && snapshot.kind == .rightMouseDown
+                    && snapshot.modifiers.isSuperset(of: [.control, .option])
+                if isMiddle || isCtrlOptRight {
+                    return .builtInMouseTrigger(holdSource: isMiddle ? .middleMouse : .rightMouse)
+                }
+                return .passThrough
             }
-            return .passThrough
+
+            // Wheel is currently visible: intercept & consume pointer/key events cleanly.
+            switch snapshot.kind {
+            case .leftMouseDown:
+                let appKitPoint = CGPoint(
+                    x: snapshot.mouseLocation.x,
+                    y: state.primaryScreenHeight - snapshot.mouseLocation.y
+                )
+                let isOutside: Bool = {
+                    if !state.panelFrameAppKit.isEmpty {
+                        return !state.panelFrameAppKit.insetBy(dx: -8, dy: -8).contains(appKitPoint)
+                    }
+                    return hypot(
+                        appKitPoint.x - state.wheelCenterAppKit.x,
+                        appKitPoint.y - state.wheelCenterAppKit.y
+                    ) > state.outerHitRadius
+                }()
+                return isOutside ? .dismiss : .activeLeftMouseDown(appKitPoint: appKitPoint)
+
+            case .leftMouseUp:
+                let appKitPoint = CGPoint(
+                    x: snapshot.mouseLocation.x,
+                    y: state.primaryScreenHeight - snapshot.mouseLocation.y
+                )
+                return .activeLeftMouseUp(appKitPoint: appKitPoint)
+
+            case .otherMouseUp:
+                let expectedButton: Int? = {
+                    switch state.holdSource {
+                    case .middleMouse: return 2
+                    case let .extraMouse(buttonNumber): return buttonNumber
+                    default: return snapshot.buttonNumber == 2 ? 2 : nil
+                    }
+                }()
+                guard let expectedButton, snapshot.buttonNumber == expectedButton else {
+                    return .passThrough
+                }
+                return .activeOtherMouseUp(buttonNumber: snapshot.buttonNumber)
+
+            case .rightMouseUp:
+                return state.triggerMode == .hold ? .activeRightMouseUp : .consumeOnly
+
+            case .rightMouseDown:
+                return .dismiss
+
+            case .keyDown:
+                if snapshot.keyCode == 53 { // Escape
+                    return .dismiss
+                }
+                if snapshot.keyCode == 36 || snapshot.keyCode == 76 { // Return / Keypad Enter
+                    return .activeCommitKey
+                }
+                return .passThrough
+
+            case .keyUp:
+                return state.triggerMode == .hold ? .activeKeyUp(keyCode: snapshot.keyCode) : .passThrough
+
+            case .flagsChanged:
+                return state.triggerMode == .hold ? .activeFlagsChanged(modifiers: snapshot.modifiers) : .passThrough
+
+            default:
+                return .passThrough
+            }
         }
 
-        // Wheel is currently visible: intercept & consume pointer/key events cleanly.
-        switch snapshot.kind {
-        case .leftMouseDown:
-            let appKitPoint = CGPoint(
-                x: snapshot.mouseLocation.x,
-                y: state.primaryScreenHeight - snapshot.mouseLocation.y
-            )
-            let distance = hypot(
-                appKitPoint.x - state.wheelCenterAppKit.x,
-                appKitPoint.y - state.wheelCenterAppKit.y
-            )
-            if distance > state.outerHitRadius {
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.dismiss()
+        switch action {
+        case .passThrough:
+            return .passThrough
+
+        case .consumeOnly:
+            return .consume
+
+        case let .customTrigger(holdSource, delayMs, blockDefaultClick):
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if delayMs > 0 {
+                        let task = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(delayMs))
+                            guard let self, !Task.isCancelled else { return }
+                            self.resources.setDelayedTriggerTask(nil)
+                            _ = self.toggle(
+                                atAppKitPoint: NSEvent.mouseLocation,
+                                holdSource: holdSource,
+                                verifyHoldStillActive: true
+                            )
+                        }
+                        self.resources.setDelayedTriggerTask(task)
+                    } else {
+                        self.resources.setDelayedTriggerTask(nil)
+                        let shouldVerifyHold = self.orderPanelsOnScreen
+                            && self.configStore.configuration.triggerMode == .hold
+                        _ = self.toggle(
+                            atAppKitPoint: NSEvent.mouseLocation,
+                            holdSource: holdSource,
+                            verifyHoldStillActive: shouldVerifyHold
+                        )
                     }
                 }
-                return .consume
+            }
+            return blockDefaultClick ? .consume : .passThrough
+
+        case let .builtInMouseTrigger(holdSource):
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.resources.setDelayedTriggerTask(nil)
+                    let shouldVerifyHold = self.orderPanelsOnScreen
+                        && self.configStore.configuration.triggerMode == .hold
+                    _ = self.toggle(
+                        atAppKitPoint: NSEvent.mouseLocation,
+                        holdSource: holdSource,
+                        verifyHoldStillActive: shouldVerifyHold
+                    )
+                }
             }
             return .consume
 
-        case .leftMouseUp:
+        case .dismiss:
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.dismiss()
+                }
+            }
+            return .consume
+
+        case let .activeLeftMouseDown(appKitPoint):
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isShowing, self.orderPanelsOnScreen else { return }
+                    if !self.handleLeftMouseDown(globalAppKitPoint: appKitPoint) {
+                        self.handleDeckPointerMoved(globalAppKitPoint: appKitPoint)
+                    }
+                }
+            }
+            return .consume
+
+        case let .activeLeftMouseUp(appKitPoint):
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.isShowing, !self.shouldSuppressLeftMouseUpBounce() else { return }
+                    if self.orderPanelsOnScreen && !self.wheelFrame.isEmpty && self.wheelFrame.contains(appKitPoint) {
+                        self.handleDeckPointerMoved(globalAppKitPoint: appKitPoint)
+                    }
                     Task { @MainActor [weak self] in
                         _ = await self?.handleLeftMouseUp()
                     }
@@ -645,16 +835,7 @@ public final class SnapWheelController {
             }
             return .consume
 
-        case .otherMouseUp:
-            let expectedButton: Int? = {
-                switch state.holdSource {
-                case .middleMouse: return 2
-                case let .extraMouse(buttonNumber): return buttonNumber
-                default: return snapshot.buttonNumber == 2 ? 2 : nil
-                }
-            }()
-            guard let expectedButton, snapshot.buttonNumber == expectedButton else { return .passThrough }
-            let button = snapshot.buttonNumber
+        case let .activeOtherMouseUp(button):
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.isShowing else { return }
@@ -665,8 +846,7 @@ public final class SnapWheelController {
             }
             return .consume
 
-        case .rightMouseUp:
-            guard state.triggerMode == .hold else { return .consume }
+        case .activeRightMouseUp:
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, self.isShowing else { return }
@@ -677,66 +857,37 @@ public final class SnapWheelController {
             }
             return .consume
 
-        case .rightMouseDown:
+        case .activeCommitKey:
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.dismiss()
+                    guard let self, self.isShowing else { return }
+                    Task { @MainActor [weak self] in
+                        _ = await self?.commitSelection()
+                    }
                 }
             }
             return .consume
 
-        case .keyDown:
-            if snapshot.keyCode == 53 { // Escape
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.dismiss()
+        case let .activeKeyUp(code):
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isShowing else { return }
+                    Task { @MainActor [weak self] in
+                        _ = await self?.handleKeyUp(keyCode: code)
                     }
                 }
-                return .consume
             }
-            if snapshot.keyCode == 36 || snapshot.keyCode == 76 { // Return / Keypad Enter
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.isShowing else { return }
-                        Task { @MainActor [weak self] in
-                            _ = await self?.commitSelection()
-                        }
-                    }
-                }
-                return .consume
-            }
-            return .passThrough
+            return .consume
 
-        case .keyUp:
-            if state.triggerMode == .hold {
-                let code = snapshot.keyCode
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.isShowing else { return }
-                        Task { @MainActor [weak self] in
-                            _ = await self?.handleKeyUp(keyCode: code)
-                        }
-                    }
-                }
-                return .consume
-            }
-            return .passThrough
-
-        case .flagsChanged:
-            if state.triggerMode == .hold {
-                let mods = snapshot.modifiers
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, self.isShowing else { return }
-                        Task { @MainActor [weak self] in
-                            _ = await self?.handleModifierFlagsChanged(mods)
-                        }
+        case let .activeFlagsChanged(mods):
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isShowing else { return }
+                    Task { @MainActor [weak self] in
+                        _ = await self?.handleModifierFlagsChanged(mods)
                     }
                 }
             }
-            return .passThrough
-
-        default:
             return .passThrough
         }
     }
@@ -801,26 +952,46 @@ public final class SnapWheelController {
             }
         }
         resources.setConfigStoreCancellable(configCancellable)
+        let screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncEventTapMirror()
+            }
+        }
+        resources.setScreenParametersObserver(screenObserver)
     }
 
     deinit {
         let captured = resources.takeAll()
         captured.windowTrackerCancellable?.cancellable.cancel()
         captured.configStoreCancellable?.cancellable.cancel()
+        if let screenObserver = captured.screenParametersObserver?.observer {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
         captured.exposureTask?.cancel()
+        captured.delayedTriggerTask?.cancel()
         if let token = captured.exposureToken {
             captured.exposureProvider?.provider.removeObserver(token)
         }
         SnapWheelTeardownResources.removeMonitors(captured.eventMonitors)
-        if let boxed = captured.panel {
+        let panelsToClose = [captured.panel?.panel, captured.captionPanel?.panel].compactMap { $0 }
+        if !panelsToClose.isEmpty {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    boxed.panel.detachContentAndClose()
+                    for panel in panelsToClose {
+                        panel.detachContentAndClose()
+                    }
                     activePanel = nil
+                    captionPanel = nil
                 }
             } else {
                 Task { @MainActor in
-                    boxed.panel.detachContentAndClose()
+                    for panel in panelsToClose {
+                        panel.detachContentAndClose()
+                    }
                 }
             }
         }
@@ -865,6 +1036,7 @@ public final class SnapWheelController {
         verifyHoldStillActive: Bool = false
     ) -> Bool {
         // Red Line 4: never present during Mission Control / Show Desktop / Space transition.
+        resources.setDelayedTriggerTask(nil)
         guard !desktopExposure.isExposureActive else {
             return false
         }
@@ -897,6 +1069,7 @@ public final class SnapWheelController {
             anchorPoint = rawAnchorPoint
         }
 
+        let fallbackTargetID = fallbackTargetWindowIDProvider?() ?? windowTracker?.focusedWindowID
         let resolvedTargetWindowID: WindowID?
         if let explicit = targetWindowID {
             resolvedTargetWindowID = explicit
@@ -906,10 +1079,10 @@ public final class SnapWheelController {
             resolvedTargetWindowID = SnapWheelFixedBoundsLayout.targetWindowUnderCursor(
                 atCGPoint: cgAnchor,
                 hitTester: hitTester,
-                fallbackWindowID: windowTracker?.focusedWindowID
+                fallbackWindowID: fallbackTargetID
             )
         } else {
-            resolvedTargetWindowID = windowTracker?.focusedWindowID
+            resolvedTargetWindowID = fallbackTargetID
         }
 
         let baseConfig = configStore.configuration
@@ -971,22 +1144,16 @@ public final class SnapWheelController {
             resolvedHoldSource = .none
         }
 
-        // P2-2: Always allocate the fixed outer bounds (covering both inner ring and submenu band)
-        // so entering/leaving submenus never resizes or jitters the panel.
-        let diameter = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: config.baseRingRadius,
-            submenuBandWidth: config.outerSectors.isEmpty ? max(0, config.outerRingRadius - config.innerRingRadius) : config.submenuBandWidth,
-            padding: SnapWheelView.wheelPadding * 0.5
-        )
-        guard diameter.isFinite, diameter > 0 else {
+        let deckSize = SnapDeckLayoutGeometry.deckSize(for: config)
+        guard deckSize.width.isFinite, deckSize.width > 0, deckSize.height.isFinite, deckSize.height > 0 else {
             return false
         }
 
         let desiredRect = CGRect(
-            x: anchorPoint.x - diameter / 2.0,
-            y: anchorPoint.y - diameter / 2.0,
-            width: diameter,
-            height: diameter
+            x: anchorPoint.x - deckSize.width * 0.5,
+            y: anchorPoint.y - deckSize.height * 0.5,
+            width: deckSize.width,
+            height: deckSize.height
         )
         let clampedRect = LayoutGeometry.clampRect(desiredRect, within: resolvedMonitor.appKitVisibleFrame)
         guard clampedRect.origin.x.isFinite,
@@ -998,6 +1165,10 @@ public final class SnapWheelController {
 
         activePresentedConfiguration = config
         viewModel.configuration = config
+        viewModel.activeDeckSubmenuParent = nil
+        viewModel.pinnedDeckSubmenuParent = nil
+        viewModel.targetWindowInfo = targetWindowInfoProvider?(resolvedTargetWindowID)
+            ?? defaultTargetWindowInfo(for: resolvedTargetWindowID)
         baseAnchorAppKitPoint = CGPoint(x: clampedRect.midX, y: clampedRect.midY)
 
         activeTriggerMode = resolvedTriggerMode
@@ -1007,6 +1178,10 @@ public final class SnapWheelController {
         self.targetWindowID = resolvedTargetWindowID
         wheelFrame = clampedRect
         wheelCenterAppKitPoint = CGPoint(x: clampedRect.midX, y: clampedRect.midY)
+        lastDeckHit = .background
+        pinnedDeckSubmenuParent = nil
+        lastDeckLocalPoint = nil
+        deckTileHoverCandidate = nil
 
         trajectoryGuard.reset()
         hapticTicker.reset()
@@ -1017,11 +1192,190 @@ public final class SnapWheelController {
         isShowing = true
         syncEventTapMirror()
 
-        presentPanel(frame: clampedRect, cornerRadius: diameter / 2.0)
+        presentPanel(frame: clampedRect, cornerRadius: SnapDeckLayoutGeometry.cornerRadius)
         if orderPanelsOnScreen {
             installInputMonitors()
         }
         return true
+    }
+
+    public func handleDeckPointerMoved(globalAppKitPoint: CGPoint) {
+        guard isShowing else { return }
+        let deckLocal = CGPoint(
+            x: globalAppKitPoint.x - wheelFrame.minX,
+            y: wheelFrame.maxY - globalAppKitPoint.y
+        )
+        handleDeckLocalPointerMoved(deckLocalPoint: deckLocal)
+    }
+
+    public func handleDeckLocalPointerMoved(
+        deckLocalPoint: CGPoint,
+        timestamp: TimeInterval? = nil
+    ) {
+        guard isShowing else { return }
+        if desktopExposure.isExposureActive {
+            dismiss()
+            return
+        }
+        let config = activePresentedConfiguration ?? configStore.configuration
+        if viewModel.configuration != config {
+            viewModel.configuration = config
+        }
+        let currentTime = timestamp ?? now()
+        let layout = SnapDeckLayoutGeometry.layout(
+            for: config,
+            activeSubmenuParent: viewModel.activeDeckSubmenuParent
+        )
+        let activeParentRect: CGRect? = {
+            guard let activeParent = viewModel.activeDeckSubmenuParent else { return nil }
+            switch activeParent {
+            case let .inner(idx): return layout.innerTileRects[idx]
+            case let .outer(idx): return layout.outerTileRects[idx]
+            }
+        }()
+        let deltaY = lastDeckLocalPoint.map { deckLocalPoint.y - $0.y } ?? 0
+        let isCrossingTowardDrawer: Bool = {
+            guard viewModel.activeDeckSubmenuParent != nil else { return false }
+            let withinDrawerBandX = deckLocalPoint.x >= layout.submenuDrawerRect.minX - 16
+                && deckLocalPoint.x <= layout.submenuDrawerRect.maxX + 16
+            let aboveDrawer = deckLocalPoint.y < layout.submenuDrawerRect.minY
+            let belowParentTop = activeParentRect.map { deckLocalPoint.y >= $0.minY - 4.0 } ?? true
+            // Allow downward and diagonal-horizontal glides toward the drawer; only break immediately on deliberate upward retreat.
+            let notRetreatingUp = deltaY >= -2.5
+            return withinDrawerBandX && aboveDrawer && belowParentTop && notRetreatingUp
+        }()
+        lastDeckLocalPoint = deckLocalPoint
+
+        let hit = SnapDeckLayoutGeometry.hitTest(
+            deckLocalPoint: deckLocalPoint,
+            configuration: config,
+            activeSubmenuParent: viewModel.activeDeckSubmenuParent
+        )
+        lastDeckHit = hit
+
+        switch hit {
+        case .closeButton, .background:
+            deckTileHoverCandidate = nil
+            selectDeckState(
+                .deadZone,
+                stickySubmenuParent: pinnedDeckSubmenuParent ?? viewModel.activeDeckSubmenuParent
+            )
+        case .cancelCenter:
+            pinnedDeckSubmenuParent = nil
+            viewModel.pinnedDeckSubmenuParent = nil
+            deckTileHoverCandidate = nil
+            selectDeckState(.deadZone, stickySubmenuParent: nil)
+        case .drawerBridge:
+            deckTileHoverCandidate = nil
+        case let .innerTile(idx):
+            guard config.sectors.indices.contains(idx) else { return }
+            let hasSub = !config.sectors[idx].subItems.isEmpty
+            let resolvedParent = resolvedHoveredSubmenuParent(
+                hit: hit,
+                nextParent: hasSub ? .inner(idx) : nil,
+                currentTime: currentTime,
+                isCrossingTowardDrawer: isCrossingTowardDrawer,
+                configuration: config
+            )
+            selectDeckState(
+                .innerSector(index: idx, enteredAt: currentTime, submenuArmed: hasSub),
+                stickySubmenuParent: resolvedParent
+            )
+        case let .outerTile(idx):
+            guard config.outerSectors.indices.contains(idx) else { return }
+            let hasSub = !config.outerSectors[idx].subItems.isEmpty
+            let resolvedParent = resolvedHoveredSubmenuParent(
+                hit: hit,
+                nextParent: hasSub ? .outer(idx) : nil,
+                currentTime: currentTime,
+                isCrossingTowardDrawer: isCrossingTowardDrawer,
+                configuration: config
+            )
+            selectDeckState(
+                .outerRing(index: idx, enteredAt: currentTime, submenuArmed: hasSub),
+                stickySubmenuParent: resolvedParent
+            )
+        case let .submenuItem(parent, subIdx):
+            deckTileHoverCandidate = nil
+            switch parent {
+            case let .inner(parentIdx):
+                selectDeckState(
+                    .outerSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: currentTime),
+                    stickySubmenuParent: parent
+                )
+            case let .outer(parentIdx):
+                selectDeckState(
+                    .outerRingSubmenu(parentIndex: parentIdx, subIndex: subIdx, lockedAt: currentTime),
+                    stickySubmenuParent: parent
+                )
+            }
+        }
+    }
+
+    private func resolvedHoveredSubmenuParent(
+        hit: SnapDeckHitResult,
+        nextParent: SnapDeckSubmenuParent?,
+        currentTime: TimeInterval,
+        isCrossingTowardDrawer: Bool,
+        configuration: SnapWheelConfiguration
+    ) -> SnapDeckSubmenuParent? {
+        if let pinned = pinnedDeckSubmenuParent {
+            deckTileHoverCandidate = nil
+            return pinned
+        }
+        if let currentParent = viewModel.activeDeckSubmenuParent,
+           currentParent != nextParent,
+           isCrossingTowardDrawer {
+            let dwellSeconds = max(nextParent == nil ? 0.36 : 0.24, Double(configuration.antiMisfireDwellMilliseconds) / 1000.0)
+            if let candidate = deckTileHoverCandidate, candidate.hit == hit {
+                if currentTime - candidate.enteredAt < dwellSeconds {
+                    return currentParent
+                }
+                deckTileHoverCandidate = nil
+                return nextParent
+            }
+            deckTileHoverCandidate = (hit, currentTime)
+            return currentParent
+        }
+        deckTileHoverCandidate = nil
+        return nextParent
+    }
+
+    public func selectDeckState(
+        _ nextState: SnapWheelSelectionState,
+        stickySubmenuParent: SnapDeckSubmenuParent?
+    ) {
+        guard isShowing else { return }
+        guard !selectionState.matchesSelectionIgnoringTimestamp(nextState)
+                || viewModel.activeDeckSubmenuParent != stickySubmenuParent else {
+            return
+        }
+        let config = activePresentedConfiguration ?? configStore.configuration
+        if viewModel.configuration != config {
+            viewModel.configuration = config
+        }
+        viewModel.activeDeckSubmenuParent = stickySubmenuParent
+        selectionState = nextState
+        trajectoryGuard.setState(nextState)
+        _ = hapticTicker.update(
+            selection: nextState,
+            enabledOverride: config.enableHaptics,
+            strengthOverride: config.hapticStrength
+        )
+        updateSnapPreview(for: nextState, configuration: config)
+    }
+
+    public func commitDeckState(_ nextState: SnapWheelSelectionState) {
+        guard isShowing else { return }
+        let config = activePresentedConfiguration ?? configStore.configuration
+        if viewModel.configuration != config {
+            viewModel.configuration = config
+        }
+        let sticky = Self.submenuParent(for: nextState, configuration: config)
+        selectDeckState(nextState, stickySubmenuParent: sticky)
+        Task { @MainActor [weak self] in
+            _ = await self?.commitSelection()
+        }
     }
 
     public func handlePointerMoved(globalAppKitPoint: CGPoint) {
@@ -1041,13 +1395,16 @@ public final class SnapWheelController {
         }
 
         let config = activePresentedConfiguration ?? configStore.configuration
-        viewModel.configuration = config
+        if viewModel.configuration != config {
+            viewModel.configuration = config
+        }
         let nextState = trajectoryGuard.update(
             localAppKitPoint: localAppKitPoint,
             timestamp: now(),
             configuration: config
         )
         selectionState = nextState
+        viewModel.activeDeckSubmenuParent = Self.submenuParent(for: nextState, configuration: config)
         updatePanelGeometryForSelection(configuration: config)
         _ = hapticTicker.update(
             selection: nextState,
@@ -1058,7 +1415,7 @@ public final class SnapWheelController {
     }
 
     private func updatePanelGeometryForSelection(configuration config: SnapWheelConfiguration) {
-        // P2-2: Fixed outer bounds prevent any panel resize/jitter when submenus expand or collapse.
+        // Fixed rectangular bounds prevent any panel resize/jitter when submenus expand or collapse.
         _ = config
     }
 
@@ -1066,14 +1423,36 @@ public final class SnapWheelController {
     public func commitSelection() async -> SnapWheelCommitOutcome {
         guard isShowing else { return .cancelled }
 
+        if lastDeckHit == .closeButton {
+            dismiss()
+            return .cancelled
+        }
+
         let config = activePresentedConfiguration ?? configStore.configuration
-        let hoveredSector = resolvedHoveredSector(for: trajectoryGuard.state, configuration: config)
+        let hoveredSector = resolvedHoveredSector(for: selectionState, configuration: config)
+        if let hoveredSector, hoveredSector.action == .submenuOnly, !hoveredSector.subItems.isEmpty {
+            if activeTriggerMode == .toggle {
+                let targetParent = Self.submenuParent(for: selectionState, configuration: config)
+                if pinnedDeckSubmenuParent == targetParent {
+                    pinnedDeckSubmenuParent = nil
+                    viewModel.pinnedDeckSubmenuParent = nil
+                    viewModel.activeDeckSubmenuParent = nil
+                } else {
+                    pinnedDeckSubmenuParent = targetParent
+                    viewModel.pinnedDeckSubmenuParent = targetParent
+                    viewModel.activeDeckSubmenuParent = targetParent
+                }
+                return .cancelled
+            }
+            dismiss()
+            return .cancelled
+        }
         if let hoveredSector, !hoveredSector.isEnabled {
             dismiss()
             return .cancelled
         }
 
-        let outcome = trajectoryGuard.resolveCommit(configuration: config)
+        let outcome = SnapWheelTrajectoryGuard.resolveCommit(for: selectionState, configuration: config)
         let capturedWindowID = targetWindowID
         let capturedMonitor = activeMonitor
 
@@ -1162,12 +1541,20 @@ public final class SnapWheelController {
     }
 
     public func dismiss() {
-        guard isShowing || activePanel != nil else { return }
+        resources.setDelayedTriggerTask(nil)
+        guard isShowing || activePanel != nil || captionPanel != nil else { return }
         isShowing = false
         activeTriggerMode = .toggle
         activeHoldSource = .none
         activePresentedConfiguration = nil
         baseAnchorAppKitPoint = .zero
+        lastDeckHit = .background
+        pinnedDeckSubmenuParent = nil
+        lastDeckLocalPoint = nil
+        deckTileHoverCandidate = nil
+        viewModel.activeDeckSubmenuParent = nil
+        viewModel.pinnedDeckSubmenuParent = nil
+        viewModel.targetWindowInfo = nil
         selectionState = .deadZone
         trajectoryGuard.reset()
         hapticTicker.reset()
@@ -1183,12 +1570,50 @@ public final class SnapWheelController {
         } else {
             resources.setPanel(nil)
         }
+
+        if let caption = captionPanel {
+            captionPanel = nil
+            resources.setCaptionPanel(nil)
+            caption.detachContentAndClose()
+        } else {
+            resources.setCaptionPanel(nil)
+        }
     }
 
     public func teardown() {
         dismiss()
+        resources.setDelayedTriggerTask(nil)
         resources.setExposureTask(nil)
         resources.setExposure(token: nil, provider: nil)
+        resources.setScreenParametersObserver(nil)
+    }
+
+    /// Computes the AppKit screen-coordinate frame for the detached SnapWheel caption HUD
+    /// so it sits cleanly outside `wheelFrame` (below by default, flipped above near screen bottom).
+    public static func captionPanelFrame(
+        forWheelFrame wheelFrame: CGRect,
+        monitorVisibleFrame: CGRect,
+        capsuleSize: CGSize = CGSize(width: 280, height: 42),
+        gap: CGFloat = 12
+    ) -> CGRect {
+        let clampedWidth = min(capsuleSize.width, max(120, monitorVisibleFrame.width - 12))
+        let clampedHeight = capsuleSize.height
+        let minX = monitorVisibleFrame.minX + 6
+        let maxX = max(minX, monitorVisibleFrame.maxX - clampedWidth - 6)
+        let originX = min(max(wheelFrame.midX - clampedWidth * 0.5, minX), maxX)
+
+        let preferredBelowY = wheelFrame.minY - gap - clampedHeight
+        let flippedAboveY = wheelFrame.maxY + gap
+        let originY: CGFloat
+        if preferredBelowY >= monitorVisibleFrame.minY + 4 {
+            originY = preferredBelowY
+        } else if flippedAboveY + clampedHeight <= monitorVisibleFrame.maxY - 4 {
+            originY = flippedAboveY
+        } else {
+            let maxY = max(monitorVisibleFrame.minY + 4, monitorVisibleFrame.maxY - clampedHeight - 4)
+            originY = min(max(preferredBelowY, monitorVisibleFrame.minY + 4), maxY)
+        }
+        return CGRect(x: originX, y: originY, width: clampedWidth, height: clampedHeight)
     }
 
     // MARK: - Private Helpers
@@ -1245,8 +1670,12 @@ public final class SnapWheelController {
             created.level = .popUpMenu
             created.collectionBehavior.insert(.fullScreenAuxiliary)
             let hostingView = NSHostingView(
-                rootView: SnapWheelView(viewModel: viewModel, symbolLoader: symbolLoader)
-                    .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
+                rootView: SnapWheelView(
+                    viewModel: viewModel,
+                    symbolLoader: symbolLoader,
+                    showsEmbeddedCapsule: false
+                )
+                .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
             )
             hostingView.sizingOptions = []
             created.setGlassContent(hostingView)
@@ -1256,7 +1685,7 @@ public final class SnapWheelController {
         }
 
         if orderPanelsOnScreen {
-            if isFreshPanel {
+            if isFreshPanel && !OpenStageMotionPreferences.shouldReduceMotion {
                 panel.alphaValue = 0
                 panel.orderFrontRegardless()
                 NSAnimationContext.runAnimationGroup { context in
@@ -1268,6 +1697,56 @@ public final class SnapWheelController {
                 panel.alphaValue = 1.0
                 panel.orderFrontRegardless()
             }
+        }
+    }
+
+    private func defaultTargetWindowInfo(for windowID: WindowID?) -> SnapDeckTargetWindowInfo? {
+        guard let windowID else { return nil }
+        guard let tracked = windowTracker?.window(for: windowID) else {
+            return SnapDeckTargetWindowInfo(
+                windowID: windowID,
+                appName: "",
+                windowTitle: "",
+                bundleIdentifier: nil,
+                stageName: nil
+            )
+        }
+        return SnapDeckTargetWindowInfo(
+            windowID: tracked.windowID,
+            appName: tracked.appName ?? "",
+            windowTitle: tracked.title,
+            bundleIdentifier: tracked.bundleIdentifier,
+            stageName: nil
+        )
+    }
+
+    private static func submenuParent(
+        for selectionState: SnapWheelSelectionState,
+        configuration: SnapWheelConfiguration
+    ) -> SnapDeckSubmenuParent? {
+        switch selectionState {
+        case let .innerSector(idx, _, armed) where armed:
+            if configuration.sectors.indices.contains(idx), !configuration.sectors[idx].subItems.isEmpty {
+                return .inner(idx)
+            }
+            return nil
+        case let .outerSubmenu(parentIdx, _, _):
+            if configuration.sectors.indices.contains(parentIdx), !configuration.sectors[parentIdx].subItems.isEmpty {
+                return .inner(parentIdx)
+            }
+            return nil
+        case let .outerRing(idx, _, armed) where armed:
+            if configuration.outerSectors.indices.contains(idx), !configuration.outerSectors[idx].subItems.isEmpty {
+                return .outer(idx)
+            }
+            return nil
+        case let .outerRingSubmenu(parentIdx, _, _):
+            if configuration.outerSectors.indices.contains(parentIdx), !configuration.outerSectors[parentIdx].subItems.isEmpty {
+                return .outer(parentIdx)
+            }
+            return nil
+        default:
+            return nil
         }
     }
 
@@ -1306,21 +1785,29 @@ public final class SnapWheelController {
                 guard let self, self.isShowing else { return event }
                 switch event.type {
                 case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
-                    self.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
+                    self.scheduleCoalescedPointerMoveDrain()
                     return event
                 case .otherMouseDragged:
                     if self.isActiveOtherMouseButton(event.buttonNumber) {
-                        self.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
+                        self.scheduleCoalescedPointerMoveDrain()
                     }
                     return event
                 case .leftMouseDown:
-                    if self.handleLeftMouseDown(globalAppKitPoint: NSEvent.mouseLocation) {
+                    let point = NSEvent.mouseLocation
+                    if self.handleLeftMouseDown(globalAppKitPoint: point) {
                         return nil
+                    }
+                    if !self.wheelFrame.isEmpty && self.wheelFrame.contains(point) {
+                        self.handleDeckPointerMoved(globalAppKitPoint: point)
                     }
                     return event
                 case .leftMouseUp:
                     if self.shouldSuppressLeftMouseUpBounce() {
                         return event
+                    }
+                    let point = NSEvent.mouseLocation
+                    if !self.wheelFrame.isEmpty && self.wheelFrame.contains(point) {
+                        self.handleDeckPointerMoved(globalAppKitPoint: point)
                     }
                     Task { @MainActor [weak self] in
                         _ = await self?.handleLeftMouseUp()
@@ -1450,6 +1937,10 @@ public final class SnapWheelController {
                         switch eventType {
                         case .leftMouseUp:
                             guard !controller.shouldSuppressLeftMouseUpBounce() else { return }
+                            let point = NSEvent.mouseLocation
+                            if !controller.wheelFrame.isEmpty && controller.wheelFrame.contains(point) {
+                                controller.handleDeckPointerMoved(globalAppKitPoint: point)
+                            }
                             Task { @MainActor [weak controller] in
                                 _ = await controller?.handleLeftMouseUp()
                             }
@@ -1500,7 +1991,7 @@ public final class SnapWheelController {
                 guard let self else { return }
                 self.moveDrainScheduled.withLock { $0 = false }
                 guard self.isShowing else { return }
-                self.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
+                self.handleDeckPointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
             }
         }
     }

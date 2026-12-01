@@ -34,7 +34,7 @@ struct SnapWheelControllerAndEditorTests {
 
         let bentoTarget = SnapWheelActionTarget.bentoPreset(
             presetID: TabbedLayoutPresetStore.bentoTrioPresetID,
-            label: "Bento Trio (1+2)"
+            label: "Grid Trio (1+2)"
         )
         #expect(SnapWheelActionTarget(actionIdentifier: bentoTarget.actionIdentifier) == bentoTarget)
         #expect(SnapWheelActionTarget(actionIdentifier: "submenu") == .submenuOnly)

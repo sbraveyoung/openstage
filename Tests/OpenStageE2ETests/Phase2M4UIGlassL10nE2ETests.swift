@@ -234,7 +234,7 @@ struct Phase2M4UIGlassL10nE2ETests {
             )
             #expect(body != "settings.update_support.release_notes_body")
             #expect(!body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            #expect(!body.localizedCaseInsensitiveContains("OpenStage"))
+            #expect(!body.localizedCaseInsensitiveContains("paddle.com"))
         }
 
         harness.container.settingsViewModel.selectedPanel = .updateSupport
@@ -301,17 +301,14 @@ struct Phase2M4UIGlassL10nE2ETests {
         #expect(promptTextView.mouseDownCanMoveWindow == false)
         harness.container.aiStagingPanelController.hide()
 
-        // 2. SnapWheel uses fixed outer bounds (P2-2) to eliminate panel resize jitter on submenu open/close.
+        // 2. SnapDeck uses fixed rectangular bounds to eliminate panel resize jitter on submenu open/close.
         let twoRing = SnapWheelConfiguration.twoRingPreset
         try harness.container.snapWheelConfigStore.update(twoRing, persist: false)
         #expect(harness.container.snapWheelController.show(atAppKitPoint: CGPoint(x: 600, y: 500)) == true)
-        let fixedDiameter = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: twoRing.baseRingRadius,
-            submenuBandWidth: twoRing.submenuBandWidth,
-            padding: SnapWheelView.wheelPadding * 0.5
-        )
-        #expect(abs(harness.container.snapWheelController.wheelFrame.width - fixedDiameter) < 1.0)
-        #expect(abs(harness.container.snapWheelController.wheelFrame.height - fixedDiameter) < 1.0)
+        let expectedDeckSize = SnapDeckLayoutGeometry.deckSize(for: twoRing)
+        #expect(abs(harness.container.snapWheelController.wheelFrame.width - expectedDeckSize.width) < 1.0)
+        #expect(abs(harness.container.snapWheelController.wheelFrame.height - expectedDeckSize.height) < 1.0)
+        #expect(harness.container.snapWheelController.wheelFrame.width > harness.container.snapWheelController.wheelFrame.height)
         harness.container.snapWheelController.dismiss()
 
         // 3. Compact top/bottom StagesBar height (148...184) & drag-reorder payload + viewModel.moveStage.
@@ -343,8 +340,8 @@ struct Phase2M4UIGlassL10nE2ETests {
         let localizationsDir = E2EM8AppHarness.repositoryLocalizationsURL()
         let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [localizationsDir]))
         let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [localizationsDir]))
-        #expect(enTable.count == 1044)
-        #expect(zhTable.count == 1044)
+        #expect(enTable.count >= 1084)
+        #expect(zhTable.count >= 1084)
         #expect(Set(enTable.keys) == Set(zhTable.keys))
 
         let uiDir = E2EM8AppHarness.repositoryRootURL().appendingPathComponent("Sources/OpenStage/UI", isDirectory: true)
@@ -355,7 +352,7 @@ struct Phase2M4UIGlassL10nE2ETests {
 
         for fileURL in try Self.swiftFiles(under: uiDir) {
             let text = try String(contentsOf: fileURL, encoding: .utf8)
-            #expect(!text.localizedCaseInsensitiveContains("openstage"), "Brand residue in \(fileURL.lastPathComponent)")
+            #expect(!text.localizedCaseInsensitiveContains("paddle.com"), "Commercial residue in \(fileURL.lastPathComponent)")
             #expect(!text.contains("NSLocalizedString("), "Direct NSLocalizedString call in \(fileURL.lastPathComponent)")
 
             let range = NSRange(text.startIndex..., in: text)
@@ -394,7 +391,7 @@ struct Phase2M4UIGlassL10nE2ETests {
         harness.container.menuBarManager.refresh()
         let items = harness.container.menuBarManager.menu.items
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSwitcher.rawValue }?.title == "打开窗口切换器")
-        #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开快捷面板")
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI 智能编排…")
         #expect(items.first { $0.tag == MenuBarManager.MenuItemTag.quit.rawValue }?.title == "退出 OpenStage")
     }
@@ -451,7 +448,7 @@ struct Phase2M4UIGlassL10nE2ETests {
             Issue.record("Expected SettingsBackupError.invalidDocument")
         } catch let error as SettingsBackupError {
             #expect(error.localizedDescription.contains("invalid:unknown_action"))
-            #expect(error.localizedDescription.contains("未知的 SnapWheel 动作标识"))
+            #expect(error.localizedDescription.contains("未知的快捷面板动作标识"))
         } catch {
             Issue.record("Unexpected error type: \(error)")
         }

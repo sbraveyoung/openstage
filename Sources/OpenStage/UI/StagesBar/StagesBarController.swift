@@ -323,8 +323,8 @@ public final class StagesBarViewModel {
     }
 
     @discardableResult
-    public func createStage() async -> Stage? {
-        await controller?.createStage()
+    public func createStage(switchToNewStage: Bool = true) async -> Stage? {
+        await controller?.createStage(switchToNewStage: switchToNewStage)
     }
 
     public func hide() {
@@ -400,8 +400,12 @@ public final class StagesBarViewModel {
         controller?.endWindowDrag(token: token)
     }
 
-    public func handleDrop(_ payload: StagesBarDragPayload, ontoStage targetStageID: StageID) async -> Bool {
-        await controller?.handleDrop(payload, ontoStage: targetStageID) ?? false
+    public func handleDrop(
+        _ payload: StagesBarDragPayload,
+        ontoStage targetStageID: StageID,
+        optionShare: Bool? = nil
+    ) async -> Bool {
+        await controller?.handleDrop(payload, ontoStage: targetStageID, optionShare: optionShare) ?? false
     }
 
     @discardableResult
@@ -492,6 +496,17 @@ public final class StagesBarController {
         previewStyle = style
         style.save()
         if visibilityState.isVisible {
+            if let displayID = activeDisplayID {
+                updatePanelFrame(forDisplayID: displayID)
+            } else if let monitor = resolveMonitor(forDisplayID: nil) {
+                let frame = Self.panelFrame(
+                    for: monitor.appKitVisibleFrame,
+                    configuration: configuration,
+                    cardCount: cards.count,
+                    previewStyle: previewStyle
+                )
+                activePanel?.setFrame(frame, display: true)
+            }
             scheduleThumbnailRefresh()
         }
     }
@@ -578,6 +593,8 @@ public final class StagesBarController {
     private var sawMouseButtonDownDuringDrag = false
     @ObservationIgnored
     private var sawMouseButtonDownDuringStageDrag = false
+    @ObservationIgnored
+    public var isNativeFullscreenActiveProvider: (@MainActor () -> Bool)?
     @ObservationIgnored
     private let resources = StagesBarTeardownResources()
 
@@ -698,7 +715,7 @@ public final class StagesBarController {
     // MARK: - Visibility & Hot-Edge State Machine
 
     public func show(onDisplayID displayID: CGDirectDisplayID? = nil, pinned: Bool = false) {
-        if desktopExposure.isExposureActive && !pinned {
+        if !pinned && (desktopExposure.isExposureActive || (isNativeFullscreenActiveProvider?() ?? false)) {
             return
         }
 
@@ -722,6 +739,10 @@ public final class StagesBarController {
         endStageDrag()
         resources.setDwellTask(nil)
         resources.setHideTask(nil)
+        resources.setThumbnailTask(nil)
+        if !thumbnails.isEmpty {
+            thumbnails.removeAll()
+        }
         Self.removePanelObservers(resources.clearPanelObservers())
 
         visibilityState = .hidden
@@ -731,7 +752,7 @@ public final class StagesBarController {
             activePanel = nil
             resources.setPanel(nil)
             panel.onEditableTextMouseDown = nil
-            if orderPanelsOnScreen {
+            if orderPanelsOnScreen && !OpenStageMotionPreferences.shouldReduceMotion {
                 if let previousRetiring = retiringPanel {
                     retiringPanel = nil
                     resources.setRetiringPanel(nil)
@@ -824,7 +845,7 @@ public final class StagesBarController {
     }
 
     public func handleCursorMoved(toAppKitPoint point: CGPoint) {
-        if desktopExposure.isExposureActive {
+        if desktopExposure.isExposureActive || (isNativeFullscreenActiveProvider?() ?? false) {
             endWindowDrag()
             endStageDrag()
             resources.setDwellTask(nil)
@@ -853,7 +874,8 @@ public final class StagesBarController {
 
         let monitors = topologyProvider.connectedMonitors()
         let targetMonitor = monitors.first { $0.appKitFrame.contains(point) }
-        let inPanel = activePanel?.frame.contains(point) ?? false
+        let inChildWindow = activePanel?.childWindows?.contains(where: { $0.isVisible && $0.frame.contains(point) }) ?? false
+        let inPanel = (activePanel?.frame.contains(point) ?? false) || inChildWindow
         let inHotEdge = targetMonitor.map {
             Self.isPoint(point, inHotEdgeOf: $0.appKitFrame, configuration: configuration)
         } ?? false
@@ -1001,12 +1023,20 @@ public final class StagesBarController {
     }
 
     @discardableResult
-    public func createStage(name: String? = nil, mode: DefaultWindowMode = .native) async -> Stage? {
+    public func createStage(
+        name: String? = nil,
+        mode: DefaultWindowMode = .native,
+        switchToNewStage: Bool = true
+    ) async -> Stage? {
         let resolvedName = name ?? String(
             format: L10n.string("stagesbar.default_stage_name", fallback: "Stage %d"),
             stageManager.stages.count + 1
         )
-        let created = try? await stageManager.createStage(name: resolvedName, mode: mode, switchToNewStage: true)
+        let created = try? await stageManager.createStage(
+            name: resolvedName,
+            mode: mode,
+            switchToNewStage: switchToNewStage
+        )
         rebuildCards()
         return created
     }
@@ -1052,7 +1082,7 @@ public final class StagesBarController {
                     app.unhide()
                 }
                 NSApp?.yieldActivation(to: app)
-                _ = app.activate(options: [.activateAllWindows])
+                _ = app.activate()
             }
         }
         rebuildCards()
@@ -1152,12 +1182,17 @@ public final class StagesBarController {
         return removed
     }
 
-    public func handleDrop(_ payload: StagesBarDragPayload, ontoStage targetStageID: StageID) async -> Bool {
+    public func handleDrop(
+        _ payload: StagesBarDragPayload,
+        ontoStage targetStageID: StageID,
+        optionShare: Bool? = nil
+    ) async -> Bool {
         guard stageManager.stage(for: targetStageID) != nil else {
             endWindowDrag()
             return false
         }
-        if currentModifierFlagsProvider().contains(.option) || isOptionDragModifierActive {
+        let shouldShare = optionShare ?? (currentModifierFlagsProvider().contains(.option) || isOptionDragModifierActive)
+        if shouldShare {
             return await shareWindow(payload.windowID, toStage: targetStageID)
         }
         return await moveWindow(payload.windowID, toStage: targetStageID)
@@ -1183,17 +1218,35 @@ public final class StagesBarController {
         var updated = thumbnails.filter { activeWindowIDs.contains($0.key) }
         let sortedIDs = activeWindowIDs.sorted(by: { $0.rawValue < $1.rawValue })
         let provider = self.thumbnailProvider
+        let maxConcurrent = 4
         await withTaskGroup(of: (WindowID, CGImage?).self) { group in
-            for wid in sortedIDs {
+            var nextIndex = 0
+            let initialCount = min(maxConcurrent, sortedIDs.count)
+            while nextIndex < initialCount {
+                let wid = sortedIDs[nextIndex]
+                nextIndex += 1
                 group.addTask {
                     guard !Task.isCancelled else { return (wid, nil) }
                     let img = await provider.thumbnail(for: wid, maxSize: maxSize)
                     return (wid, img)
                 }
             }
-            for await (wid, image) in group {
+            while let (wid, image) = await group.next() {
                 if let image {
                     updated[wid] = image
+                }
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+                if nextIndex < sortedIDs.count {
+                    let nextWID = sortedIDs[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return (nextWID, nil) }
+                        let img = await provider.thumbnail(for: nextWID, maxSize: maxSize)
+                        return (nextWID, img)
+                    }
                 }
             }
         }
@@ -1205,9 +1258,15 @@ public final class StagesBarController {
     public func rebuildCards() {
         let trackedByID = Dictionary(uniqueKeysWithValues: windowTracker.windows.map { ($0.windowID, $0) })
         let activeID = stageManager.activeStageID
+        var sharedCountByWindow: [WindowID: Int] = [:]
+        for stage in stageManager.stages {
+            for wid in stage.windows {
+                sharedCountByWindow[wid, default: 0] += 1
+            }
+        }
         cards = stageManager.stages.map { stage in
             let items = stage.windows.map { wid -> StageCardWindowItem in
-                let sharedCount = stageManager.stagesContaining(windowID: wid).count
+                let sharedCount = sharedCountByWindow[wid] ?? 1
                 if let tracked = trackedByID[wid] {
                     return StageCardWindowItem(
                         windowID: wid,
@@ -1253,9 +1312,12 @@ public final class StagesBarController {
                 let frame = Self.panelFrame(
                     for: monitor.appKitVisibleFrame,
                     configuration: configuration,
-                    cardCount: cards.count
+                    cardCount: cards.count,
+                    previewStyle: previewStyle
                 )
-                activePanel?.setFrame(frame, display: true)
+                if activePanel?.frame != frame {
+                    activePanel?.setFrame(frame, display: true)
+                }
             }
         }
     }
@@ -1265,7 +1327,8 @@ public final class StagesBarController {
     public nonisolated static func panelFrame(
         for appKitVisibleFrame: CGRect,
         configuration: StagesBarConfiguration,
-        cardCount: Int? = nil
+        cardCount: Int? = nil,
+        previewStyle: StagesBarPreviewStyle = .list
     ) -> CGRect {
         let margin = configuration.margin
         let maxW = max(80, appKitVisibleFrame.width - margin * 2)
@@ -1289,7 +1352,10 @@ public final class StagesBarController {
 
         case .bottom:
             let maxAllowedW = min(maxW, max(160, appKitVisibleFrame.width * configuration.panelHeightRatio))
-            let targetHorizontalHeight: CGFloat = min(184, max(148, configuration.panelWidth * 0.78))
+            let baseHorizontalHeight: CGFloat = min(184, max(148, configuration.panelWidth * 0.78))
+            let targetHorizontalHeight: CGFloat = (previewStyle == .collage || previewStyle == .thumbnails)
+                ? min(212, max(baseHorizontalHeight, 206))
+                : baseHorizontalHeight
             let width: CGFloat
             let height: CGFloat
             if let cardCount {
@@ -1305,7 +1371,10 @@ public final class StagesBarController {
 
         case .top:
             let maxAllowedW = min(maxW, max(160, appKitVisibleFrame.width * configuration.panelHeightRatio))
-            let targetHorizontalHeight: CGFloat = min(184, max(148, configuration.panelWidth * 0.78))
+            let baseHorizontalHeight: CGFloat = min(184, max(148, configuration.panelWidth * 0.78))
+            let targetHorizontalHeight: CGFloat = (previewStyle == .collage || previewStyle == .thumbnails)
+                ? min(212, max(baseHorizontalHeight, 206))
+                : baseHorizontalHeight
             let width: CGFloat
             let height: CGFloat
             if let cardCount {
@@ -1430,14 +1499,14 @@ public final class StagesBarController {
         let frame = Self.panelFrame(
             for: monitor.appKitVisibleFrame,
             configuration: configuration,
-            cardCount: cards.count
+            cardCount: cards.count,
+            previewStyle: previewStyle
         )
         if let retiring = retiringPanel {
             retiringPanel = nil
             resources.setRetiringPanel(nil)
             retiring.onEditableTextMouseDown = nil
-            retiring.orderOut(nil)
-            retiring.close()
+            retiring.detachContentAndClose()
         }
 
         let panel: StagesBarPanel
@@ -1455,6 +1524,7 @@ public final class StagesBarController {
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.level = .floating
+            created.collectionBehavior = [.ignoresCycle, .transient]
             created.onEditableTextMouseDown = { [weak self] in
                 self?.beginInlineRename()
             }
@@ -1483,11 +1553,16 @@ public final class StagesBarController {
                 } else {
                     panel.orderFrontRegardless()
                 }
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.20
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    panel.animator().alphaValue = 1.0
-                    panel.animator().setFrame(frame, display: true)
+                if OpenStageMotionPreferences.shouldReduceMotion {
+                    panel.alphaValue = 1.0
+                    panel.setFrame(frame, display: true)
+                } else {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.20
+                        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        panel.animator().alphaValue = 1.0
+                        panel.animator().setFrame(frame, display: true)
+                    }
                 }
             } else {
                 panel.alphaValue = 1.0
@@ -1627,7 +1702,8 @@ public final class StagesBarController {
         let frame = Self.panelFrame(
             for: monitor.appKitVisibleFrame,
             configuration: configuration,
-            cardCount: cards.count
+            cardCount: cards.count,
+            previewStyle: previewStyle
         )
         activePanel?.setFrame(frame, display: true)
     }
@@ -1641,7 +1717,7 @@ public final class StagesBarController {
     }
 
     private func scheduleThumbnailRefresh() {
-        guard previewStyle == .thumbnails else {
+        guard previewStyle == .thumbnails || previewStyle == .collage else {
             if !thumbnails.isEmpty { thumbnails.removeAll() }
             return
         }

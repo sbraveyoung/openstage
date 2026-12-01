@@ -113,6 +113,7 @@ public final class TileToastController {
     public private(set) var isShowing: Bool = false
     public private(set) var currentMessage: TileToastMessage?
     public let viewModel = TileToastViewModel()
+    internal var activePanel: LiquidGlassPanel? { panel }
 
     @ObservationIgnored
     private weak var panel: LiquidGlassPanel?
@@ -164,7 +165,17 @@ public final class TileToastController {
         isShowing = true
 
         let targetScreen = screenFrame ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = min(340, max(190, CGFloat(title.count) * 9.5 + 84))
+        let titleWidth = (title as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold)
+        ]).width
+        let subtitleWidth: CGFloat = if let subtitle, !subtitle.isEmpty {
+            (subtitle as NSString).size(withAttributes: [
+                .font: NSFont.systemFont(ofSize: 10.5)
+            ]).width
+        } else {
+            0
+        }
+        let width: CGFloat = min(460, max(190, ceil(max(titleWidth, subtitleWidth)) + 76))
         let height: CGFloat = (subtitle?.isEmpty == false) ? 48 : 38
         let rect = CGRect(
             x: targetScreen.midX - width / 2.0,
@@ -189,7 +200,7 @@ public final class TileToastController {
             created.isReleasedWhenClosed = false
             created.ignoresMouseEvents = true
             created.level = .popUpMenu
-            created.collectionBehavior.insert(.fullScreenAuxiliary)
+            created.collectionBehavior = [.ignoresCycle, .transient]
             let hosting = NSHostingView(
                 rootView: TileToastView(viewModel: viewModel)
                     .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
@@ -263,9 +274,12 @@ private struct WindowHighlightRingView: View {
 public final class WindowHighlightOverlayController {
     public private(set) var isShowing: Bool = false
     public private(set) var highlightedFrame: CGRect?
+    internal var activePanel: NSPanel? { panel }
 
     @ObservationIgnored
     private weak var panel: NSPanel?
+    @ObservationIgnored
+    private var hostingView: NSHostingView<WindowHighlightRingView>?
     @ObservationIgnored
     private var dismissTask: Task<Void, Never>?
     @ObservationIgnored
@@ -326,15 +340,21 @@ public final class WindowHighlightOverlayController {
             created.hasShadow = false
             created.ignoresMouseEvents = true
             created.level = .popUpMenu
-            created.collectionBehavior = [.ignoresCycle, .transient, .fullScreenAuxiliary]
+            created.collectionBehavior = [.ignoresCycle, .transient]
             resources.setPanel(created)
             panel = created
             targetPanel = created
         }
 
-        let hosting = NSHostingView(rootView: WindowHighlightRingView(accentColor: accentColor, cornerRadius: 12))
-        hosting.sizingOptions = []
-        targetPanel.contentView = hosting
+        let ringView = WindowHighlightRingView(accentColor: accentColor, cornerRadius: 12)
+        if let existingHosting = hostingView, targetPanel.contentView === existingHosting {
+            existingHosting.rootView = ringView
+        } else {
+            let hosting = NSHostingView(rootView: ringView)
+            hosting.sizingOptions = []
+            targetPanel.contentView = hosting
+            hostingView = hosting
+        }
 
         if orderPanelsOnScreen {
             targetPanel.alphaValue = 1.0
@@ -373,7 +393,33 @@ public final class WindowHighlightOverlayController {
         if let active = taken.panel?.panel ?? panel {
             FeedbackOverlayResources.closePanelSafely(active)
         }
+        hostingView = nil
         panel = nil
+    }
+}
+
+private struct MenuBarHoverTooltipContentView: View {
+    let snapshot: MenuBarHoverTooltipSnapshot
+    let summaryText: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(snapshot.stageName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(snapshot.stageIndex + 1)/\(max(1, snapshot.totalStages))")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(summaryText)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 }
 
@@ -407,9 +453,13 @@ public struct MenuBarHoverTooltipSnapshot: Sendable, Equatable {
 public final class MenuBarHoverTooltipPresenter {
     public private(set) var isShowing: Bool = false
     public private(set) var currentSnapshot: MenuBarHoverTooltipSnapshot?
+    internal var activePanel: LiquidGlassPanel? { panel }
+    internal var activeHostingView: NSView? { hostingView }
 
     @ObservationIgnored
     private weak var panel: LiquidGlassPanel?
+    @ObservationIgnored
+    private var hostingView: NSHostingView<MenuBarHoverTooltipContentView>?
     @ObservationIgnored
     private let resources = FeedbackOverlayResources()
     @ObservationIgnored
@@ -449,48 +499,45 @@ public final class MenuBarHoverTooltipPresenter {
     public func show(
         snapshot: MenuBarHoverTooltipSnapshot,
         anchorAppKitFrame: CGRect,
-        language: AppLanguage? = nil
+        language: AppLanguage? = nil,
+        screenVisibleFrame: CGRect? = nil
     ) {
         currentSnapshot = snapshot
         isShowing = true
 
         let width: CGFloat = 220
         let height: CGFloat = 58
-        let rect = CGRect(
-            x: anchorAppKitFrame.midX - width / 2.0,
-            y: anchorAppKitFrame.minY - height - 6,
-            width: width,
-            height: height
-        )
+        let rawX = anchorAppKitFrame.midX - width / 2.0
+        let rawY = anchorAppKitFrame.minY - height - 6
+        let bounds = screenVisibleFrame
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorAppKitFrame) })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+        let rect: CGRect
+        if let bounds, bounds.width >= width + 16, bounds.height >= height + 16 {
+            let clampedX = min(max(rawX, bounds.minX + 8), bounds.maxX - width - 8)
+            let clampedY = min(max(rawY, bounds.minY + 8), bounds.maxY - height - 8)
+            rect = CGRect(x: clampedX, y: clampedY, width: width, height: height)
+        } else {
+            rect = CGRect(x: rawX, y: rawY, width: width, height: height)
+        }
 
         let summaryText = String(
             format: L10n.string("menubar.hover_tooltip.summary_format", language: language ?? defaultLanguage),
             snapshot.modeTitle,
             snapshot.windowCount
         )
-        let content = VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text(snapshot.stageName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                Spacer()
-                Text("\(snapshot.stageIndex + 1)/\(max(1, snapshot.totalStages))")
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Text(summaryText)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        let content = MenuBarHoverTooltipContentView(snapshot: snapshot, summaryText: summaryText)
 
         if let existing = panel {
             existing.setFrame(rect, display: orderPanelsOnScreen)
-            let hosting = NSHostingView(rootView: content)
-            hosting.sizingOptions = []
-            existing.setGlassContent(hosting)
+            if let existingHosting = hostingView {
+                existingHosting.rootView = content
+            } else {
+                let hosting = NSHostingView(rootView: content)
+                hosting.sizingOptions = []
+                existing.setGlassContent(hosting)
+                hostingView = hosting
+            }
             if orderPanelsOnScreen {
                 existing.orderFrontRegardless()
             }
@@ -504,9 +551,11 @@ public final class MenuBarHoverTooltipPresenter {
             created.isReleasedWhenClosed = false
             created.ignoresMouseEvents = true
             created.level = .popUpMenu
+            created.collectionBehavior = [.ignoresCycle, .transient]
             let hosting = NSHostingView(rootView: content)
             hosting.sizingOptions = []
             created.setGlassContent(hosting)
+            hostingView = hosting
             resources.setPanel(created)
             panel = created
             if orderPanelsOnScreen {
@@ -528,6 +577,7 @@ public final class MenuBarHoverTooltipPresenter {
         if let active = taken.panel?.panel ?? panel {
             FeedbackOverlayResources.closePanelSafely(active)
         }
+        hostingView = nil
         panel = nil
     }
 }

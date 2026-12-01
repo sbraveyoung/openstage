@@ -273,6 +273,10 @@ public final class WorkspaceContinuityCoordinator {
     private var pendingReclaimedEntries: [DisplayHoldingEntry] = []
     @ObservationIgnored
     private var gateCountWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    @ObservationIgnored
+    private var lastPersistedCheckpointDigest: Data?
+    @ObservationIgnored
+    public internal(set) var checkpointDiskWriteCount: Int = 0
 
     public init(
         paths: AppSupportPaths = .live(),
@@ -397,19 +401,31 @@ public final class WorkspaceContinuityCoordinator {
         defer { Signpost.end(signpost) }
 
         let monitors = topologyProvider.connectedMonitors()
+        let displayBounds = monitors.map(\.frame)
         let topologies = ContinuityTopologyResolver.makeTopologyRecords(from: monitors)
         let liveByID = Dictionary(uniqueKeysWithValues: windowTracker.windows.map { ($0.windowID, $0) })
 
         let stageSnapshots: [StageSnapshotRecord] = stageCoordinator.stages.map { stage in
+            let isStageVisible = stageCoordinator.isStageVisibleOnAnyDisplay(stage.id)
             var snapshot = stage.toSnapshotRecord()
             snapshot.windows = snapshot.windows.map { record in
                 guard let live = liveByID[record.windowID] else { return record }
                 var updated = record
-                updated.lastKnownFrame = PersistedRect(live.frame)
-                updated.displayKey = live.displayStableKey ?? record.displayKey
-                updated.title = live.title
-                updated.isNativeFullScreen = live.isFullscreen
-                updated.isMinimized = live.isMinimized
+                let isStashedOrParked = stageCoordinator.isWindowStashedOrHidden(record.windowID)
+                    || (!displayBounds.isEmpty && LiveWindowFrameParker.isFrameCornerParked(live.frame, in: displayBounds))
+                    || (!isStageVisible && !displayBounds.isEmpty && LiveWindowFrameParker.isFrameClampedToBottomRightCorner(live.frame, in: displayBounds))
+                if isStashedOrParked && record.lastKnownFrame != nil {
+                    if !live.title.isEmpty {
+                        updated.title = live.title
+                    }
+                    updated.isNativeFullScreen = live.isFullscreen
+                } else {
+                    updated.lastKnownFrame = PersistedRect(live.frame)
+                    updated.displayKey = live.displayStableKey ?? record.displayKey
+                    updated.title = live.title
+                    updated.isNativeFullScreen = live.isFullscreen
+                    updated.isMinimized = live.isMinimized
+                }
                 return updated
             }
             return snapshot
@@ -424,10 +440,36 @@ public final class WorkspaceContinuityCoordinator {
             holdingStages: holdingStage.exportRecords()
         )
 
+        let digest = Self.checkpointSemanticDigest(for: checkpoint)
+        if reason == .periodic,
+           FileManager.default.fileExists(atPath: paths.workspaceCheckpointURL.path),
+           let digest,
+           digest == lastPersistedCheckpointDigest {
+            lastCheckpoint = checkpoint
+            heldEntries = holdingStage.entries
+            return checkpoint
+        }
+
         try durableFile.writeAtomically(checkpoint, to: paths.workspaceCheckpointURL)
+        lastPersistedCheckpointDigest = digest
+        checkpointDiskWriteCount &+= 1
         lastCheckpoint = checkpoint
         heldEntries = holdingStage.entries
         return checkpoint
+    }
+
+    private static func checkpointSemanticDigest(for checkpoint: WorkspaceCheckpointRecord) -> Data? {
+        let normalized = WorkspaceCheckpointRecord(
+            capturedAt: Date(timeIntervalSince1970: 0),
+            reason: .periodic,
+            connectedDisplays: checkpoint.connectedDisplays,
+            activeStageID: checkpoint.activeStageID,
+            stages: checkpoint.stages,
+            holdingStages: checkpoint.holdingStages
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(normalized)
     }
 
     // MARK: - User Relocation Tracking

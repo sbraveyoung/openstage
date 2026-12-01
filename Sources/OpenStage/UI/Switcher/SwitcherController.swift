@@ -234,18 +234,29 @@ public final class LiveSwitcherInputMonitor: SwitcherInputMonitoring, @unchecked
                 if textView.hasMarkedText() {
                     return event
                 }
+                if event.keyCode == 44,
+                   mods.intersection([.command, .option, .control, .shift]).isEmpty {
+                    return event
+                }
                 if let keyEvent = translateKeyEvent(event, modifiers: mods) {
                     switch keyEvent {
                     case .up, .down, .tab, .returnKey, .escape, .closeWindow, .bringHere, .cycleGrouping, .jumpToStage, .focusSearch:
                         let consumed = onKeyDown(keyEvent, mods)
                         return consumed ? nil : event
-                    case .character, .backspace:
+                    case .character:
                         if mods.contains(.command) {
+                            let primaryMods = mods.intersection([.command, .option, .control, .shift])
+                            let isCocoaEditingShortcut =
+                                (primaryMods == [.command] && [0, 6, 7, 8, 9].contains(event.keyCode))
+                                || (primaryMods == [.command, .shift] && event.keyCode == 6)
+                            if isCocoaEditingShortcut {
+                                return event
+                            }
                             let consumed = onKeyDown(keyEvent, mods)
                             return consumed ? nil : event
                         }
                         return event
-                    case .left, .right:
+                    case .backspace, .left, .right:
                         return event
                     }
                 }
@@ -290,6 +301,8 @@ public final class LiveSwitcherInputMonitor: SwitcherInputMonitoring, @unchecked
         case 13 where primaryMods == [.command, .option]: // ⌘⌥W
             return .closeWindow
         case 3 where primaryMods == [.command]: // ⌘F
+            return .focusSearch
+        case 44 where primaryMods.isEmpty: // '/'
             return .focusSearch
         default:
             if primaryMods == [.command], let digit = digitInfoForKeyCode(event.keyCode) {
@@ -343,7 +356,7 @@ public final class LiveSwitcherInputMonitor: SwitcherInputMonitoring, @unchecked
             return .closeWindow
         case 3 where primaryMods == [.command]: // ⌘F
             return .focusSearch
-        case 44 where !modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option): // '/'
+        case 44 where primaryMods.isEmpty: // '/'
             return .focusSearch
         default:
             if primaryMods == [.command], let digit = digitInfoForKeyCode(keyCode) {
@@ -398,8 +411,10 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         var trackerCancellable: SwitcherCancellableBox?
         var stageCancellable: SwitcherCancellableBox?
         var thumbnailTasks: [WindowID: InFlightThumbnailTask] = [:]
+        var thumbnailBatchTask: InFlightThumbnailTask? = nil
         var closeVerificationTasks: [WindowID: InFlightThumbnailTask] = [:]
         var focusRetryTask: Task<Void, Never>?
+        var browserTabsTask: Task<Void, Never>?
         var inputMonitor: SwitcherInputMonitorBox?
         var dismissEventMonitors: [SwitcherMonitorTokenBox] = []
         var dismissNotificationObservers: [SwitcherMonitorTokenBox] = []
@@ -470,12 +485,32 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         entry?.task.cancel()
     }
 
-    func cancelAllThumbnailTasks() {
-        let entries = lock.withLock { state -> [InFlightThumbnailTask] in
-            let all = Array(state.thumbnailTasks.values)
-            state.thumbnailTasks.removeAll()
-            return all
+    func setThumbnailBatchTask(_ task: Task<Void, Never>, id: UUID) {
+        let previous = lock.withLock { state -> InFlightThumbnailTask? in
+            let old = state.thumbnailBatchTask
+            state.thumbnailBatchTask = InFlightThumbnailTask(id: id, task: task)
+            return old
         }
+        previous?.task.cancel()
+    }
+
+    func clearThumbnailBatchTaskIfMatching(id: UUID) {
+        lock.withLock { state in
+            if state.thumbnailBatchTask?.id == id {
+                state.thumbnailBatchTask = nil
+            }
+        }
+    }
+
+    func cancelAllThumbnailTasks() {
+        let (entries, batch) = lock.withLock { state -> ([InFlightThumbnailTask], InFlightThumbnailTask?) in
+            let all = Array(state.thumbnailTasks.values)
+            let prevBatch = state.thumbnailBatchTask
+            state.thumbnailTasks.removeAll()
+            state.thumbnailBatchTask = nil
+            return (all, prevBatch)
+        }
+        batch?.task.cancel()
         for entry in entries {
             entry.task.cancel()
         }
@@ -483,8 +518,13 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
 
     func waitForAllThumbnailTasks() async {
         while true {
-            let tasks = lock.withLock { Array($0.thumbnailTasks.values.map(\.task)) }
-            guard !tasks.isEmpty else { break }
+            let (tasks, batchTask) = lock.withLock {
+                (Array($0.thumbnailTasks.values.map(\.task)), $0.thumbnailBatchTask?.task)
+            }
+            guard !tasks.isEmpty || batchTask != nil else { break }
+            if let batchTask {
+                await batchTask.value
+            }
             for task in tasks {
                 await task.value
             }
@@ -547,6 +587,19 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         setFocusRetryTask(nil)
     }
 
+    func setBrowserTabsTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.browserTabsTask
+            state.browserTabsTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func cancelBrowserTabsTask() {
+        setBrowserTabsTask(nil)
+    }
+
     func replaceDismissalMonitors(
         eventMonitors: [SwitcherMonitorTokenBox],
         notificationObservers: [SwitcherMonitorTokenBox]
@@ -580,8 +633,10 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         trackerCancellable: SwitcherCancellableBox?,
         stageCancellable: SwitcherCancellableBox?,
         thumbnailTasks: [Task<Void, Never>],
+        thumbnailBatchTask: Task<Void, Never>?,
         closeVerificationTasks: [Task<Void, Never>],
         focusRetryTask: Task<Void, Never>?,
+        browserTabsTask: Task<Void, Never>?,
         inputMonitor: SwitcherInputMonitorBox?,
         dismissEventMonitors: [SwitcherMonitorTokenBox],
         dismissNotificationObservers: [SwitcherMonitorTokenBox]
@@ -595,8 +650,10 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
                 state.trackerCancellable,
                 state.stageCancellable,
                 Array(state.thumbnailTasks.values.map(\.task)),
+                state.thumbnailBatchTask?.task,
                 Array(state.closeVerificationTasks.values.map(\.task)),
                 state.focusRetryTask,
+                state.browserTabsTask,
                 state.inputMonitor,
                 state.dismissEventMonitors,
                 state.dismissNotificationObservers
@@ -635,6 +692,7 @@ public final class SwitcherViewModel {
     public internal(set) var backgroundTint: Double = 0.45
     public internal(set) var activeStageName: String = ""
     public internal(set) var showsOptionKeepOpenHint: Bool = true
+    public internal(set) var selectedBrowserTabsState: SwitcherBrowserTabsState = .idle
 
     @ObservationIgnored
     internal weak var controller: SwitcherController?
@@ -741,6 +799,16 @@ public final class SwitcherViewModel {
     public func requestScreenRecordingPermission() {
         controller?.onRequestScreenRecordingPermission?()
     }
+
+    public func activateBrowserTab(_ tab: SwitcherBrowserTabItem) {
+        Task { @MainActor [weak controller] in
+            await controller?.activateBrowserTab(tab)
+        }
+    }
+
+    public func openAutomationSettings() {
+        controller?.onOpenAutomationSettings?()
+    }
 }
 
 /// Coordinates the OpenStage Window Switcher (`⌘Tab` / `⌘\`` replacement), live ScreenCaptureKit
@@ -757,7 +825,14 @@ public final class SwitcherController {
         }
     }
     public private(set) var scope: SwitcherScope = .allWindows {
-        didSet { viewModel.scope = scope }
+        didSet {
+            viewModel.scope = scope
+            let isAppScope: Bool = {
+                if case .appWindows = scope { return true }
+                return false
+            }()
+            eventTapMirror.withLock { $0.isAppWindowsScope = isAppScope }
+        }
     }
     public private(set) var layoutMode: SwitcherLayoutMode = .grid {
         didSet { viewModel.layoutMode = layoutMode }
@@ -781,7 +856,7 @@ public final class SwitcherController {
             }
             if let panel = activePanel {
                 panel.allowsKeyFocus = isInteractiveMode
-                if orderPanelsOnScreen {
+                if orderPanelsOnScreen, isInteractiveMode != oldValue {
                     if isInteractiveMode {
                         panel.styleMask.remove(.nonactivatingPanel)
                         NSApp?.activate(ignoringOtherApps: true)
@@ -793,7 +868,7 @@ public final class SwitcherController {
                     }
                 }
             }
-            if isInteractiveMode && isShowing {
+            if isInteractiveMode && isShowing && isInteractiveMode != oldValue {
                 scheduleInteractiveSearchFocusRetry()
             }
         }
@@ -843,9 +918,16 @@ public final class SwitcherController {
     }
 
     private func applySelection(itemKey: SwitcherItemSelectionKey?, appBundleID: String?) {
+        guard selectedItemKey != itemKey || selectedAppBundleID != appBundleID else {
+            return
+        }
         selectedItemKey = itemKey
         selectedWindowID = itemKey?.windowID
         selectedAppBundleID = appBundleID
+        refreshSelectedBrowserTabsIfNeeded()
+        if isShowing && enableLiveThumbnails && layoutMode == .listPreview && selectedWindowID != nil {
+            refreshThumbnails(generation: presentationGeneration)
+        }
     }
 
     @ObservationIgnored
@@ -876,7 +958,11 @@ public final class SwitcherController {
     }
     public var keepOpenAfterRelease: Bool = false
     public private(set) var activeHoldModifiers: ShortcutModifiers = [.command] {
-        didSet { viewModel.showsOptionKeepOpenHint = !activeHoldModifiers.contains(.option) }
+        didSet {
+            viewModel.showsOptionKeepOpenHint = !activeHoldModifiers.contains(.option)
+            let hold = activeHoldModifiers
+            eventTapMirror.withLock { $0.activeHoldModifiers = hold }
+        }
     }
 
     @ObservationIgnored
@@ -890,6 +976,10 @@ public final class SwitcherController {
     @ObservationIgnored
     public var triggerHoldModifiersProvider: (@Sendable (ShortcutAction) -> ShortcutModifiers)?
     @ObservationIgnored
+    public var triggerKeyComboProvider: (@MainActor (ShortcutAction) -> ShortcutKeyCombo?)?
+    @ObservationIgnored
+    public var liveHardwareModifiersProvider: (@Sendable () -> ShortcutModifiers)?
+    @ObservationIgnored
     public var visibleSpaceWindowIDsProvider: (@Sendable ([WindowID]) -> Set<WindowID>?)?
     @ObservationIgnored
     public var pointerLocationProvider: (@MainActor () -> CGPoint)?
@@ -897,6 +987,21 @@ public final class SwitcherController {
     public var closeVerificationDelay: Duration = .milliseconds(300)
     @ObservationIgnored
     public var windowCloseVerifier: (@MainActor (WindowID) async -> Bool)?
+    @ObservationIgnored
+    public var browserTabsLoader: (@Sendable (String) async -> SwitcherBrowserTabsState)?
+    @ObservationIgnored
+    public var onActivateBrowserTab: (@MainActor (SwitcherBrowserTabItem) async -> Bool)?
+    @ObservationIgnored
+    public var onOpenAutomationSettings: (@MainActor () -> Void)?
+
+    private struct EventTapMirrorState: Sendable {
+        var isShowing: Bool = false
+        var isInteractiveMode: Bool = false
+        var activeTriggerKeyCode: UInt16? = nil
+        var isAppWindowsScope: Bool = false
+        var activeHoldModifiers: ShortcutModifiers = [.command]
+        var lastObservedModifiers: ShortcutModifiers? = nil
+    }
 
     @ObservationIgnored
     private let currentModifiers: @Sendable () -> ShortcutModifiers
@@ -914,11 +1019,29 @@ public final class SwitcherController {
     private var lastShortcutStepUptime: TimeInterval = 0
     @ObservationIgnored
     private var ignoreResignDismissUntilUptime: TimeInterval = 0
+    private struct CachedThumbnailEntry {
+        var capturedAt: TimeInterval
+        var maxSize: CGSize
+        var lastUsedTick: UInt64
+    }
+
+    private static let maxCachedThumbnailCount = 24
+    private static let thumbnailCacheTTLSeconds: TimeInterval = 5.0
+    private static let maxConcurrentThumbnailCaptures = 4
+
+    @ObservationIgnored
+    private var thumbnailCacheMeta: [WindowID: CachedThumbnailEntry] = [:]
+    @ObservationIgnored
+    private var thumbnailLRUTick: UInt64 = 0
     @ObservationIgnored
     private var retiringPanel: SwitcherPanel?
     @ObservationIgnored
-    private let eventTapMirror = OSAllocatedUnfairLock<(isShowing: Bool, isInteractiveMode: Bool)>(
-        initialState: (isShowing: false, isInteractiveMode: false)
+    private var isFocusingSearchTextField: Bool = false
+    @ObservationIgnored
+    private var wasOpenedInteractively: Bool = false
+    @ObservationIgnored
+    private let eventTapMirror = OSAllocatedUnfairLock<EventTapMirrorState>(
+        initialState: EventTapMirrorState()
     )
 
     public private(set) var isKeepOpenPinned: Bool = false {
@@ -1023,6 +1146,23 @@ public final class SwitcherController {
     /// into underlying desktop applications, while preserving macOS CJK IME composition when the
     /// interactive search field owns key focus.
     public nonisolated func handleEventTapSnapshot(_ snapshot: EventTapEventSnapshot) -> EventTapDisposition {
+        if snapshot.kind == .flagsChanged {
+            let mods = snapshot.modifiers
+            let wasShowing = eventTapMirror.withLock { state -> Bool in
+                state.lastObservedModifiers = mods
+                return state.isShowing
+            }
+            guard wasShowing else {
+                return .passThrough
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleModifierFlagsChanged(mods)
+                }
+            }
+            return .passThrough
+        }
+
         let state = eventTapMirror.withLock { $0 }
         guard state.isShowing else {
             return .passThrough
@@ -1030,12 +1170,6 @@ public final class SwitcherController {
 
         switch snapshot.kind {
         case .flagsChanged:
-            let mods = snapshot.modifiers
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleModifierFlagsChanged(mods)
-                }
-            }
             return .passThrough
 
         case .keyDown:
@@ -1046,6 +1180,31 @@ public final class SwitcherController {
                 // When interactive search field is active, let the local NSEvent monitor + NSTextView
                 // handle typing and CJK IME marked text without interfering from CGEventTap.
                 return .passThrough
+            }
+            let primaryMods = snapshot.modifiers.intersection([.command, .option, .control])
+            let matchesActiveTriggerRepeat: Bool = {
+                guard !state.activeHoldModifiers.isEmpty,
+                      primaryMods == state.activeHoldModifiers else {
+                    return false
+                }
+                if let triggerKeyCode = state.activeTriggerKeyCode,
+                   snapshot.keyCode == triggerKeyCode {
+                    return true
+                }
+                if state.isAppWindowsScope && (snapshot.keyCode == 50 || snapshot.keyCode == 10) {
+                    return true
+                }
+                return false
+            }()
+            if matchesActiveTriggerRepeat {
+                let mods = snapshot.modifiers
+                let shift = mods.contains(.shift)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        _ = self?.handleKeyEvent(.tab(shift: shift), modifiers: mods)
+                    }
+                }
+                return .consume
             }
             if snapshot.keyCode == 53,
                snapshot.modifiers.intersection([.command, .option, .control, .shift]).isEmpty {
@@ -1133,6 +1292,13 @@ public final class SwitcherController {
         self.orderPanelsOnScreen = orderPanelsOnScreen
         self.installedAppProvider = installedAppProvider
         self.onLaunchInstalledApp = onLaunchInstalledApp
+        if orderPanelsOnScreen && self.inputMonitor is LiveSwitcherInputMonitor {
+            self.liveHardwareModifiersProvider = {
+                ShortcutModifiers(cgEventFlags: CGEventSource.flagsState(.combinedSessionState))
+            }
+        } else {
+            self.liveHardwareModifiersProvider = nil
+        }
 
         self.viewModel = SwitcherViewModel()
         self.viewModel.gridColumns = self.gridColumns
@@ -1151,10 +1317,12 @@ public final class SwitcherController {
         for task in captured.thumbnailTasks {
             task.cancel()
         }
+        captured.thumbnailBatchTask?.cancel()
         for task in captured.closeVerificationTasks {
             task.cancel()
         }
         captured.focusRetryTask?.cancel()
+        captured.browserTabsTask?.cancel()
         if let token = captured.exposureToken {
             captured.exposureProvider?.provider.removeObserver(token)
         }
@@ -1254,24 +1422,33 @@ public final class SwitcherController {
             return false
         }
 
+        let inferredAction: ShortcutAction = {
+            if case .appWindows = scope { return .showAppWindowsSwitcher }
+            return .showSwitcher
+        }()
         if let triggerHoldModifiersProvider {
-            let inferredAction: ShortcutAction = {
-                if case .appWindows = scope { return .showAppWindowsSwitcher }
-                return .showSwitcher
-            }()
             activeHoldModifiers = triggerHoldModifiersProvider(inferredAction)
                 .intersection([.command, .option, .control])
+        }
+        let defaultTriggerKeyCode: UInt16 = (inferredAction == .showAppWindowsSwitcher) ? 50 : 48
+        let resolvedTriggerKeyCode = triggerKeyComboProvider?(inferredAction)?.keyCode ?? defaultTriggerKeyCode
+        let holdModifiersSnapshot = activeHoldModifiers
+        eventTapMirror.withLock { state in
+            state.activeTriggerKeyCode = resolvedTriggerKeyCode
+            state.isAppWindowsScope = (inferredAction == .showAppWindowsSwitcher)
+            state.activeHoldModifiers = holdModifiersSnapshot
         }
 
         onWillShow?()
         presentationGeneration &+= 1
+        wasOpenedInteractively = false
         let activeGeneration = presentationGeneration
         resources.cancelAllThumbnailTasks()
         resources.cancelAllCloseVerificationTasks()
         // Keep warm cached thumbnails across consecutive Switcher invocations to eliminate blank flash;
-        // only prune thumbnails belonging to windows that no longer exist.
+        // only prune thumbnails belonging to windows that no longer exist or expired past TTL.
         let liveIDs = Set(windowTracker.windows.map(\.windowID))
-        thumbnails = thumbnails.filter { liveIDs.contains($0.key) }
+        pruneThumbnailCache(keepingOnly: liveIDs)
         optimisticallyClosedIDs.removeAll()
 
         self.scope = scope
@@ -1286,6 +1463,7 @@ public final class SwitcherController {
         self.keepOpenDetector.setPinned(shouldPinKeepOpen)
         self.enteredInteractiveViaKeepOpenPin = false
         let effectiveInteractive = interactive || shouldPinKeepOpen || activeHoldModifiers.isEmpty
+        self.wasOpenedInteractively = effectiveInteractive
         self.isInteractiveMode = effectiveInteractive
         if effectiveInteractive {
             self.searchFocusGeneration &+= 1
@@ -1310,12 +1488,29 @@ public final class SwitcherController {
         startInputMonitoring()
         installDismissalMonitorsIfNeeded()
         refreshThumbnails(generation: activeGeneration)
+
+        if !isInteractiveMode, !isKeepOpenPinned, !activeHoldModifiers.isEmpty {
+            let liveModifiers = liveHardwareModifiersProvider?()
+                ?? eventTapMirror.withLock { $0.lastObservedModifiers }
+            if let liveModifiers, !liveModifiers.isSuperset(of: activeHoldModifiers) {
+                let expectedGeneration = activeGeneration
+                Task { @MainActor [weak self] in
+                    await self?.commitQuickSwitchSelectionIfNeeded(expectedGeneration: expectedGeneration)
+                }
+            }
+        }
         return true
     }
 
     public func dismiss() {
         guard isShowing || activePanel != nil else { return }
         presentationGeneration &+= 1
+        wasOpenedInteractively = false
+        eventTapMirror.withLock { state in
+            state.activeTriggerKeyCode = nil
+            state.isAppWindowsScope = false
+            state.lastObservedModifiers = nil
+        }
         isShowing = false
         isInteractiveMode = false
         isKeepOpenPinned = false
@@ -1327,9 +1522,12 @@ public final class SwitcherController {
         onDidDismiss?()
         appResults = []
         applySelection(itemKey: nil, appBundleID: nil)
+        pruneThumbnailCache()
         resources.cancelAllThumbnailTasks()
         resources.cancelAllCloseVerificationTasks()
         resources.cancelFocusRetryTask()
+        resources.cancelBrowserTabsTask()
+        viewModel.selectedBrowserTabsState = .idle
         inputMonitor.stop()
         removeDismissalMonitors()
 
@@ -1338,7 +1536,7 @@ public final class SwitcherController {
             panel.onDidResignKey = nil
             activePanel = nil
             resources.setPanel(nil)
-            if orderPanelsOnScreen {
+            if orderPanelsOnScreen && !OpenStageMotionPreferences.shouldReduceMotion {
                 if let previousRetiring = retiringPanel {
                     retiringPanel = nil
                     resources.setRetiringPanel(nil)
@@ -1522,11 +1720,15 @@ public final class SwitcherController {
             if !wasInteractive {
                 activateInteractiveSearch()
             }
-            if (!wasInteractive || !searchQuery.isEmpty),
+            if !wasOpenedInteractively,
+               wasInteractive,
+               !searchQuery.isEmpty,
                !activeHoldModifiers.isEmpty,
                modifiers.isSuperset(of: activeHoldModifiers) {
                 let letter = modifiers.contains(.shift) ? "F" : "f"
                 setSearchQuery(searchQuery + letter)
+            } else if wasInteractive {
+                scheduleInteractiveSearchFocusRetry()
             }
             return true
 
@@ -1538,7 +1740,7 @@ public final class SwitcherController {
                 var updated = searchQuery
                 updated.removeLast()
                 setSearchQuery(updated)
-            } else {
+            } else if !modifiers.contains(.command) {
                 Task { @MainActor [weak self] in
                     await self?.closeSelectedWindow()
                 }
@@ -1612,6 +1814,11 @@ public final class SwitcherController {
     /// even when SwiftUI `@FocusState` ran before `NSHostingView` layout or key-window activation settled.
     @discardableResult
     public func ensureSearchTextFieldFirstResponder() -> Bool {
+        guard !isFocusingSearchTextField else {
+            return false
+        }
+        isFocusingSearchTextField = true
+        defer { isFocusingSearchTextField = false }
         guard isShowing,
               isInteractiveMode,
               let panel = activePanel,
@@ -1684,10 +1891,14 @@ public final class SwitcherController {
     }
 
     public func setSearchQuery(_ query: String) {
+        let shouldEnterInteractive = !query.isEmpty && !isInteractiveMode
+        guard query != searchQuery || shouldEnterInteractive else { return }
         searchQuery = query
         if !query.isEmpty {
             enteredInteractiveViaKeepOpenPin = false
-            isInteractiveMode = true
+            if !isInteractiveMode {
+                isInteractiveMode = true
+            }
         }
         guard isShowing else { return }
         rebuildItems(preserveSelection: true)
@@ -1699,7 +1910,53 @@ public final class SwitcherController {
         isInteractiveMode = true
         if isShowing {
             presentPanel()
+            refreshSelectedBrowserTabsIfNeeded()
         }
+    }
+
+    public func refreshSelectedBrowserTabsIfNeeded() {
+        resources.cancelBrowserTabsTask()
+        guard isShowing,
+              layoutMode == .listPreview,
+              let browserTabsLoader,
+              let selectedID = selectedWindowID,
+              let item = flattenedItems.first(where: { $0.windowID == selectedID }),
+              let bundleID = item.bundleIdentifier,
+              SupportedBrowser.match(bundleIdentifier: bundleID) != nil else {
+            viewModel.selectedBrowserTabsState = .idle
+            return
+        }
+        viewModel.selectedBrowserTabsState = .loading
+        let generation = presentationGeneration
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard let self,
+                  !Task.isCancelled,
+                  self.isShowing,
+                  self.presentationGeneration == generation,
+                  self.selectedWindowID == selectedID else {
+                return
+            }
+            let state = await browserTabsLoader(bundleID)
+            guard !Task.isCancelled,
+                  self.isShowing,
+                  self.presentationGeneration == generation,
+                  self.selectedWindowID == selectedID else {
+                return
+            }
+            self.viewModel.selectedBrowserTabsState = state
+        }
+        resources.setBrowserTabsTask(task)
+    }
+
+    @discardableResult
+    public func activateBrowserTab(_ tab: SwitcherBrowserTabItem) async -> Bool {
+        guard let onActivateBrowserTab else { return false }
+        let activated = await onActivateBrowserTab(tab)
+        if activated {
+            dismiss()
+        }
+        return activated
     }
 
     public func setGroupingMode(_ mode: SwitcherGroupingMode) {
@@ -1844,6 +2101,11 @@ public final class SwitcherController {
                       (self.isInteractiveMode || self.isKeepOpenPinned),
                       let panel = self.activePanel,
                       event.window !== panel,
+                      event.window?.parent !== panel,
+                      !(panel.childWindows?.contains(where: { $0 === event.window }) ?? false),
+                      (event.window?.level ?? .normal) < .popUpMenu,
+                      event.window?.className.contains("Menu") != true,
+                      event.window?.className.contains("Popover") != true,
                       !panel.frame.contains(NSEvent.mouseLocation) else {
                     return event
                 }
@@ -1898,7 +2160,7 @@ public final class SwitcherController {
             globalAppKitPoint.x - initialPointerLocationAppKit.x,
             globalAppKitPoint.y - initialPointerLocationAppKit.y
         )
-        guard distance >= 3.0 else { return }
+        guard distance >= 10.0 else { return }
         if !hasPointerInteracted {
             hasPointerInteracted = true
         }
@@ -2097,7 +2359,7 @@ public final class SwitcherController {
             }
             await liveAccessibility?.setApplicationHidden(false, pid: pid)
             NSApp?.yieldActivation(to: app)
-            _ = app.activate(options: [.activateAllWindows])
+            _ = app.activate()
             await liveAccessibility?.setApplicationFrontmost(pid: pid)
             if wasHidden {
                 try? await Task.sleep(for: .milliseconds(35))
@@ -2127,7 +2389,7 @@ public final class SwitcherController {
                 _ = app.unhide()
             }
             NSApp?.yieldActivation(to: app)
-            _ = app.activate(options: [.activateAllWindows])
+            _ = app.activate()
             await liveAccessibility?.setApplicationFrontmost(pid: pid)
             if !focusSucceeded {
                 var retried = false
@@ -2713,6 +2975,72 @@ public final class SwitcherController {
         return nil
     }
 
+    private func nextThumbnailLRUTick() -> UInt64 {
+        thumbnailLRUTick &+= 1
+        return thumbnailLRUTick
+    }
+
+    private func targetThumbnailSize(for windowID: WindowID) -> CGSize {
+        switch layoutMode {
+        case .list:
+            return CGSize(
+                width: min(thumbnailMaxSize.width, 240),
+                height: min(thumbnailMaxSize.height, 160)
+            )
+        case .grid:
+            return CGSize(
+                width: min(thumbnailMaxSize.width, 560),
+                height: min(thumbnailMaxSize.height, 360)
+            )
+        case .listPreview:
+            if windowID == selectedWindowID {
+                return thumbnailMaxSize
+            }
+            return CGSize(
+                width: min(thumbnailMaxSize.width, 240),
+                height: min(thumbnailMaxSize.height, 160)
+            )
+        }
+    }
+
+    private func pruneThumbnailCache(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        keepingOnly allowedIDs: Set<WindowID>? = nil
+    ) {
+        var nextThumbnails = thumbnails
+        for wid in Array(nextThumbnails.keys) {
+            if let allowedIDs, !allowedIDs.contains(wid) {
+                nextThumbnails.removeValue(forKey: wid)
+                thumbnailCacheMeta.removeValue(forKey: wid)
+                continue
+            }
+            if let meta = thumbnailCacheMeta[wid],
+               nowUptime - meta.capturedAt >= Self.thumbnailCacheTTLSeconds {
+                nextThumbnails.removeValue(forKey: wid)
+                thumbnailCacheMeta.removeValue(forKey: wid)
+            }
+        }
+        thumbnailCacheMeta = thumbnailCacheMeta.filter { nextThumbnails[$0.key] != nil }
+
+        if nextThumbnails.count > Self.maxCachedThumbnailCount {
+            let sortedByOldestUse = nextThumbnails.keys.sorted { lhs, rhs in
+                let lTick = thumbnailCacheMeta[lhs]?.lastUsedTick ?? 0
+                let rTick = thumbnailCacheMeta[rhs]?.lastUsedTick ?? 0
+                if lTick != rTick { return lTick < rTick }
+                return lhs.rawValue < rhs.rawValue
+            }
+            let excess = nextThumbnails.count - Self.maxCachedThumbnailCount
+            for wid in sortedByOldestUse.prefix(excess) {
+                nextThumbnails.removeValue(forKey: wid)
+                thumbnailCacheMeta.removeValue(forKey: wid)
+            }
+        }
+
+        if nextThumbnails.count != thumbnails.count {
+            thumbnails = nextThumbnails
+        }
+    }
+
     private func refreshThumbnails(generation: UInt64) {
         guard enableLiveThumbnails,
               isShowing,
@@ -2721,42 +3049,98 @@ public final class SwitcherController {
             if !thumbnails.isEmpty {
                 thumbnails.removeAll()
             }
+            thumbnailCacheMeta.removeAll()
             return
         }
         let validIDs = Set(flattenedItems.map(\.windowID))
-        thumbnails = thumbnails.filter { validIDs.contains($0.key) }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        pruneThumbnailCache(nowUptime: nowUptime, keepingOnly: validIDs)
 
-        for item in flattenedItems {
-            let wid = item.windowID
-            if thumbnails[wid] != nil || resources.hasThumbnailTask(for: wid) {
+        var orderedWindowIDs: [WindowID] = []
+        var seenIDs: Set<WindowID> = []
+        if let selected = selectedWindowID, validIDs.contains(selected), seenIDs.insert(selected).inserted {
+            orderedWindowIDs.append(selected)
+        }
+        for item in flattenedItems where seenIDs.insert(item.windowID).inserted {
+            orderedWindowIDs.append(item.windowID)
+        }
+
+        var pendingCaptures: [(windowID: WindowID, maxSize: CGSize)] = []
+        for wid in orderedWindowIDs {
+            if resources.hasThumbnailTask(for: wid) {
                 continue
             }
-
-            let provider = thumbnailProvider
-            let maxSize = thumbnailMaxSize
-            let taskID = UUID()
-            let task = Task<Void, Never> { [weak self, weak resources] in
-                defer {
-                    resources?.clearThumbnailTaskIfMatching(id: taskID, for: wid)
+            let desiredSize = targetThumbnailSize(for: wid)
+            if thumbnails[wid] != nil, let meta = thumbnailCacheMeta[wid] {
+                let isFresh = (nowUptime - meta.capturedAt) < Self.thumbnailCacheTTLSeconds
+                let hasSufficientSize = meta.maxSize.width >= desiredSize.width
+                    && meta.maxSize.height >= desiredSize.height
+                if isFresh && hasSufficientSize {
+                    thumbnailCacheMeta[wid]?.lastUsedTick = nextThumbnailLRUTick()
+                    continue
                 }
-                guard !Task.isCancelled,
-                      let self,
-                      self.enableLiveThumbnails,
-                      self.isShowing,
-                      self.presentationGeneration == generation else {
-                    return
-                }
-                let image = await provider.captureThumbnail(windowID: wid, maxSize: maxSize)
-                guard !Task.isCancelled else { return }
-                self.applyCapturedThumbnail(image, for: wid, generation: generation, taskID: taskID)
             }
-            resources.setThumbnailTask(task, id: taskID, for: wid)
+            pendingCaptures.append((wid, desiredSize))
         }
+
+        guard !pendingCaptures.isEmpty else {
+            return
+        }
+
+        let provider = thumbnailProvider
+        let batchID = UUID()
+        let batchTask = Task<Void, Never> { @MainActor [weak self, weak resources] in
+            defer {
+                resources?.clearThumbnailBatchTaskIfMatching(id: batchID)
+            }
+            await withTaskGroup(of: (WindowID, CGSize, CGImage?).self) { group in
+                var nextIndex = 0
+                let initialLimit = min(Self.maxConcurrentThumbnailCaptures, pendingCaptures.count)
+                while nextIndex < initialLimit {
+                    let target = pendingCaptures[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return (target.windowID, target.maxSize, nil) }
+                        let image = await provider.captureThumbnail(windowID: target.windowID, maxSize: target.maxSize)
+                        return (target.windowID, target.maxSize, image)
+                    }
+                }
+
+                while let (wid, captureSize, image) = await group.next() {
+                    guard !Task.isCancelled,
+                          let self,
+                          self.enableLiveThumbnails,
+                          self.isShowing,
+                          self.presentationGeneration == generation else {
+                        group.cancelAll()
+                        return
+                    }
+                    self.applyCapturedThumbnail(
+                        image,
+                        for: wid,
+                        captureSize: captureSize,
+                        generation: generation,
+                        taskID: batchID
+                    )
+                    if nextIndex < pendingCaptures.count {
+                        let target = pendingCaptures[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return (target.windowID, target.maxSize, nil) }
+                            let nextImage = await provider.captureThumbnail(windowID: target.windowID, maxSize: target.maxSize)
+                            return (target.windowID, target.maxSize, nextImage)
+                        }
+                    }
+                }
+            }
+        }
+        resources.setThumbnailBatchTask(batchTask, id: batchID)
     }
 
     private func applyCapturedThumbnail(
         _ image: CGImage?,
         for windowID: WindowID,
+        captureSize: CGSize,
         generation: UInt64,
         taskID: UUID
     ) {
@@ -2769,6 +3153,12 @@ public final class SwitcherController {
         }
         if let image {
             thumbnails[windowID] = image
+            thumbnailCacheMeta[windowID] = CachedThumbnailEntry(
+                capturedAt: ProcessInfo.processInfo.systemUptime,
+                maxSize: captureSize,
+                lastUsedTick: nextThumbnailLRUTick()
+            )
+            pruneThumbnailCache()
         }
     }
 
@@ -2876,25 +3266,37 @@ public final class SwitcherController {
             resources.cancelCloseVerificationTask(for: window.windowID)
             resources.cancelThumbnailTask(for: window.windowID)
             thumbnails.removeValue(forKey: window.windowID)
+            thumbnailCacheMeta.removeValue(forKey: window.windowID)
             if selectedWindowID == window.windowID {
                 applySelection(itemKey: computeNextSelectionKeyAfterRemoving(window.windowID), appBundleID: nil)
             }
         case let .snapshotUpdated(windows):
             let liveIDs = Set(windows.map(\.windowID))
-            let stashedStageIDs = Set(
-                stageManager.stages.flatMap { stage in
-                    stage.windows.filter { stage.windowRecords[$0] != nil }
+            let activeStageIDs: Set<StageID> = {
+                var ids = Set(stageManager.activeStageIDByDisplay.values)
+                if let activeID = stageManager.activeStageID {
+                    ids.insert(activeID)
                 }
+                return ids
+            }()
+            let stashedStageIDs = Set(
+                stageManager.stages
+                    .filter { !activeStageIDs.contains($0.id) }
+                    .flatMap { stage in
+                        stage.windows.filter { stage.windowRecords[$0] != nil }
+                    }
             )
             let validKnownIDs = liveIDs.union(stashedStageIDs)
             optimisticallyClosedIDs = optimisticallyClosedIDs
                 .intersection(validKnownIDs)
                 .subtracting(needsAttentionWindowIDs)
             needsAttentionWindowIDs = needsAttentionWindowIDs.intersection(validKnownIDs)
+            mruOrder = mruOrder.filter { validKnownIDs.contains($0) }
             for window in windows where window.isFocused {
                 promoteMRU(windowID: window.windowID)
             }
-            for window in windows where !mruOrder.contains(window.windowID) {
+            var seenMRU = Set(mruOrder)
+            for window in windows where seenMRU.insert(window.windowID).inserted {
                 mruOrder.append(window.windowID)
             }
             if let current = selectedWindowID, !validKnownIDs.contains(current) {
@@ -2928,7 +3330,13 @@ public final class SwitcherController {
 
     private func presentPanel() {
         let monitors = topologyProvider.connectedMonitors()
-        let activeMonitor = monitors.first(where: \.isMain) ?? monitors.first
+        let pointerPoint = pointerLocationProvider?() ?? (orderPanelsOnScreen ? NSEvent.mouseLocation : nil)
+        let activeMonitor = pointerPoint.flatMap { point in
+            monitors.first(where: { $0.appKitFrame.contains(point) })
+                ?? monitors.first(where: { $0.appKitVisibleFrame.contains(point) })
+        }
+            ?? monitors.first(where: \.isMain)
+            ?? monitors.first
         let visibleFrame = activeMonitor?.appKitVisibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 876)
 
         let maxWidth: CGFloat = (layoutMode == .listPreview) ? 1080 : 920
@@ -2949,9 +3357,8 @@ public final class SwitcherController {
             retiringPanel = nil
             resources.setRetiringPanel(nil)
             retiring.onDidBecomeKey = nil
-            retiring.orderOut(nil)
-            retiring.contentView = nil
-            retiring.close()
+            retiring.onDidResignKey = nil
+            retiring.detachContentAndClose()
         }
 
         let panel: SwitcherPanel
@@ -3012,7 +3419,8 @@ public final class SwitcherController {
                 ignoreResignDismissUntilUptime = ProcessInfo.processInfo.systemUptime + 0.15
             }
             if isFreshPanel {
-                panel.alphaValue = 0
+                let reduceMotion = OpenStageMotionPreferences.shouldReduceMotion
+                panel.alphaValue = reduceMotion ? 1.0 : 0.0
                 if isInteractiveMode {
                     NSApp?.activate(ignoringOtherApps: true)
                     panel.makeKeyAndOrderFront(nil)
@@ -3020,10 +3428,12 @@ public final class SwitcherController {
                 } else {
                     panel.orderFrontRegardless()
                 }
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.14
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    panel.animator().alphaValue = 1.0
+                if !reduceMotion {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.14
+                        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        panel.animator().alphaValue = 1.0
+                    }
                 }
             } else {
                 panel.alphaValue = 1.0

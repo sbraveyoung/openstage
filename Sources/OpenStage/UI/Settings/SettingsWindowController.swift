@@ -145,6 +145,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         targetWindow.level = isPinnedOnTop ? .floating : .normal
         targetWindow.title = L10n.string("settings.title", language: viewModel.preferencesStore.languageOverride)
         isPresented = true
+        viewModel.isSettingsWindowPresented = true
         onPresentationChanged?(true)
         if orderPanelsOnScreen {
             NSApp?.activate(ignoringOtherApps: true)
@@ -155,6 +156,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     public func close() {
         isPresented = false
+        viewModel.isSettingsWindowPresented = false
         onPresentationChanged?(false)
         viewModel.cancelAllShortcutRecording()
         if let existing = window {
@@ -177,6 +179,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         isPresented = false
+        viewModel.isSettingsWindowPresented = false
         onPresentationChanged?(false)
         viewModel.cancelAllShortcutRecording()
         window?.makeFirstResponder(nil)

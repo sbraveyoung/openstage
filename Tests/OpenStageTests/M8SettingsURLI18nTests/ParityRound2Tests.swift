@@ -46,7 +46,7 @@ struct ParityRound2Tests {
         provider.emit(MultitouchFrame(timestamp: 10.01, contacts: contacts))
         provider.emit(MultitouchFrame(timestamp: 10.09, contacts: []))
         #expect(dispatcher.dispatchedActions == [.showSnapWheel])
-        // Verify 2.3.4 staggered finger lift (4 -> 3 -> 1 -> 0) also dispatches showSnapWheel.
+        // Verify staggered finger lift (4 -> 3 -> 1 -> 0) also dispatches showSnapWheel.
         let staggeredMonitor = RawTrackpadGestureMonitor(
             frameProvider: provider,
             actionDispatcher: dispatcher,
@@ -163,7 +163,10 @@ struct ParityRound2Tests {
         #expect(StagesBarPreviewStyle.load(from: defaults) == .list)
         StagesBarPreviewStyle.thumbnails.save(to: defaults)
         #expect(StagesBarPreviewStyle.load(from: defaults) == .thumbnails)
-        #expect(StagesBarPreviewStyle.thumbnails.toggled == .list)
+        #expect(StagesBarPreviewStyle.thumbnails.toggled == .collage)
+        #expect(StagesBarPreviewStyle.collage.toggled == .list)
+        StagesBarPreviewStyle.collage.save(to: defaults)
+        #expect(StagesBarPreviewStyle.load(from: defaults) == .collage)
     }
 
     // MARK: - Two-ring SnapWheel
@@ -242,7 +245,7 @@ struct ParityRound2Tests {
             Issue.record("Expected submenu commit to execute")
         }
 
-        // Verify 2.3.4 outer sector slots & style defaults
+        // Verify outer sector slots & style defaults
         #expect(config.outerSectors.map(\.label) == [
             "Maximize", "More Actions…", "Retile", "Move to Stage…",
             "Switch Stage…", "Open Settings", "Workspaces & AI…", "Window Modes…"

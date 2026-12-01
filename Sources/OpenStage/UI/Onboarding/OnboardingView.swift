@@ -9,6 +9,7 @@ public struct OnboardingView: View {
     public var forceVisualEffectFallback: Bool
     public weak var controller: OnboardingWindowController?
     @State private var isShowingPostStartWalkthrough: Bool = false
+    @State private var isAppleStageManagerEnabled: Bool = false
 
     private static let quickSetupSummaryActions: [ShortcutAction] = [
         .nextStage,
@@ -63,7 +64,7 @@ public struct OnboardingView: View {
                             message: status
                         )
                     }
-                    if StageManagerConflictDetector.isAppleStageManagerEnabled() {
+                    if isAppleStageManagerEnabled {
                         GlassBanner(
                             tone: .warning,
                             iconName: "exclamationmark.triangle.fill",
@@ -74,7 +75,13 @@ public struct OnboardingView: View {
                             )
                         ) {
                             Button(L10n.string("onboarding.action.disable_stage_manager", language: language, fallback: "Disable Stage Manager")) {
-                                _ = StageManagerConflictDetector.disableAppleStageManager()
+                                Task {
+                                    let stillEnabled = await Task.detached(priority: .userInitiated) {
+                                        _ = StageManagerConflictDetector.disableAppleStageManager()
+                                        return StageManagerConflictDetector.isAppleStageManagerEnabled()
+                                    }.value
+                                    isAppleStageManagerEnabled = stillEnabled
+                                }
                             }
                             .controlSize(.small)
                         }
@@ -123,11 +130,20 @@ public struct OnboardingView: View {
         }
         .task {
             await viewModel.refreshPermissions()
+            isAppleStageManagerEnabled = await Task.detached(priority: .utility) {
+                StageManagerConflictDetector.isAppleStageManagerEnabled()
+            }.value
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard controller?.orderPanelsOnScreen ?? true else { return }
+            guard controller?.isPresented ?? true,
+                  controller?.orderPanelsOnScreen ?? true else {
+                return
+            }
             Task { @MainActor in
                 await viewModel.refreshAllPermissionsIncludingAutomation()
+                isAppleStageManagerEnabled = await Task.detached(priority: .utility) {
+                    StageManagerConflictDetector.isAppleStageManagerEnabled()
+                }.value
             }
         }
     }

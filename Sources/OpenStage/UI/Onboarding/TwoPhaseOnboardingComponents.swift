@@ -40,6 +40,12 @@ public enum StageManagerConflictDetector: Sendable {
 
 // MARK: - AccessibilityPermissionFlowController Docked Drag-App Helper Panel (P2-6)
 
+private final class FirstMouseHelperHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 /// Floating helper panel docked alongside System Settings -> Privacy & Security -> Accessibility
 /// offering a draggable OpenStage app icon and live permission detection.
 @MainActor
@@ -94,8 +100,8 @@ public final class AccessibilityPermissionFlowController {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    self.dismiss()
+                Button { [weak self] in
+                    self?.dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -120,7 +126,7 @@ public final class AccessibilityPermissionFlowController {
 
         if let existing = panel {
             existing.setFrame(rect, display: orderPanelsOnScreen)
-            let hosting = NSHostingView(rootView: content)
+            let hosting = FirstMouseHelperHostingView(rootView: content)
             hosting.sizingOptions = []
             existing.setGlassContent(hosting)
             if orderPanelsOnScreen {
@@ -136,7 +142,7 @@ public final class AccessibilityPermissionFlowController {
             created.isReleasedWhenClosed = false
             created.ignoresMouseEvents = false
             created.level = .floating
-            let hosting = NSHostingView(rootView: content)
+            let hosting = FirstMouseHelperHostingView(rootView: content)
             hosting.sizingOptions = []
             created.setGlassContent(hosting)
             panel = created
@@ -305,7 +311,7 @@ public struct PostStartOnboardingView: View {
         case .arrangeLayout:
             return L10n.string("onboarding.sandbox.task.layout", language: language, fallback: "Layout")
         case .trySnapWheel:
-            return L10n.string("onboarding.sandbox.task.snap_wheel", language: language, fallback: "SnapWheel")
+            return L10n.string("onboarding.sandbox.task.snap_wheel", language: language, fallback: "SnapDeck")
         case .chooseKeyboardPreset:
             return L10n.string("onboarding.sandbox.task.preset", language: language, fallback: "Preset")
         case .previewSwitcher:
@@ -319,7 +325,7 @@ public struct PostStartOnboardingView: View {
                 icon: "sidebar.left",
                 title: L10n.string("onboarding.walkthrough.step1_title", language: language, fallback: "Switch Stages Effortlessly"),
                 detail: L10n.string("onboarding.walkthrough.step1_detail", language: language, fallback: "Move your cursor to the screen edge or press ⌥1–⌥5 to switch between isolated workspaces."),
-                actionTitle: L10n.string("menubar.toggle_stages_bar", language: language, fallback: "Show Stages Bar"),
+                actionTitle: L10n.string("menubar.toggle_stages_bar", language: language, fallback: "Show StageStrip"),
                 action: {
                     sandbox.switchStage(sandbox.activeStageIndex)
                     onTryStagesBar()
@@ -397,7 +403,7 @@ public struct PostStartOnboardingView: View {
                     systemImage: "rectangle.grid.2x2"
                 )
                 .font(.headline)
-                Text(L10n.string("onboarding.walkthrough.step2_detail", language: language, fallback: "Pick macOS Native, Bento Box Auto-BSP tiling, or TabStack preset grids per Stage."))
+                Text(L10n.string("onboarding.walkthrough.step2_detail", language: language, fallback: "Pick macOS Native, TileGrid Auto-BSP tiling, or TabStack preset grids per Stage."))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -405,7 +411,7 @@ public struct PostStartOnboardingView: View {
                         sandbox.selectLayoutMode(.native)
                         onSelectMode(.native)
                     }
-                    Button(L10n.string("mode.bento_box", language: language, fallback: "Bento Box")) {
+                    Button(L10n.string("mode.bento_box", language: language, fallback: "TileGrid")) {
                         sandbox.selectLayoutMode(.bentoBox)
                         onSelectMode(.bentoBox)
                     }
@@ -445,10 +451,10 @@ public struct PostStartOnboardingView: View {
     private var snapWheelSandboxStep: some View {
         VStack(alignment: .leading, spacing: 12) {
             walkthroughCard(
-                icon: "dial.medium",
-                title: L10n.string("onboarding.walkthrough.step3_title", language: language, fallback: "Snap Windows with SnapWheel"),
-                detail: L10n.string("onboarding.walkthrough.step3_detail", language: language, fallback: "Middle-click or press ⌃⌥+Right-Click to summon the radial SnapWheel anywhere."),
-                actionTitle: L10n.string("menubar.open_snap_wheel", language: language, fallback: "Try SnapWheel"),
+                icon: "rectangle.grid.3x2",
+                title: L10n.string("onboarding.walkthrough.step3_title", language: language, fallback: "Snap Windows with SnapDeck"),
+                detail: L10n.string("onboarding.walkthrough.step3_detail", language: language, fallback: "Middle-click or press ⌃⌥+Right-Click to summon the rectangular SnapDeck anywhere."),
+                actionTitle: L10n.string("menubar.open_snap_wheel", language: language, fallback: "Try SnapDeck"),
                 action: {
                     sandbox.triggerSnapSector("center")
                     onTrySnapWheel()
@@ -542,7 +548,7 @@ public struct PostStartOnboardingView: View {
     private func modeLabel(_ mode: DefaultWindowMode) -> String {
         switch mode {
         case .native: return L10n.string("mode.native", language: language, fallback: "Native")
-        case .bentoBox: return L10n.string("mode.bento_box", language: language, fallback: "Bento Box")
+        case .bentoBox: return L10n.string("mode.bento_box", language: language, fallback: "TileGrid")
         case .tabbedLayout: return L10n.string("mode.tabstack", language: language, fallback: "TabStack")
         }
     }

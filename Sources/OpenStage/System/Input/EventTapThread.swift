@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import os
@@ -116,27 +117,66 @@ private final class TapCallbackContext: @unchecked Sendable {
 /// Tracks main-thread `RunLoop` responsiveness so `EventTapThread` can fail open instead of
 /// swallowing global keyboard/mouse events if the main thread ever stalls.
 public final class MainThreadHeartbeat: @unchecked Sendable {
+    private struct SleepObserverBox: @unchecked Sendable {
+        let token: NSObjectProtocol
+    }
+
     private struct State: Sendable {
         var isActive: Bool = false
+        var isPausedForSleep: Bool = false
         var lastBeatUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var sleepObservers: [SleepObserverBox] = []
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let observeSleepWakeNotifications: Bool
     @MainActor private var timer: Timer?
 
-    public init() {}
+    public init(observeSleepWakeNotifications: Bool = true) {
+        self.observeSleepWakeNotifications = observeSleepWakeNotifications
+    }
+
+    deinit {
+        let observers = lock.withLock { state -> [SleepObserverBox] in
+            state.isActive = false
+            let existing = state.sleepObservers
+            state.sleepObservers = []
+            return existing
+        }
+        for box in observers {
+            NSWorkspace.shared.notificationCenter.removeObserver(box.token)
+        }
+    }
 
     @MainActor
     public func start(intervalSeconds: TimeInterval = 0.35) {
         stop()
+        let interval = max(0.05, intervalSeconds)
         let nowNs = DispatchTime.now().uptimeNanoseconds
+        let registeredObservers: [SleepObserverBox]
+        if observeSleepWakeNotifications {
+            let center = NSWorkspace.shared.notificationCenter
+            registeredObservers = [
+                center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.handleSystemSleep()
+                },
+                center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                    self?.handleSystemWake()
+                }
+            ].map(SleepObserverBox.init(token:))
+        } else {
+            registeredObservers = []
+        }
         lock.withLock { state in
             state.isActive = true
+            state.isPausedForSleep = false
             state.lastBeatUptimeNs = nowNs
+            state.sleepObservers = registeredObservers
         }
-        let timer = Timer(timeInterval: max(0.05, intervalSeconds), repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.beat()
         }
+        timer.tolerance = max(0.05, interval * 0.25)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -145,19 +185,43 @@ public final class MainThreadHeartbeat: @unchecked Sendable {
     public func stop() {
         timer?.invalidate()
         timer = nil
-        lock.withLock { $0.isActive = false }
+        let observers = lock.withLock { state -> [SleepObserverBox] in
+            state.isActive = false
+            state.isPausedForSleep = false
+            let existing = state.sleepObservers
+            state.sleepObservers = []
+            return existing
+        }
+        for box in observers {
+            NSWorkspace.shared.notificationCenter.removeObserver(box.token)
+        }
+    }
+
+    public func handleSystemSleep() {
+        lock.withLock { state in
+            state.isPausedForSleep = true
+        }
+    }
+
+    public func handleSystemWake() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.isPausedForSleep = false
+            state.lastBeatUptimeNs = nowNs
+        }
     }
 
     public func beat() {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.withLock { state in
+            state.isPausedForSleep = false
             state.lastBeatUptimeNs = nowNs
         }
     }
 
     public func isResponsive(maxStallSeconds: Double = 1.5) -> Bool {
         lock.withLock { state in
-            guard state.isActive else { return true }
+            guard state.isActive, !state.isPausedForSleep else { return true }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let budgetNs = UInt64(max(0.1, maxStallSeconds) * 1_000_000_000)
             return nowNs >= state.lastBeatUptimeNs ? (nowNs - state.lastBeatUptimeNs) <= budgetNs : true

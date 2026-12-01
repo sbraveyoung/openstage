@@ -164,6 +164,10 @@ extension AppContainer {
             _ = aiStagingPanelController.show(initialPrompt: prompt)
 
         case let .runUserAction(id, name):
+            guard shouldProceedWithSensitiveRoute(route) else {
+                OpenStageLog.app.warning("User declined external URL execution of user action.")
+                return
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if let id {
@@ -194,6 +198,10 @@ extension AppContainer {
             _ = try? settingsBackupCoordinator.exportBackup(to: defaultURL)
 
         case let .importBackup(path):
+            guard shouldProceedWithSensitiveRoute(route) else {
+                OpenStageLog.app.warning("User declined external URL backup import from '\(path)'.")
+                return
+            }
             let importURL = URL(fileURLWithPath: path)
             if (try? settingsBackupCoordinator.importBackup(from: importURL)) != nil {
                 applyAppAppearanceOverride(preferencesStore.appearanceOverride)
@@ -204,6 +212,45 @@ extension AppContainer {
                 settingsViewModel.syncFromLiveStores()
             }
         }
+    }
+
+    private func shouldProceedWithSensitiveRoute(_ route: OpenStageRoute) -> Bool {
+        if let confirmSensitiveURLRoute {
+            return confirmSensitiveURLRoute(route)
+        }
+        guard runtimeConfiguration.orderPanelsOnScreen else {
+            return true
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let language = preferencesStore.languageOverride
+        switch route {
+        case let .runUserAction(id, name):
+            let resolvedLabel: String = {
+                if let name, !name.isEmpty { return name }
+                if let id, let action = userActionLibrary.action(id: id) {
+                    return action.name
+                }
+                return id?.uuidString ?? "action"
+            }()
+            alert.messageText = L10n.string("url_route.confirm.run_action.title", language: language)
+            alert.informativeText = String(
+                format: L10n.string("url_route.confirm.run_action.message_format", language: language),
+                resolvedLabel
+            )
+        case let .importBackup(path):
+            alert.messageText = L10n.string("url_route.confirm.import_backup.title", language: language)
+            alert.informativeText = String(
+                format: L10n.string("url_route.confirm.import_backup.message_format", language: language),
+                path
+            )
+        default:
+            return true
+        }
+        alert.addButton(withTitle: L10n.string("common.cancel", language: language))
+        alert.addButton(withTitle: L10n.string("url_route.confirm.allow", language: language))
+        NSApp?.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
 }

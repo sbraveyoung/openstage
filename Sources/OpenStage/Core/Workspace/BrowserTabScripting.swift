@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import OpenStagePersistence
 import OpenStageSystem
 import Foundation
@@ -221,6 +223,13 @@ public final class OsascriptExecutor: AppleScriptExecuting, Sendable {
                 stateLock.withLock { $0.timedOut = true }
                 if process.isRunning {
                     process.terminate()
+                    let pid = process.processIdentifier
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        if process.isRunning && pid > 0 {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
                 }
             }
 
@@ -240,6 +249,13 @@ public final class OsascriptExecutor: AppleScriptExecuting, Sendable {
             } onCancel: {
                 if process.isRunning {
                     process.terminate()
+                    let pid = process.processIdentifier
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        if process.isRunning && pid > 0 {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
                 }
             }
 
@@ -401,6 +417,298 @@ public struct BrowserTabScripting: Sendable {
         return outcomes
     }
 
+    // MARK: - Live Tab Preview & Activation
+
+    public struct LiveBrowserTabEntry: Identifiable, Sendable, Equatable, Hashable {
+        public let id: String
+        public let browser: SupportedBrowser
+        public let bundleIdentifier: String
+        public let windowIndex: Int
+        public let tabIndex: Int
+        public let title: String
+        public let urlString: String
+        public let isActive: Bool
+
+        public init(
+            id: String,
+            browser: SupportedBrowser,
+            bundleIdentifier: String,
+            windowIndex: Int,
+            tabIndex: Int,
+            title: String,
+            urlString: String,
+            isActive: Bool
+        ) {
+            self.id = id
+            self.browser = browser
+            self.bundleIdentifier = bundleIdentifier
+            self.windowIndex = windowIndex
+            self.tabIndex = tabIndex
+            self.title = title
+            self.urlString = urlString
+            self.isActive = isActive
+        }
+    }
+
+    /// Returns deduplicated bundle identifiers of currently running regular supported browsers (#1).
+    public static func runningSupportedBrowserBundleIDs(includeGecko: Bool = false) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard !app.isTerminated,
+                  app.activationPolicy == .regular,
+                  let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !bundleID.isEmpty,
+                  let browser = SupportedBrowser.match(bundleIdentifier: bundleID),
+                  includeGecko || browser.dialect != .gecko else {
+                continue
+            }
+            if seen.insert(bundleID.lowercased()).inserted {
+                result.append(bundleID)
+            }
+        }
+        return result
+    }
+
+    public func captureRunningBrowserTabs(
+        bundleIdentifiers: [String]? = nil,
+        timeout: Duration? = nil
+    ) async -> (tabsByBrowser: [(browser: SupportedBrowser, bundleID: String, tabs: [LiveBrowserTabEntry])], deniedBundleIDs: [String]) {
+        let detailed = await captureRunningBrowserTabsDetailed(
+            bundleIdentifiers: bundleIdentifiers,
+            timeout: timeout
+        )
+        return (detailed.tabsByBrowser, detailed.deniedBundleIDs)
+    }
+
+    public func captureRunningBrowserTabsDetailed(
+        bundleIdentifiers: [String]? = nil,
+        timeout: Duration? = nil
+    ) async -> (
+        tabsByBrowser: [(browser: SupportedBrowser, bundleID: String, tabs: [LiveBrowserTabEntry])],
+        deniedBundleIDs: [String],
+        failedReasons: [(bundleID: String, reason: String)]
+    ) {
+        let targets: [String] = if let bundleIdentifiers {
+            bundleIdentifiers
+        } else {
+            Self.runningSupportedBrowserBundleIDs(includeGecko: false)
+        }
+        guard !targets.isEmpty else {
+            return ([], [], [])
+        }
+        let effectiveTimeout = timeout ?? .seconds(8)
+        let outcomes = await captureTabsSafely(forBundleIDs: targets, timeout: effectiveTimeout)
+        var results: [(browser: SupportedBrowser, bundleID: String, tabs: [LiveBrowserTabEntry])] = []
+        var denied: [String] = []
+        var failedReasons: [(bundleID: String, reason: String)] = []
+        for outcome in outcomes {
+            switch outcome {
+            case let .captured(bundleID, groups, _):
+                guard let browser = SupportedBrowser.match(bundleIdentifier: bundleID) else { continue }
+                var entries: [LiveBrowserTabEntry] = []
+                for (winOffset, group) in groups.enumerated() {
+                    let windowIndex = winOffset + 1
+                    for (tabOffset, tab) in group.tabs.enumerated() {
+                        let tabIndex = tabOffset + 1
+                        let trimmedTitle = tab.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let displayTitle = trimmedTitle.isEmpty ? tab.urlString : trimmedTitle
+                        entries.append(
+                            LiveBrowserTabEntry(
+                                id: "\(bundleID)|\(windowIndex)|\(tabIndex)|\(tab.urlString)",
+                                browser: browser,
+                                bundleIdentifier: bundleID,
+                                windowIndex: windowIndex,
+                                tabIndex: tabIndex,
+                                title: displayTitle,
+                                urlString: tab.urlString,
+                                isActive: tab.isActive
+                            )
+                        )
+                    }
+                }
+                if !entries.isEmpty {
+                    results.append((browser: browser, bundleID: bundleID, tabs: entries))
+                }
+            case let .permissionDenied(bundleID):
+                denied.append(bundleID)
+            case let .failed(bundleID, reason):
+                failedReasons.append((bundleID: bundleID, reason: reason))
+            case .skippedNotRunning:
+                continue
+            }
+        }
+        return (results, denied, failedReasons)
+    }
+
+    @discardableResult
+    public func activateTab(
+        bundleIdentifier: String,
+        windowIndex: Int,
+        tabIndex: Int,
+        tabURL: String?,
+        timeout: Duration? = nil
+    ) async -> Bool {
+        guard let browser = SupportedBrowser.match(bundleIdentifier: bundleIdentifier),
+              let script = Self.buildActivateTabScript(
+                bundleIdentifier: bundleIdentifier,
+                dialect: browser.dialect,
+                windowIndex: windowIndex,
+                tabIndex: tabIndex,
+                tabURL: tabURL
+              ) else {
+            return false
+        }
+        let effectiveTimeout = timeout ?? defaultTimeout
+        do {
+            let result = try await executor.execute(script: script, timeout: effectiveTimeout)
+            try validateExecutionResult(result, bundleIdentifier: bundleIdentifier, timeout: effectiveTimeout)
+            return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        } catch {
+            return false
+        }
+    }
+
+    public static func buildActivateTabScript(
+        bundleIdentifier: String,
+        dialect: AppleScriptDialect,
+        windowIndex: Int,
+        tabIndex: Int,
+        tabURL: String?
+    ) -> String? {
+        let escapedBundle = escapeAppleScriptString(bundleIdentifier)
+        let safeURL = tabURL.flatMap(sanitizeURL) ?? ""
+        let escapedURL = escapeAppleScriptString(safeURL)
+        let targetWin = max(1, windowIndex)
+        let targetTab = max(1, tabIndex)
+
+        switch dialect {
+        case .safari:
+            return """
+            if application id "\(escapedBundle)" is not running then return "0"
+            tell application id "\(escapedBundle)"
+                activate
+                set wCount to count of windows
+                if wCount < 1 then return "0"
+                set matched to false
+                if "\(escapedURL)" is not "" then
+                    repeat with winRef in windows
+                        try
+                            repeat with t in (every tab of winRef)
+                                try
+                                    if (URL of t as text) is "\(escapedURL)" then
+                                        set current tab of winRef to t
+                                        set index of winRef to 1
+                                        set matched to true
+                                        exit repeat
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                        if matched then exit repeat
+                    end repeat
+                end if
+                if not matched then
+                    set targetIdx to \(targetWin)
+                    if targetIdx > wCount then set targetIdx to 1
+                    try
+                        set w to window targetIdx
+                        set current tab of w to tab \(targetTab) of w
+                        set index of w to 1
+                        set matched to true
+                    end try
+                end if
+                if matched then return "1"
+                return "0"
+            end tell
+            """
+
+        case .chromium:
+            return """
+            if application id "\(escapedBundle)" is not running then return "0"
+            tell application id "\(escapedBundle)"
+                activate
+                set wCount to count of windows
+                if wCount < 1 then return "0"
+                set matched to false
+                if "\(escapedURL)" is not "" then
+                    repeat with winRef in windows
+                        try
+                            set tabCount to count of tabs of winRef
+                            repeat with i from 1 to tabCount
+                                try
+                                    if (URL of tab i of winRef as text) is "\(escapedURL)" then
+                                        set active tab index of winRef to i
+                                        set index of winRef to 1
+                                        set matched to true
+                                        exit repeat
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                        if matched then exit repeat
+                    end repeat
+                end if
+                if not matched then
+                    set targetIdx to \(targetWin)
+                    if targetIdx > wCount then set targetIdx to 1
+                    try
+                        set w to window targetIdx
+                        set active tab index of w to \(targetTab)
+                        set index of w to 1
+                        set matched to true
+                    end try
+                end if
+                if matched then return "1"
+                return "0"
+            end tell
+            """
+
+        case .arc:
+            return """
+            if application id "\(escapedBundle)" is not running then return "0"
+            tell application id "\(escapedBundle)"
+                activate
+                set wCount to count of windows
+                if wCount < 1 then return "0"
+                set matched to false
+                if "\(escapedURL)" is not "" then
+                    repeat with winRef in windows
+                        try
+                            repeat with t in (every tab of winRef)
+                                try
+                                    if (URL of t as text) is "\(escapedURL)" then
+                                        tell t to select
+                                        set index of winRef to 1
+                                        set matched to true
+                                        exit repeat
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                        if matched then exit repeat
+                    end repeat
+                end if
+                if not matched then
+                    set targetIdx to \(targetWin)
+                    if targetIdx > wCount then set targetIdx to 1
+                    try
+                        set w to window targetIdx
+                        tell tab \(targetTab) of w to select
+                        set index of w to 1
+                        set matched to true
+                    end try
+                end if
+                if matched then return "1"
+                return "0"
+            end tell
+            """
+
+        case .gecko:
+            return nil
+        }
+    }
+
     // MARK: - Restore
 
     @discardableResult
@@ -485,7 +793,7 @@ public struct BrowserTabScripting: Sendable {
         on cleanText(rawVal)
             if rawVal is missing value then return ""
             set t to rawVal as text
-            set AppleScript's text item delimiters to {tab, return, linefeed}
+            set AppleScript's text item delimiters to {character id 9, return, linefeed}
             set parts to every text item of t
             set AppleScript's text item delimiters to " "
             set cleaned to parts as text
@@ -493,8 +801,9 @@ public struct BrowserTabScripting: Sendable {
             return cleaned
         end cleanText
 
+        set tabChar to character id 9
+        if application id "\(escapedBundle)" is not running then error "Application isn't running" number -600
         tell application id "\(escapedBundle)"
-            if not running then error "Application isn't running" number -600
         """
 
         switch dialect {
@@ -509,30 +818,36 @@ public struct BrowserTabScripting: Sendable {
                     try
                         set winName to my cleanText(name of w)
                     end try
-                    set end of outLines to "BS_WIN" & tab & (winIdx as text) & tab & winName
+                    set end of outLines to "OS_WIN" & tabChar & (winIdx as text) & tabChar & winName
                     set activeIdx to 0
                     try
                         set activeIdx to index of current tab of w
                     end try
                     try
-                        set tabList to every tab of w
-                        repeat with t in tabList
-                            set tabIdx to 0
-                            try
-                                set tabIdx to index of t
-                            end try
+                        set urlList to URL of every tab of w
+                        if class of urlList is not list then set urlList to {urlList}
+                        set titleList to {}
+                        try
+                            set titleList to name of every tab of w
+                            if class of titleList is not list then set titleList to {titleList}
+                        end try
+                        set tabCount to count of urlList
+                        set titleCount to count of titleList
+                        repeat with tabIdx from 1 to tabCount
                             set tabURL to ""
                             try
-                                set tabURL to my cleanText(URL of t)
+                                set tabURL to my cleanText(item tabIdx of urlList)
                             end try
                             set tabTitle to ""
-                            try
-                                set tabTitle to my cleanText(name of t)
-                            end try
+                            if tabIdx <= titleCount then
+                                try
+                                    set tabTitle to my cleanText(item tabIdx of titleList)
+                                end try
+                            end if
                             set isAct to "0"
                             if tabIdx = activeIdx and activeIdx > 0 then set isAct to "1"
                             if tabURL is not "" then
-                                set end of outLines to "BS_TAB" & tab & (winIdx as text) & tab & isAct & tab & tabURL & tab & tabTitle
+                                set end of outLines to "OS_TAB" & tabChar & (winIdx as text) & tabChar & isAct & tabChar & tabURL & tabChar & tabTitle
                             end if
                         end repeat
                     end try
@@ -555,27 +870,36 @@ public struct BrowserTabScripting: Sendable {
                     try
                         set winName to my cleanText(title of w)
                     end try
-                    set end of outLines to "BS_WIN" & tab & (winIdx as text) & tab & winName
+                    set end of outLines to "OS_WIN" & tabChar & (winIdx as text) & tabChar & winName
                     set activeIdx to 0
                     try
                         set activeIdx to active tab index of w
                     end try
                     try
-                        set tabCount to count of tabs of w
+                        set urlList to URL of every tab of w
+                        if class of urlList is not list then set urlList to {urlList}
+                        set titleList to {}
+                        try
+                            set titleList to title of every tab of w
+                            if class of titleList is not list then set titleList to {titleList}
+                        end try
+                        set tabCount to count of urlList
+                        set titleCount to count of titleList
                         repeat with tabIdx from 1 to tabCount
-                            set t to tab tabIdx of w
                             set tabURL to ""
                             try
-                                set tabURL to my cleanText(URL of t)
+                                set tabURL to my cleanText(item tabIdx of urlList)
                             end try
                             set tabTitle to ""
-                            try
-                                set tabTitle to my cleanText(title of t)
-                            end try
+                            if tabIdx <= titleCount then
+                                try
+                                    set tabTitle to my cleanText(item tabIdx of titleList)
+                                end try
+                            end if
                             set isAct to "0"
                             if tabIdx = activeIdx then set isAct to "1"
                             if tabURL is not "" then
-                                set end of outLines to "BS_TAB" & tab & (winIdx as text) & tab & isAct & tab & tabURL & tab & tabTitle
+                                set end of outLines to "OS_TAB" & tabChar & (winIdx as text) & tabChar & isAct & tabChar & tabURL & tabChar & tabTitle
                             end if
                         end repeat
                     end try
@@ -598,7 +922,7 @@ public struct BrowserTabScripting: Sendable {
                     try
                         set winName to my cleanText(title of w)
                     end try
-                    set end of outLines to "BS_WIN" & tab & (winIdx as text) & tab & winName
+                    set end of outLines to "OS_WIN" & tabChar & (winIdx as text) & tabChar & winName
                     set activeURL to ""
                     set activeTitle to ""
                     try
@@ -607,20 +931,30 @@ public struct BrowserTabScripting: Sendable {
                         set activeTitle to my cleanText(title of actTab)
                     end try
                     try
-                        set tabList to every tab of w
-                        repeat with t in tabList
+                        set urlList to URL of every tab of w
+                        if class of urlList is not list then set urlList to {urlList}
+                        set titleList to {}
+                        try
+                            set titleList to title of every tab of w
+                            if class of titleList is not list then set titleList to {titleList}
+                        end try
+                        set tabCount to count of urlList
+                        set titleCount to count of titleList
+                        repeat with tabIdx from 1 to tabCount
                             set tabURL to ""
                             try
-                                set tabURL to my cleanText(URL of t)
+                                set tabURL to my cleanText(item tabIdx of urlList)
                             end try
                             set tabTitle to ""
-                            try
-                                set tabTitle to my cleanText(title of t)
-                            end try
+                            if tabIdx <= titleCount then
+                                try
+                                    set tabTitle to my cleanText(item tabIdx of titleList)
+                                end try
+                            end if
                             set isAct to "0"
                             if tabURL = activeURL and tabTitle = activeTitle and activeURL is not "" then set isAct to "1"
                             if tabURL is not "" then
-                                set end of outLines to "BS_TAB" & tab & (winIdx as text) & tab & isAct & tab & tabURL & tab & tabTitle
+                                set end of outLines to "OS_TAB" & tabChar & (winIdx as text) & tabChar & isAct & tabChar & tabURL & tabChar & tabTitle
                             end if
                         end repeat
                     end try
@@ -644,7 +978,7 @@ public struct BrowserTabScripting: Sendable {
                     try
                         set winName to my cleanText(name of w)
                     end try
-                    set end of outLines to "BS_WIN" & tab & (winIdx as text) & tab & winName
+                    set end of outLines to "OS_WIN" & tabChar & (winIdx as text) & tabChar & winName
                 end repeat
                 set AppleScript's text item delimiters to linefeed
                 set outText to outLines as text
@@ -760,7 +1094,7 @@ public struct BrowserTabScripting: Sendable {
             guard let marker = parts.first else { continue }
 
             switch marker {
-            case "BS_WIN":
+            case "OS_WIN", "BS_WIN":
                 guard parts.count >= 2, let winIdx = Int(parts[1]) else { continue }
                 let rawTitle = parts.count >= 3 ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines) : ""
                 if titlesByWindow[winIdx] == nil {
@@ -771,7 +1105,7 @@ public struct BrowserTabScripting: Sendable {
                     tabsByWindow[winIdx] = []
                 }
 
-            case "BS_TAB":
+            case "OS_TAB", "BS_TAB":
                 guard parts.count >= 4, let winIdx = Int(parts[1]) else { continue }
                 let isActive = (parts[2] == "1")
                 let rawURL = parts[3]

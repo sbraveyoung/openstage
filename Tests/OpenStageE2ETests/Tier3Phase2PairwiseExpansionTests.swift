@@ -380,12 +380,10 @@ struct Tier3Phase2PairwiseExpansionTests {
         #expect(harness.container.snapWheelController.isShowing == true)
         #expect(Self.countSystemGlassViews(in: harness.container.snapWheelController.activePanel?.contentView) == 1)
         let cfg = harness.container.snapWheelConfigStore.configuration
-        let expectedFixed = SnapWheelFixedBoundsLayout.fixedOuterDiameter(
-            baseRingRadius: cfg.baseRingRadius,
-            submenuBandWidth: cfg.submenuBandWidth,
-            padding: SnapWheelView.wheelPadding * 0.5
-        )
-        #expect(abs(harness.container.snapWheelController.wheelFrame.width - expectedFixed) < 1.0)
+        let expectedDeckSize = SnapDeckLayoutGeometry.deckSize(for: cfg)
+        #expect(abs(harness.container.snapWheelController.wheelFrame.width - expectedDeckSize.width) < 1.0)
+        #expect(abs(harness.container.snapWheelController.wheelFrame.height - expectedDeckSize.height) < 1.0)
+        #expect(harness.container.snapWheelController.wheelFrame.width > harness.container.snapWheelController.wheelFrame.height)
         harness.container.snapWheelController.dismiss()
 
         menuBar.triggerOpenAIStaging()
@@ -414,7 +412,7 @@ struct Tier3Phase2PairwiseExpansionTests {
         harness.container.menuBarManager.refresh()
         let zhStageItem = harness.container.menuBarManager.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.stage.rawValue }
         #expect(zhStageItem?.submenu?.items.first?.title == "暂无窗口")
-        #expect(harness.container.menuBarManager.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(harness.container.menuBarManager.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开快捷面板")
         #expect(SnapWheelConfiguration.defaultPreset.sectors.first?.localizedLabel(language: .simplifiedChinese) == "顶部 / 最大化")
     }
 }

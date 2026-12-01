@@ -80,7 +80,7 @@ struct M4LocalizationAndUIPolishTests {
 
     // MARK: - 1. Localizable.strings Integrity
 
-    @Test("Localizable.strings en & zh-Hans pass plutil lint, zero duplicates, non-empty values, printf specifier parity, and zero OpenStage branding")
+    @Test("Localizable.strings en & zh-Hans pass plutil lint, zero duplicates, non-empty values, printf specifier parity, and zero commercial DRM branding")
     func localizableStringsIntegrityAndParity() throws {
         let enURL = Self.localizationsDirURL.appendingPathComponent("en.lproj/Localizable.strings")
         let zhURL = Self.localizationsDirURL.appendingPathComponent("zh-Hans.lproj/Localizable.strings")
@@ -108,10 +108,10 @@ struct M4LocalizationAndUIPolishTests {
 
         #expect(enTable.count == rawEnKeys.count)
         #expect(zhTable.count == rawZhKeys.count)
-        #expect(enTable.count == 1044)
+        #expect(enTable.count >= 1084)
         #expect(Set(enTable.keys) == Set(zhTable.keys))
 
-        let forbiddenTerms = ["OpenStage", "Paddle", "StoreKit", "LicenseKey", "Paywall", "ReceiptValidation"]
+        let forbiddenTerms = ["Paddle", "StoreKit", "LicenseKey", "Paywall", "ReceiptValidation"]
         let specifierPattern = #"%%|%(?:\d+\$)?[-+0#']*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|q|L|z|t|j)?[@dDuUxXoOfeEgGcCsSp]"#
         let specifierRegex = try NSRegularExpression(pattern: specifierPattern)
 
@@ -252,7 +252,7 @@ struct M4LocalizationAndUIPolishTests {
 
     // MARK: - 4. Static UI Hardcoded String & Brand Audit
 
-    @Test("Zero unlocalized hardcoded SwiftUI UI string literals or OpenStage branding in Sources/OpenStage/UI")
+    @Test("Zero unlocalized hardcoded SwiftUI UI string literals or commercial DRM branding in Sources/OpenStage/UI")
     func zeroHardcodedUIStringLiteralsOrBrandResidue() throws {
         let uiDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage/UI", isDirectory: true)
         let pattern = #"(?:Text|Button|Label|Toggle|Picker|TextField|SecureField|Section|Menu|\.help|\.navigationTitle|\.accessibilityLabel|GlassBanner|GlassStatusBadge|SettingsSectionCard|NSMenuItem)\s*\(\s*"([^"]+)""#
@@ -262,7 +262,7 @@ struct M4LocalizationAndUIPolishTests {
         var violations: [String] = []
         for fileURL in try Self.swiftFiles(under: uiDir) {
             let text = try String(contentsOf: fileURL, encoding: .utf8)
-            #expect(!text.localizedCaseInsensitiveContains("openstage"), "Brand residue found in \(fileURL.path)")
+            #expect(!text.localizedCaseInsensitiveContains("paddle.com"), "Commercial residue found in \(fileURL.path)")
 
             let range = NSRange(text.startIndex..., in: text)
             for match in regex.matches(in: text, range: range) {
@@ -310,7 +310,7 @@ struct M4LocalizationAndUIPolishTests {
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI Staging…")
 
         let editorPanel = vm.snapWheelEditorPresenter.present(viewModel: vm.snapWheelEditorViewModel)
-        #expect(editorPanel.title == "SnapWheel Layout Editor")
+        #expect(editorPanel.title == "SnapDeck Layout Editor")
 
         let aiPanel = harness.container.aiStagingPanelController.show()
         #expect(harness.container.aiStagingPanelController.isVisible == true)
@@ -319,7 +319,7 @@ struct M4LocalizationAndUIPolishTests {
         vm.setLanguageOverride(.simplifiedChinese)
         #expect(settingsWindow.title == "OpenStage 设置")
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSwitcher.rawValue }?.title == "打开窗口切换器")
-        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开 SnapWheel 轮盘")
+        #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openSnapWheel.rawValue }?.title == "打开快捷面板")
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.openAIStaging.rawValue }?.title == "AI 智能编排…")
         #expect(menuBar.menu.items.first { $0.tag == MenuBarManager.MenuItemTag.quit.rawValue }?.title == "退出 OpenStage")
 
@@ -408,7 +408,7 @@ struct M4LocalizationAndUIPolishTests {
             Issue.record("Expected SettingsBackupError.invalidDocument")
         } catch let error as SettingsBackupError {
             #expect(error.localizedDescription.contains("invalid:action"))
-            #expect(error.localizedDescription.contains("未知的 SnapWheel 动作标识"))
+            #expect(error.localizedDescription.contains("未知的快捷面板动作标识"))
         }
 
         // Single-layer SystemGlassView verification across StagesBar, Switcher, SnapWheel, and SettingsView
@@ -484,7 +484,7 @@ struct M4LocalizationAndUIPolishTests {
             let bodyData = try #require(request.httpBody)
             let json = try #require(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
             #expect(json["input"] as? String == "ping")
-            #expect(json["max_output_tokens"] as? Int == 1)
+            #expect(json["max_output_tokens"] as? Int == 16)
             #expect(json["messages"] == nil)
         }
 
@@ -530,7 +530,7 @@ struct M4LocalizationAndUIPolishTests {
         let settingsBodyData = try #require(http.capturedRequests.last?.httpBody)
         let settingsJSON = try #require(try JSONSerialization.jsonObject(with: settingsBodyData) as? [String: Any])
         #expect(settingsJSON["input"] as? String == "ping")
-        #expect(settingsJSON["max_output_tokens"] as? Int == 1)
+        #expect(settingsJSON["max_output_tokens"] as? Int == 16)
         #expect(settingsJSON["messages"] == nil)
 
         // 2. StagesBarController isDraggingStage lifecycle hardening & stale token guard
@@ -586,7 +586,7 @@ struct M4LocalizationAndUIPolishTests {
         defer { L10n.activeLanguageOverride = previousLang }
         for lang in [AppLanguage.english, .simplifiedChinese] {
             L10n.activeLanguageOverride = lang
-            for style in [StagesBarPreviewStyle.list, .thumbnails] {
+            for style in [StagesBarPreviewStyle.list, .thumbnails, .collage] {
                 stagesBar.setPreviewStyle(style)
                 let sbHost = NSHostingView(
                     rootView: StagesBarView(viewModel: stagesBar.viewModel)

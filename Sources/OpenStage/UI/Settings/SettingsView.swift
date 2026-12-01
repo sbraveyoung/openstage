@@ -194,7 +194,10 @@ public struct SettingsTitlebarAccessoryView: View {
                     .foregroundStyle(viewModel.isWindowPinnedOnTop ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.borderless)
-            .help(L10n.string("settings.toolbar.pin_on_top", language: language, fallback: "Keep Settings on Top"))
+            .compactHoverTooltip(
+                L10n.string("settings.toolbar.pin_on_top", language: language, fallback: "Keep Settings on Top"),
+                placement: .bottom
+            )
         }
         .padding(.trailing, 12)
         .padding(.vertical, 4)

@@ -23,7 +23,7 @@
 "menubar.new_stage" = "New Stage";
 "menubar.open_settings" = "Settings…";
 "menubar.quit" = "Quit OpenStage";
-"menubar.toggle_stages_bar" = "Toggle Stages Bar";
+"menubar.toggle_stages_bar" = "Toggle StageStrip";
 "stagesbar.empty_stage" = "No Windows";
 "stagesbar.title" = "Stages";
 "switcher.search_placeholder" = "Filter windows, apps, or stages…";
@@ -36,7 +36,7 @@
 "tcc.automation.title" = "Automation (Apple Events)";
 "tcc.automation.description" = "Optional permission to save and restore browser tabs across 7 supported browsers.";
 "tcc.screen_recording.title" = "Screen Recording";
-"tcc.screen_recording.description" = "Recommended for live window thumbnails in Switcher and Stages Bar.";
+"tcc.screen_recording.description" = "Recommended for live window thumbnails in Switcher and StageStrip.";
 "tcc.status.denied" = "Denied";
 "tcc.status.granted" = "Granted";
 "tcc.status.not_determined" = "Not Granted";
@@ -47,15 +47,15 @@
 /* Onboarding */
 "onboarding.title" = "Welcome to OpenStage";
 "onboarding.step.welcome.title" = "Welcome";
-"onboarding.step.welcome.subtitle" = "Organize your Mac with isolated Stages, BSP & Bento tiling, SnapWheel, and Workspaces.";
+"onboarding.step.welcome.subtitle" = "Organize your Mac with isolated Stages, BSP & TileGrid tiling, SnapDeck, and Workspaces.";
 "onboarding.step.accessibility.title" = "Accessibility Access";
 "onboarding.step.accessibility.subtitle" = "Grant Accessibility so OpenStage can manage window geometry and hotkeys safely on per-app threads.";
 "onboarding.step.screen_recording.title" = "Screen Recording";
-"onboarding.step.screen_recording.subtitle" = "Optional: enable live window previews inside the Window Switcher and Stages Bar.";
+"onboarding.step.screen_recording.subtitle" = "Optional: enable live window previews inside the Window Switcher and StageStrip.";
 "onboarding.step.automation.title" = "Browser Automation";
 "onboarding.step.automation.subtitle" = "Optional: capture and restore open tabs in Safari, Chrome, Arc, Brave, Edge, Vivaldi, and Zen/Firefox.";
 "onboarding.step.quick_setup.title" = "Quick Setup";
-"onboarding.step.quick_setup.subtitle" = "Choose your preferred shortcut preset and Stages Bar edge to get started.";
+"onboarding.step.quick_setup.subtitle" = "Choose your preferred shortcut preset and StageStrip edge to get started.";
 "onboarding.action.back" = "Back";
 "onboarding.action.finish" = "Finish Setup";
 "onboarding.action.grant" = "Grant Permission";
@@ -65,16 +65,16 @@
 "onboarding.language_label" = "Interface Language";
 "onboarding.launch_at_login" = "Launch OpenStage at Login";
 "onboarding.preset_label" = "Shortcut Preset";
-"onboarding.stages_edge_label" = "Stages Bar Edge";
+"onboarding.stages_edge_label" = "StageStrip Edge";
 
 /* Settings Navigation (14 Panels) */
 "settings.title" = "OpenStage Settings";
 "settings.nav.general" = "General";
 "settings.nav.stages" = "Stages";
 "settings.nav.workspaces" = "Workspaces";
-"settings.nav.snap_wheel" = "SnapWheel";
+"settings.nav.snap_wheel" = "SnapDeck";
 "settings.nav.switcher" = "Switcher";
-"settings.nav.bento_box" = "Bento Box";
+"settings.nav.bento_box" = "TileGrid";
 "settings.nav.tiling" = "Tiling & Animation";
 "settings.nav.ai_staging" = "AI Staging";
 "settings.nav.apps" = "Apps";
@@ -100,13 +100,13 @@
 "settings.general.import_backup" = "Import Backup…";
 
 /* Panel 2: Stages */
-"settings.stages.subtitle" = "Manage virtual Stages, default window layout mode, and Stages Bar hot-edge behavior.";
+"settings.stages.subtitle" = "Manage virtual Stages, default window layout mode, and StageStrip hot-edge behavior.";
 "settings.stages.list_section" = "Stages";
 "settings.stages.new_stage_placeholder" = "Stage name";
 "settings.stages.default_mode" = "Default Window Mode";
-"settings.stages.bar_section" = "Stages Bar";
+"settings.stages.bar_section" = "StageStrip";
 "settings.stages.bar_edge" = "Hot Edge";
-"settings.stages.bar_auto_hide" = "Auto-hide Stages Bar";
+"settings.stages.bar_auto_hide" = "Auto-hide StageStrip";
 "settings.stages.bar_thickness" = "Hot-edge Thickness";
 "settings.stages.bar_dwell" = "Hover Dwell (ms)";
 "settings.stages.bar_hide_delay" = "Hide Delay (ms)";
@@ -125,14 +125,14 @@
 "settings.workspaces.continuity_section" = "Sleep/Wake & Display Continuity";
 "settings.workspaces.browsers_section" = "Supported Browsers (AppleScript)";
 
-/* Panel 4: SnapWheel */
-"settings.snap_wheel.subtitle" = "Configure radial wheel radii, outer-ring anti-misfire dwell, haptics, and sectors.";
-"settings.snap_wheel.behavior_section" = "Wheel Behavior & Haptics";
-"settings.snap_wheel.inner_radius" = "Inner Ring Radius";
-"settings.snap_wheel.outer_radius" = "Outer Ring Radius";
-"settings.snap_wheel.dwell_ms" = "Outer Submenu Anti-misfire Dwell (ms)";
-"settings.snap_wheel.open_editor" = "Open Visual Wheel Editor";
-"settings.snap_wheel.preview_wheel" = "Preview SnapWheel";
+/* Panel 4: SnapDeck */
+"settings.snap_wheel.subtitle" = "Configure rectangular SnapDeck style, submenu anti-misfire dwell, haptics, and action tiles.";
+"settings.snap_wheel.behavior_section" = "SnapDeck Behavior & Haptics";
+"settings.snap_wheel.inner_radius" = "Screen Grid Scale";
+"settings.snap_wheel.outer_radius" = "Dock Panel Scale";
+"settings.snap_wheel.dwell_ms" = "Submenu Anti-misfire Dwell (ms)";
+"settings.snap_wheel.open_editor" = "Open Visual SnapDeck Editor";
+"settings.snap_wheel.preview_wheel" = "Preview SnapDeck";
 
 /* Panel 5: Switcher */
 "settings.switcher.subtitle" = "Configure the ⌘Tab / ⌘` window switcher replacement, grouping, sorting, and live thumbnails.";
@@ -147,8 +147,8 @@
 "settings.switcher.enable_thumbnails" = "Live ScreenCaptureKit Thumbnails";
 "settings.switcher.preview_switcher" = "Preview Switcher";
 
-/* Panel 6: Bento Box */
-"settings.bento_box.subtitle" = "Manage built-in and custom Bento / Tabbed pane presets and tab-bar geometry.";
+/* Panel 6: TileGrid */
+"settings.bento_box.subtitle" = "Manage built-in and custom TileGrid / Tabbed pane presets and tab-bar geometry.";
 "settings.bento_box.presets_section" = "Layout Presets";
 "settings.bento_box.new_preset_placeholder" = "Custom preset name";
 "settings.bento_box.create_preset" = "New Preset";
@@ -242,7 +242,7 @@
 "backup.export_success" = "Settings backup exported safely (API keys excluded).";
 "backup.import_success" = "Settings backup imported and applied.";
 "backup.secret_excluded_note" = "For security, Keychain API keys and runtime crash journals are never exported in backups.";
-"error.backup_unknown_snapwheel_action" = "Unknown SnapWheel action identifier “%@”.";
+"error.backup_unknown_snapwheel_action" = "Unknown SnapDeck action identifier “%@”.";
 "error.invalid_url" = "Invalid openstage:// URL.";
 "onboarding.action.reset_tcc" = "Already checked in System Settings? Reset permission cache & re-prompt";
 "onboarding.automation.testing" = "Testing macOS Automation permission…";
@@ -262,7 +262,7 @@
 "settings.snap_wheel.trigger.middle_click" = "Middle Mouse Click";
 "settings.snap_wheel.trigger.ctrl_opt_right_click" = "⌃⌥ + Right-Click";
 "mode.native" = "macOS Native";
-"mode.bento_box" = "Bento Box";
+"mode.bento_box" = "TileGrid";
 "mode.tabstack" = "TabStack";
 "switcher.group.stages" = "Stage";
 "switcher.group.apps" = "App";
@@ -295,7 +295,7 @@
 "settings.stages.window_summary" = "%d windows · %@";
 "settings.stages.move_up" = "Move Stage Up";
 "settings.stages.move_down" = "Move Stage Down";
-"settings.stages.bar_flash_on_switch" = "Briefly Flash Stages Bar on Switch";
+"settings.stages.bar_flash_on_switch" = "Briefly Flash StageStrip on Switch";
 "settings.workspaces.policy.move_primary" = "Move to Primary";
 "settings.workspaces.policy.hold_stage" = "Hold in DisplayHoldingStage";
 "settings.workspaces.policy.skip" = "Skip";
@@ -444,7 +444,7 @@
 "settings.shortcuts.modifier.option" = "⌥ Option";
 "settings.shortcuts.modifier.control" = "⌃ Control";
 "settings.shortcuts.modifier.shift" = "⇧ Shift";
-"snapwheel.target.bento_preset" = "Bento Preset";
+"snapwheel.target.bento_preset" = "Grid Preset";
 "snapwheel.target.move_to_stage" = "Move to Stage";
 "snapwheel.target.switch_stage" = "Switch Stage";
 "snapwheel.target.user_action" = "User Action";
@@ -457,7 +457,7 @@
 "shortcut.action.createStage" = "Create New Stage";
 "shortcut.action.closeStage" = "Close Current Stage";
 "shortcut.action.renameStage" = "Rename Current Stage";
-"shortcut.action.toggleStagesBar" = "Toggle Stages Bar";
+"shortcut.action.toggleStagesBar" = "Toggle StageStrip";
 "shortcut.action.switchToStage1" = "Switch to Stage 1";
 "shortcut.action.switchToStage2" = "Switch to Stage 2";
 "shortcut.action.switchToStage3" = "Switch to Stage 3";
@@ -486,8 +486,8 @@
 "shortcut.action.snapCenter" = "Snap Center";
 "shortcut.action.snapAlmostMaximize" = "Snap Almost Maximize";
 "shortcut.action.setModeNative" = "Set Mode: Native";
-"shortcut.action.setModeBentoBox" = "Set Mode: Bento Box";
-"shortcut.action.setModeTabbedLayout" = "Set Mode: Tabbed Layout";
+"shortcut.action.setModeBentoBox" = "Set Mode: TileGrid";
+"shortcut.action.setModeTabbedLayout" = "Set Mode: TabStack";
 "shortcut.action.cycleWindowMode" = "Cycle Window Mode";
 "shortcut.action.retileStage" = "Retile Stage";
 "shortcut.action.toggleAutoTile" = "Toggle Auto Tile";
@@ -512,7 +512,7 @@
 "shortcut.action.previousTabInPane" = "Previous Tab in Pane";
 "shortcut.action.showSwitcher" = "Show Window Switcher";
 "shortcut.action.showAppWindowsSwitcher" = "Show App Windows Switcher";
-"shortcut.action.showSnapWheel" = "Show SnapWheel";
+"shortcut.action.showSnapWheel" = "Show SnapDeck";
 "shortcut.action.openAIStaging" = "Open AI Staging";
 "shortcut.action.saveCurrentWorkspace" = "Save Current Workspace";
 "shortcut.action.openSettings" = "Open Settings";
@@ -575,16 +575,16 @@
 "snap_zone.center" = "Center";
 "snap_zone.almostMaximize" = "Almost Maximize";
 
-/* M4B Operating Surfaces (StagesBar, Switcher, SnapWheel, MenuBar, AIStaging, Overlays) */
+/* M4B Operating Surfaces (StageStrip, Switcher, SnapDeck, MenuBar, AIStaging, Overlays) */
 "common.window_number" = "Window #%u";
 
 "stagesbar.default_stage_name" = "Stage %d";
 "stagesbar.tooltip.show_thumbnails" = "Show App Thumbnails";
 "stagesbar.tooltip.show_list" = "Show App List";
-"stagesbar.tooltip.pin" = "Pin Stages Bar";
-"stagesbar.tooltip.unpin" = "Unpin Stages Bar";
+"stagesbar.tooltip.pin" = "Pin StageStrip";
+"stagesbar.tooltip.unpin" = "Unpin StageStrip";
 "stagesbar.tooltip.new_stage" = "Create New Stage";
-"stagesbar.tooltip.hide" = "Hide Stages Bar";
+"stagesbar.tooltip.hide" = "Hide StageStrip";
 "stagesbar.tooltip.delete_stage" = "Delete Stage";
 "stagesbar.tooltip.close_window" = "Close Window";
 "stagesbar.empty_drop_hint" = "Drop window here";
@@ -609,7 +609,7 @@
 "menubar.layout_mode" = "Layout Mode";
 "menubar.move_to_stage" = "Move to Stage";
 "menubar.open_switcher" = "Open Switcher";
-"menubar.open_snap_wheel" = "Open SnapWheel";
+"menubar.open_snap_wheel" = "Open SnapDeck";
 "menubar.open_ai_staging" = "AI Staging…";
 "menubar.stash_method.private_space" = "Private Space";
 "menubar.stash_method.alpha_offscreen" = "Alpha Off-screen";
@@ -640,38 +640,38 @@
 "snapwheel.sector.new_stage" = "New Stage";
 "snapwheel.sector.workspaces_ai_menu" = "Workspaces & AI…";
 "snapwheel.sector.save_workspace" = "Save Workspace";
-"snapwheel.sector.stages_bar" = "Stages Bar";
+"snapwheel.sector.stages_bar" = "StageStrip";
 "snapwheel.sector.switcher" = "Switcher";
 "snapwheel.sector.window_modes_menu" = "Window Modes…";
 "snapwheel.sector.cycle_mode" = "Cycle Mode";
-"snapwheel.sector.bento_trio" = "Bento Trio";
+"snapwheel.sector.bento_trio" = "Grid Trio";
 "snapwheel.sector.dual_split" = "Dual Split";
 
-"snapwheel.editor.title" = "SnapWheel Layout Editor";
-"snapwheel.editor.sectors_header_format" = "SnapWheel Sectors (%d/%d)";
+"snapwheel.editor.title" = "SnapDeck Layout Editor";
+"snapwheel.editor.sectors_header_format" = "SnapDeck Tiles (%d/%d)";
 "snapwheel.editor.new_action" = "New Action";
 "snapwheel.editor.untitled" = "Untitled";
 "snapwheel.editor.sector_subtitle_format" = "%@ • %d sub-items";
-"snapwheel.editor.wheel_tuning" = "Wheel Tuning";
+"snapwheel.editor.wheel_tuning" = "SnapDeck Tuning";
 "snapwheel.editor.haptic_ticks" = "Haptic Ticks";
-"snapwheel.editor.inner_radius_format" = "Inner Radius: %dpt";
-"snapwheel.editor.outer_radius_format" = "Outer Radius: %dpt";
+"snapwheel.editor.inner_radius_format" = "Grid Scale: %dpt";
+"snapwheel.editor.outer_radius_format" = "Dock Scale: %dpt";
 "snapwheel.editor.dwell_format" = "Anti-Misfire Dwell: %dms";
 "snapwheel.editor.reset_defaults" = "Reset Defaults";
 "snapwheel.editor.revert" = "Revert";
 "snapwheel.editor.live_preview" = "Live Preview";
-"snapwheel.editor.select_sector_hint" = "Select a sector to customize its action and outer submenu.";
-"snapwheel.editor.sector_details_format" = "Sector Details: %@";
+"snapwheel.editor.select_sector_hint" = "Select a tile to customize its action and submenu.";
+"snapwheel.editor.sector_details_format" = "Tile Details: %@";
 "snapwheel.editor.label" = "Label";
-"snapwheel.editor.sector_label_placeholder" = "Sector Label";
+"snapwheel.editor.sector_label_placeholder" = "Tile Label";
 "snapwheel.editor.action" = "Action";
-"snapwheel.editor.outer_subitems_format" = "Outer Sub-Items (%d/%d)";
+"snapwheel.editor.outer_subitems_format" = "Submenu Items (%d/%d)";
 "snapwheel.editor.sub_action" = "Sub Action";
 "snapwheel.editor.add_subitem" = "Add Sub-Item";
 "snapwheel.editor.submenu_only" = "Submenu Only";
-"snapwheel.editor.snap_zones_menu" = "Snap Zones (16)";
-"snapwheel.editor.bento_presets_menu" = "Bento Presets";
-"snapwheel.editor.shortcut_actions_menu" = "Shortcut Actions (65)";
+"snapwheel.editor.snap_zones_menu" = "Snap Zones (17)";
+"snapwheel.editor.bento_presets_menu" = "Grid Presets";
+"snapwheel.editor.shortcut_actions_menu" = "Shortcut Actions (68)";
 
 "aistaging.badge.keychain_ready" = "Keychain Ready";
 "aistaging.badge.no_key" = "No Key";
@@ -744,15 +744,15 @@
 "settings.update_support.degradation.space_move_failed" = "Window Space Move Failed";
 "settings.update_support.degradation.alpha_set_failed" = "Window Alpha Hide Failed";
 "settings.update_support.degradation.park_offscreen_unavailable" = "Off-screen Parking Unavailable";
-"snapwheel.error.invalid_sector_count" = "SnapWheel requires between 2 and 12 inner sectors (found %d).";
-"snapwheel.error.invalid_radii_ordering" = "Radii must satisfy 0 < dead zone (%.0f) < inner (%.0f) < outer (%.0f).";
+"snapwheel.error.invalid_sector_count" = "SnapDeck requires between 2 and 12 primary tiles (found %d).";
+"snapwheel.error.invalid_radii_ordering" = "Scales must satisfy 0 < dead zone (%.0f) < primary (%.0f) < dock (%.0f).";
 "snapwheel.error.negative_dwell" = "Anti-misfire dwell must be >= 0 ms (found %d).";
-"snapwheel.error.empty_label" = "Sector %@ must have a non-empty label.";
-"snapwheel.error.too_many_subitems" = "Sector %@ exceeds maximum of %d outer sub-items (found %d).";
-"snapwheel.error.submenu_empty" = "Submenu-only sector %@ must contain at least one outer sub-item.";
-"snapwheel.error.nested_submenu" = "Outer sub-item %@ cannot use submenu-only action.";
+"snapwheel.error.empty_label" = "Tile %@ must have a non-empty label.";
+"snapwheel.error.too_many_subitems" = "Tile %@ exceeds maximum of %d submenu items (found %d).";
+"snapwheel.error.submenu_empty" = "Submenu-only tile %@ must contain at least one submenu item.";
+"snapwheel.error.nested_submenu" = "Submenu item %@ cannot use submenu-only action.";
 
-/* Parity Remediation P0–P3 */
+/* Architecture & UX Polish P0–P3 */
 "aistaging.wizard.step1" = "1. Describe your primary workspace goal";
 "aistaging.wizard.step2" = "2. Select reusable App Groups to organize";
 "aistaging.wizard.step3" = "3. Display & Layout Preferences";
@@ -773,10 +773,10 @@
 "onboarding.walkthrough.launch" = "Start 5-Step Interactive Walkthrough";
 "onboarding.walkthrough.step1_detail" = "Move your cursor to the screen edge or press ⌥1–⌥5 to switch between isolated workspaces.";
 "onboarding.walkthrough.step1_title" = "Switch Stages Effortlessly";
-"onboarding.walkthrough.step2_detail" = "Pick macOS Native, Bento Box Auto-BSP tiling, or TabStack preset grids per Stage.";
+"onboarding.walkthrough.step2_detail" = "Pick macOS Native, TileGrid Auto-BSP tiling, or TabStack preset grids per Stage.";
 "onboarding.walkthrough.step2_title" = "Choose Your Window Layout Mode";
-"onboarding.walkthrough.step3_detail" = "Middle-click or press ⌃⌥+Right-Click to summon the radial SnapWheel anywhere.";
-"onboarding.walkthrough.step3_title" = "Snap Windows with SnapWheel";
+"onboarding.walkthrough.step3_detail" = "Middle-click or press ⌃⌥+Right-Click to summon the rectangular SnapDeck anywhere.";
+"onboarding.walkthrough.step3_title" = "Snap Windows with SnapDeck";
 "onboarding.walkthrough.step4_detail" = "Press ⌘Tab to browse live thumbnails across all Stages, search with fuzzy matching, or jump with ⌘1–⌘9.";
 "onboarding.walkthrough.step4_title" = "Instant Stage-Aware Window Switcher";
 "onboarding.walkthrough.step5_detail" = "OpenStage is ready in your menu bar. Customize presets, routing rules, and AI Staging anytime in Settings.";
@@ -807,9 +807,9 @@
 "settings.group.system" = "System";
 "settings.monitors.exclude_display" = "Exclude Display";
 "settings.monitors.pin_display" = "Pin Display Across Stages";
-"settings.snap_wheel.custom_colors_enabled" = "Custom Ring HEX Colors";
-"settings.snap_wheel.dead_zone_radius" = "Center Dead Zone";
-"settings.snap_wheel.submenu_band_width" = "Submenu Ring Width";
+"settings.snap_wheel.custom_colors_enabled" = "Custom Deck HEX Colors";
+"settings.snap_wheel.dead_zone_radius" = "Center Cancel Size";
+"settings.snap_wheel.submenu_band_width" = "Submenu Drawer Padding";
 "settings.snap_wheel.trigger.add_custom" = "Add Custom Mouse Trigger";
 "settings.snap_wheel.trigger.block_click" = "Block Click";
 "settings.snap_wheel.trigger.titlebar_only" = "Title Bar Only";
@@ -852,16 +852,15 @@
 "settings.bento_box.region_y_format" = "Y %d%%";
 "settings.bento_box.region_w_format" = "W %d%%";
 "settings.bento_box.region_h_format" = "H %d%%";
-"overlay.preset_tab.close_help" = "Close Window";
+"overlay.preset_tab.close_pane_all_help" = "Close Pane & All Apps";
 "overlay.preset_tab.remove_pane_help" = "Remove Empty Pane";
-"overlay.preset_tab.minimize_help" = "Minimize Window";
+"overlay.preset_tab.minimize_pane_all_help" = "Minimize All Apps in Pane";
 "overlay.preset_tab.move_and_resize" = "Move & Resize";
 "overlay.preset_tab.fill_and_arrange" = "Fill & Arrange";
 "overlay.preset_tab.full_screen" = "Full Screen";
 "overlay.preset_tab.fill" = "Fill";
 "overlay.preset_tab.arrange_left_right" = "Left & Right";
 "overlay.preset_tab.arrange_top_bottom" = "Top & Bottom";
-"overlay.preset_tab.enter_native_fullscreen" = "Enter Full Screen";
 "overlay.preset_tab.split_menu_help" = "Split or Manage Pane";
 "overlay.preset_tab.reflow_as_grid" = "Reflow as Grid";
 "overlay.preset_tab.raise_floats" = "Raise Floats";
@@ -948,8 +947,8 @@
 "snapwheel.capsule.cancel" = "Cancel";
 "snapwheel.sector.send_to" = "Send to…";
 "snapwheel.target.move_to_display" = "Move to Display";
-"snapwheel.action.zoom_pane" = "Zoom Pane";
-"snapwheel.action.restore_pane" = "Restore Pane";
+"snapwheel.action.zoom_pane" = "Fullscreen Tab Group";
+"snapwheel.action.restore_pane" = "Restore Tab Group";
 "snapwheel.direction.north" = "Move Up";
 "snapwheel.direction.north_east" = "Move Up-Right";
 "snapwheel.direction.east" = "Move Right";
@@ -1078,7 +1077,7 @@
 "settings.shortcuts.mouse.button5" = "Mouse Button 5";
 "settings.shortcuts.mouse.cmd_middle" = "⌘ + Middle Click";
 "settings.shortcuts.mouse.ctrl_opt_right" = "⌃⌥ + Right Click";
-"settings.shortcuts.conflict_snapwheel" = "Conflicts with %@ (SnapWheel trigger).";
+"settings.shortcuts.conflict_snapwheel" = "Conflicts with %@ (SnapDeck trigger).";
 "settings.shortcuts.conflict_reassigned" = "Reassigned %@ from %@.";
 "settings.switcher.system_cycle_disabled" = "System disabled";
 "settings.ai_staging.endpoint_region" = "Endpoint Region";
@@ -1099,7 +1098,7 @@
 "onboarding.keyboard_flavor_label" = "Keyboard Layout";
 "onboarding.sandbox.task.stages" = "Stages";
 "onboarding.sandbox.task.layout" = "Layout";
-"onboarding.sandbox.task.snap_wheel" = "SnapWheel";
+"onboarding.sandbox.task.snap_wheel" = "SnapDeck";
 "onboarding.sandbox.task.preset" = "Preset";
 "onboarding.sandbox.task.switcher" = "Switcher";
 "onboarding.sandbox.switcher_search_placeholder" = "Filter mock windows (type Safari, Xcode, or Notes)…";
@@ -1108,3 +1107,61 @@
 "onboarding.sandbox.snap.maximize" = "Maximize";
 "onboarding.sandbox.snap.center" = "Center";
 "stage.numbered_format" = "Stage %d";
+
+/* Built-in Grid Presets, SnapDeck Stages & Chrome Vertical Tabs */
+"preset.builtin.dual_split" = "Dual Split (50/50)";
+"preset.builtin.focus_sidebar" = "Focus + Sidebar (65/35)";
+"preset.builtin.bento_trio" = "Grid Trio (1+2)";
+"preset.builtin.three_columns" = "Three Columns";
+"preset.builtin.centered_focus" = "Centered Focus";
+"preset.builtin.centered_dual" = "Centered Dual";
+"preset.builtin.top_bottom_split" = "Top + Bottom (50/50)";
+"preset.builtin.quad_grid" = "2×2 Quad Grid";
+"preset.builtin.single_full_tabbed" = "Single Tabbed Stack";
+"snapwheel.sector.stage_1" = "Stage 1";
+"snapwheel.sector.stage_2" = "Stage 2";
+"snapwheel.sector.stage_3" = "Stage 3";
+"snapwheel.sector.stage_4" = "Stage 4";
+"snapwheel.sector.stage_5" = "Stage 5";
+"settings.bento_box.single_pane_vertical_tabs" = "Use left vertical tab bar for single tab group (Chrome-style)";
+"overlay.preset_tab.switch_to_vertical_tabs" = "Switch to Left Vertical Tabs";
+"overlay.preset_tab.switch_to_horizontal_tabs" = "Switch to Top Horizontal Tabs";
+"overlay.preset_tab.collapse_vertical_rail" = "Collapse to Icons Only";
+"overlay.preset_tab.expand_vertical_rail" = "Expand Sidebar Titles";
+
+/* Round 7 UX Polish: StageStrip Collage, SnapDeck Native Full Screen & Live Browser Tabs */
+"stagesbar.preview_style.collage" = "Collage";
+"stagesbar.tooltip.show_collage" = "2×2 Collage Preview";
+"snapwheel.action.native_fullscreen" = "App macOS Full Screen";
+"snapwheel.action.fill_desktop" = "Fill Desktop";
+"switcher.browser_tabs.title" = "Browser Tabs";
+"settings.browser_tabs.preview_title" = "Live Browser Tabs Preview";
+"settings.browser_tabs.preview_subtitle" = "Inspect and jump directly to open tabs in Safari, Chrome, Edge, or Arc.";
+"settings.browser_tabs.preview_button" = "Preview Browser Tabs";
+"settings.browser_tabs.loading" = "Reading browser tabs…";
+"settings.browser_tabs.permission_required" = "Grant Automation permission to preview and switch browser tabs.";
+"settings.browser_tabs.empty" = "No open tabs found.";
+"settings.browser_tabs.no_running_browser" = "No open tabs found in running supported browsers (Safari, Chrome, Edge, Brave, Arc, Vivaldi, Opera).";
+"settings.browser_tabs.capture_failed_format" = "Could not read browser tabs: %@";
+"overlay.preset_tab.native_fullscreen_app" = "App macOS Full Screen";
+
+/* Rectangular SnapDeck */
+"snapdeck.header.target_prefix" = "Target";
+"snapdeck.header.no_window" = "No Active Window";
+"snapdeck.header.esc_hint" = "Esc";
+"snapdeck.header.close" = "Close SnapDeck";
+"snapdeck.grid.cancel_center" = "Cancel";
+"snapdeck.drawer.idle_title" = "Select a screen tile or command card";
+"snapdeck.drawer.idle_subtitle" = "Move pointer over ▾ cards to expand options · Click outside or press Esc to close";
+"snapdeck.drawer.submenu_hint" = "Submenu";
+
+/* Security, Resets & Self-Install */
+"url_route.confirm.run_action.title" = "Allow external link to run action?";
+"url_route.confirm.run_action.message_format" = "An external request asked OpenStage to run user action \"%@\". Only allow if you trust the source.";
+"url_route.confirm.import_backup.title" = "Allow external link to import settings backup?";
+"url_route.confirm.import_backup.message_format" = "An external request asked OpenStage to overwrite your current settings from:\n%@\n\nOnly allow if you trust the source.";
+"url_route.confirm.allow" = "Allow";
+"settings.reset.confirm_title" = "Reset all OpenStage settings?";
+"settings.reset.confirm_message" = "This restores StageStrip, shortcuts, SnapDeck, TabStack, and window rules to factory defaults. Export a backup first if you may want them back.";
+"settings.reset.confirm_action" = "Reset to Defaults";
+"settings.permissions.install_applications_already_installed" = "OpenStage is already running from /Applications.";

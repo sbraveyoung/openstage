@@ -61,7 +61,7 @@
             modes: { primary: 'tabstack', secondary: 'tabstack' },
             primaryWins: [
               { id: 'w-figma', app: 'Figma', titleZh: 'Studio Glass Kit', titleEn: 'Studio Glass Kit', rect: '62% × 100%', frame: '0, 38, 1587×1370' },
-              { id: 'w-preview', app: 'Preview', titleZh: 'SnapWheel_Spec.svg', titleEn: 'SnapWheel_Spec.svg', rect: '38% × 100%', frame: '1587, 38, 973×1370' }
+              { id: 'w-preview', app: 'Preview', titleZh: 'SnapDeck_Spec.svg', titleEn: 'SnapDeck_Spec.svg', rect: '38% × 100%', frame: '1587, 38, 973×1370' }
             ],
             secondaryWins: [
               { id: 'w-finder', app: 'Finder', titleZh: 'Resources/CustomSymbols', titleEn: 'Resources/CustomSymbols', pos: { left: '6%', top: '8%', width: '56%', height: '74%' }, frame: '0, 38, 840×920' },
@@ -195,8 +195,8 @@
       }).join('');
 
       root.innerHTML =
-        '<div class="stages-bar-sim" role="toolbar" aria-label="Stages Bar">' +
-          '<span class="badge">' + L('Stages Bar', 'Stages Bar') + '</span>' +
+        '<div class="stages-bar-sim" role="toolbar" aria-label="StageStrip">' +
+          '<span class="badge">' + L('工作台栏 StageStrip', 'StageStrip') + '</span>' +
           stagePills +
           '<button type="button" class="btn btn-xs" id="sb1-new-stage"' + (state.customCreated ? ' disabled' : '') + '>' +
             L('+ 新建 Stage', '+ New Stage') +
@@ -591,7 +591,7 @@
         state.arrangement = 'row';
         movePaneToEdge(paneId, 'end');
         pane.weight = 66.7;
-      } else if (action === 'center' || action === 'center-arr') {
+      } else if (action === 'center' || action === 'center-2-3' || action === 'center-arr') {
         state.centeredPaneId = paneId;
         pane.weight = 65;
       }
@@ -621,7 +621,7 @@
             '<button type="button" class="green-tile-btn" data-gm-act="top-half">' + L('上半', 'Top 1/2') + '</button>' +
             '<button type="button" class="green-tile-btn" data-gm-act="bottom-half">' + L('下半', 'Bot 1/2') + '</button>' +
             '<button type="button" class="green-tile-btn" data-gm-act="left-2-3">' + L('左 2/3', 'Left 2/3') + '</button>' +
-            '<button type="button" class="green-tile-btn" data-gm-act="center">' + L('居中', 'Center') + '</button>' +
+            '<button type="button" class="green-tile-btn" data-gm-act="center-2-3">' + L('居中 2/3', 'Center 2/3') + '</button>' +
             '<button type="button" class="green-tile-btn" data-gm-act="right-2-3">' + L('右 2/3', 'Right 2/3') + '</button>' +
           '</div>' +
           '<div class="green-menu-group-label">' + L('填充与排列 · Fill & Arrange', 'Fill & Arrange') + '</div>' +
@@ -666,9 +666,10 @@
         var other = getOtherPane(pane.id);
 
         var tabsHtml = pane.tabs.map(function (tab) {
-          var actCls = activeTab && activeTab.id === tab.id ? ' is-active' : '';
+          var isAct = activeTab && activeTab.id === tab.id;
+          var actCls = isAct ? ' is-active' : '';
           return (
-            '<div class="ts-tab' + actCls + '" draggable="true" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '" title="' + esc(tab.app + ' · ' + L(tab.titleZh, tab.titleEn)) + '">' +
+            '<div class="ts-tab' + actCls + '" role="tab" aria-selected="' + (isAct ? 'true' : 'false') + '" draggable="true" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '" title="' + esc(tab.app + ' · ' + L(tab.titleZh, tab.titleEn)) + '">' +
               '<span class="ts-tab-icon" style="background:' + esc(tab.color) + ';">' + esc(tab.abbr) + '</span>' +
               '<span class="ts-tab-label">' + esc(tab.app) + '</span>' +
               '<button type="button" class="ts-tab-close" data-close-tab="' + esc(tab.id) + '" data-pane-id="' + esc(pane.id) + '" aria-label="Close tab">×</button>' +
@@ -711,7 +712,7 @@
 
         html +=
           '<div class="ts-pane ' + edgeCls + iconsCls + autoCls + zoomCls + centerCls + gmOpenCls + dropCls + '" data-pane-box="' + esc(pane.id) + '" style="' + sizeStyle + '">' +
-            '<div class="ts-tabbar">' +
+            '<div class="ts-tabbar" role="tablist">' +
               '<span class="traffic-lights">' +
                 '<button type="button" class="tl-dot tl-red" data-pane-remove="' + esc(pane.id) + '" title="' + L('移除空窗格/关闭', 'Remove Pane') + '" aria-label="Close pane"></button>' +
                 '<span class="tl-dot tl-yellow"></span>' +
@@ -741,7 +742,7 @@
         var tabsHtml = pane.tabs.map(function (tab) {
           var isAct = activeTab && activeTab.id === tab.id;
           return (
-            '<button type="button" class="ts-tab' + (isAct ? ' is-active' : '') + '" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '">' +
+            '<button type="button" class="ts-tab' + (isAct ? ' is-active' : '') + '" role="tab" aria-selected="' + (isAct ? 'true' : 'false') + '" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '">' +
               '<span class="ts-tab-icon" style="background:' + esc(tab.color) + ';">' + esc(tab.abbr) + '</span>' +
               '<span>' + esc(tab.app) + '</span>' +
             '</button>'
@@ -779,7 +780,7 @@
               '<span style="font-weight:700;font-size:0.82rem;">NativeStack #' + (idx + 1) + '</span>' +
               '<span class="badge">' + pane.tabs.length + ' ' + L('标签', 'tabs') + '</span>' +
             '</div>' +
-            '<div style="display:flex;flex-wrap:wrap;gap:4px;">' + tabsHtml + '</div>' +
+            '<div role="tablist" style="display:flex;flex-wrap:wrap;gap:4px;">' + tabsHtml + '</div>' +
             body +
           '</div>'
         );
@@ -965,8 +966,10 @@
             box.classList.add('is-drop-target');
           }
         });
-        box.addEventListener('dragleave', function () {
-          box.classList.remove('is-drop-target');
+        box.addEventListener('dragleave', function (e) {
+          if (!e.relatedTarget || !box.contains(e.relatedTarget)) {
+            box.classList.remove('is-drop-target');
+          }
         });
         box.addEventListener('drop', function (e) {
           e.preventDefault();
@@ -1094,19 +1097,24 @@
           var grid = document.getElementById('ts-grid-container');
           if (!leftPane || !rightPane || !grid) return;
 
+          var isCol = state.arrangement === 'col';
           var gridRect = grid.getBoundingClientRect();
-          var startX = e.clientX;
+          var startCoord = isCol ? e.clientY : e.clientX;
+          var containerSpan = Math.max(180, isCol ? gridRect.height : gridRect.width);
           var startLeft = leftPane.weight;
           var startRight = rightPane.weight;
           var combined = startLeft + startRight;
           splitter.classList.add('is-dragging');
 
           function updateGhost() {
-            var leftPx = Math.round((leftPane.weight / 100) * 2560);
-            var rightPx = Math.round((rightPane.weight / 100) * 2560);
+            var axisPx = isCol ? 1370 : 2560;
+            var leftPx = Math.round((leftPane.weight / 100) * axisPx);
+            var rightPx = Math.round((rightPane.weight / 100) * axisPx);
             var lt = getActiveTab(leftPane);
             var rt = getActiveTab(rightPane);
-            state.ghostText = (lt ? lt.app : 'Empty') + ' ' + leftPx + '×1370 px  |  ' + (rt ? rt.app : 'Empty') + ' ' + rightPx + '×1370 px';
+            var leftDim = isCol ? ('2560×' + leftPx + ' px') : (leftPx + '×1370 px');
+            var rightDim = isCol ? ('2560×' + rightPx + ' px') : (rightPx + '×1370 px');
+            state.ghostText = (lt ? lt.app : 'Empty') + ' ' + leftDim + '  |  ' + (rt ? rt.app : 'Empty') + ' ' + rightDim;
             var existingPill = grid.querySelector('.ghost-frame-pill');
             if (!existingPill) {
               existingPill = document.createElement('div');
@@ -1119,21 +1127,36 @@
           updateGhost();
 
           function onMove(ev) {
-            var dx = ev.clientX - startX;
-            var deltaPct = (dx / Math.max(200, gridRect.width)) * 100;
+            var delta = (isCol ? ev.clientY : ev.clientX) - startCoord;
+            var deltaPct = (delta / containerSpan) * 100;
             var nextLeft = Math.min(combined - 20, Math.max(20, startLeft + deltaPct));
             var nextRight = combined - nextLeft;
             leftPane.weight = Math.round(nextLeft * 10) / 10;
             rightPane.weight = Math.round(nextRight * 10) / 10;
             var boxes = grid.querySelectorAll('[data-pane-box]');
-            if (boxes[idx]) boxes[idx].style.width = leftPane.weight + '%';
-            if (boxes[idx + 1]) boxes[idx + 1].style.width = rightPane.weight + '%';
+            if (boxes[idx]) {
+              if (isCol) {
+                boxes[idx].style.width = '100%';
+                boxes[idx].style.flex = '1 1 ' + leftPane.weight + '%';
+              } else {
+                boxes[idx].style.width = leftPane.weight + '%';
+              }
+            }
+            if (boxes[idx + 1]) {
+              if (isCol) {
+                boxes[idx + 1].style.width = '100%';
+                boxes[idx + 1].style.flex = '1 1 ' + rightPane.weight + '%';
+              } else {
+                boxes[idx + 1].style.width = rightPane.weight + '%';
+              }
+            }
             updateGhost();
           }
 
           function onUp() {
             global.removeEventListener('pointermove', onMove);
             global.removeEventListener('pointerup', onUp);
+            global.removeEventListener('pointercancel', onUp);
             splitter.classList.remove('is-dragging');
             state.statusText = L('Ghost Frame 已应用: ', 'Ghost Frame applied: ') + state.ghostText;
             state.ghostText = '';
@@ -1142,16 +1165,34 @@
 
           global.addEventListener('pointermove', onMove);
           global.addEventListener('pointerup', onUp);
+          global.addEventListener('pointercancel', onUp);
         });
       });
     }
 
+    if (global.document && typeof global.document.addEventListener === 'function') {
+      global.document.addEventListener('click', function (ev) {
+        if (!state.greenMenuPaneId) return;
+        var tgt = ev.target;
+        if (tgt && typeof tgt.closest === 'function') {
+          if (tgt.closest('[data-green-menu]') || tgt.closest('[data-pane-green]')) return;
+        }
+        state.greenMenuPaneId = null;
+        render();
+      });
+      global.document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && state.greenMenuPaneId) {
+          state.greenMenuPaneId = null;
+          render();
+        }
+      });
+    }
     global.addEventListener('openstage:langchange', render);
     render();
   }
 
   /* ========================================================================
-     Sandbox #3: Radial Snap Wheel (#sandbox-snapwheel)
+     Sandbox #3: Rectangular SnapDeck (#sandbox-snapwheel)
      ======================================================================== */
   function initSnapWheelSandbox() {
     var root = document.getElementById('sandbox-snapwheel');
@@ -1165,54 +1206,35 @@
       hoveredId: null,
       previewRect: { left: 16, top: 14, width: 66, height: 72 },
       activeAction: {
-        icon: '◎',
-        zh: '环形轮盘待命 · 悬停扇区预览并点击吸附窗口',
-        en: 'Snap Wheel ready · Hover a sector and click to snap window',
+        icon: '⊞',
+        zh: '快捷面板待命 · 悬停或点击矩阵格快速吸附窗口',
+        en: 'SnapDeck ready · Hover or click a screen tile to snap window',
         kbd: '⌃⌥;'
       }
     };
 
-    function polarToXY(cx, cy, r, deg) {
-      var rad = (deg * Math.PI) / 180;
-      return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
-    }
-
-    function sectorPath(cx, cy, rIn, rOut, startDeg, endDeg) {
-      var p1 = polarToXY(cx, cy, rOut, startDeg);
-      var p2 = polarToXY(cx, cy, rOut, endDeg);
-      var p3 = polarToXY(cx, cy, rIn, endDeg);
-      var p4 = polarToXY(cx, cy, rIn, startDeg);
-      return [
-        'M', p1.x.toFixed(2), p1.y.toFixed(2),
-        'A', rOut, rOut, 0, 0, 1, p2.x.toFixed(2), p2.y.toFixed(2),
-        'L', p3.x.toFixed(2), p3.y.toFixed(2),
-        'A', rIn, rIn, 0, 0, 0, p4.x.toFixed(2), p4.y.toFixed(2),
-        'Z'
-      ].join(' ');
-    }
-
     function getInnerSectors() {
       if (state.mode === 'tabstack') {
         return [
-          { id: 'ts-n', icon: '↑', zh: '移入上方窗格', en: 'Move Up Pane', kbd: 'Wheel ↑', rect: { left: 4, top: 4, width: 45, height: 44 } },
-          { id: 'ts-ne', icon: '↗', zh: '移入右上窗格', en: 'Top-Right Pane', kbd: 'Wheel ↗', rect: { left: 51, top: 4, width: 45, height: 44 } },
-          { id: 'ts-e', icon: '→', zh: '移入右侧窗格', en: 'Move Right Pane', kbd: '⌘⌥→', rect: { left: 51, top: 4, width: 45, height: 92 } },
-          { id: 'ts-se', icon: '↘', zh: '移入右下窗格', en: 'Bottom-Right Pane', kbd: 'Wheel ↘', rect: { left: 51, top: 52, width: 45, height: 44 } },
-          { id: 'ts-s', icon: '↓', zh: '移入下方窗格', en: 'Move Down Pane', kbd: 'Wheel ↓', rect: { left: 4, top: 52, width: 45, height: 44 } },
-          { id: 'ts-sw', icon: '↙', zh: '移入左下窗格', en: 'Bottom-Left Pane', kbd: 'Wheel ↙', rect: { left: 4, top: 52, width: 45, height: 44 } },
-          { id: 'ts-w', icon: '←', zh: '移入左侧窗格', en: 'Move Left Pane', kbd: 'Wheel ←', rect: { left: 4, top: 4, width: 45, height: 92 } },
-          { id: 'ts-nw', icon: '↖', zh: '移入左上窗格', en: 'Top-Left Pane', kbd: 'Wheel ↖', rect: { left: 4, top: 4, width: 45, height: 44 } }
+          { id: 'ts-n', icon: '↑', zh: '移入上格', en: 'Move Up', kbd: 'SnapDeck ↑', rect: { left: 4, top: 4, width: 45, height: 44 } },
+          { id: 'ts-ne', icon: '↗', zh: '移入右上', en: 'Top-Right', kbd: 'SnapDeck ↗', rect: { left: 51, top: 4, width: 45, height: 44 } },
+          { id: 'ts-e', icon: '→', zh: '移入右格', en: 'Move Right', kbd: '⌘⌥→', rect: { left: 51, top: 4, width: 45, height: 92 } },
+          { id: 'ts-se', icon: '↘', zh: '移入右下', en: 'Bottom-Right', kbd: 'SnapDeck ↘', rect: { left: 51, top: 52, width: 45, height: 44 } },
+          { id: 'ts-s', icon: '↓', zh: '移入下格', en: 'Move Down', kbd: 'SnapDeck ↓', rect: { left: 4, top: 52, width: 45, height: 44 } },
+          { id: 'ts-sw', icon: '↙', zh: '移入左下', en: 'Bottom-Left', kbd: 'SnapDeck ↙', rect: { left: 4, top: 52, width: 45, height: 44 } },
+          { id: 'ts-w', icon: '←', zh: '移入左格', en: 'Move Left', kbd: 'SnapDeck ←', rect: { left: 4, top: 4, width: 45, height: 92 } },
+          { id: 'ts-nw', icon: '↖', zh: '移入左上', en: 'Top-Left', kbd: 'SnapDeck ↖', rect: { left: 4, top: 4, width: 45, height: 44 } }
         ];
       }
       return [
-        { id: 'n-top', icon: '⬒', zh: '上半屏 Top Half', en: 'Top Half', kbd: '⌃⌥↑', rect: { left: 2, top: 2, width: 96, height: 47 } },
-        { id: 'n-tr', icon: '◳', zh: '右上四分 Top Right', en: 'Top Right', kbd: '⌃⌥I', rect: { left: 51, top: 2, width: 47, height: 47 } },
-        { id: 'n-right', icon: '◨', zh: '右半屏 Right Half', en: 'Right Half', kbd: '⌃⌥→', rect: { left: 51, top: 2, width: 47, height: 96 } },
-        { id: 'n-br', icon: '◲', zh: '右下四分 Bottom Right', en: 'Bottom Right', kbd: '⌃⌥K', rect: { left: 51, top: 51, width: 47, height: 47 } },
-        { id: 'n-bot', icon: '⬓', zh: '下半屏 Bottom Half', en: 'Bottom Half', kbd: '⌃⌥↓', rect: { left: 2, top: 51, width: 96, height: 47 } },
-        { id: 'n-bl', icon: '◱', zh: '左下四分 Bottom Left', en: 'Bottom Left', kbd: '⌃⌥J', rect: { left: 2, top: 51, width: 47, height: 47 } },
-        { id: 'n-left', icon: '◧', zh: '左半屏 Left Half', en: 'Left Half', kbd: '⌃⌥←', rect: { left: 2, top: 2, width: 47, height: 96 } },
-        { id: 'n-tl', icon: '◰', zh: '左上四分 Top Left', en: 'Top Left', kbd: '⌃⌥U', rect: { left: 2, top: 2, width: 47, height: 47 } }
+        { id: 'n-top', icon: '⬒', zh: '上半屏', en: 'Top Half', kbd: '⌃⌥↑', rect: { left: 2, top: 2, width: 96, height: 47 } },
+        { id: 'n-tr', icon: '◳', zh: '右上四分', en: 'Top Right', kbd: '⌃⌥I', rect: { left: 51, top: 2, width: 47, height: 47 } },
+        { id: 'n-right', icon: '◨', zh: '右半屏', en: 'Right Half', kbd: '⌃⌥→', rect: { left: 51, top: 2, width: 47, height: 96 } },
+        { id: 'n-br', icon: '◲', zh: '右下四分', en: 'Bottom Right', kbd: '⌃⌥K', rect: { left: 51, top: 51, width: 47, height: 47 } },
+        { id: 'n-bot', icon: '⬓', zh: '下半屏', en: 'Bottom Half', kbd: '⌃⌥↓', rect: { left: 2, top: 51, width: 96, height: 47 } },
+        { id: 'n-bl', icon: '◱', zh: '左下四分', en: 'Bottom Left', kbd: '⌃⌥J', rect: { left: 2, top: 51, width: 47, height: 47 } },
+        { id: 'n-left', icon: '◧', zh: '左半屏', en: 'Left Half', kbd: '⌃⌥←', rect: { left: 2, top: 2, width: 47, height: 96 } },
+        { id: 'n-tl', icon: '◰', zh: '左上四分', en: 'Top Left', kbd: '⌃⌥U', rect: { left: 2, top: 2, width: 47, height: 47 } }
       ];
     }
 
@@ -1222,7 +1244,7 @@
             id: 'out-zoom',
             icon: state.zoomed ? '↙' : '⤢',
             labelZh: state.zoomed ? '恢复窗格' : '放大窗格',
-            labelEn: state.zoomed ? 'Restore Pane' : 'Zoom Pane',
+            labelEn: state.zoomed ? 'Restore' : 'Zoom Pane',
             zh: state.zoomed ? '恢复窗格（可逆缩放）' : '放大当前窗格（Zoom Pane）',
             en: state.zoomed ? 'Restore Pane (Reversible)' : 'Zoom Pane (Maximize Pane)',
             kbd: '⌃⌥↩',
@@ -1239,17 +1261,17 @@
             rect: { left: 2, top: 2, width: 96, height: 96 }
           };
 
-      var modeLabelZh = state.mode === 'tabstack' ? 'TabStack' : 'Enhanced Native';
-      var modeLabelEn = state.mode === 'tabstack' ? 'TabStack' : 'Enhanced Native';
+      var modeLabelZh = state.mode === 'tabstack' ? 'TabStack' : 'Native';
+      var modeLabelEn = state.mode === 'tabstack' ? 'TabStack' : 'Native';
 
       return [
         topSector,
-        { id: 'out-more', icon: '⋯', labelZh: '更多操作…', labelEn: 'More Actions…', zh: '展开更多吸附热区与窗口规则', en: 'More Actions… (Thirds, 2/3, Almost Max, Rules)', kbd: '⌃⌥Y / R', submenu: 'more' },
+        { id: 'out-more', icon: '⋯', labelZh: '更多…', labelEn: 'More…', zh: '展开更多吸附热区与窗口规则', en: 'More Actions… (Thirds, 2/3, Almost Max, Rules)', kbd: '⌃⌥Y / R', submenu: 'more' },
         { id: 'out-retile', icon: '▦', labelZh: '重排', labelEn: 'Retile', zh: '重新平铺当前 Stage 窗格', en: 'Retile Active Stage', kbd: '⌥↓', rect: { left: 4, top: 4, width: 45, height: 92 } },
-        { id: 'out-send', icon: '↗', labelZh: '发送到…', labelEn: 'Send to…', zh: 'Send to…（合并 Stages 与多显示器目标）', en: 'Send to… (Merged Stages & Displays)', kbd: '⌥⇧1–3', submenu: 'send' },
-        { id: 'out-switch', icon: '◫', labelZh: '切换台…', labelEn: 'Switch Stage…', zh: '快速切换工作台或新建 Stage', en: 'Switch Stage or Create New Stage', kbd: '⌥1–9', submenu: 'switch' },
+        { id: 'out-send', icon: '↗', labelZh: '发送…', labelEn: 'Send…', zh: 'Send to…（合并 Stages 与多显示器目标）', en: 'Send to… (Merged Stages & Displays)', kbd: '⌥⇧1–3', submenu: 'send' },
+        { id: 'out-switch', icon: '◫', labelZh: '切换台…', labelEn: 'Stage…', zh: '快速切换工作台或新建 Stage', en: 'Switch Stage or Create New Stage', kbd: '⌥1–9', submenu: 'switch' },
         { id: 'out-settings', icon: '⚙', labelZh: '设置', labelEn: 'Settings', zh: '打开 OpenStage 设置（4 大分组）', en: 'Open OpenStage Settings', kbd: '⌃⌥,', action: 'settings' },
-        { id: 'out-ws', icon: '✦', labelZh: '工作区/AI', labelEn: 'Workspaces…', zh: 'Workspaces & AI Staging（⌥Z）', en: 'Workspaces & AI Staging (⌥Z)', kbd: '⌥Z', submenu: 'ws' },
+        { id: 'out-ws', icon: '✦', labelZh: '工作区…', labelEn: 'AI & WS…', zh: 'Workspaces & AI Staging（⌥Z）', en: 'Workspaces & AI Staging (⌥Z)', kbd: '⌥Z', submenu: 'ws' },
         { id: 'out-modes', icon: '◩', labelZh: modeLabelZh, labelEn: modeLabelEn, zh: '当前模式: ' + modeLabelZh + '（点击切换）', en: 'Window Modes… (Active: ' + modeLabelEn + ')', kbd: '⌥B', submenu: 'modes' }
       ];
     }
@@ -1293,7 +1315,7 @@
         return [
           { id: 'w-ai', zh: 'AI 智能编排', en: 'AI Staging', kbd: '⌥Z', action: 'ws-target' },
           { id: 'w-save', zh: '保存工作区快照', en: 'Save Workspace', kbd: 'Snapshot', action: 'ws-target' },
-          { id: 'w-bar', zh: '显示/隐藏 Stages Bar', en: 'Stages Bar', kbd: '⌥↑', action: 'ws-target' },
+          { id: 'w-bar', zh: '显示/隐藏 工作台栏', en: 'StageStrip', kbd: '⌥↑', action: 'ws-target' },
           { id: 'w-tab', zh: '⌘Tab 切换器', en: '⌘Tab Switcher', kbd: '⌘Tab', action: 'ws-target' }
         ];
       }
@@ -1301,7 +1323,7 @@
         return [
           { id: 'md-nat', zh: 'Enhanced Native', en: 'Enhanced Native', kbd: '⌃⌥6', setMode: 'native' },
           { id: 'md-ts', zh: 'TabStack', en: 'TabStack', kbd: '⌃⌥8', setMode: 'tabstack' },
-          { id: 'md-ben', zh: 'Bento Box (经典网格)', en: 'Bento Box', kbd: '⌃⌥7', action: 'bento-info' }
+          { id: 'md-ben', zh: '分格布局 TileGrid (经典网格)', en: 'TileGrid', kbd: '⌃⌥7', action: 'bento-info' }
         ];
       }
       return [];
@@ -1312,63 +1334,61 @@
       if (!cap) return;
       cap.innerHTML =
         '<div style="display:flex;align-items:center;gap:8px;">' +
-          '<span style="font-size:1.05rem;">' + esc(item.icon || '◎') + '</span>' +
+          '<span style="font-size:1.05rem;">' + esc(item.icon || '⊞') + '</span>' +
           '<strong>' + esc(L(item.zh, item.en)) + '</strong>' +
         '</div>' +
         '<kbd>' + esc(item.kbd || '⌃⌥;') + '</kbd>';
     }
 
-    function renderWheelSvg() {
+    function renderDeckHtml() {
       var inner = getInnerSectors();
       var outer = getOuterSectors();
-      var isClassic = state.style === 'classic';
+      // Row-major 3x3 spatial mapping: [TL(7), Top(0), TR(1), Left(6), Cancel, Right(2), BL(5), Bottom(4), BR(3)]
+      var spatialOrder = [7, 0, 1, 6, -1, 2, 5, 4, 3];
 
-      var baseFillOut = isClassic ? 'rgba(18, 22, 30, 0.90)' : 'rgba(255, 255, 255, 0.16)';
-      var baseFillIn = isClassic ? 'rgba(30, 36, 48, 0.92)' : 'rgba(255, 255, 255, 0.24)';
-      var strokeCol = isClassic ? 'rgba(255, 255, 255, 0.16)' : 'rgba(148, 163, 184, 0.42)';
-      var textCol = isClassic ? '#f8fafc' : 'currentColor';
+      var gridCells = spatialOrder.map(function (idx) {
+        if (idx === -1) {
+          return (
+            '<button type="button" class="snapdeck-cancel wheel-sector" data-wheel-ring="center">' +
+              '<span>✕</span>' +
+              '<span>' + L('取消', 'Cancel') + '</span>' +
+            '</button>'
+          );
+        }
+        var sec = inner[idx];
+        return (
+          '<button type="button" class="snapdeck-tile wheel-sector" data-wheel-ring="inner" data-wheel-idx="' + idx + '">' +
+            '<span>' + esc(sec.icon) + '</span>' +
+            '<span class="sd-title">' + esc(L(sec.zh, sec.en)) + '</span>' +
+          '</button>'
+        );
+      }).join('');
 
-      var paths = [];
-
-      outer.forEach(function (sec, i) {
-        var start = -112.5 + i * 45;
-        var end = start + 45;
-        var mid = start + 22.5;
-        var lp = polarToXY(200, 200, 152, mid);
+      var dockCards = outer.map(function (sec, i) {
         var isActiveSub = sec.submenu && state.activeSubmenu === sec.submenu;
-        var fill = isActiveSub ? 'rgba(56, 189, 248, 0.34)' : baseFillOut;
-        paths.push(
-          '<g class="wheel-sector" data-wheel-ring="outer" data-wheel-idx="' + i + '">' +
-            '<path d="' + sectorPath(200, 200, 116, 188, start + 0.8, end - 0.8) + '" fill="' + fill + '" stroke="' + strokeCol + '" stroke-width="1.2"></path>' +
-            '<text class="wheel-sector-label" x="' + lp.x.toFixed(1) + '" y="' + (lp.y - 6).toFixed(1) + '" fill="' + textCol + '">' + esc(sec.icon) + '</text>' +
-            '<text class="wheel-sector-label" x="' + lp.x.toFixed(1) + '" y="' + (lp.y + 8).toFixed(1) + '" fill="' + textCol + '" style="font-size:9.3px;">' + esc(L(sec.labelZh, sec.labelEn)) + '</text>' +
-          '</g>'
+        return (
+          '<button type="button" class="snapdeck-card wheel-sector' + (isActiveSub ? ' is-active' : '') + '" data-wheel-ring="outer" data-wheel-idx="' + i + '">' +
+            '<span>' + esc(sec.icon) + '</span>' +
+            '<span class="sd-title">' + esc(L(sec.labelZh, sec.labelEn)) + '</span>' +
+            (sec.submenu ? '<span style="opacity:0.65;font-size:0.65rem;">▾</span>' : '') +
+          '</button>'
         );
-      });
+      }).join('');
 
-      inner.forEach(function (sec, i) {
-        var start = -112.5 + i * 45;
-        var end = start + 45;
-        var mid = start + 22.5;
-        var lp = polarToXY(200, 200, 80, mid);
-        paths.push(
-          '<g class="wheel-sector" data-wheel-ring="inner" data-wheel-idx="' + i + '">' +
-            '<path d="' + sectorPath(200, 200, 48, 112, start + 0.8, end - 0.8) + '" fill="' + baseFillIn + '" stroke="' + strokeCol + '" stroke-width="1.2"></path>' +
-            '<text class="wheel-sector-label" x="' + lp.x.toFixed(1) + '" y="' + lp.y.toFixed(1) + '" fill="' + textCol + '" style="font-size:13px;">' + esc(sec.icon) + '</text>' +
-          '</g>'
-        );
-      });
-
-      var centerFill = isClassic ? 'rgba(10, 13, 19, 0.96)' : 'rgba(255, 255, 255, 0.32)';
-      paths.push(
-        '<g class="wheel-sector" data-wheel-ring="center">' +
-          '<circle cx="200" cy="200" r="44" fill="' + centerFill + '" stroke="' + strokeCol + '" stroke-width="1.4"></circle>' +
-          '<text class="wheel-sector-label" x="200" y="194" fill="' + textCol + '" style="font-size:11px;">Esc</text>' +
-          '<text class="wheel-sector-label" x="200" y="208" fill="' + textCol + '" style="font-size:9px;opacity:0.78;">' + L('取消', 'Cancel') + '</text>' +
-        '</g>'
+      return (
+        '<div class="snapdeck-panel" role="region" aria-label="OpenStage SnapDeck">' +
+          '<div class="snapdeck-header">' +
+            '<div class="snapdeck-target">' +
+              '<span style="opacity:0.65;">' + L('当前目标', 'Target') + '</span>' +
+              '<span>Xcode · OpenStage</span>' +
+              '<span class="badge badge-accent" style="font-size:0.68rem;">Stage 1</span>' +
+            '</div>' +
+            '<kbd>Esc</kbd>' +
+          '</div>' +
+          '<div class="snapdeck-grid">' + gridCells + '</div>' +
+          '<div class="snapdeck-dock">' + dockCards + '</div>' +
+        '</div>'
       );
-
-      return '<svg class="wheel-svg" viewBox="0 0 400 400" role="img" aria-label="OpenStage Snap Wheel">' + paths.join('') + '</svg>';
     }
 
     function render() {
@@ -1395,11 +1415,11 @@
 
       root.innerHTML =
         '<div class="sandbox-controls" style="margin-bottom:14px;justify-content:space-between;">' +
-          '<div class="seg-group" role="group" aria-label="Wheel Context Mode">' +
+          '<div class="seg-group" role="group" aria-label="SnapDeck Context Mode">' +
             '<button type="button" class="seg-btn' + (state.mode === 'native' ? ' is-active' : '') + '" data-swheel-mode="native">' + L('Enhanced Native (浮动)', 'Enhanced Native (Floating)') + '</button>' +
             '<button type="button" class="seg-btn' + (state.mode === 'tabstack' ? ' is-active' : '') + '" data-swheel-mode="tabstack">' + L('TabStack (窗格移入/Zoom)', 'TabStack (Pane Move / Zoom)') + '</button>' +
           '</div>' +
-          '<div class="seg-group" role="group" aria-label="Wheel Style">' +
+          '<div class="seg-group" role="group" aria-label="SnapDeck Style">' +
             '<button type="button" class="seg-btn' + (state.style === 'glass' ? ' is-active' : '') + '" data-swheel-style="glass">' + L('Glass 光学玻璃', 'Glass') + '</button>' +
             '<button type="button" class="seg-btn' + (state.style === 'classic' ? ' is-active' : '') + '" data-swheel-style="classic">' + L('Classic 黑曜石', 'Classic') + '</button>' +
           '</div>' +
@@ -1407,7 +1427,7 @@
 
         '<div class="snapwheel-layout">' +
           '<div class="wheel-stage style-' + state.style + '">' +
-            renderWheelSvg() +
+            renderDeckHtml() +
           '</div>' +
 
           '<div class="wheel-preview-panel">' +
@@ -1431,14 +1451,14 @@
 
             '<div>' +
               '<div style="font-size:0.76rem;color:var(--text-secondary);margin-bottom:6px;">' +
-                L('外环扩展子菜单（点击下方胶囊立即执行）：', 'Outer Ring Submenu (click pill to apply):') +
+                L('折叠子菜单抽屉（点击下方指令胶囊立即执行）：', 'Inline Submenu Drawer (click pill to apply):') +
               '</div>' +
               '<div class="wheel-submenu-bar">' + subHtml + '</div>' +
             '</div>' +
 
             '<div class="wheel-action-capsule">' +
               '<div style="display:flex;align-items:center;gap:8px;">' +
-                '<span style="font-size:1.05rem;">' + esc(state.activeAction.icon || '◎') + '</span>' +
+                '<span style="font-size:1.05rem;">' + esc(state.activeAction.icon || '⊞') + '</span>' +
                 '<strong>' + esc(L(state.activeAction.zh, state.activeAction.en)) + '</strong>' +
               '</div>' +
               '<kbd>' + esc(state.activeAction.kbd) + '</kbd>' +
@@ -1455,8 +1475,8 @@
           state.mode = btn.getAttribute('data-swheel-mode');
           state.zoomed = false;
           state.activeAction = state.mode === 'tabstack'
-            ? { icon: '◫', zh: '已切至 TabStack 上下文（内环为 8 向移入窗格，12 点为 Zoom / Restore）', en: 'TabStack Context Active (8-way pane move + Zoom / Restore)', kbd: '⌃⌥;' }
-            : { icon: '⬒', zh: '已切至 Enhanced Native 上下文（内环为 8 方向二分/四分屏）', en: 'Enhanced Native Context Active (8-way halves & quarters)', kbd: '⌃⌥;' };
+            ? { icon: '◫', zh: '已切至 TabStack 上下文（3×3 矩阵切为 8 向移入窗格，支持 Zoom / Restore）', en: 'TabStack Context Active (8-way pane move + Zoom / Restore)', kbd: '⌃⌥;' }
+            : { icon: '⬒', zh: '已切至 Enhanced Native 上下文（3×3 矩阵为 8 方向二分/四分屏）', en: 'Enhanced Native Context Active (8-way halves & quarters)', kbd: '⌃⌥;' };
           render();
         });
       });
@@ -1476,10 +1496,8 @@
         var idx = Number(g.getAttribute('data-wheel-idx'));
 
         g.addEventListener('mouseenter', function () {
-          var pathEl = g.querySelector('path, circle');
-          if (pathEl) pathEl.style.fill = 'rgba(56, 189, 248, 0.36)';
           if (ring === 'center') {
-            updateCapsuleOnly({ icon: '✕', zh: '取消并收起轮盘', en: 'Cancel & Dismiss Wheel', kbd: 'Esc' });
+            updateCapsuleOnly({ icon: '✕', zh: '取消并收起快捷面板', en: 'Cancel & Dismiss SnapDeck', kbd: 'Esc' });
           } else {
             var item = ring === 'inner' ? inner[idx] : outer[idx];
             if (item) updateCapsuleOnly(item);
@@ -1487,15 +1505,13 @@
         });
 
         g.addEventListener('mouseleave', function () {
-          var pathEl = g.querySelector('path, circle');
-          if (pathEl) pathEl.style.fill = '';
           updateCapsuleOnly(state.activeAction);
         });
 
         g.addEventListener('click', function () {
           if (ring === 'center') {
             state.previewRect = { left: 16, top: 14, width: 66, height: 72 };
-            state.activeAction = { icon: '✕', zh: '已取消吸附操作', en: 'Cancelled Snap Wheel action', kbd: 'Esc' };
+            state.activeAction = { icon: '✕', zh: '已取消操作', en: 'Cancelled SnapDeck action', kbd: 'Esc' };
             render();
             return;
           }
@@ -2094,6 +2110,16 @@
     if (typeof MutationObserver === 'function') {
       var themeObs = new MutationObserver(applyHudTint);
       themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+    if (global.matchMedia) {
+      var colorSchemeMQ = global.matchMedia('(prefers-color-scheme: dark)');
+      if (colorSchemeMQ) {
+        if (typeof colorSchemeMQ.addEventListener === 'function') {
+          colorSchemeMQ.addEventListener('change', applyHudTint);
+        } else if (typeof colorSchemeMQ.addListener === 'function') {
+          colorSchemeMQ.addListener(applyHudTint);
+        }
+      }
     }
     renderFull();
   }

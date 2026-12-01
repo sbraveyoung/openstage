@@ -11,6 +11,7 @@ public struct AIStagingView: View {
     @State private var showSavePromptField: Bool = false
     @State private var activePromptPreview: AIStagingPromptPreview?
     @State private var showPromptPreview: Bool = false
+    @State private var connectionTestTask: Task<Void, Never>?
 
     public init(viewModel: AIStagingViewModel) {
         self.viewModel = viewModel
@@ -40,6 +41,10 @@ public struct AIStagingView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: L10n.languageDidChangeNotification)) { _ in
             viewModel.refreshLocalization()
+        }
+        .onDisappear {
+            connectionTestTask?.cancel()
+            connectionTestTask = nil
         }
     }
 
@@ -87,6 +92,7 @@ public struct AIStagingView: View {
             }
             .buttonStyle(.borderless)
             .help(L10n.string("aistaging.tooltip.configure_provider", fallback: "Configure AI Provider & Keychain API Key"))
+            .accessibilityLabel(Text(L10n.string("aistaging.tooltip.configure_provider", fallback: "Configure AI Provider & Keychain API Key")))
 
             Button {
                 viewModel.closePanel()
@@ -96,6 +102,7 @@ public struct AIStagingView: View {
             }
             .buttonStyle(.borderless)
             .help(L10n.string("common.close", fallback: "Close"))
+            .accessibilityLabel(Text(L10n.string("common.close", fallback: "Close")))
         }
     }
 
@@ -312,7 +319,10 @@ public struct AIStagingView: View {
                     .controlSize(.small)
 
                     Button {
-                        Task { _ = await viewModel.testConnection() }
+                        connectionTestTask?.cancel()
+                        connectionTestTask = Task {
+                            _ = await viewModel.testConnection()
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             if viewModel.isTestingConnection {
@@ -682,12 +692,21 @@ private struct AIStagingPromptComposerView: NSViewRepresentable {
         if textView.string != viewModel.promptText {
             let oldNSString = textView.string as NSString
             let newNSString = viewModel.promptText as NSString
-            let newCaret = Self.resolvedCaretUTF16Offset(oldText: oldNSString, newText: newNSString)
+            let rawCaret: Int
+            if let explicitCaret = viewModel.pendingCaretUTF16Offset {
+                rawCaret = explicitCaret
+                viewModel.pendingCaretUTF16Offset = nil
+            } else {
+                rawCaret = Self.resolvedCaretUTF16Offset(oldText: oldNSString, newText: newNSString)
+            }
+            let newCaret = max(0, min(rawCaret, newNSString.length))
             context.coordinator.isProgrammaticUpdate = true
             textView.string = viewModel.promptText
             textView.setSelectedRange(NSRange(location: newCaret, length: 0))
             context.coordinator.isProgrammaticUpdate = false
             textView.needsDisplay = true
+        } else {
+            viewModel.pendingCaretUTF16Offset = nil
         }
     }
 

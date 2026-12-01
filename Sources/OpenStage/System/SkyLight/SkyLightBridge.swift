@@ -271,16 +271,35 @@ public final class SkyLightBridge: SkyLightBridging, @unchecked Sendable {
         guard spaceID != 0, !windowIDs.isEmpty, let fn = symbols.spaceAddWindowsAndRemoveFromSpaces else {
             return false
         }
-        let beforeUserSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: windowIDs))
+        if windowIDs.count == 1 {
+            let beforeUserSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: windowIDs))
+            let cfWindows = windowIDs.map { NSNumber(value: $0.rawValue) } as CFArray
+            fn(connectionID, spaceID, cfWindows, mask.rawValue)
+            let afterAllSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .allSpaces, windowIDs: windowIDs))
+            if afterAllSpaces.contains(spaceID) {
+                return true
+            }
+            // On macOS Tahoe 26, SLSCopySpacesForWindows can omit private spaces once removed from user spaces.
+            let afterUserSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: windowIDs))
+            return !beforeUserSpaces.isEmpty && afterUserSpaces.isDisjoint(with: beforeUserSpaces)
+        }
+
+        let beforeUserSpacesByWID = Dictionary(
+            uniqueKeysWithValues: windowIDs.map { wid in
+                (wid, Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: [wid])))
+            }
+        )
         let cfWindows = windowIDs.map { NSNumber(value: $0.rawValue) } as CFArray
         fn(connectionID, spaceID, cfWindows, mask.rawValue)
-        let afterAllSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .allSpaces, windowIDs: windowIDs))
-        if afterAllSpaces.contains(spaceID) {
-            return true
+        return windowIDs.allSatisfy { wid in
+            let afterAllSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .allSpaces, windowIDs: [wid]))
+            if afterAllSpaces.contains(spaceID) {
+                return true
+            }
+            let beforeUserSpaces = beforeUserSpacesByWID[wid] ?? []
+            let afterUserSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: [wid]))
+            return !beforeUserSpaces.isEmpty && afterUserSpaces.isDisjoint(with: beforeUserSpaces)
         }
-        // On macOS Tahoe 26, SLSCopySpacesForWindows can omit private spaces once removed from user spaces.
-        let afterUserSpaces = Set(copySpacesForWindows(connectionID: connectionID, mask: .userAndManaged, windowIDs: windowIDs))
-        return !beforeUserSpaces.isEmpty && afterUserSpaces.isDisjoint(with: beforeUserSpaces)
     }
 
     public func moveWindowsToManagedSpace(

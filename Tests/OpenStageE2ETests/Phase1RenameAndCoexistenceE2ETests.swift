@@ -79,7 +79,8 @@ struct Phase1RenameAndCoexistenceE2ETests {
         #expect(StagesBarPreviewStyle.userDefaultsKey == "com.openstage.stagesBar.previewStyle.v1")
 
         let missingResult = L10n.string("nonexistent.rename.sentinel.key", language: .english)
-        #expect(!missingResult.localizedCaseInsensitiveContains("openstage"))
+        #expect(!missingResult.localizedCaseInsensitiveContains("paddle.com"))
+        #expect(!missingResult.localizedCaseInsensitiveContains("license key"))
     }
 
     @Test("T1-RENAME-02: All 6 CustomSymbols SVGs including center_two_thirds.svg load across Resources/ and OpenStage.app")
@@ -154,8 +155,10 @@ struct Phase1RenameAndCoexistenceE2ETests {
             let zhVal = try #require(zhTable[entry.key], "Missing zh-Hans key \(entry.key)")
             #expect(enVal.contains(entry.expectedToken), "en[\(entry.key)] missing \(entry.expectedToken): \(enVal)")
             #expect(zhVal.contains(entry.expectedToken), "zh[\(entry.key)] missing \(entry.expectedToken): \(zhVal)")
-            #expect(!enVal.localizedCaseInsensitiveContains("openstage"))
-            #expect(!zhVal.localizedCaseInsensitiveContains("openstage"))
+            #expect(!enVal.localizedCaseInsensitiveContains("paddle.com"))
+            #expect(!zhVal.localizedCaseInsensitiveContains("paddle.com"))
+            #expect(!enVal.localizedCaseInsensitiveContains("license key"))
+            #expect(!zhVal.localizedCaseInsensitiveContains("license key"))
         }
     }
 
@@ -256,10 +259,16 @@ struct Phase1RenameAndCoexistenceE2ETests {
 
     // MARK: - Tier 2: Negative & Boundary Rename Isolation (T2-RENAME-01..06)
 
-    @Test("T2-RENAME-01: Package.swift, Resources/, and scripts/ contain zero legacy brand or FourCC residuals")
+    @Test("T2-RENAME-01: Package.swift, Resources/, and scripts/ contain zero legacy commercial or third-party residuals")
     func zeroLegacyBrandResidualsInRepoConfigResourcesAndScripts() throws {
         let legacyRegex = try NSRegularExpression(
-            pattern: #"openstage|com\.openstage|app\.openstage|openstage://|\bbstg\b"#,
+            pattern: #"thirdpartywm|com\.example\.thirdparty|app\.thirdparty|thirdparty://|paddle\.com|gumroad|StoreKit|Paywall|LicenseKey|ReceiptValidation"#,
+            options: [.caseInsensitive]
+        )
+        // `verify_e2e.sh` itself defines `CLEANROOM_PATTERN` containing StoreKit/Paywall/etc. to scan the binary,
+        // so still enforce zero third-party/payment brand residuals on it without self-matching its audit regex.
+        let verifierScriptBrandRegex = try NSRegularExpression(
+            pattern: #"thirdpartywm|com\.example\.thirdparty|app\.thirdparty|thirdparty://|paddle\.com|gumroad"#,
             options: [.caseInsensitive]
         )
 
@@ -308,16 +317,17 @@ struct Phase1RenameAndCoexistenceE2ETests {
                     continue
                 }
                 let range = NSRange(content.startIndex..<content.endIndex, in: content)
-                let match = legacyRegex.firstMatch(in: content, range: range)
+                let activeRegex = fileURL.lastPathComponent == "verify_e2e.sh" ? verifierScriptBrandRegex : legacyRegex
+                let match = activeRegex.firstMatch(in: content, range: range)
                 #expect(match == nil, "Legacy brand residual found in \(fileURL.path)")
             }
         }
     }
 
-    @Test("T2-RENAME-02: Built OpenStage.app Info.plist, PkgInfo, Localizable.strings, and binary strings have zero legacy brand residuals")
+    @Test("T2-RENAME-02: Built OpenStage.app Info.plist, PkgInfo, Localizable.strings, and binary strings have zero commercial or third-party residuals")
     func zeroLegacyBrandResidualsInBuiltAppBundle() async throws {
         let legacyRegex = try NSRegularExpression(
-            pattern: #"openstage|com\.openstage|app\.openstage|openstage://"#,
+            pattern: #"thirdpartywm|com\.example\.thirdparty|app\.thirdparty|thirdparty://|paddle\.com|gumroad|StoreKit|Paywall|LicenseKey|ReceiptValidation"#,
             options: [.caseInsensitive]
         )
 
@@ -365,7 +375,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
         }
     }
 
-    @Test("T2-RENAME-03: Explicit openstage:// and app.openstage.macos:// URLs are rejected with zero state mutation")
+    @Test("T2-RENAME-03: Explicit thirdparty:// and app.thirdparty.macos:// URLs are rejected with zero state mutation")
     func legacyURLSchemesRejectedCleanly() async throws {
         let harness = E2EM8AppHarness(prefix: "t2r03")
         defer { harness.teardown() }
@@ -379,10 +389,10 @@ struct Phase1RenameAndCoexistenceE2ETests {
 
         let router = URLSchemeRouter()
         let legacyInputs: [(String, String)] = [
-            ("openstage://settings/general", "openstage"),
-            ("openstage://stage/next", "openstage"),
-            ("openstage://onboarding", "openstage"),
-            ("app.openstage.macos://open", "app.openstage.macos")
+            ("thirdparty://settings/general", "thirdparty"),
+            ("thirdparty://stage/next", "thirdparty"),
+            ("thirdparty://onboarding", "thirdparty"),
+            ("app.thirdparty.macos://open", "app.thirdparty.macos")
         ]
 
         for (raw, expectedScheme) in legacyInputs {
@@ -399,17 +409,17 @@ struct Phase1RenameAndCoexistenceE2ETests {
         #expect(harness.container.stageManager.activeStageID == baselineActiveStageID)
     }
 
-    @Test("T2-RENAME-04: openstage.lock isolates from sibling openstage.lock and recovers stale lock when ping fails")
+    @Test("T2-RENAME-04: openstage.lock isolates from sibling thirdparty.lock and recovers stale lock when ping fails")
     func singleInstanceLockIsolationAndStaleRecovery() throws {
         let workspace = E2ETempWorkspace(prefix: "t2r04")
         defer { workspace.cleanup() }
 
-        let legacyLockURL = workspace.paths.rootURL.appendingPathComponent("openstage.lock", isDirectory: false)
+        let legacyLockURL = workspace.paths.rootURL.appendingPathComponent("thirdparty.lock", isDirectory: false)
         let legacyLock = DistributedSingleInstanceLock(lockURL: legacyLockURL)
         #expect(legacyLock.tryAcquire() == true)
         defer { legacyLock.release() }
 
-        // Holding openstage.lock must NOT block openstage.lock acquisition.
+        // Holding thirdparty.lock must NOT block openstage.lock acquisition.
         let openStageLock = DistributedSingleInstanceLock(lockURL: workspace.paths.singleInstanceLockURL)
         let transport = FakeSingleInstanceTransport(replyPID: 777)
         let coordinator = SingleInstanceCoordinator(
@@ -454,14 +464,14 @@ struct Phase1RenameAndCoexistenceE2ETests {
         let diagURL = harness.workspace.rootURL.appendingPathComponent("OpenStage-Diagnostics.json")
         #expect(harness.settingsViewModel.exportDiagnosticsReport(to: diagURL) == true)
         let diagText = try String(contentsOf: diagURL, encoding: .utf8)
-        #expect(!diagText.localizedCaseInsensitiveContains("openstage"))
+        #expect(!diagText.localizedCaseInsensitiveContains("paddle.com"))
         #expect(!diagText.contains("sk-openstage-secret-999"))
 
         #expect(harness.handleIncomingURL("openstage://backup/export") == true)
         let defaultBackupURL = harness.paths.rootURL.appendingPathComponent("OpenStage-Backup.json")
         #expect(FileManager.default.fileExists(atPath: defaultBackupURL.path))
         let backupText = try String(contentsOf: defaultBackupURL, encoding: .utf8)
-        #expect(!backupText.localizedCaseInsensitiveContains("openstage"))
+        #expect(!backupText.localizedCaseInsensitiveContains("paddle.com"))
         #expect(!backupText.contains("sk-openstage-secret-999"))
         #expect(!backupText.contains("apiKey"))
     }
@@ -473,7 +483,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
         let result = await AppBundleInstaller.installToApplicationsFolder(language: .english)
         #expect(result.success == false)
         #expect(result.message.contains("OpenStage.app"))
-        #expect(!result.message.localizedCaseInsensitiveContains("openstage"))
+        #expect(!result.message.localizedCaseInsensitiveContains("paddle.com"))
 
         let zhResult = await AppBundleInstaller.installToApplicationsFolder(language: .simplifiedChinese)
         #expect(zhResult.success == false)
@@ -482,7 +492,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
 
     // MARK: - Tier 3: Pairwise Rename & Coexistence (T3-RENAME-PW-01..02)
 
-    @Test("T3-RENAME-PW-01: OpenStage.dmg payload isolation + openstage:// deep-link dispatch vs openstage:// rejection")
+    @Test("T3-RENAME-PW-01: OpenStage.dmg payload isolation + openstage:// deep-link dispatch vs thirdparty:// rejection")
     func dmgPayloadIsolationAndDeepLinkDispatch() async throws {
         try await E2EBundleArtifactLock.withExclusiveAccess {
             #expect(FileManager.default.fileExists(atPath: builtDMGURL.path))
@@ -506,7 +516,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
                     )
                 }
                 #expect(FileManager.default.fileExists(atPath: mountURL.appendingPathComponent("OpenStage.app").path))
-                #expect(!FileManager.default.fileExists(atPath: mountURL.appendingPathComponent("OpenStage.app").path))
+                #expect(!FileManager.default.fileExists(atPath: mountURL.appendingPathComponent("ThirdPartyWM.app").path))
                 let linkTarget = try FileManager.default.destinationOfSymbolicLink(
                     atPath: mountURL.appendingPathComponent("Applications").path
                 )
@@ -517,7 +527,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
                     scratchDir: scratch.root
                 )
                 #expect(E2EDMGVerificationHelper.dataContainsUTF16BE(cdrData, string: "OpenStage.app"))
-                #expect(!E2EDMGVerificationHelper.dataContainsUTF16BE(cdrData, string: "OpenStage.app"))
+                #expect(!E2EDMGVerificationHelper.dataContainsUTF16BE(cdrData, string: "ThirdPartyWM.app"))
                 #expect(E2EDMGVerificationHelper.dataContainsUTF8(cdrData, string: "com.openstage.macos"))
             } else {
                 Issue.record("hdiutil attach failed unexpectedly: \(attachRes.stderr)")
@@ -536,7 +546,7 @@ struct Phase1RenameAndCoexistenceE2ETests {
 
         #expect(harness.handleIncomingURL("openstage://settings/monitors") == true)
         #expect(harness.settingsViewModel.selectedPanel == .monitors)
-        #expect(harness.handleIncomingURL("openstage://stage/create?name=Blocked") == false)
+        #expect(harness.handleIncomingURL("thirdparty://stage/create?name=Blocked") == false)
         #expect(!harness.container.stageManager.stages.contains { $0.name == "Blocked" })
     }
 
@@ -595,8 +605,8 @@ struct Phase1RenameAndCoexistenceE2ETests {
                 try await Task.sleep(for: .milliseconds(150))
             }
             #expect(FileManager.default.fileExists(atPath: savedSetupsDir.path))
-            let legacyAppSupport = smoke.home.appendingPathComponent("Library/Application Support/OpenStage", isDirectory: true)
-            #expect(!FileManager.default.fileExists(atPath: legacyAppSupport.path))
+            let foreignAppSupport = smoke.home.appendingPathComponent("Library/Application Support/ThirdPartyWM", isDirectory: true)
+            #expect(!FileManager.default.fileExists(atPath: foreignAppSupport.path))
 
             let outcome = try await managed.terminateAndAwaitExit(timeoutSeconds: 5.0)
             #expect(outcome.exitedCleanlyOnSIGTERM)

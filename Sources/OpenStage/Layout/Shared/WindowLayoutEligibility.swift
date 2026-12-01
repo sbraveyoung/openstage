@@ -169,7 +169,7 @@ public extension DefaultWindowMode {
         case .native:
             return "Native"
         case .bentoBox:
-            return "Bento Box"
+            return "TileGrid"
         case .tabbedLayout:
             return "Tabbed Layout"
         }

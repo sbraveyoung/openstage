@@ -195,15 +195,43 @@ public final class POSIXFileLock: FileLocking, @unchecked Sendable {
 }
 
 /// Write-ahead crash-recovery journal for stashed windows, coordinated with a `FileLocking` lease.
+/// Maintains a thread-safe in-memory cache (invalidated automatically when the on-disk file stamp changes)
+/// and optionally coalesces disk flushes onto a background serial queue so UI/AX callers never block on `F_FULLFSYNC`.
 public final class WindowStashJournal: @unchecked Sendable {
+    private struct FileStamp: Equatable, Sendable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private enum CachedOutcome: Sendable {
+        case loaded(WindowStashJournalRecord)
+        case missing
+        case quarantined(quarantineURL: URL, reason: String)
+    }
+
+    private struct CacheState: Sendable {
+        var hasLoaded: Bool = false
+        var cachedOutcome: CachedOutcome = .missing
+        var fileStamp: FileStamp?
+        var latestGeneration: UInt64 = 0
+        var writtenGeneration: UInt64 = 0
+        var pendingRecordForDisk: WindowStashJournalRecord?
+    }
+
     public let journalURL: URL
     public let lockURL: URL
     public let durableFile: DurableFile
     public let fileLock: any FileLocking
     public let ownerPID: Int32
     public let sessionID: UUID
+    public let asyncWriteQueueEnabled: Bool
     private let now: @Sendable () -> Date
     private let ioLock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    private let diskWriteLock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private let writeQueue = DispatchQueue(label: "com.openstage.persistence.stash", qos: .utility)
 
     public init(
         journalURL: URL,
@@ -212,6 +240,7 @@ public final class WindowStashJournal: @unchecked Sendable {
         fileLock: (any FileLocking)? = nil,
         ownerPID: Int32 = ProcessInfo.processInfo.processIdentifier,
         sessionID: UUID = UUID(),
+        asyncWriteQueueEnabled: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.journalURL = journalURL
@@ -220,6 +249,7 @@ public final class WindowStashJournal: @unchecked Sendable {
         self.fileLock = fileLock ?? POSIXFileLock(lockURL: lockURL)
         self.ownerPID = ownerPID
         self.sessionID = sessionID
+        self.asyncWriteQueueEnabled = asyncWriteQueueEnabled
         self.now = now
     }
 
@@ -229,6 +259,7 @@ public final class WindowStashJournal: @unchecked Sendable {
         fileLock: (any FileLocking)? = nil,
         ownerPID: Int32 = ProcessInfo.processInfo.processIdentifier,
         sessionID: UUID = UUID(),
+        asyncWriteQueueEnabled: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.init(
@@ -238,6 +269,7 @@ public final class WindowStashJournal: @unchecked Sendable {
             fileLock: fileLock,
             ownerPID: ownerPID,
             sessionID: sessionID,
+            asyncWriteQueueEnabled: asyncWriteQueueEnabled,
             now: now
         )
     }
@@ -262,12 +294,64 @@ public final class WindowStashJournal: @unchecked Sendable {
         try fileLock.isLockedByAnotherProcess()
     }
 
+    /// Drains any pending coalesced background writes synchronously onto disk.
+    public func flushPendingWrites() {
+        guard asyncWriteQueueEnabled else { return }
+        writeQueue.sync {
+            flushPendingWriteWork()
+        }
+    }
+
+    /// Fast O(1) lookup of currently cached stashed window IDs without repeating JSON/ISO8601 decoding.
+    public func cachedStashedWindowIDs() -> Set<WindowID> {
+        let entries = (try? pendingRescueEntries()) ?? []
+        return Set(entries.map(\.windowID))
+    }
+
     public func readJournalWithOutcome() throws -> DurableReadOutcome<WindowStashJournalRecord> {
-        try ioLock.withLock { _ in
-            try durableFile.readMigratableOrQuarantineWithOutcome(
-                WindowStashJournalRecord.self,
-                from: journalURL
-            )
+        let currentStamp = Self.currentFileStamp(at: journalURL)
+        if let cached = cacheLock.withLock({ state -> DurableReadOutcome<WindowStashJournalRecord>? in
+            guard state.hasLoaded else { return nil }
+            let hasPendingAsync = state.pendingRecordForDisk != nil && state.latestGeneration > state.writtenGeneration
+            if hasPendingAsync || state.fileStamp == currentStamp {
+                switch state.cachedOutcome {
+                case let .loaded(record):
+                    return .loaded(record)
+                case .missing:
+                    return .missing
+                case let .quarantined(url, reason):
+                    return .quarantined(quarantineURL: url, reason: reason)
+                }
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        return try ioLock.withLock { _ in
+            try diskWriteLock.withLock { _ in
+                let stampBeforeRead = Self.currentFileStamp(at: journalURL)
+                let outcome = try durableFile.readMigratableOrQuarantineWithOutcome(
+                    WindowStashJournalRecord.self,
+                    from: journalURL
+                )
+                let stampAfterRead = Self.currentFileStamp(at: journalURL)
+                cacheLock.withLock { state in
+                    state.hasLoaded = true
+                    switch outcome {
+                    case let .loaded(record):
+                        state.cachedOutcome = .loaded(record)
+                        state.fileStamp = stampAfterRead ?? stampBeforeRead
+                    case .missing:
+                        state.cachedOutcome = .missing
+                        state.fileStamp = nil
+                    case let .quarantined(quarantineURL, reason):
+                        state.cachedOutcome = .quarantined(quarantineURL: quarantineURL, reason: reason)
+                        state.fileStamp = nil
+                    }
+                }
+                return outcome
+            }
         }
     }
 
@@ -311,7 +395,7 @@ public final class WindowStashJournal: @unchecked Sendable {
             record.stashMethod = method
             record.entries = entriesByWindowID.values.sorted { $0.windowID.rawValue < $1.windowID.rawValue }
 
-            try durableFile.writeAtomically(record, to: journalURL)
+            try persistRecordUnlocked(record)
         }
     }
 
@@ -325,7 +409,7 @@ public final class WindowStashJournal: @unchecked Sendable {
             if record.entries.isEmpty {
                 record.stashSpaceID = nil
             }
-            try durableFile.writeAtomically(record, to: journalURL)
+            try persistRecordUnlocked(record)
         }
     }
 
@@ -349,7 +433,7 @@ public final class WindowStashJournal: @unchecked Sendable {
                 record.entries[idx].displayUUID = displayUUID
             }
             record.updatedAt = now()
-            try durableFile.writeAtomically(record, to: journalURL)
+            try persistRecordUnlocked(record)
         }
     }
 
@@ -363,20 +447,133 @@ public final class WindowStashJournal: @unchecked Sendable {
                 stashMethod: .privateSpace,
                 entries: []
             )
-            try durableFile.writeAtomically(cleared, to: journalURL)
+            try persistRecordUnlocked(cleared)
         }
     }
 
     private func readRecordUnlocked() throws -> WindowStashJournalRecord? {
-        let outcome = try durableFile.readMigratableOrQuarantineWithOutcome(
-            WindowStashJournalRecord.self,
-            from: journalURL
-        )
+        let currentStamp = Self.currentFileStamp(at: journalURL)
+        if let cached = cacheLock.withLock({ state -> WindowStashJournalRecord?? in
+            guard state.hasLoaded else { return nil }
+            let hasPendingAsync = state.pendingRecordForDisk != nil && state.latestGeneration > state.writtenGeneration
+            if hasPendingAsync || state.fileStamp == currentStamp {
+                if case let .loaded(record) = state.cachedOutcome {
+                    return .some(record)
+                }
+                return .some(nil)
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let outcome = try diskWriteLock.withLock { _ in
+            try durableFile.readMigratableOrQuarantineWithOutcome(
+                WindowStashJournalRecord.self,
+                from: journalURL
+            )
+        }
+        let stampAfter = Self.currentFileStamp(at: journalURL)
+        cacheLock.withLock { state in
+            state.hasLoaded = true
+            switch outcome {
+            case let .loaded(record):
+                state.cachedOutcome = .loaded(record)
+                state.fileStamp = stampAfter
+            case .missing:
+                state.cachedOutcome = .missing
+                state.fileStamp = nil
+            case let .quarantined(quarantineURL, reason):
+                state.cachedOutcome = .quarantined(quarantineURL: quarantineURL, reason: reason)
+                state.fileStamp = nil
+            }
+        }
         switch outcome {
         case let .loaded(record):
             return record
         case .missing, .quarantined:
             return nil
         }
+    }
+
+    private func persistRecordUnlocked(_ record: WindowStashJournalRecord) throws {
+        if asyncWriteQueueEnabled {
+            cacheLock.withLock { state in
+                state.hasLoaded = true
+                state.cachedOutcome = .loaded(record)
+                state.latestGeneration &+= 1
+                state.pendingRecordForDisk = record
+            }
+            writeQueue.async { [weak self] in
+                self?.flushPendingWriteWork()
+            }
+            return
+        }
+
+        try diskWriteLock.withLock { _ in
+            try durableFile.writeAtomically(record, to: journalURL)
+        }
+        let newStamp = Self.currentFileStamp(at: journalURL)
+        cacheLock.withLock { state in
+            state.hasLoaded = true
+            state.cachedOutcome = .loaded(record)
+            state.fileStamp = newStamp
+            state.latestGeneration &+= 1
+            state.writtenGeneration = state.latestGeneration
+            state.pendingRecordForDisk = nil
+        }
+    }
+
+    private func flushPendingWriteWork() {
+        while true {
+            let nextWork = cacheLock.withLock { state -> (record: WindowStashJournalRecord, generation: UInt64)? in
+                guard state.latestGeneration > state.writtenGeneration,
+                      let pending = state.pendingRecordForDisk else {
+                    return nil
+                }
+                return (pending, state.latestGeneration)
+            }
+            guard let nextWork else { return }
+
+            do {
+                try diskWriteLock.withLock { _ in
+                    try durableFile.writeAtomically(nextWork.record, to: journalURL)
+                }
+                let newStamp = Self.currentFileStamp(at: journalURL)
+                cacheLock.withLock { state in
+                    if nextWork.generation > state.writtenGeneration {
+                        state.writtenGeneration = nextWork.generation
+                    }
+                    if state.latestGeneration == nextWork.generation {
+                        state.pendingRecordForDisk = nil
+                        state.fileStamp = newStamp
+                    }
+                }
+            } catch {
+                // Retry or settle writtenGeneration so shutdown flush cannot spin forever on a bad path.
+                cacheLock.withLock { state in
+                    if nextWork.generation > state.writtenGeneration {
+                        state.writtenGeneration = nextWork.generation
+                    }
+                    if state.latestGeneration == nextWork.generation {
+                        state.pendingRecordForDisk = nil
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    private static func currentFileStamp(at url: URL) -> FileStamp? {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            return nil
+        }
+        return FileStamp(
+            inode: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
     }
 }

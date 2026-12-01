@@ -53,6 +53,18 @@ public protocol WorkspaceAppLaunching: Sendable {
 }
 
 /// Errors thrown by `LiveWorkspaceAppLauncher` or `WorkspaceRestoreEngine`.
+public enum WorkspaceRestoreError: Error, Sendable, Equatable, LocalizedError {
+    case alreadyRestoring
+
+    public var errorDescription: String? {
+        switch self {
+        case .alreadyRestoring:
+            return "A workspace restore operation is already in progress."
+        }
+    }
+}
+
+/// Errors thrown by `LiveWorkspaceAppLauncher` or `WorkspaceRestoreEngine`.
 public enum WorkspaceRestoreEngineError: Error, Sendable, Equatable, LocalizedError {
     case applicationNotFound(bundleID: String)
     case launchFailed(bundleID: String, reason: String)
@@ -367,6 +379,9 @@ public final class WorkspaceRestoreEngine {
         _ setup: SavedSetupRecord,
         missingDisplayPolicyOverride: MissingDisplayPolicy? = nil
     ) async throws -> WorkspaceRestoreResult {
+        guard !isRestoring else {
+            throw WorkspaceRestoreError.alreadyRestoring
+        }
         isRestoring = true
         defer { isRestoring = false }
 
@@ -382,13 +397,37 @@ public final class WorkspaceRestoreEngine {
         hasPendingDeferredFrameRestore = false
 
         // 1. Capture pre-restore snapshot for Undo.
+        let connectedMonitors = topologyProvider.connectedMonitors()
+        let displayBounds = connectedMonitors.map(\.frame)
         let preStoreSnapshot = stageCoordinator.stageStore.currentSnapshot()
+        var persistedFrameByID: [WindowID: PersistedRect] = [:]
+        for stage in preStoreSnapshot.stages where stage.id != preStoreSnapshot.activeStageID {
+            for rec in stage.windows {
+                if let frame = rec.lastKnownFrame {
+                    persistedFrameByID[rec.windowID] = frame
+                }
+            }
+        }
+        if let activeID = preStoreSnapshot.activeStageID,
+           let activeRecord = preStoreSnapshot.stages.first(where: { $0.id == activeID }) {
+            for rec in activeRecord.windows {
+                if let frame = rec.lastKnownFrame {
+                    persistedFrameByID[rec.windowID] = frame
+                }
+            }
+        }
         let liveBefore = windowTracker.windows
         var preFrames: [WindowID: CGRect] = [:]
         var preDisplays: [WindowID: String] = [:]
         var prePIDs: [WindowID: pid_t] = [:]
         for win in liveBefore {
-            preFrames[win.windowID] = win.frame
+            let isStashedOrParked = stageCoordinator.isWindowStashedOrHidden(win.windowID)
+                || (!displayBounds.isEmpty && LiveWindowFrameParker.isFrameCornerParked(win.frame, in: displayBounds))
+            if isStashedOrParked, let persisted = persistedFrameByID[win.windowID] {
+                preFrames[win.windowID] = persisted.cgRect
+            } else {
+                preFrames[win.windowID] = win.frame
+            }
             if let key = win.displayStableKey {
                 preDisplays[win.windowID] = key
             }
@@ -411,7 +450,6 @@ public final class WorkspaceRestoreEngine {
         let undoTransaction = SavedSetupUndoTransaction(snapshot: undoSnapshot)
 
         // 2. Resolve display topology & MissingDisplayPolicy for each SavedSetupStageRecord.
-        let connectedMonitors = topologyProvider.connectedMonitors()
         let effectivePolicy = missingDisplayPolicyOverride ?? setup.missingDisplayPolicy
 
         struct ResolvedStagePlan {
@@ -545,6 +583,7 @@ public final class WorkspaceRestoreEngine {
                     break
                 }
             }
+            try Task.checkCancellation()
         }
 
         // 4. Browser tab restoration across resolved stages.
@@ -554,6 +593,30 @@ public final class WorkspaceRestoreEngine {
             if !tabGroups.isEmpty {
                 emitProgress(setupID: setup.id, setupName: setup.name, phase: .restoringBrowserTabs, fraction: 0.55)
                 browserOutcomes = await browserScripting.restoreTabs(tabGroups, activate: false)
+                try Task.checkCancellation()
+                let openedBundles = Set(
+                    browserOutcomes.compactMap { outcome -> String? in
+                        guard case let .restored(bundleID, _, tabCount) = outcome, tabCount > 0 else {
+                            return nil
+                        }
+                        return bundleID.lowercased()
+                    }
+                )
+                if !openedBundles.isEmpty && configuration.appReadinessTimeoutSeconds > 0 {
+                    let pollDelay = min(configuration.readinessPollInterval, .milliseconds(80))
+                    for _ in 0..<3 {
+                        let liveBundles = Set(
+                            windowTracker.windows
+                                .compactMap(\.bundleIdentifier)
+                                .map { $0.lowercased() }
+                        )
+                        if openedBundles.isSubset(of: liveBundles) {
+                            break
+                        }
+                        try? await sleep(pollDelay)
+                        try Task.checkCancellation()
+                    }
+                }
             }
         }
 

@@ -266,6 +266,7 @@ public final class BSPResizeGhostOverlayController {
                 )
                 created.ignoresMouseEvents = true
                 created.level = .floating
+                created.collectionBehavior = [.ignoresCycle, .transient]
                 let hostingView = NSHostingView(rootView: BSPResizeGhostView(model: model))
                 hostingView.sizingOptions = []
                 created.setGlassContent(hostingView)

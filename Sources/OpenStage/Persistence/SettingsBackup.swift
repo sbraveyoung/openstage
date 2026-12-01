@@ -295,6 +295,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
     public var bentoTabBarPlacementRaw: String
     public var bentoAutoHideTabBar: Bool
     public var bentoHideSingleWindowTabBar: Bool
+    public var bentoSinglePaneVerticalTabs: Bool
     public var bentoTabWidthStyleRaw: String
     public var bentoTabTintModeRaw: String
     public var bentoActiveTabTextColorRaw: String
@@ -314,6 +315,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         case bentoAppearanceStyleRaw, bentoPanePadding, bentoTabBarPadding
         case bentoPaneOpacity, bentoTabBarOpacity, bentoTabBarWidth, bentoIconRailWidth
         case bentoTabBarDisplayModeRaw, bentoTabBarPlacementRaw, bentoAutoHideTabBar, bentoHideSingleWindowTabBar
+        case bentoSinglePaneVerticalTabs
         case bentoTabWidthStyleRaw, bentoTabTintModeRaw
         case bentoActiveTabTextColorRaw, bentoInactiveTabTextColorRaw
         case tabStackNewWindowPlacementRaw, tabStackAdjacentDirectionRaw
@@ -339,7 +341,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         let bentoShowEmptyPaneCloseButton = try c.decodeIfPresent(Bool.self, forKey: .bentoShowEmptyPaneCloseButton) ?? true
         let bentoAppearanceStyleRaw = try c.decodeIfPresent(String.self, forKey: .bentoAppearanceStyleRaw) ?? "compact"
         let bentoPanePadding = try c.decodeIfPresent(Double.self, forKey: .bentoPanePadding) ?? 0
-        let bentoTabBarPadding = try c.decodeIfPresent(Double.self, forKey: .bentoTabBarPadding) ?? 4
+        let bentoTabBarPadding = try c.decodeIfPresent(Double.self, forKey: .bentoTabBarPadding) ?? 0
         let bentoPaneOpacity = try c.decodeIfPresent(Double.self, forKey: .bentoPaneOpacity) ?? 1.0
         let bentoTabBarOpacity = try c.decodeIfPresent(Double.self, forKey: .bentoTabBarOpacity) ?? 0.85
         let bentoTabBarWidth = try c.decodeIfPresent(Double.self, forKey: .bentoTabBarWidth) ?? 180
@@ -348,6 +350,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         let bentoTabBarPlacementRaw = try c.decodeIfPresent(String.self, forKey: .bentoTabBarPlacementRaw) ?? "top"
         let bentoAutoHideTabBar = try c.decodeIfPresent(Bool.self, forKey: .bentoAutoHideTabBar) ?? false
         let bentoHideSingleWindowTabBar = try c.decodeIfPresent(Bool.self, forKey: .bentoHideSingleWindowTabBar) ?? false
+        let bentoSinglePaneVerticalTabs = try c.decodeIfPresent(Bool.self, forKey: .bentoSinglePaneVerticalTabs) ?? false
         let bentoTabWidthStyleRaw = try c.decodeIfPresent(String.self, forKey: .bentoTabWidthStyleRaw) ?? "wide"
         let bentoTabTintModeRaw = try c.decodeIfPresent(String.self, forKey: .bentoTabTintModeRaw) ?? "accent"
         let bentoActiveTabTextColorRaw = try c.decodeIfPresent(String.self, forKey: .bentoActiveTabTextColorRaw) ?? "primary"
@@ -386,6 +389,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
             bentoTabBarPlacementRaw: bentoTabBarPlacementRaw,
             bentoAutoHideTabBar: bentoAutoHideTabBar,
             bentoHideSingleWindowTabBar: bentoHideSingleWindowTabBar,
+            bentoSinglePaneVerticalTabs: bentoSinglePaneVerticalTabs,
             bentoTabWidthStyleRaw: bentoTabWidthStyleRaw,
             bentoTabTintModeRaw: bentoTabTintModeRaw,
             bentoActiveTabTextColorRaw: bentoActiveTabTextColorRaw,
@@ -417,7 +421,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         bentoShowEmptyPaneCloseButton: Bool = true,
         bentoAppearanceStyleRaw: String = "compact",
         bentoPanePadding: Double = 0,
-        bentoTabBarPadding: Double = 4,
+        bentoTabBarPadding: Double = 0,
         bentoPaneOpacity: Double = 1.0,
         bentoTabBarOpacity: Double = 0.85,
         bentoTabBarWidth: Double = 180,
@@ -426,6 +430,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         bentoTabBarPlacementRaw: String = "top",
         bentoAutoHideTabBar: Bool = false,
         bentoHideSingleWindowTabBar: Bool = false,
+        bentoSinglePaneVerticalTabs: Bool = false,
         bentoTabWidthStyleRaw: String = "wide",
         bentoTabTintModeRaw: String = "accent",
         bentoActiveTabTextColorRaw: String = "primary",
@@ -454,7 +459,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         self.bentoShowEmptyPaneCloseButton = bentoShowEmptyPaneCloseButton
         self.bentoAppearanceStyleRaw = bentoAppearanceStyleRaw
         self.bentoPanePadding = bentoPanePadding.isFinite ? max(0, bentoPanePadding) : 0
-        self.bentoTabBarPadding = bentoTabBarPadding.isFinite ? max(0, bentoTabBarPadding) : 4
+        self.bentoTabBarPadding = bentoTabBarPadding.isFinite ? max(0, bentoTabBarPadding) : 0
         self.bentoPaneOpacity = bentoPaneOpacity.isFinite ? min(max(0.1, bentoPaneOpacity), 1.0) : 1.0
         self.bentoTabBarOpacity = bentoTabBarOpacity.isFinite ? min(max(0.1, bentoTabBarOpacity), 1.0) : 0.85
         self.bentoTabBarWidth = bentoTabBarWidth.isFinite ? min(max(140, bentoTabBarWidth), 320) : 180
@@ -463,6 +468,7 @@ public struct TilingConfigRecord: Codable, Sendable, Equatable {
         self.bentoTabBarPlacementRaw = bentoTabBarPlacementRaw
         self.bentoAutoHideTabBar = bentoAutoHideTabBar
         self.bentoHideSingleWindowTabBar = bentoHideSingleWindowTabBar
+        self.bentoSinglePaneVerticalTabs = bentoSinglePaneVerticalTabs
         self.bentoTabWidthStyleRaw = bentoTabWidthStyleRaw
         self.bentoTabTintModeRaw = bentoTabTintModeRaw
         self.bentoActiveTabTextColorRaw = bentoActiveTabTextColorRaw

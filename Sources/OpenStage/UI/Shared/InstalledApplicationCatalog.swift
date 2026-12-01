@@ -281,6 +281,7 @@ public struct EditableBentoPresetBSPCanvas: View {
                                             .buttonStyle(.bordered)
                                             .controlSize(.mini)
                                             .help(L10n.string("settings.bento_box.split_horizontal", fallback: "Split Left / Right"))
+                                            .accessibilityLabel(Text(L10n.string("settings.bento_box.split_horizontal", fallback: "Split Left / Right")))
 
                                             Button {
                                                 onSplitPane(pane.id, .vertical)
@@ -291,6 +292,7 @@ public struct EditableBentoPresetBSPCanvas: View {
                                             .buttonStyle(.bordered)
                                             .controlSize(.mini)
                                             .help(L10n.string("settings.bento_box.split_vertical", fallback: "Split Top / Bottom"))
+                                            .accessibilityLabel(Text(L10n.string("settings.bento_box.split_vertical", fallback: "Split Top / Bottom")))
                                         }
                                         if let onRemovePane, preset.rootNode.paneCount > 1 {
                                             Button(role: .destructive) {
@@ -302,6 +304,7 @@ public struct EditableBentoPresetBSPCanvas: View {
                                             .buttonStyle(.bordered)
                                             .controlSize(.mini)
                                             .help(L10n.string("settings.bento_box.remove_pane", fallback: "Remove Pane"))
+                                            .accessibilityLabel(Text(L10n.string("settings.bento_box.remove_pane", fallback: "Remove Pane")))
                                         }
                                     }
                                     .padding(.top, 2)

@@ -273,6 +273,8 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
 
     private let symbols: ResolvedSymbols
     private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let lifecycleLock = NSLock()
+    private let callbackToken: UInt
 
     public init(frameworkPath: String = LiveMultitouchSupportBridge.frameworkPath) {
         let handle = dlopen(frameworkPath, RTLD_LAZY)
@@ -292,13 +294,13 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
             deviceStop: resolve("MTDeviceStop", as: MTDeviceStopFn.self),
             getDeviceID: resolve("MTDeviceGetDeviceID", as: MTDeviceGetDeviceIDFn.self)
         )
+        self.callbackToken = MultitouchBridgeCallbackRegistry.allocateToken()
+        MultitouchBridgeCallbackRegistry.bind(self, to: self.callbackToken)
     }
 
     deinit {
+        MultitouchBridgeCallbackRegistry.unregister(callbackToken)
         stopMonitoring()
-        if let handle = symbols.handle {
-            dlclose(handle)
-        }
     }
 
     public var isFrameworkAvailable: Bool {
@@ -314,7 +316,10 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
             throw MultitouchBridgeError.missingRequiredSymbols
         }
 
-        stopMonitoring()
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        stopMonitoringLocked()
         lock.withLock { state in
             state.handler = handler
             state.isMonitoring = true
@@ -326,6 +331,12 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
     }
 
     public func stopMonitoring() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        stopMonitoringLocked()
+    }
+
+    private func stopMonitoringLocked() {
         let devicesToDetach = lock.withLock { state -> [SendableMTDeviceRef] in
             let existing = state.attachedDevices
             state.attachedDevices.removeAll()
@@ -342,6 +353,9 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
 
     @discardableResult
     public func refreshDevices() -> Int {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
         let shouldReattach = lock.withLock { $0.isMonitoring }
         guard shouldReattach else { return 0 }
 
@@ -358,7 +372,7 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
         let discovered = discoverDevices()
         guard !discovered.isEmpty else { return 0 }
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let refcon = UnsafeMutableRawPointer(bitPattern: callbackToken)
         var attached: [SendableMTDeviceRef] = []
 
         for device in discovered {
@@ -469,12 +483,46 @@ public final class LiveMultitouchSupportBridge: MultitouchFrameProviding, @unche
     }
 }
 
-private enum LegacyMultitouchBridgeRegistry {
-    private static let lock = OSAllocatedUnfairLock<WeakBridgeBox>(initialState: WeakBridgeBox())
-
-    private final class WeakBridgeBox: @unchecked Sendable {
-        weak var target: LiveMultitouchSupportBridge?
+private final class WeakMultitouchBridgeBox: @unchecked Sendable {
+    weak var target: LiveMultitouchSupportBridge?
+    init(_ target: LiveMultitouchSupportBridge? = nil) {
+        self.target = target
     }
+}
+
+private enum MultitouchBridgeCallbackRegistry {
+    private struct State {
+        var nextToken: UInt = 1
+        var bridges: [UInt: WeakMultitouchBridgeBox] = [:]
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: State())
+
+    static func allocateToken() -> UInt {
+        lock.withLock { state in
+            let token = state.nextToken
+            state.nextToken &+= 1
+            if state.nextToken == 0 { state.nextToken = 1 }
+            return token
+        }
+    }
+
+    static func bind(_ bridge: LiveMultitouchSupportBridge, to token: UInt) {
+        let box = WeakMultitouchBridgeBox(bridge)
+        lock.withLock { $0.bridges[token] = box }
+    }
+
+    static func unregister(_ token: UInt) {
+        lock.withLock { _ = $0.bridges.removeValue(forKey: token) }
+    }
+
+    static func bridge(for token: UInt) -> LiveMultitouchSupportBridge? {
+        lock.withLock { $0.bridges[token]?.target }
+    }
+}
+
+private enum LegacyMultitouchBridgeRegistry {
+    private static let lock = OSAllocatedUnfairLock<WeakMultitouchBridgeBox>(initialState: WeakMultitouchBridgeBox())
 
     static func setFallbackTarget(_ bridge: LiveMultitouchSupportBridge) {
         lock.withLock { $0.target = bridge }
@@ -494,7 +542,8 @@ private func multitouchContactFrameCallbackWithRefcon(
     refcon: UnsafeMutableRawPointer?
 ) -> Int32 {
     guard let refcon else { return 0 }
-    let bridge = Unmanaged<LiveMultitouchSupportBridge>.fromOpaque(refcon).takeUnretainedValue()
+    let token = UInt(bitPattern: refcon)
+    guard let bridge = MultitouchBridgeCallbackRegistry.bridge(for: token) else { return 0 }
     bridge.handleRawFrame(
         devicePtr: device,
         touchesPtr: touches,

@@ -14,6 +14,7 @@ public final class SettingsViewModel {
     public var selectedPanel: SettingsPanelID
     public var selectedAppsTab: AppsSettingsTab = .routing
     public var isWindowPinnedOnTop: Bool = false
+    public var isSettingsWindowPresented: Bool = false
     public var searchText: String = ""
     public var statusMessage: String?
     public var errorMessage: String?
@@ -741,6 +742,12 @@ public final class SettingsViewModel {
         callbacks.onSwitcherPreferencesChanged?()
     }
 
+    public func setSwitcherDefaultScope(_ scope: SwitcherDefaultScope) {
+        preferencesStore.switcherDefaultScope = scope
+        switcherController.preferActiveAppDefaultScope = (scope == .activeApp)
+        callbacks.onSwitcherPreferencesChanged?()
+    }
+
     public func setSwitcherInterceptionEnabled(_ enabled: Bool) {
         preferencesStore.switcherInterceptionEnabled = enabled
         if let onSwitcherPreferencesChanged = callbacks.onSwitcherPreferencesChanged {
@@ -1178,12 +1185,17 @@ public final class SettingsViewModel {
             return false
         }
 
+        let draftKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey: String?
-        do {
-            apiKey = try byoAITransport.loadAPIKey(for: activeAIProvider)
-        } catch {
-            aiConnectionTestMessage = error.localizedDescription
-            return false
+        if !draftKey.isEmpty {
+            apiKey = draftKey
+        } else {
+            do {
+                apiKey = try byoAITransport.loadAPIKey(for: activeAIProvider)
+            } catch {
+                aiConnectionTestMessage = error.localizedDescription
+                return false
+            }
         }
 
         if apiKey == nil {
@@ -1196,40 +1208,14 @@ public final class SettingsViewModel {
             }
         }
 
-        var urlRequest = URLRequest(url: endpointURL)
-        urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = min(15.0, byoAITransport.requestTimeoutSeconds)
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let payload: [String: Any]
-        switch activeAIProvider {
-        case .openAI, .openAICompatible:
-            if let apiKey {
-                urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            }
-            if BYOAIStagingTransport.isResponsesEndpoint(endpointURL) {
-                payload = ["model": model, "input": "ping", "max_output_tokens": 1]
-            } else {
-                payload = [
-                    "model": model,
-                    "max_tokens": 1,
-                    "messages": [["role": "user", "content": "ping"]]
-                ]
-            }
-        case .anthropic:
-            if let apiKey {
-                urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-            }
-            urlRequest.setValue(BYOAIStagingTransport.defaultAnthropicVersion, forHTTPHeaderField: "anthropic-version")
-            payload = [
-                "model": model,
-                "max_tokens": 1,
-                "messages": [["role": "user", "content": "ping"]]
-            ]
-        }
-
         do {
-            urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+            let urlRequest = try BYOAIStagingTransport.makeConnectionTestURLRequest(
+                provider: activeAIProvider,
+                endpointURL: endpointURL,
+                model: model,
+                apiKey: apiKey,
+                timeoutSeconds: min(15.0, byoAITransport.requestTimeoutSeconds)
+            )
             let (_, response) = try await byoAITransport.httpTransport.data(for: urlRequest)
             guard let httpResponse = response as? HTTPURLResponse else {
                 aiConnectionTestMessage = L10n.string("settings.ai_staging.test_invalid_response", language: language)
@@ -1696,7 +1682,7 @@ public final class SettingsViewModel {
                 format: L10n.string(
                     "settings.shortcuts.conflict_snapwheel",
                     language: preferencesStore.languageOverride,
-                    fallback: "Conflicts with %@ (SnapWheel trigger)."
+                    fallback: "Conflicts with %@ (SnapDeck trigger)."
                 ),
                 label
             )
@@ -1924,43 +1910,132 @@ public enum AppBundleInstaller {
         }
         let destinationURL = URL(fileURLWithPath: "/Applications/\(sourceURL.lastPathComponent)")
         let bundleID = Bundle.main.bundleIdentifier ?? "com.openstage.macos"
+        let outcome = await installBundleOutcome(
+            from: sourceURL,
+            to: destinationURL,
+            bundleID: bundleID,
+            runPostInstallTools: true,
+            language: language
+        )
+        if outcome.didInstall {
+            NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
+        }
+        return (outcome.success, outcome.message)
+    }
 
-        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+    public static func installBundle(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        bundleID: String = Bundle.main.bundleIdentifier ?? "com.openstage.macos",
+        runPostInstallTools: Bool = true,
+        language: AppLanguage
+    ) async -> (success: Bool, message: String) {
+        let outcome = await installBundleOutcome(
+            from: sourceURL,
+            to: destinationURL,
+            bundleID: bundleID,
+            runPostInstallTools: runPostInstallTools,
+            language: language
+        )
+        return (outcome.success, outcome.message)
+    }
+
+    private static func installBundleOutcome(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        bundleID: String,
+        runPostInstallTools: Bool,
+        language: AppLanguage
+    ) async -> (success: Bool, message: String, didInstall: Bool) {
+        let canonicalSource = sourceURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let canonicalDestination = destinationURL.standardizedFileURL.resolvingSymlinksInPath().path
+        if canonicalSource == canonicalDestination {
+            return (
+                true,
+                L10n.string("settings.permissions.install_applications_already_installed", language: language),
+                false
+            )
+        }
+
+        let stagingURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destinationURL.lastPathComponent).install-\(UUID().uuidString)")
+
+        let copyStageResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 let fm = FileManager.default
-                if fm.fileExists(atPath: destinationURL.path) {
-                    try fm.removeItem(at: destinationURL)
+                if fm.fileExists(atPath: stagingURL.path) {
+                    try fm.removeItem(at: stagingURL)
                 }
-                try fm.copyItem(at: sourceURL, to: destinationURL)
+                try fm.copyItem(at: sourceURL, to: stagingURL)
+                return .success(())
+            } catch {
+                try? FileManager.default.removeItem(at: stagingURL)
+                return .failure(error)
+            }
+        }.value
 
-                let xattr = Process()
-                xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-                xattr.arguments = ["-cr", destinationURL.path]
-                xattr.standardOutput = Pipe()
-                xattr.standardError = Pipe()
-                try? xattr.run()
-                xattr.waitUntilExit()
+        if case let .failure(error) = copyStageResult {
+            return (false, error.localizedDescription, false)
+        }
 
-                let tccReset = Process()
-                tccReset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-                tccReset.arguments = ["reset", "ScreenCapture", bundleID]
-                tccReset.standardOutput = Pipe()
-                tccReset.standardError = Pipe()
-                try? tccReset.run()
-                tccReset.waitUntilExit()
+        if runPostInstallTools {
+            await runProcessAsync(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xattr"),
+                arguments: ["-cr", stagingURL.path]
+            )
+        }
 
+        let swapResult: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: stagingURL) }
+            do {
+                if fm.fileExists(atPath: destinationURL.path) {
+                    _ = try fm.replaceItemAt(
+                        destinationURL,
+                        withItemAt: stagingURL,
+                        backupItemName: nil,
+                        options: []
+                    )
+                } else {
+                    try fm.moveItem(at: stagingURL, to: destinationURL)
+                }
                 return .success(())
             } catch {
                 return .failure(error)
             }
         }.value
 
-        switch result {
-        case .success:
-            NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
-            return (true, L10n.string("settings.permissions.install_applications_success", language: language))
-        case let .failure(error):
-            return (false, error.localizedDescription)
+        if case let .failure(error) = swapResult {
+            return (false, error.localizedDescription, false)
+        }
+
+        if runPostInstallTools {
+            await runProcessAsync(
+                executableURL: URL(fileURLWithPath: "/usr/bin/tccutil"),
+                arguments: ["reset", "ScreenCapture", bundleID]
+            )
+        }
+
+        return (true, L10n.string("settings.permissions.install_applications_success", language: language), true)
+    }
+
+    private static func runProcessAsync(executableURL: URL, arguments: [String]) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let process = Process()
+            process.executableURL = executableURL
+            process.arguments = arguments
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            process.terminationHandler = { _ in
+                continuation.resume()
+            }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume()
+            }
         }
     }
 }

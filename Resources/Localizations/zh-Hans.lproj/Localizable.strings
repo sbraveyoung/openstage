@@ -23,7 +23,7 @@
 "menubar.new_stage" = "新建 Stage";
 "menubar.open_settings" = "设置…";
 "menubar.quit" = "退出 OpenStage";
-"menubar.toggle_stages_bar" = "切换 Stages 侧边栏";
+"menubar.toggle_stages_bar" = "切换工作台栏";
 "stagesbar.empty_stage" = "暂无窗口";
 "stagesbar.title" = "Stages";
 "switcher.search_placeholder" = "搜索窗口、应用或 Stage…";
@@ -36,7 +36,7 @@
 "tcc.automation.title" = "自动化 (Apple Events)";
 "tcc.automation.description" = "可选权限，用于保存并恢复 7 款主流浏览器的打开标签页。";
 "tcc.screen_recording.title" = "屏幕录制";
-"tcc.screen_recording.description" = "建议开启，用于在窗口切换器和 Stages 侧边栏中显示实时缩略图。";
+"tcc.screen_recording.description" = "建议开启，用于在窗口切换器和工作台栏中显示实时缩略图。";
 "tcc.status.denied" = "已拒绝";
 "tcc.status.granted" = "已授权";
 "tcc.status.not_determined" = "未授权";
@@ -47,15 +47,15 @@
 /* Onboarding */
 "onboarding.title" = "欢迎使用 OpenStage";
 "onboarding.step.welcome.title" = "欢迎";
-"onboarding.step.welcome.subtitle" = "通过独立 Stage、BSP 与 Bento 平铺、SnapWheel 轮盘与工作区高效管理您的 Mac 窗口。";
+"onboarding.step.welcome.subtitle" = "通过独立工作台、BSP 与分格平铺、快捷面板与工作区高效管理您的 Mac 窗口。";
 "onboarding.step.accessibility.title" = "辅助功能权限";
 "onboarding.step.accessibility.subtitle" = "授予辅助功能权限，以便 OpenStage 在每应用独立线程中安全管理窗口与快捷键。";
 "onboarding.step.screen_recording.title" = "屏幕录制权限";
-"onboarding.step.screen_recording.subtitle" = "可选：在窗口切换器与 Stages 侧边栏中启用实时窗口缩略图预览。";
+"onboarding.step.screen_recording.subtitle" = "可选：在窗口切换器与工作台栏中启用实时窗口缩略图预览。";
 "onboarding.step.automation.title" = "浏览器自动化";
 "onboarding.step.automation.subtitle" = "可选：支持保存与恢复 Safari、Chrome、Arc、Brave、Edge、Vivaldi 及 Zen/Firefox 标签页。";
 "onboarding.step.quick_setup.title" = "快速配置";
-"onboarding.step.quick_setup.subtitle" = "选择您喜欢的快捷键预设和 Stages 侧边栏触发边缘即可开始使用。";
+"onboarding.step.quick_setup.subtitle" = "选择您喜欢的快捷键预设和工作台栏触发边缘即可开始使用。";
 "onboarding.action.back" = "上一步";
 "onboarding.action.finish" = "完成设置";
 "onboarding.action.grant" = "请求授权";
@@ -65,16 +65,16 @@
 "onboarding.language_label" = "界面语言";
 "onboarding.launch_at_login" = "登录时自动启动 OpenStage";
 "onboarding.preset_label" = "快捷键预设";
-"onboarding.stages_edge_label" = "Stages 侧边栏位置";
+"onboarding.stages_edge_label" = "工作台栏触发边缘";
 
 /* Settings Navigation (14 Panels) */
 "settings.title" = "OpenStage 设置";
 "settings.nav.general" = "通用";
 "settings.nav.stages" = "Stages 工作台";
 "settings.nav.workspaces" = "工作区";
-"settings.nav.snap_wheel" = "SnapWheel 轮盘";
+"settings.nav.snap_wheel" = "快捷面板";
 "settings.nav.switcher" = "窗口切换器";
-"settings.nav.bento_box" = "Bento 标签布局";
+"settings.nav.bento_box" = "分格布局";
 "settings.nav.tiling" = "平铺与动画";
 "settings.nav.ai_staging" = "AI 智能编排";
 "settings.nav.apps" = "应用";
@@ -100,13 +100,13 @@
 "settings.general.import_backup" = "导入配置备份…";
 
 /* Panel 2: Stages */
-"settings.stages.subtitle" = "管理虚拟 Stage、默认窗口布局模式以及 Stages 侧边栏热边交互参数。";
+"settings.stages.subtitle" = "管理虚拟工作台、默认窗口布局模式以及工作台栏热边交互参数。";
 "settings.stages.list_section" = "Stage 列表";
 "settings.stages.new_stage_placeholder" = "Stage 名称";
 "settings.stages.default_mode" = "默认窗口模式";
-"settings.stages.bar_section" = "Stages 侧边栏";
+"settings.stages.bar_section" = "工作台栏";
 "settings.stages.bar_edge" = "触发边缘";
-"settings.stages.bar_auto_hide" = "自动隐藏侧边栏";
+"settings.stages.bar_auto_hide" = "自动隐藏工作台栏";
 "settings.stages.bar_thickness" = "热边触发厚度";
 "settings.stages.bar_dwell" = "悬停触发延迟 (ms)";
 "settings.stages.bar_hide_delay" = "自动隐藏延迟 (ms)";
@@ -125,14 +125,14 @@
 "settings.workspaces.continuity_section" = "休眠唤醒与显示器连续性";
 "settings.workspaces.browsers_section" = "支持的浏览器 (AppleScript)";
 
-/* Panel 4: SnapWheel */
-"settings.snap_wheel.subtitle" = "配置环形玻璃轮盘半径、外环子菜单防误触悬停时间、触觉反馈与扇区布局。";
-"settings.snap_wheel.behavior_section" = "轮盘行为与触觉反馈";
-"settings.snap_wheel.inner_radius" = "内环半径";
-"settings.snap_wheel.outer_radius" = "外环半径";
-"settings.snap_wheel.dwell_ms" = "外环防误触驻留 (ms)";
-"settings.snap_wheel.open_editor" = "打开可视化轮盘编辑器";
-"settings.snap_wheel.preview_wheel" = "预览 SnapWheel";
+/* Panel 4: SnapDeck */
+"settings.snap_wheel.subtitle" = "配置矩形玻璃快捷面板样式、子菜单防误触悬停时间、触觉反馈与指令卡片布局。";
+"settings.snap_wheel.behavior_section" = "快捷面板行为与触觉反馈";
+"settings.snap_wheel.inner_radius" = "屏幕矩阵缩放";
+"settings.snap_wheel.outer_radius" = "指令栏缩放";
+"settings.snap_wheel.dwell_ms" = "子菜单防误触驻留 (ms)";
+"settings.snap_wheel.open_editor" = "打开可视化快捷面板编辑器";
+"settings.snap_wheel.preview_wheel" = "预览快捷面板";
 
 /* Panel 5: Switcher */
 "settings.switcher.subtitle" = "配置 ⌘Tab / ⌘` 窗口切换器接管、分组、排序及实时缩略图。";
@@ -147,8 +147,8 @@
 "settings.switcher.enable_thumbnails" = "启用 ScreenCaptureKit 实时缩略图";
 "settings.switcher.preview_switcher" = "预览窗口切换器";
 
-/* Panel 6: Bento Box */
-"settings.bento_box.subtitle" = "管理内置与自定义 Bento / 标签窗格预设及标签栏几何参数。";
+/* Panel 6: TileGrid */
+"settings.bento_box.subtitle" = "管理内置与自定义分格布局 / 标签窗格预设及标签栏几何参数。";
 "settings.bento_box.presets_section" = "布局预设";
 "settings.bento_box.new_preset_placeholder" = "自定义预设名称";
 "settings.bento_box.create_preset" = "新建预设";
@@ -242,7 +242,7 @@
 "backup.export_success" = "已安全导出配置备份（不包含 Keychain API 密钥）。";
 "backup.import_success" = "已成功导入并应用配置备份。";
 "backup.secret_excluded_note" = "出于安全考虑，Keychain 中的 API 密钥与运行时崩溃日志不会被写入备份文件。";
-"error.backup_unknown_snapwheel_action" = "未知的 SnapWheel 动作标识“%@”。";
+"error.backup_unknown_snapwheel_action" = "未知的快捷面板动作标识“%@”。";
 "error.invalid_url" = "无效的 openstage:// 路由地址。";
 "onboarding.action.reset_tcc" = "已勾选仍显示未授权？重置权限缓存并重新请求";
 "onboarding.automation.testing" = "正在检测浏览器自动化权限…";
@@ -253,7 +253,7 @@
 "tcc.reset.feedback" = "已清除旧签名的权限缓存，请在“系统设置”中重新勾选 OpenStage。";
 "settings.snap_wheel.trigger_hint" = "触发方式：四指轻触、快捷键 ⌃⌥;、鼠标中键点击或按住 ⌃⌥ + 右键点击任意位置。";
 "settings.snap_wheel.appearance_section" = "外观样式";
-"settings.snap_wheel.style" = "轮盘样式";
+"settings.snap_wheel.style" = "面板样式";
 "settings.snap_wheel.style.glass" = "液态玻璃";
 "settings.snap_wheel.style.classic" = "经典深色";
 "settings.snap_wheel.triggers_section" = "触发方式";
@@ -262,8 +262,8 @@
 "settings.snap_wheel.trigger.middle_click" = "鼠标中键点击";
 "settings.snap_wheel.trigger.ctrl_opt_right_click" = "⌃⌥ + 右键点击";
 "mode.native" = "macOS 原生";
-"mode.bento_box" = "Bento Box";
-"mode.tabstack" = "TabStack";
+"mode.bento_box" = "分格布局";
+"mode.tabstack" = "标签页堆叠";
 "switcher.group.stages" = "工作台";
 "switcher.group.apps" = "应用";
 "switcher.group.displays" = "显示器";
@@ -295,7 +295,7 @@
 "settings.stages.window_summary" = "%d 个窗口 · %@";
 "settings.stages.move_up" = "上移 Stage";
 "settings.stages.move_down" = "下移 Stage";
-"settings.stages.bar_flash_on_switch" = "切换 Stage 时短暂闪烁侧边栏";
+"settings.stages.bar_flash_on_switch" = "切换工作台时短暂闪烁工作台栏";
 "settings.workspaces.policy.move_primary" = "移至主显示器";
 "settings.workspaces.policy.hold_stage" = "暂存至保留 Stage";
 "settings.workspaces.policy.skip" = "跳过";
@@ -444,9 +444,9 @@
 "settings.shortcuts.modifier.option" = "⌥ 选项";
 "settings.shortcuts.modifier.control" = "⌃ 控制";
 "settings.shortcuts.modifier.shift" = "⇧ Shift";
-"snapwheel.target.bento_preset" = "Bento 预设";
-"snapwheel.target.move_to_stage" = "移至 Stage";
-"snapwheel.target.switch_stage" = "切换 Stage";
+"snapwheel.target.bento_preset" = "分格预设";
+"snapwheel.target.move_to_stage" = "移至工作台";
+"snapwheel.target.switch_stage" = "切换工作台";
 "snapwheel.target.user_action" = "用户动作";
 "snapwheel.target.submenu" = "子菜单";
 
@@ -457,7 +457,7 @@
 "shortcut.action.createStage" = "新建 Stage";
 "shortcut.action.closeStage" = "关闭当前 Stage";
 "shortcut.action.renameStage" = "重命名当前 Stage";
-"shortcut.action.toggleStagesBar" = "切换 Stages 侧边栏";
+"shortcut.action.toggleStagesBar" = "切换工作台栏";
 "shortcut.action.switchToStage1" = "切换到 Stage 1";
 "shortcut.action.switchToStage2" = "切换到 Stage 2";
 "shortcut.action.switchToStage3" = "切换到 Stage 3";
@@ -486,8 +486,8 @@
 "shortcut.action.snapCenter" = "居中窗口";
 "shortcut.action.snapAlmostMaximize" = "近乎最大化窗口";
 "shortcut.action.setModeNative" = "切换模式：macOS 原生";
-"shortcut.action.setModeBentoBox" = "切换模式：Bento Box";
-"shortcut.action.setModeTabbedLayout" = "切换模式：TabStack 标签布局";
+"shortcut.action.setModeBentoBox" = "切换模式：分格布局";
+"shortcut.action.setModeTabbedLayout" = "切换模式：标签页堆叠";
 "shortcut.action.cycleWindowMode" = "循环切换窗口模式";
 "shortcut.action.retileStage" = "重新平铺当前 Stage";
 "shortcut.action.toggleAutoTile" = "开关自动平铺";
@@ -512,7 +512,7 @@
 "shortcut.action.previousTabInPane" = "窗格内上一个标签页";
 "shortcut.action.showSwitcher" = "显示窗口切换器";
 "shortcut.action.showAppWindowsSwitcher" = "显示当前应用窗口切换器";
-"shortcut.action.showSnapWheel" = "显示 SnapWheel 轮盘";
+"shortcut.action.showSnapWheel" = "显示快捷面板";
 "shortcut.action.openAIStaging" = "打开 AI 智能编排";
 "shortcut.action.saveCurrentWorkspace" = "保存当前工作区";
 "shortcut.action.openSettings" = "打开设置";
@@ -575,16 +575,16 @@
 "snap_zone.center" = "居中";
 "snap_zone.almostMaximize" = "近乎最大化";
 
-/* M4B Operating Surfaces (StagesBar, Switcher, SnapWheel, MenuBar, AIStaging, Overlays) */
+/* M4B Operating Surfaces (StageStrip, Switcher, SnapDeck, MenuBar, AIStaging, Overlays) */
 "common.window_number" = "窗口 #%u";
 
 "stagesbar.default_stage_name" = "Stage %d";
 "stagesbar.tooltip.show_thumbnails" = "显示应用缩略图";
 "stagesbar.tooltip.show_list" = "显示应用列表";
-"stagesbar.tooltip.pin" = "固定 Stages 侧边栏";
-"stagesbar.tooltip.unpin" = "取消固定 Stages 侧边栏";
+"stagesbar.tooltip.pin" = "固定工作台栏";
+"stagesbar.tooltip.unpin" = "取消固定工作台栏";
 "stagesbar.tooltip.new_stage" = "新建 Stage";
-"stagesbar.tooltip.hide" = "隐藏 Stages 侧边栏";
+"stagesbar.tooltip.hide" = "隐藏工作台栏";
 "stagesbar.tooltip.delete_stage" = "删除 Stage";
 "stagesbar.tooltip.close_window" = "关闭窗口";
 "stagesbar.empty_drop_hint" = "拖拽窗口到此处";
@@ -609,7 +609,7 @@
 "menubar.layout_mode" = "布局模式";
 "menubar.move_to_stage" = "移至 Stage";
 "menubar.open_switcher" = "打开窗口切换器";
-"menubar.open_snap_wheel" = "打开 SnapWheel 轮盘";
+"menubar.open_snap_wheel" = "打开快捷面板";
 "menubar.open_ai_staging" = "AI 智能编排…";
 "menubar.stash_method.private_space" = "私有空间";
 "menubar.stash_method.alpha_offscreen" = "透明离屏";
@@ -632,46 +632,46 @@
 "snapwheel.sector.prev_display" = "上个显示器";
 "snapwheel.sector.minimize" = "最小化";
 "snapwheel.sector.close_window" = "关闭窗口";
-"snapwheel.sector.retile" = "重排";
-"snapwheel.sector.move_to_stage_menu" = "移至 Stage…";
-"snapwheel.sector.switch_stage_menu" = "切换 Stage…";
-"snapwheel.sector.next_stage" = "下个 Stage";
-"snapwheel.sector.prev_stage" = "上个 Stage";
-"snapwheel.sector.new_stage" = "新建 Stage";
-"snapwheel.sector.workspaces_ai_menu" = "工作区与 AI…";
+"snapwheel.sector.retile" = "重新平铺";
+"snapwheel.sector.move_to_stage_menu" = "移至工作台…";
+"snapwheel.sector.switch_stage_menu" = "切换工作台…";
+"snapwheel.sector.next_stage" = "下个工作台";
+"snapwheel.sector.prev_stage" = "上个工作台";
+"snapwheel.sector.new_stage" = "新建工作台";
+"snapwheel.sector.workspaces_ai_menu" = "工作区与智能编排…";
 "snapwheel.sector.save_workspace" = "保存工作区";
-"snapwheel.sector.stages_bar" = "Stages 侧边栏";
+"snapwheel.sector.stages_bar" = "工作台栏";
 "snapwheel.sector.switcher" = "切换器";
 "snapwheel.sector.window_modes_menu" = "窗口模式…";
 "snapwheel.sector.cycle_mode" = "切换模式";
-"snapwheel.sector.bento_trio" = "三窗格拼图";
-"snapwheel.sector.dual_split" = "双分屏";
+"snapwheel.sector.bento_trio" = "三分格";
+"snapwheel.sector.dual_split" = "左右双分屏";
 
-"snapwheel.editor.title" = "SnapWheel 轮盘编辑器";
-"snapwheel.editor.sectors_header_format" = "SnapWheel 扇区（%d/%d）";
+"snapwheel.editor.title" = "快捷面板编辑器";
+"snapwheel.editor.sectors_header_format" = "快捷面板位置格（%d/%d）";
 "snapwheel.editor.new_action" = "新建操作";
 "snapwheel.editor.untitled" = "未命名";
 "snapwheel.editor.sector_subtitle_format" = "%@ • %d 个子项";
-"snapwheel.editor.wheel_tuning" = "轮盘参数调优";
+"snapwheel.editor.wheel_tuning" = "面板参数调优";
 "snapwheel.editor.haptic_ticks" = "触感刻度反馈";
-"snapwheel.editor.inner_radius_format" = "内环半径：%dpt";
-"snapwheel.editor.outer_radius_format" = "外环半径：%dpt";
+"snapwheel.editor.inner_radius_format" = "位置区缩放：%dpt";
+"snapwheel.editor.outer_radius_format" = "动作栏缩放：%dpt";
 "snapwheel.editor.dwell_format" = "防误触悬停延迟：%dms";
 "snapwheel.editor.reset_defaults" = "恢复默认";
 "snapwheel.editor.revert" = "还原";
 "snapwheel.editor.live_preview" = "实时预览";
-"snapwheel.editor.select_sector_hint" = "选择一个扇区以自定义其操作和外环子菜单。";
-"snapwheel.editor.sector_details_format" = "扇区详情：%@";
+"snapwheel.editor.select_sector_hint" = "选择一个指令格以自定义其动作和折叠子菜单。";
+"snapwheel.editor.sector_details_format" = "指令格详情：%@";
 "snapwheel.editor.label" = "标签";
-"snapwheel.editor.sector_label_placeholder" = "扇区标签";
+"snapwheel.editor.sector_label_placeholder" = "指令格标签";
 "snapwheel.editor.action" = "动作";
-"snapwheel.editor.outer_subitems_format" = "外环子项（%d/%d）";
+"snapwheel.editor.outer_subitems_format" = "折叠子菜单项（%d/%d）";
 "snapwheel.editor.sub_action" = "子操作";
 "snapwheel.editor.add_subitem" = "添加子项";
 "snapwheel.editor.submenu_only" = "仅子菜单";
-"snapwheel.editor.snap_zones_menu" = "贴靠区域（16）";
-"snapwheel.editor.bento_presets_menu" = "Bento 布局预设";
-"snapwheel.editor.shortcut_actions_menu" = "快捷键动作（65）";
+"snapwheel.editor.snap_zones_menu" = "贴靠区域（17）";
+"snapwheel.editor.bento_presets_menu" = "分格布局预设";
+"snapwheel.editor.shortcut_actions_menu" = "快捷键动作（68）";
 
 "aistaging.badge.keychain_ready" = "钥匙串已就绪";
 "aistaging.badge.no_key" = "未配置密钥";
@@ -720,7 +720,7 @@
 "overlay.bsp.split_top" = "顶部分屏";
 "overlay.bsp.split_bottom" = "底部分屏";
 "overlay.preset_tab.locked_help" = "预设结构已锁定";
-"overlay.preset_tab.detach_help" = "拆离标签页为浮动窗口";
+"overlay.preset_tab.detach_help" = "浮出为独立窗口";
 "overlay.preset_tab.launching_format" = "正在启动 %@…";
 "overlay.preset_tab.empty_pane" = "空窗格";
 "overlay.preset_tab.merge_tab" = "合并标签页";
@@ -744,15 +744,15 @@
 "settings.update_support.degradation.space_move_failed" = "窗口空间迁移失败";
 "settings.update_support.degradation.alpha_set_failed" = "窗口透明隐藏失败";
 "settings.update_support.degradation.park_offscreen_unavailable" = "离屏停靠不可用";
-"snapwheel.error.invalid_sector_count" = "SnapWheel 需要 2 至 12 个内环扇区（当前为 %d 个）。";
-"snapwheel.error.invalid_radii_ordering" = "半径必须满足 0 < 中心死区 (%.0f) < 内环 (%.0f) < 外环 (%.0f)。";
+"snapwheel.error.invalid_sector_count" = "快捷面板需要 2 至 12 个位置指令格（当前为 %d 个）。";
+"snapwheel.error.invalid_radii_ordering" = "尺寸参数必须满足 0 < 中心区 (%.0f) < 位置区 (%.0f) < 动作栏 (%.0f)。";
 "snapwheel.error.negative_dwell" = "防误触驻留时间必须 >= 0 ms（当前为 %d）。";
-"snapwheel.error.empty_label" = "扇区 %@ 的名称不能为空。";
-"snapwheel.error.too_many_subitems" = "扇区 %@ 超过了外环子项上限 %d 个（当前为 %d 个）。";
-"snapwheel.error.submenu_empty" = "仅子菜单扇区 %@ 至少需要包含一个外环子项。";
-"snapwheel.error.nested_submenu" = "外环子项 %@ 不能使用“仅子菜单”动作。";
+"snapwheel.error.empty_label" = "指令格 %@ 的名称不能为空。";
+"snapwheel.error.too_many_subitems" = "指令格 %@ 超过了子菜单项上限 %d 个（当前为 %d 个）。";
+"snapwheel.error.submenu_empty" = "仅子菜单指令格 %@ 至少需要包含一个子菜单项。";
+"snapwheel.error.nested_submenu" = "子菜单项 %@ 不能使用“仅子菜单”动作。";
 
-/* 1:1 完整对标修复 P0–P3 */
+/* P0–P3 体验与本地化完善 */
 "aistaging.wizard.step1" = "1. 描述你的主要工作区目标";
 "aistaging.wizard.step2" = "2. 选择要整理的可复用应用分组";
 "aistaging.wizard.step3" = "3. 显示器与布局偏好";
@@ -773,10 +773,10 @@
 "onboarding.walkthrough.launch" = "开始 5 步交互式导览";
 "onboarding.walkthrough.step1_detail" = "将光标移至屏幕边缘或按 ⌥1–⌥5 即可在独立工作台之间切换。";
 "onboarding.walkthrough.step1_title" = "轻松切换工作台";
-"onboarding.walkthrough.step2_detail" = "可为每个工作台选择 macOS 原生、Bento Box 自动 BSP 平铺或 TabStack 预设网格模式。";
+"onboarding.walkthrough.step2_detail" = "可为每个工作台选择 macOS 原生、分格布局自动 BSP 平铺或 TabStack 预设网格模式。";
 "onboarding.walkthrough.step2_title" = "选择窗口布局模式";
-"onboarding.walkthrough.step3_detail" = "按下鼠标中键或 ⌃⌥+右键，即可在光标位置呼出环形 SnapWheel。";
-"onboarding.walkthrough.step3_title" = "使用 SnapWheel 快速吸附窗口";
+"onboarding.walkthrough.step3_detail" = "按下鼠标中键或 ⌃⌥+右键，即可在光标位置呼出矩形快捷面板。";
+"onboarding.walkthrough.step3_title" = "使用快捷面板快速吸附窗口";
 "onboarding.walkthrough.step4_detail" = "按 ⌘Tab 浏览跨工作台实时窗口缩略图，支持模糊搜索和 ⌘1–⌘9 直达。";
 "onboarding.walkthrough.step4_title" = "跨工作台即时窗口切换器";
 "onboarding.walkthrough.step5_detail" = "OpenStage 已在菜单栏就绪，随时可在设置中自定义布局预设、路由规则与 AI 编排。";
@@ -807,9 +807,9 @@
 "settings.group.system" = "系统";
 "settings.monitors.exclude_display" = "排除此显示器";
 "settings.monitors.pin_display" = "跨工作台固定此显示器";
-"settings.snap_wheel.custom_colors_enabled" = "自定义环形 HEX 配色";
-"settings.snap_wheel.dead_zone_radius" = "中心取消死区";
-"settings.snap_wheel.submenu_band_width" = "子菜单外环宽度";
+"settings.snap_wheel.custom_colors_enabled" = "自定义面板 HEX 配色";
+"settings.snap_wheel.dead_zone_radius" = "中心取消区尺寸";
+"settings.snap_wheel.submenu_band_width" = "子菜单抽屉高度";
 "settings.snap_wheel.trigger.add_custom" = "添加自定义鼠标触发器";
 "settings.snap_wheel.trigger.block_click" = "拦截原点击";
 "settings.snap_wheel.trigger.titlebar_only" = "仅标题栏触发";
@@ -852,16 +852,15 @@
 "settings.bento_box.region_y_format" = "Y %d%%";
 "settings.bento_box.region_w_format" = "宽 %d%%";
 "settings.bento_box.region_h_format" = "高 %d%%";
-"overlay.preset_tab.close_help" = "关闭窗口";
+"overlay.preset_tab.close_pane_all_help" = "关闭标签框及其中全部应用";
 "overlay.preset_tab.remove_pane_help" = "删除空区域";
-"overlay.preset_tab.minimize_help" = "最小化窗口";
+"overlay.preset_tab.minimize_pane_all_help" = "最小化标签框中全部应用";
 "overlay.preset_tab.move_and_resize" = "移动与调整大小";
 "overlay.preset_tab.fill_and_arrange" = "填充与排列";
 "overlay.preset_tab.full_screen" = "全屏幕";
 "overlay.preset_tab.fill" = "填充";
 "overlay.preset_tab.arrange_left_right" = "左右排列";
 "overlay.preset_tab.arrange_top_bottom" = "上下排列";
-"overlay.preset_tab.enter_native_fullscreen" = "进入全屏幕";
 "overlay.preset_tab.split_menu_help" = "分割或管理区域";
 "overlay.preset_tab.reflow_as_grid" = "重排为网格";
 "overlay.preset_tab.raise_floats" = "前置浮动窗口";
@@ -948,8 +947,8 @@
 "snapwheel.capsule.cancel" = "取消";
 "snapwheel.sector.send_to" = "发送到…";
 "snapwheel.target.move_to_display" = "移至显示器";
-"snapwheel.action.zoom_pane" = "放大区域";
-"snapwheel.action.restore_pane" = "还原区域";
+"snapwheel.action.zoom_pane" = "全屏当前标签框";
+"snapwheel.action.restore_pane" = "还原标签框";
 "snapwheel.direction.north" = "向上移动";
 "snapwheel.direction.north_east" = "向右上移动";
 "snapwheel.direction.east" = "向右移动";
@@ -1078,7 +1077,7 @@
 "settings.shortcuts.mouse.button5" = "鼠标按键 5";
 "settings.shortcuts.mouse.cmd_middle" = "⌘ + 中键单击";
 "settings.shortcuts.mouse.ctrl_opt_right" = "⌃⌥ + 右键单击";
-"settings.shortcuts.conflict_snapwheel" = "与 %@（SnapWheel 触发键）冲突。";
+"settings.shortcuts.conflict_snapwheel" = "与 %@（快捷面板触发键）冲突。";
 "settings.shortcuts.conflict_reassigned" = "已将 %@ 从 %@ 重新分配。";
 "settings.switcher.system_cycle_disabled" = "系统已禁用";
 "settings.ai_staging.endpoint_region" = "接口区域";
@@ -1099,7 +1098,7 @@
 "onboarding.keyboard_flavor_label" = "键盘布局";
 "onboarding.sandbox.task.stages" = "工作台";
 "onboarding.sandbox.task.layout" = "布局模式";
-"onboarding.sandbox.task.snap_wheel" = "SnapWheel";
+"onboarding.sandbox.task.snap_wheel" = "快捷面板";
 "onboarding.sandbox.task.preset" = "键盘预设";
 "onboarding.sandbox.task.switcher" = "切换器";
 "onboarding.sandbox.switcher_search_placeholder" = "筛选示例窗口（输入 Safari、Xcode 或 Notes）…";
@@ -1108,3 +1107,61 @@
 "onboarding.sandbox.snap.maximize" = "最大化";
 "onboarding.sandbox.snap.center" = "居中";
 "stage.numbered_format" = "工作台 %d";
+
+/* 内置分格预设、快捷面板工作台与类 Chrome 竖排标签栏 */
+"preset.builtin.dual_split" = "左右双分屏 (50/50)";
+"preset.builtin.focus_sidebar" = "主区 + 侧栏 (65/35)";
+"preset.builtin.bento_trio" = "三分格 (1+2)";
+"preset.builtin.three_columns" = "三列布局";
+"preset.builtin.centered_focus" = "居中专注";
+"preset.builtin.centered_dual" = "居中双分屏";
+"preset.builtin.top_bottom_split" = "上下双分屏 (50/50)";
+"preset.builtin.quad_grid" = "四宫格 (2×2)";
+"preset.builtin.single_full_tabbed" = "单区域标签页";
+"snapwheel.sector.stage_1" = "工作台 1";
+"snapwheel.sector.stage_2" = "工作台 2";
+"snapwheel.sector.stage_3" = "工作台 3";
+"snapwheel.sector.stage_4" = "工作台 4";
+"snapwheel.sector.stage_5" = "工作台 5";
+"settings.bento_box.single_pane_vertical_tabs" = "单组标签页自动使用左侧竖排标签栏（类 Chrome）";
+"overlay.preset_tab.switch_to_vertical_tabs" = "切换为左侧竖排标签页";
+"overlay.preset_tab.switch_to_horizontal_tabs" = "切换为顶部横向标签页";
+"overlay.preset_tab.collapse_vertical_rail" = "收起为仅图标窄栏";
+"overlay.preset_tab.expand_vertical_rail" = "展开图标与标题栏";
+
+/* 第7轮体验优化：工作台栏缩略图拼贴、快捷面板原生全屏与浏览器标签页实时预览 */
+"stagesbar.preview_style.collage" = "缩略图拼贴";
+"stagesbar.tooltip.show_collage" = "2×2 缩略图拼贴";
+"snapwheel.action.native_fullscreen" = "单应用原生全屏";
+"snapwheel.action.fill_desktop" = "填充桌面最大";
+"switcher.browser_tabs.title" = "浏览器标签页";
+"settings.browser_tabs.preview_title" = "浏览器标签页实时预览";
+"settings.browser_tabs.preview_subtitle" = "预览并一键跳转至 Safari、Chrome、Edge 或 Arc 当前打开的标签页。";
+"settings.browser_tabs.preview_button" = "预览浏览器标签页";
+"settings.browser_tabs.loading" = "正在读取浏览器标签页…";
+"settings.browser_tabs.permission_required" = "请先授予「自动化」权限，以实时预览并切换浏览器标签页。";
+"settings.browser_tabs.empty" = "未发现打开的标签页。";
+"settings.browser_tabs.no_running_browser" = "当前运行中的受支持浏览器（Safari、Chrome、Edge、Brave、Arc、Vivaldi、Opera）未发现打开的标签页。";
+"settings.browser_tabs.capture_failed_format" = "读取浏览器标签页失败：%@";
+"overlay.preset_tab.native_fullscreen_app" = "当前应用原生全屏";
+
+/* 矩形快捷面板 SnapDeck */
+"snapdeck.header.target_prefix" = "当前目标";
+"snapdeck.header.no_window" = "当前无活动窗口";
+"snapdeck.header.esc_hint" = "Esc";
+"snapdeck.header.close" = "关闭快捷面板";
+"snapdeck.grid.cancel_center" = "取消";
+"snapdeck.drawer.idle_title" = "悬停或点击上方屏幕位置与快捷指令";
+"snapdeck.drawer.idle_subtitle" = "移至带 ▾ 的卡片可展开子菜单 · 点击空白处或按 Esc 关闭";
+"snapdeck.drawer.submenu_hint" = "子菜单选项";
+
+/* 安全确认、重置与安装保护 */
+"url_route.confirm.run_action.title" = "允许外部链接执行动作？";
+"url_route.confirm.run_action.message_format" = "外部请求尝试通过 OpenStage 运行自定义动作“%@”。仅在信任来源时确认执行。";
+"url_route.confirm.import_backup.title" = "允许外部链接导入设置备份？";
+"url_route.confirm.import_backup.message_format" = "外部请求尝试从以下路径导入备份并覆盖当前全部设置：\n%@\n\n仅在信任来源时确认导入。";
+"url_route.confirm.allow" = "确认执行";
+"settings.reset.confirm_title" = "确认重置 OpenStage 全部设置？";
+"settings.reset.confirm_message" = "这会将 StageStrip、快捷键、SnapDeck、TabStack 与窗口规则全部恢复为出厂默认值。如需保留当前配置，请先导出备份。";
+"settings.reset.confirm_action" = "确认重置";
+"settings.permissions.install_applications_already_installed" = "OpenStage 已在 /Applications 目录中运行。";

@@ -128,6 +128,16 @@ private struct AXPrivateSymbols: @unchecked Sendable {
     }
 }
 
+/// Public System-layer bridge over `_AXUIElementGetWindow` so higher targets never `dlopen` `HIServices` directly.
+public enum AXPrivateWindowBridge {
+    public static func windowID(for element: AXUIElement) -> CGWindowID? {
+        guard let getWindow = AXPrivateSymbols.shared.getWindow else { return nil }
+        var wid: CGWindowID = 0
+        guard getWindow(element, &wid) == .success, wid != 0 else { return nil }
+        return wid
+    }
+}
+
 private let axObserverCallback: AXObserverCallback = { _, element, notification, refcon in
     guard let refcon else { return }
     let context = Unmanaged<ObserverCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
@@ -174,10 +184,14 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         AXPrivateSymbols.shared.createWithRemoteToken != nil
     }
 
+    private struct StashedIDsProviderState: Sendable {
+        var provider: (@Sendable () -> Set<WindowID>)?
+    }
+
     public let messagingTimeoutSeconds: Float
     private let now: @Sendable () -> Date
     private let lock = OSAllocatedUnfairLock(initialState: [pid_t: PerPIDState]())
-    private let stashedIDsProviderLock = OSAllocatedUnfairLock<(@Sendable () -> Set<WindowID>)?>(initialState: nil)
+    private let stashedIDsProviderLock = OSAllocatedUnfairLock(initialState: StashedIDsProviderState())
 
     public init(
         messagingTimeoutSeconds: Float = 0.75,
@@ -187,14 +201,14 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         self.messagingTimeoutSeconds = max(0.05, messagingTimeoutSeconds)
         self.now = now
         if let stashedWindowIDsProvider {
-            self.stashedIDsProviderLock.withLock { $0 = stashedWindowIDsProvider }
+            self.stashedIDsProviderLock.withLock { $0.provider = stashedWindowIDsProvider }
         }
     }
 
     /// Registers a provider returning window IDs currently alpha-stashed in `WindowStashJournal`
     /// so `enumerateWindows` exempts them from `meta.alpha < 0.02` ghost filtering.
     public func setStashedWindowIDsProvider(_ provider: (@Sendable () -> Set<WindowID>)?) {
-        stashedIDsProviderLock.withLock { $0 = provider }
+        stashedIDsProviderLock.withLock { $0.provider = provider }
     }
 
     deinit {
@@ -245,8 +259,11 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         let focusedWindowElement = readElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
         let focusedWindowID = focusedWindowElement.flatMap(resolveWindowID(for:))
         let cgWindowInfoByID = Self.captureCGWindowMetadata(forPID: pid)
-        let stashedWindowIDs = stashedIDsProviderLock.withLock { $0 }?() ?? []
-        let isAppHidden = NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
+        let stashedProvider = stashedIDsProviderLock.withLock { $0.provider }
+        let stashedWindowIDs = stashedProvider?() ?? []
+        let runningApp = NSRunningApplication(processIdentifier: pid)
+        let isAppHidden = runningApp?.isHidden ?? false
+        let appBundleIdentifier = runningApp?.bundleIdentifier
 
         struct AcceptedEntry {
             var snapshot: AXWindowSnapshot
@@ -276,7 +293,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
                 pid: pid,
                 focusedWindowID: focusedWindowID
             )
-            guard Self.isUserManageableAXWindow(snapshot) else {
+            guard Self.isUserManageableAXWindow(snapshot, bundleIdentifier: appBundleIdentifier) else {
                 continue
             }
             if !isAppHidden,
@@ -370,7 +387,43 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return result
     }
 
-    private static func isUserManageableAXWindow(_ snapshot: AXWindowSnapshot) -> Bool {
+    private static let transientWebAppBundlePrefixes: [String] = [
+        "com.google.chrome.app.",
+        "com.microsoft.edgemac.app.",
+        "com.brave.browser.app.",
+        "com.apple.safari.webapp."
+    ]
+
+    /// Shared filter rejecting small transient `AXDialog`s and Chromium/Safari PWA permission
+    /// popups (e.g. `320x154` notification prompts) that otherwise pollute Stage lists.
+    public static func isSmallTransientDialogOrBubble(
+        subrole: String?,
+        bundleIdentifier: String? = nil,
+        frame: CGRect,
+        isMain: Bool,
+        isMinimized: Bool,
+        isFullscreen: Bool,
+        isResizable: Bool = true
+    ) -> Bool {
+        let isCompactPopup = !isMinimized && !isFullscreen && frame.width <= 460 && frame.height <= 300
+        if subrole == "AXDialog" {
+            return !isResizable || isCompactPopup
+        }
+        guard isCompactPopup else { return false }
+        if let bid = bundleIdentifier?.lowercased(),
+           transientWebAppBundlePrefixes.contains(where: { bid.hasPrefix($0) }) {
+            // Chromium / Safari PWA permission prompts (e.g. 320x154) are promoted to AXMain=true
+            // whenever the real main window is hidden or minimized.
+            return true
+        }
+        guard !isMain else { return false }
+        return !isResizable
+    }
+
+    internal static func isUserManageableAXWindow(
+        _ snapshot: AXWindowSnapshot,
+        bundleIdentifier: String? = nil
+    ) -> Bool {
         if let role = snapshot.role, role != "AXWindow" {
             return false
         }
@@ -388,6 +441,17 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             if excludedSubroles.contains(subrole) {
                 return false
             }
+        }
+        if isSmallTransientDialogOrBubble(
+            subrole: snapshot.subrole,
+            bundleIdentifier: bundleIdentifier,
+            frame: snapshot.frame,
+            isMain: snapshot.isMain,
+            isMinimized: snapshot.isMinimized,
+            isFullscreen: snapshot.isFullscreen,
+            isResizable: snapshot.isResizable
+        ) {
+            return false
         }
         if !snapshot.isMinimized && !snapshot.isFullscreen {
             if snapshot.frame.width < 80 || snapshot.frame.height < 60 {
@@ -468,12 +532,32 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             return currentFrame
         }
 
-        // Size -> Position -> Size prevents cross-display constraint clamping.
-        try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size1")
-        try setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrame.position")
-        try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size2")
+        let sizeChanged = abs(currentFrame.width - frame.width) > 0.5 || abs(currentFrame.height - frame.height) > 0.5
+        let originChanged = abs(currentFrame.origin.x - frame.origin.x) > 0.5 || abs(currentFrame.origin.y - frame.origin.y) > 0.5
 
-        return readFrame(for: windowElement)
+        // Size -> Position -> Size prevents cross-display constraint clamping; ignore attributeUnsupported on fixed-size windows.
+        var didSetSize = false
+        if sizeChanged {
+            do {
+                try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size1")
+                didSetSize = true
+            } catch AXClientError.attributeUnsupported {
+                didSetSize = false
+            }
+        }
+        if originChanged || sizeChanged {
+            try setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrame.position")
+        }
+        if didSetSize {
+            try? setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrame.size2")
+        }
+
+        var applied = readFrame(for: windowElement)
+        if abs(applied.origin.x - frame.origin.x) > 2.0 || abs(applied.origin.y - frame.origin.y) > 2.0 {
+            try? setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrame.position2")
+            applied = readFrame(for: windowElement)
+        }
+        return applied
     }
 
     public func raiseWindow(pid: pid_t, windowID: WindowID) throws {
@@ -598,7 +682,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
                 app.unhide()
             }
             NSApp?.yieldActivation(to: app)
-            _ = app.activate(options: [.activateAllWindows])
+            _ = app.activate()
         }
     }
 
@@ -614,7 +698,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
                 app.unhide()
             }
             NSApp?.yieldActivation(to: app)
-            _ = app.activate(options: [.activateAllWindows])
+            _ = app.activate()
         }
     }
 

@@ -51,6 +51,7 @@ public final class SettingsPreferencesStore {
         public var bentoTabBarPlacementRaw: String = PresetTabBarPlacement.top.rawValue
         public var bentoAutoHideTabBar: Bool = false
         public var bentoHideSingleWindowTabBar: Bool = false
+        public var bentoSinglePaneVerticalTabs: Bool = false
         public var excludedDisplayKeys: [String] = []
         public var pinnedDisplayKeys: [String] = []
         public var menuBarConfiguration: MenuBarDisplayConfiguration = .default
@@ -62,6 +63,7 @@ public final class SettingsPreferencesStore {
             case followActivatedWindowStage, stageScopedCmdBacktick, highlightSwitchedWindow
             case appearanceOverrideRaw, quitBehaviorRaw
             case bentoTabBarPlacementRaw, bentoAutoHideTabBar, bentoHideSingleWindowTabBar
+            case bentoSinglePaneVerticalTabs
             case excludedDisplayKeys, pinnedDisplayKeys
             case menuBarConfiguration, aiEndpointRegionRaw
         }
@@ -81,6 +83,7 @@ public final class SettingsPreferencesStore {
             self.bentoTabBarPlacementRaw = try c.decodeIfPresent(String.self, forKey: .bentoTabBarPlacementRaw) ?? PresetTabBarPlacement.top.rawValue
             self.bentoAutoHideTabBar = try c.decodeIfPresent(Bool.self, forKey: .bentoAutoHideTabBar) ?? false
             self.bentoHideSingleWindowTabBar = try c.decodeIfPresent(Bool.self, forKey: .bentoHideSingleWindowTabBar) ?? false
+            self.bentoSinglePaneVerticalTabs = try c.decodeIfPresent(Bool.self, forKey: .bentoSinglePaneVerticalTabs) ?? false
             self.excludedDisplayKeys = try c.decodeIfPresent([String].self, forKey: .excludedDisplayKeys) ?? []
             self.pinnedDisplayKeys = try c.decodeIfPresent([String].self, forKey: .pinnedDisplayKeys) ?? []
             self.menuBarConfiguration = try c.decodeIfPresent(MenuBarDisplayConfiguration.self, forKey: .menuBarConfiguration) ?? .default
@@ -401,6 +404,9 @@ public final class SettingsPreferencesStore {
     public var bentoHideSingleWindowTabBar: Bool {
         didSet { persist() }
     }
+    public var bentoSinglePaneVerticalTabs: Bool {
+        didSet { persist() }
+    }
     public var excludedDisplayKeys: Set<String> {
         didSet { persist() }
     }
@@ -675,10 +681,20 @@ public final class SettingsPreferencesStore {
         self.bentoTabBarPlacement = PresetTabBarPlacement(rawValue: placementRaw) ?? .top
         self.bentoAutoHideTabBar = decodedExt?.bentoAutoHideTabBar ?? loadedRecord.tilingConfig.bentoAutoHideTabBar
         self.bentoHideSingleWindowTabBar = decodedExt?.bentoHideSingleWindowTabBar ?? loadedRecord.tilingConfig.bentoHideSingleWindowTabBar
+        self.bentoSinglePaneVerticalTabs = decodedExt?.bentoSinglePaneVerticalTabs ?? loadedRecord.tilingConfig.bentoSinglePaneVerticalTabs
         self.excludedDisplayKeys = Set(ext.excludedDisplayKeys)
         self.pinnedDisplayKeys = Set(ext.pinnedDisplayKeys)
         self.menuBarConfiguration = ext.menuBarConfiguration
         self.aiEndpointRegion = AIEndpointRegionPreset(rawValue: ext.aiEndpointRegionRaw) ?? .international
+
+        let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
+        if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
+            userDefaults.set(true, forKey: flushPaddingMigrationKey)
+            if self.bentoTabBarPadding == 4, self.bentoAppearanceStyle != .custom {
+                self.bentoTabBarPadding = 0
+                persist()
+            }
+        }
 
         L10n.activeLanguageOverride = self.languageOverride
     }
@@ -759,6 +775,7 @@ public final class SettingsPreferencesStore {
                 bentoTabBarPlacementRaw: bentoTabBarPlacement.rawValue,
                 bentoAutoHideTabBar: bentoAutoHideTabBar,
                 bentoHideSingleWindowTabBar: bentoHideSingleWindowTabBar,
+                bentoSinglePaneVerticalTabs: bentoSinglePaneVerticalTabs,
                 bentoTabWidthStyleRaw: bentoTabWidthStyle.rawValue,
                 bentoTabTintModeRaw: bentoTabTintMode.rawValue,
                 bentoActiveTabTextColorRaw: bentoActiveTabTextColor.rawValue,
@@ -850,6 +867,7 @@ public final class SettingsPreferencesStore {
         bentoTabBarPlacement = PresetTabBarPlacement(rawValue: record.tilingConfig.bentoTabBarPlacementRaw) ?? .top
         bentoAutoHideTabBar = record.tilingConfig.bentoAutoHideTabBar
         bentoHideSingleWindowTabBar = record.tilingConfig.bentoHideSingleWindowTabBar
+        bentoSinglePaneVerticalTabs = record.tilingConfig.bentoSinglePaneVerticalTabs
         bentoTabWidthStyle = BentoTabWidthStyle(rawValue: record.tilingConfig.bentoTabWidthStyleRaw) ?? .wide
         bentoTabTintMode = BentoTabTintMode(rawValue: record.tilingConfig.bentoTabTintModeRaw) ?? .accent
         bentoActiveTabTextColor = BentoTabTextColorOption(rawValue: record.tilingConfig.bentoActiveTabTextColorRaw) ?? .primary
@@ -887,7 +905,7 @@ public final class SettingsPreferencesStore {
         switch style {
         case .compact:
             bentoPanePadding = 0
-            bentoTabBarPadding = 2
+            bentoTabBarPadding = 0
             bentoPaneOpacity = 1.0
             bentoTabBarOpacity = 0.78
             bentoTabWidthStyle = .narrow
@@ -897,7 +915,7 @@ public final class SettingsPreferencesStore {
             snapGap = 4
         case .comfortable:
             bentoPanePadding = 4
-            bentoTabBarPadding = 4
+            bentoTabBarPadding = 0
             bentoPaneOpacity = 1.0
             bentoTabBarOpacity = 0.92
             bentoTabWidthStyle = .wide
@@ -918,12 +936,13 @@ public final class SettingsPreferencesStore {
         bentoTabBarPlacement = .top
         bentoAutoHideTabBar = false
         bentoHideSingleWindowTabBar = false
+        bentoSinglePaneVerticalTabs = false
         bentoShowEmptyPaneCloseButton = true
         bentoKeepEmptyPaneOnLastClose = true
         bentoSplitDropZoneFraction = 0.22
         bentoSwapDropZoneEnabled = true
         bentoPanePadding = 0
-        bentoTabBarPadding = 4
+        bentoTabBarPadding = 0
         bentoPaneOpacity = 1.0
         bentoTabBarOpacity = 0.85
         bentoTabBarWidth = 180
@@ -957,6 +976,7 @@ public final class SettingsPreferencesStore {
         bentoTabBarPlacement = .top
         bentoAutoHideTabBar = false
         bentoHideSingleWindowTabBar = false
+        bentoSinglePaneVerticalTabs = false
         excludedDisplayKeys = []
         pinnedDisplayKeys = []
         menuBarConfiguration = .default
@@ -988,6 +1008,7 @@ public final class SettingsPreferencesStore {
         ext.bentoTabBarPlacementRaw = bentoTabBarPlacement.rawValue
         ext.bentoAutoHideTabBar = bentoAutoHideTabBar
         ext.bentoHideSingleWindowTabBar = bentoHideSingleWindowTabBar
+        ext.bentoSinglePaneVerticalTabs = bentoSinglePaneVerticalTabs
         ext.excludedDisplayKeys = excludedDisplayKeys.sorted()
         ext.pinnedDisplayKeys = pinnedDisplayKeys.sorted()
         ext.menuBarConfiguration = menuBarConfiguration

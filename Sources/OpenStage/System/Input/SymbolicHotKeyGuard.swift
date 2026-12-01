@@ -38,10 +38,12 @@ public protocol SymbolicHotKeyDriving: Sendable {
     @discardableResult
     func setEnabled(_ id: SymbolicHotKeyID, enabled: Bool) -> Bool
     func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding?
+    func invalidateBindingCache()
 }
 
 public extension SymbolicHotKeyDriving {
     func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding? { nil }
+    func invalidateBindingCache() {}
 }
 
 /// High-level guard protocol that suppresses conflicting system hotkeys and strictly restores their prior state.
@@ -52,12 +54,16 @@ public protocol SymbolicHotKeyGuarding: Sendable {
     func restore(_ ids: Set<SymbolicHotKeyID>)
     func restoreAll()
     func recoverFromUncleanExitIfNeeded()
+    func ensureGuaranteedHotKeysEnabled()
     func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding?
+    func invalidateBindingCache()
 }
 
 public extension SymbolicHotKeyGuarding {
     func recoverFromUncleanExitIfNeeded() {}
+    func ensureGuaranteedHotKeysEnabled() {}
     func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding? { nil }
+    func invalidateBindingCache() {}
 }
 
 /// Dynamic `dlopen`/`dlsym` CoreGraphics driver for `CGSIsSymbolicHotKeyEnabled`, `CGSSetSymbolicHotKeyEnabled`,
@@ -79,7 +85,14 @@ public final class LiveSymbolicHotKeyDriver: SymbolicHotKeyDriving, @unchecked S
         let getValueFn: CGSGetValueFn?
     }
 
+    private struct BindingCacheEntry {
+        let binding: SymbolicHotKeyBinding?
+        let fetchedAt: TimeInterval
+    }
+
     private let symbols: ResolvedSymbols
+    private let bindingCache = OSAllocatedUnfairLock<[SymbolicHotKeyID: BindingCacheEntry]>(initialState: [:])
+    private let bindingCacheTTL: TimeInterval = 10.0
 
     public init() {
         let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
@@ -111,23 +124,43 @@ public final class LiveSymbolicHotKeyDriver: SymbolicHotKeyDriving, @unchecked S
 
     @discardableResult
     public func setEnabled(_ id: SymbolicHotKeyID, enabled: Bool) -> Bool {
+        bindingCache.withLock { _ = $0.removeValue(forKey: id) }
         guard let fn = symbols.setEnabledFn else { return false }
         let status = fn(id.rawValue, enabled)
         return status == 0
     }
 
+    public func invalidateBindingCache() {
+        bindingCache.withLock { $0.removeAll() }
+    }
+
     public func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding? {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = bindingCache.withLock({ cache -> SymbolicHotKeyBinding?? in
+            guard let entry = cache[id], (now - entry.fetchedAt) < bindingCacheTTL else {
+                return nil
+            }
+            return .some(entry.binding)
+        }) {
+            return cached
+        }
         guard let getFn = symbols.getValueFn else { return nil }
         var charCode: UInt16 = 0
         var virtualKeyCode: UInt16 = 0
         var cgsModifiers: UInt64 = 0
         let status = getFn(id.rawValue, &charCode, &virtualKeyCode, &cgsModifiers)
-        guard status == 0, virtualKeyCode != 0xFFFF else { return nil }
-        let flags = CGEventFlags(rawValue: cgsModifiers)
-        let modifiers = ShortcutModifiers(cgEventFlags: flags)
-        let combo = ShortcutKeyCombo(keyCode: virtualKeyCode, modifiers: modifiers).normalizedForMatching
-        let enabled = isEnabled(id) ?? true
-        return SymbolicHotKeyBinding(combo: combo, isEnabled: enabled)
+        let resolved: SymbolicHotKeyBinding?
+        if status == 0 && virtualKeyCode != 0xFFFF {
+            let flags = CGEventFlags(rawValue: cgsModifiers)
+            let modifiers = ShortcutModifiers(cgEventFlags: flags)
+            let combo = ShortcutKeyCombo(keyCode: virtualKeyCode, modifiers: modifiers).normalizedForMatching
+            let enabled = isEnabled(id) ?? true
+            resolved = SymbolicHotKeyBinding(combo: combo, isEnabled: enabled)
+        } else {
+            resolved = nil
+        }
+        bindingCache.withLock { $0[id] = BindingCacheEntry(binding: resolved, fetchedAt: now) }
+        return resolved
     }
 }
 
@@ -139,12 +172,19 @@ private struct TerminationObserverBox: @unchecked Sendable {
 /// and guarantees restoration of each hotkey's exact original enabled state on `restore`,
 /// `restoreAll`, `NSApplication.willTerminateNotification`, `deinit`, and next-launch crash recovery.
 public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Sendable {
+    public static let systemSwitcherHotKeyIDs: Set<SymbolicHotKeyID> = [
+        .commandTabForward,
+        .commandTabBackward,
+        .commandBacktick
+    ]
+
     private struct PersistedGuardState: Codable {
         var originalStates: [String: Bool]
     }
 
     private let driver: any SymbolicHotKeyDriving
     private let persistenceURL: URL?
+    private let guaranteedEnabledOnRestoreIDs: Set<SymbolicHotKeyID>
     private let lock = NSLock()
     private var savedOriginalStates: [SymbolicHotKeyID: Bool] = [:]
     private var terminationObserver: TerminationObserverBox?
@@ -152,10 +192,12 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
     public init(
         driver: any SymbolicHotKeyDriving = LiveSymbolicHotKeyDriver(),
         observeAppTermination: Bool = true,
-        persistenceURL: URL? = nil
+        persistenceURL: URL? = nil,
+        guaranteedEnabledOnRestoreIDs: Set<SymbolicHotKeyID> = []
     ) {
         self.driver = driver
         self.persistenceURL = persistenceURL
+        self.guaranteedEnabledOnRestoreIDs = guaranteedEnabledOnRestoreIDs
         if observeAppTermination {
             let token = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification,
@@ -188,6 +230,10 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
         return Set(savedOriginalStates.keys)
     }
 
+    public func invalidateBindingCache() {
+        driver.invalidateBindingCache()
+    }
+
     public func symbolicHotKeyBinding(_ id: SymbolicHotKeyID) -> SymbolicHotKeyBinding? {
         guard let raw = driver.symbolicHotKeyBinding(id) else {
             return nil
@@ -206,26 +252,27 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
     public func recoverFromUncleanExitIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
-        guard let persistenceURL,
-              FileManager.default.fileExists(atPath: persistenceURL.path) else {
-            return
-        }
-        if let data = try? Data(contentsOf: persistenceURL),
-           let decoded = try? JSONDecoder().decode(PersistedGuardState.self, from: data) {
-            for (rawKey, originalEnabled) in decoded.originalStates {
-                guard let raw = Int32(rawKey),
-                      let id = SymbolicHotKeyID(rawValue: raw),
-                      savedOriginalStates[id] == nil else {
-                    continue
+        if let persistenceURL,
+           FileManager.default.fileExists(atPath: persistenceURL.path) {
+            if let data = try? Data(contentsOf: persistenceURL),
+               let decoded = try? JSONDecoder().decode(PersistedGuardState.self, from: data) {
+                for (rawKey, originalEnabled) in decoded.originalStates {
+                    guard let raw = Int32(rawKey),
+                          let id = SymbolicHotKeyID(rawValue: raw),
+                          savedOriginalStates[id] == nil else {
+                        continue
+                    }
+                    let targetEnabled = guaranteedEnabledOnRestoreIDs.contains(id) ? true : originalEnabled
+                    _ = driver.setEnabled(id, enabled: targetEnabled)
                 }
-                _ = driver.setEnabled(id, enabled: originalEnabled)
+            }
+            if savedOriginalStates.isEmpty {
+                try? FileManager.default.removeItem(at: persistenceURL)
+            } else {
+                persistStatesLocked()
             }
         }
-        if savedOriginalStates.isEmpty {
-            try? FileManager.default.removeItem(at: persistenceURL)
-        } else {
-            persistStatesLocked()
-        }
+        ensureGuaranteedHotKeysEnabledLocked()
     }
 
     /// Suppresses the given symbolic hotkey IDs, preserving each hotkey's original state only on first suppression.
@@ -240,9 +287,10 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
                 continue
             }
 
-            guard let originalState = driver.isEnabled(id) else {
+            guard let rawOriginalState = driver.isEnabled(id) else {
                 continue
             }
+            let originalState = guaranteedEnabledOnRestoreIDs.contains(id) ? true : rawOriginalState
 
             if driver.setEnabled(id, enabled: false) {
                 savedOriginalStates[id] = originalState
@@ -264,7 +312,8 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
         var didMutate = false
         for id in ids {
             if let originalEnabled = savedOriginalStates.removeValue(forKey: id) {
-                _ = driver.setEnabled(id, enabled: originalEnabled)
+                let targetEnabled = guaranteedEnabledOnRestoreIDs.contains(id) ? true : originalEnabled
+                _ = driver.setEnabled(id, enabled: targetEnabled)
                 didMutate = true
             }
         }
@@ -284,9 +333,26 @@ public final class SymbolicHotKeyGuard: SymbolicHotKeyGuarding, @unchecked Senda
         }
         savedOriginalStates.removeAll()
         for (id, originalEnabled) in pairs {
-            _ = driver.setEnabled(id, enabled: originalEnabled)
+            let targetEnabled = guaranteedEnabledOnRestoreIDs.contains(id) ? true : originalEnabled
+            _ = driver.setEnabled(id, enabled: targetEnabled)
         }
         persistStatesLocked()
+    }
+
+    /// Explicitly ensures any configured guaranteed system hotkeys are enabled in WindowServer
+    /// when they are not actively suppressed by this guard instance.
+    public func ensureGuaranteedHotKeysEnabled() {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureGuaranteedHotKeysEnabledLocked()
+    }
+
+    private func ensureGuaranteedHotKeysEnabledLocked() {
+        for id in guaranteedEnabledOnRestoreIDs where savedOriginalStates[id] == nil {
+            if driver.isEnabled(id) != true {
+                _ = driver.setEnabled(id, enabled: true)
+            }
+        }
     }
 
     private func persistStatesLocked() {
