@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Root 12-panel Settings view styled with `SystemGlassBackground` and unified Liquid Glass split navigation.
 public struct SettingsView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     public var forceVisualEffectFallback: Bool
     public weak var controller: SettingsWindowController?
@@ -83,14 +84,23 @@ public struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background {
-                SystemGlassBackground(
-                    style: .regular,
-                    cornerRadius: 0,
-                    forceVisualEffectFallback: forceVisualEffectFallback
-                )
+                ZStack {
+                    SystemGlassBackground(
+                        style: .hud,
+                        cornerRadius: 0,
+                        tintColor: ObsidianTheme.panelTintNSColor,
+                        forceVisualEffectFallback: forceVisualEffectFallback
+                    )
+                    ObsidianTheme.panelBackground(
+                        for: colorScheme,
+                        opacity: colorScheme == .dark ? 0.76 : 0.84
+                    )
+                    .allowsHitTesting(false)
+                }
                 .ignoresSafeArea()
             }
         }
+        .tint(ObsidianTheme.primaryAccent(for: colorScheme))
         .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
         .scrollIndicators(.automatic)
         .frame(minWidth: 880, minHeight: 600)
@@ -176,12 +186,7 @@ public struct SettingsTitlebarAccessoryView: View {
 
     public var body: some View {
         HStack(spacing: 8) {
-            Text(verbatim: "v\(SettingsBackupCoordinator.currentAppVersion())")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.08), in: Capsule())
+            ObsidianKeycapBadge("v\(SettingsBackupCoordinator.currentAppVersion())")
 
             Button {
                 if let controller {

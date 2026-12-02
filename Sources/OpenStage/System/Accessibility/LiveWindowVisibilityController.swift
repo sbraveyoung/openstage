@@ -74,8 +74,11 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         var pendingRestoreTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
         var pendingHideRetryTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
         var pendingDeclinedHideByPID: [pid_t: PendingDeclinedHide] = [:]
+        var appHideImmuneWindowIDs: Set<WindowID> = []
+        var recentlyUnminimizedUptimeByWindowID: [WindowID: TimeInterval] = [:]
         var declinedHideRetryDelaysMs: [Int] = [60, 120, 220, 350]
         var unhideRestoreRetryDelaysMs: [Int] = [140, 180, 280, 450]
+        var postHideVerifyDelayMs: Int = 140
         var synchronousRestoreMode: Bool = false
     }
 
@@ -84,6 +87,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
     private let axThreadRegistry: (any AppAXThreadScheduling)?
     private let frameParker: (any WindowFrameParking)?
     internal let originalFrameProvider: (@MainActor @Sendable (WindowID) -> PersistedRect?)?
+    private let onScreenWindowChecker: (@Sendable (WindowID) -> Bool)?
     private let fallbackAXQueue = DispatchQueue(label: "com.openstage.visibility.ax.fallback", qos: .userInitiated)
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
@@ -92,18 +96,21 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         appVisibilityDriver: any AppVisibilityControlling = LiveAppVisibilityDriver(),
         axThreadRegistry: (any AppAXThreadScheduling)? = nil,
         frameParker: (any WindowFrameParking)? = nil,
-        originalFrameProvider: (@MainActor @Sendable (WindowID) -> PersistedRect?)? = nil
+        originalFrameProvider: (@MainActor @Sendable (WindowID) -> PersistedRect?)? = nil,
+        onScreenWindowChecker: (@Sendable (WindowID) -> Bool)? = nil
     ) {
         self.axClient = axClient
         self.appVisibilityDriver = appVisibilityDriver
         self.axThreadRegistry = axThreadRegistry
         self.frameParker = frameParker
         self.originalFrameProvider = originalFrameProvider
+        self.onScreenWindowChecker = onScreenWindowChecker
     }
 
     internal func setRetryDelaysForTesting(
         declinedHideMs: [Int]? = nil,
-        unhideRestoreMs: [Int]? = nil
+        unhideRestoreMs: [Int]? = nil,
+        postHideVerifyMs: Int? = nil
     ) {
         lock.withLock { state in
             if let declinedHideMs {
@@ -112,6 +119,17 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             if let unhideRestoreMs {
                 state.unhideRestoreRetryDelaysMs = unhideRestoreMs
             }
+            if let postHideVerifyMs {
+                state.postHideVerifyDelayMs = max(0, postHideVerifyMs)
+            }
+        }
+    }
+
+    public func wasWindowRecentlyUnminimized(_ windowID: WindowID, within seconds: TimeInterval = 1.5) -> Bool {
+        lock.withLock { state in
+            guard let ts = state.recentlyUnminimizedUptimeByWindowID[windowID] else { return false }
+            let elapsed = ProcessInfo.processInfo.systemUptime - ts
+            return elapsed >= -0.05 && elapsed <= seconds
         }
     }
 
@@ -331,6 +349,8 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 state.incomingWindowIDs.remove(wid)
                 state.minimizedWindows.remove(wid)
                 state.parkedFramesByWindowID.removeValue(forKey: wid)
+                state.appHideImmuneWindowIDs.remove(wid)
+                state.recentlyUnminimizedUptimeByWindowID.removeValue(forKey: wid)
                 if let task = state.pendingRestoreTasksByWindowID.removeValue(forKey: wid) {
                     tasks.append(task)
                 }
@@ -367,15 +387,23 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
 
         // Always advance action epoch and cancel any delayed unminiaturize/hide-retry task BEFORE hiding so rapid
         // A -> B -> C switches can never let a stale B task fire while Stage C is active.
-        let (incomingCopy, pidMapCopy, taskToCancel, retryTaskToCancel, expectedEpoch) = lock.withLock { state -> (Set<WindowID>, [WindowID: pid_t], Task<Void, Never>?, Task<Void, Never>?, UInt64) in
+        let (incomingCopy, pidMapCopy, taskToCancel, retryTaskToCancel, expectedEpoch, knownImmuneToAppHide) = lock.withLock { state -> (Set<WindowID>, [WindowID: pid_t], Task<Void, Never>?, Task<Void, Never>?, UInt64, Bool) in
             let nextEpoch = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
             state.actionEpochByWindowID[windowID] = nextEpoch
+            state.recentlyUnminimizedUptimeByWindowID.removeValue(forKey: windowID)
             let cancelledRestore = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
             let cancelledHideRetry = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
             if state.pendingDeclinedHideByPID[pid]?.windowID == windowID {
                 state.pendingDeclinedHideByPID.removeValue(forKey: pid)
             }
-            return (state.incomingWindowIDs, state.windowToPID, cancelledRestore, cancelledHideRetry, nextEpoch)
+            return (
+                state.incomingWindowIDs,
+                state.windowToPID,
+                cancelledRestore,
+                cancelledHideRetry,
+                nextEpoch,
+                state.appHideImmuneWindowIDs.contains(windowID)
+            )
         }
         taskToCancel?.cancel()
         retryTaskToCancel?.cancel()
@@ -384,30 +412,55 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             otherID != windowID && pidMapCopy[otherID] == pid
         }
 
-        if !sharesAppWithIncomingStage {
+        if !sharesAppWithIncomingStage && !knownImmuneToAppHide {
             enum HideOutcome: Sendable {
                 case nonRegularOrTerminated
-                case hidden
+                case alreadyHidden
+                case newlyHidden
                 case declined
             }
 
             let driver = self.appVisibilityDriver
-            let outcome = Self.performOnMainSync { () -> HideOutcome in
+            let hideResult = Self.performOnMainSync { () -> (outcome: HideOutcome, hasLiveApp: Bool) in
+                let hasLiveApp = (NSApp != nil)
                 switch driver.visibilityStatus(for: pid) {
                 case .notRunningOrNonRegular:
-                    return .nonRegularOrTerminated
+                    return (.nonRegularOrTerminated, hasLiveApp)
                 case .hidden:
-                    return .hidden
+                    return (.alreadyHidden, hasLiveApp)
                 case .visible:
-                    return driver.hideApplication(pid: pid) ? .hidden : .declined
+                    return (driver.hideApplication(pid: pid) ? .newlyHidden : .declined, hasLiveApp)
                 }
             }
 
-            switch outcome {
+            switch hideResult.outcome {
             case .nonRegularOrTerminated:
                 return true
-            case .hidden:
+            case .alreadyHidden:
+                if isWindowStillOnScreenInWindowServer(windowID, hasLiveApp: hideResult.hasLiveApp) {
+                    lock.withLock { _ = $0.appHideImmuneWindowIDs.insert(windowID) }
+                    OpenStageLog.stage.info(
+                        "Window \(windowID.rawValue) (pid \(pid)) ignored NSRunningApplication.hide(); falling back to per-window hide."
+                    )
+                    break
+                }
                 markPIDHidden(pid, windowID: windowID)
+                return true
+            case .newlyHidden:
+                markPIDHidden(pid, windowID: windowID)
+                if onScreenWindowChecker != nil || (axClient is LiveAXClient && hideResult.hasLiveApp) {
+                    let preResolvedOriginalFrame = resolveFallbackOriginalFrame(
+                        windowID: windowID,
+                        explicitFallback: fallbackOriginalFrame
+                    )
+                    schedulePostHideOnScreenVerification(
+                        windowID: windowID,
+                        pid: pid,
+                        expectedEpoch: expectedEpoch,
+                        fallbackOriginalFrame: preResolvedOriginalFrame,
+                        hasLiveApp: hideResult.hasLiveApp
+                    )
+                }
                 return true
             case .declined:
                 if frameParker != nil, axClient.isProcessTrusted() {
@@ -445,13 +498,17 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
         }
 
-        // Same app owns windows in both stages (or app.hide() declined):
+        let isImmuneToAppHide = lock.withLock { $0.appHideImmuneWindowIDs.contains(windowID) }
+
+        // Same app owns windows in both stages (or app.hide() declined / ignored):
         // Prefer instant off-screen corner parking (`positionHidden`) to avoid macOS Dock minimize animations under SIP;
-        // fall back to `kAXMinimizedAttribute` only when no frame parker is configured.
+        // fall back to `kAXMinimizedAttribute` when no frame parker is configured OR when `app.hide()` proved immune.
         if hideSingleWindowViaParkOrMinimize(
             windowID: windowID,
             pid: pid,
-            fallbackOriginalFrame: fallbackOriginalFrame
+            fallbackOriginalFrame: fallbackOriginalFrame,
+            allowAXMinimizeFallback: isImmuneToAppHide,
+            expectedEpoch: expectedEpoch
         ) {
             return true
         }
@@ -468,6 +525,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         pid: pid_t,
         fallbackOriginalFrame: PersistedRect? = nil,
         allowOutgoingRetryOnClampReject: Bool = false,
+        allowAXMinimizeFallback: Bool = false,
         expectedEpoch: UInt64? = nil
     ) -> Bool {
         if let frameParker {
@@ -533,12 +591,20 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                                 rejectedLock.withLock { $0 = true }
                                 return
                             }
-                            let shouldRetryHide = self.lock.withLock { state -> Bool in
+                            enum RejectFollowUp {
+                                case none
+                                case retryAppHide
+                                case axMinimizeFallback
+                            }
+                            let followUp = self.lock.withLock { state -> RejectFollowUp in
                                 rejectedLock.withLock { $0 = true }
                                 guard (state.actionEpochByWindowID[rejectedWID] ?? 0) == epochSnapshot else {
-                                    return false
+                                    return .none
                                 }
                                 state.parkedFramesByWindowID.removeValue(forKey: rejectedWID)
+                                if allowAXMinimizeFallback && !state.incomingWindowIDs.contains(rejectedWID) {
+                                    return .axMinimizeFallback
+                                }
                                 guard allowOutgoingRetryOnClampReject,
                                       Self.shouldAllowClampHideRetry(
                                           state: state,
@@ -546,36 +612,48 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                                           rejectedPID: rejectedPID,
                                           expectedEpoch: epochSnapshot
                                       ) else {
-                                    return false
+                                    return .none
                                 }
                                 state.hiddenPIDs.insert(rejectedPID)
                                 state.hiddenWindowsByPID[rejectedPID, default: []].insert(rejectedWID)
-                                return true
+                                return .retryAppHide
                             }
-                            guard shouldRetryHide else { return }
-                            let isRetryStillValid: @Sendable () -> Bool = { [weak self] in
-                                guard let self else { return false }
-                                return self.lock.withLock { state in
-                                    Self.shouldAllowClampHideRetry(
-                                        state: state,
-                                        rejectedWID: rejectedWID,
-                                        rejectedPID: rejectedPID,
+                            switch followUp {
+                            case .none:
+                                break
+                            case .axMinimizeFallback:
+                                if self.shouldRouteAXAsynchronously {
+                                    _ = self.applyAXMinimizeFallback(
+                                        windowID: rejectedWID,
+                                        pid: rejectedPID,
                                         expectedEpoch: epochSnapshot
                                     )
                                 }
-                            }
-                            if Thread.isMainThread {
-                                MainActor.assumeIsolated { _ = driver.hideApplication(pid: rejectedPID) }
-                            } else {
-                                DispatchQueue.main.async {
-                                    MainActor.assumeIsolated {
-                                        guard isRetryStillValid() else { return }
-                                        _ = driver.hideApplication(pid: rejectedPID)
+                            case .retryAppHide:
+                                let isRetryStillValid: @Sendable () -> Bool = { [weak self] in
+                                    guard let self else { return false }
+                                    return self.lock.withLock { state in
+                                        Self.shouldAllowClampHideRetry(
+                                            state: state,
+                                            rejectedWID: rejectedWID,
+                                            rejectedPID: rejectedPID,
+                                            expectedEpoch: epochSnapshot
+                                        )
                                     }
                                 }
-                            }
-                            if isRetryStillValid() && client.isProcessTrusted() {
-                                try? client.setApplicationHidden(true, pid: rejectedPID)
+                                if Thread.isMainThread {
+                                    MainActor.assumeIsolated { _ = driver.hideApplication(pid: rejectedPID) }
+                                } else {
+                                    DispatchQueue.main.async {
+                                        MainActor.assumeIsolated {
+                                            guard isRetryStillValid() else { return }
+                                            _ = driver.hideApplication(pid: rejectedPID)
+                                        }
+                                    }
+                                }
+                                if isRetryStillValid() && client.isProcessTrusted() {
+                                    try? client.setApplicationHidden(true, pid: rejectedPID)
+                                }
                             }
                         }
                     )
@@ -604,17 +682,31 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                     }
                 }
             }
+            if allowAXMinimizeFallback {
+                return applyAXMinimizeFallback(windowID: windowID, pid: pid, expectedEpoch: expectedEpoch)
+            }
             // Zero Dock occupation rule: when frameParker is present (live macOS runtime),
             // never minimize Stage windows into the Dock even if offscreen parking could not complete.
             OpenStageLog.stage.debug("Zero-Dock hide skipped AXMinimize for window \(windowID.rawValue) (pid \(pid)).")
             return true
         }
 
+        return applyAXMinimizeFallback(windowID: windowID, pid: pid, expectedEpoch: expectedEpoch)
+    }
+
+    private func applyAXMinimizeFallback(
+        windowID: WindowID,
+        pid: pid_t,
+        expectedEpoch: UInt64?
+    ) -> Bool {
         guard axClient.isProcessTrusted() else {
             return false
         }
         if shouldRouteAXAsynchronously {
-            let expectedEpoch = lock.withLock { state -> UInt64 in
+            let assignedEpoch = lock.withLock { state -> UInt64? in
+                if let expectedEpoch, state.actionEpochByWindowID[windowID] != expectedEpoch {
+                    return nil
+                }
                 let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
                 state.actionEpochByWindowID[windowID] = next
                 state.minimizedWindows.insert(windowID)
@@ -625,8 +717,11 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 }
                 return next
             }
+            guard let assignedEpoch else {
+                return true
+            }
             dispatchAX(for: pid) { [weak self, axClient] in
-                guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == assignedEpoch else {
                     return
                 }
                 do {
@@ -634,12 +729,21 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 } catch {
                     OpenStageLog.stage.debug("Async AX minimize fallback failed for window \(windowID.rawValue): \(error.localizedDescription)")
                     self?.lock.withLock { state in
-                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        if state.actionEpochByWindowID[windowID] == assignedEpoch {
                             _ = state.minimizedWindows.remove(windowID)
                         }
                     }
                 }
             }
+            return true
+        }
+        let epochStillValid = lock.withLock { state -> Bool in
+            if let expectedEpoch, state.actionEpochByWindowID[windowID] != expectedEpoch {
+                return false
+            }
+            return true
+        }
+        guard epochStillValid else {
             return true
         }
         do {
@@ -660,6 +764,103 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         }
     }
 
+    private func isWindowStillOnScreenInWindowServer(_ windowID: WindowID, hasLiveApp: Bool) -> Bool {
+        if let onScreenWindowChecker {
+            return onScreenWindowChecker(windowID)
+        }
+        guard hasLiveApp,
+              axClient is LiveAXClient,
+              let list = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0,
+                  let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  number == windowID.rawValue else {
+                continue
+            }
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? true
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            var rect = CGRect.zero
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+                _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+            }
+            if isOnscreen && alpha >= 0.05 && rect.width >= 80 && rect.height >= 60 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func schedulePostHideOnScreenVerification(
+        windowID: WindowID,
+        pid: pid_t,
+        expectedEpoch: UInt64,
+        fallbackOriginalFrame: PersistedRect?,
+        hasLiveApp: Bool
+    ) {
+        let verifyDelayMs = lock.withLock { max(0, $0.postHideVerifyDelayMs) }
+        let driver = self.appVisibilityDriver
+        let verifyTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if verifyDelayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(verifyDelayMs))
+            }
+            guard let self, !Task.isCancelled else { return }
+            let stillPendingHide = self.lock.withLock { state -> Bool in
+                state.actionEpochByWindowID[windowID] == expectedEpoch
+                    && state.hiddenPIDs.contains(pid)
+                    && !state.incomingWindowIDs.contains(windowID)
+            }
+            guard stillPendingHide else { return }
+
+            let appStatus = await MainActor.run { driver.visibilityStatus(for: pid) }
+            guard appStatus == .hidden,
+                  self.isWindowStillOnScreenInWindowServer(windowID, hasLiveApp: hasLiveApp) else {
+                self.lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        _ = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                    }
+                }
+                return
+            }
+
+            let canEscalate = self.lock.withLock { state -> Bool in
+                guard state.actionEpochByWindowID[windowID] == expectedEpoch,
+                      state.hiddenPIDs.contains(pid),
+                      !state.incomingWindowIDs.contains(windowID) else {
+                    return false
+                }
+                _ = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                state.appHideImmuneWindowIDs.insert(windowID)
+                return true
+            }
+            guard canEscalate else { return }
+            OpenStageLog.stage.info(
+                "Window \(windowID.rawValue) (pid \(pid)) remained onscreen despite app.isHidden == true; escalating to per-window park/AXMinimize fallback."
+            )
+            _ = self.hideSingleWindowViaParkOrMinimize(
+                windowID: windowID,
+                pid: pid,
+                fallbackOriginalFrame: fallbackOriginalFrame,
+                allowAXMinimizeFallback: true,
+                expectedEpoch: expectedEpoch
+            )
+        }
+        let previousTask = lock.withLock { state -> Task<Void, Never>? in
+            guard state.actionEpochByWindowID[windowID] == expectedEpoch else {
+                return verifyTask
+            }
+            let prev = state.pendingHideRetryTasksByWindowID[windowID]
+            state.pendingHideRetryTasksByWindowID[windowID] = verifyTask
+            return prev
+        }
+        previousTask?.cancel()
+    }
+
     public func unminiaturize(windowID: WindowID) -> Bool {
         unminiaturize(windowID: windowID, fallbackOriginalFrame: nil)
     }
@@ -676,6 +877,9 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             let prevHideRetryTask = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
             state.pendingDeclinedHideByPID.removeValue(forKey: pid)
             let wasMin = state.minimizedWindows.remove(windowID) != nil
+            if wasMin {
+                state.recentlyUnminimizedUptimeByWindowID[windowID] = ProcessInfo.processInfo.systemUptime
+            }
             let parked = state.parkedFramesByWindowID.removeValue(forKey: windowID)
             let trackedHidden = state.hiddenPIDs.contains(pid)
                 || (state.hiddenWindowsByPID[pid]?.contains(windowID) == true)

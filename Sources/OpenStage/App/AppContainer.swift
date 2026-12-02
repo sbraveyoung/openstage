@@ -105,9 +105,14 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
 
     let lock = OSAllocatedUnfairLock(initialState: SnapshotState())
     private let liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])?
+    private let liveOnScreenCandidatesProvider: (@Sendable () -> [(windowID: WindowID, pid: pid_t, frame: CGRect)])?
 
-    public init(liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])? = nil) {
+    public init(
+        liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])? = nil,
+        liveOnScreenCandidatesProvider: (@Sendable () -> [(windowID: WindowID, pid: pid_t, frame: CGRect)])? = nil
+    ) {
         self.liveFrontToBackWindowIDsProvider = liveFrontToBackWindowIDsProvider
+        self.liveOnScreenCandidatesProvider = liveOnScreenCandidatesProvider
     }
 
     public func update(
@@ -126,6 +131,7 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
 
     public func windowCandidate(at point: CGPoint) -> DraggedWindowCandidate? {
         let state = lock.withLock { $0 }
+        let knownIDs = Set(state.windows.map(\.windowID))
         let eligible = state.windows.filter { window in
             guard !state.excludedWindowIDs.contains(window.windowID),
                   !window.isMinimized,
@@ -141,9 +147,27 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
             }
             return window.frame.contains(point)
         }
+        let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+
+        if let liveCandidates = liveOnScreenCandidatesProvider?() {
+            for candidate in liveCandidates {
+                guard !state.excludedWindowIDs.contains(candidate.windowID) else { continue }
+                if let matched = eligibleByID[candidate.windowID] {
+                    return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
+                }
+                if !knownIDs.contains(candidate.windowID),
+                   candidate.frame.contains(point) {
+                    if let bid = NSRunningApplication(processIdentifier: candidate.pid)?.bundleIdentifier?.lowercased(),
+                       state.excludedBundleIDs.contains(bid) || WindowBehaviorRules.isHelperOrBackgroundBundleID(bid) {
+                        continue
+                    }
+                    return DraggedWindowCandidate(windowID: candidate.windowID.rawValue, frame: candidate.frame)
+                }
+            }
+        }
+
         guard !eligible.isEmpty else { return nil }
 
-        let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         if let frontOrder = liveFrontToBackWindowIDsProvider?() {
             for windowID in frontOrder {
                 if let matched = eligibleByID[windowID] {
@@ -180,27 +204,163 @@ final class NoOpStatusItemAdapter: StatusItemProviding {
     func removeFromStatusBar() {}
 }
 
+/// Tracks recent physical pointer clicks targeting macOS system chrome (menu bar, status items,
+/// tray dropdown menus, Thaw/Ice secondary bars, or Dock) so unprompted background focus steals
+/// remain isolated while explicit user clicks from system menus jump back to the owning Stage.
+final class SystemChromeClickTracker: @unchecked Sendable {
+    struct CachedMonitor: Equatable {
+        let frame: CGRect
+        let safeArea: CGRect
+    }
+
+    struct WindowServerEntry {
+        let ownerPID: pid_t
+        let layer: Int
+        let bounds: CGRect
+        let alpha: Double
+    }
+
+    private struct State {
+        var cachedMonitors: [CachedMonitor] = []
+        var lastSystemChromeClickUptime: TimeInterval = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func updateMonitors(_ monitors: [MonitorSnapshot]) {
+        updateCachedMonitors(monitors.map { CachedMonitor(frame: $0.frame, safeArea: $0.safeAreaFrame) })
+    }
+
+    func updateCachedMonitors(_ monitors: [CachedMonitor]) {
+        lock.withLock { $0.cachedMonitors = monitors }
+    }
+
+    static func isPointInSystemChromeGeometry(
+        _ cgPoint: CGPoint,
+        monitors: [CachedMonitor]
+    ) -> Bool {
+        monitors.contains { $0.frame.contains(cgPoint) && !$0.safeArea.contains(cgPoint) }
+    }
+
+    static func isWindowServerSystemChromeHit(
+        _ cgPoint: CGPoint,
+        windows: [WindowServerEntry],
+        selfPID: pid_t,
+        monitors: [CachedMonitor]
+    ) -> Bool {
+        let containingMonitor = monitors.first(where: { $0.frame.contains(cgPoint) })
+        for win in windows {
+            guard win.ownerPID != selfPID,
+                  win.layer >= 20,
+                  win.layer < 1000,
+                  win.alpha > 0.01,
+                  win.bounds.width >= 4,
+                  win.bounds.height >= 4,
+                  win.bounds.contains(cgPoint) else {
+                continue
+            }
+            if let mon = containingMonitor {
+                if win.bounds.width >= mon.frame.width * 0.95
+                    && win.bounds.height >= mon.frame.height * 0.90 {
+                    continue
+                }
+                // Thaw / Ice renders a full-width shadow overlay extending slightly below the menu bar.
+                if win.layer == 24,
+                   abs(win.bounds.minY - mon.frame.minY) <= 2,
+                   win.bounds.width >= mon.frame.width * 0.95,
+                   mon.safeArea.minY > mon.frame.minY,
+                   win.bounds.maxY <= mon.safeArea.minY + 12,
+                   cgPoint.y >= mon.safeArea.minY {
+                    continue
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func recordFastGeometryClick(
+        atCGPoint cgPoint: CGPoint,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        lock.withLock { state in
+            guard Self.isPointInSystemChromeGeometry(cgPoint, monitors: state.cachedMonitors) else {
+                return false
+            }
+            if uptime > state.lastSystemChromeClickUptime {
+                state.lastSystemChromeClickUptime = uptime
+            }
+            return true
+        }
+    }
+
+    @discardableResult
+    func recordResolvedClick(
+        atCGPoint cgPoint: CGPoint,
+        isDown: Bool,
+        isWindowServerSystemChrome: Bool,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        lock.withLock { state in
+            let matchesGeometry = Self.isPointInSystemChromeGeometry(cgPoint, monitors: state.cachedMonitors)
+            if matchesGeometry || isWindowServerSystemChrome {
+                if uptime > state.lastSystemChromeClickUptime {
+                    state.lastSystemChromeClickUptime = uptime
+                }
+                return true
+            }
+            if isDown && uptime >= state.lastSystemChromeClickUptime {
+                state.lastSystemChromeClickUptime = 0
+            }
+            return false
+        }
+    }
+
+    func hasRecentSystemChromeClick(
+        within windowSeconds: TimeInterval = 2.0,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        lock.withLock { state in
+            guard state.lastSystemChromeClickUptime > 0 else { return false }
+            let elapsed = now - state.lastSystemChromeClickUptime
+            return elapsed >= -0.05 && elapsed <= windowSeconds
+        }
+    }
+}
+
 /// Forwards intercepted mouse-drag events from `EventTapManaging` into `DragInteractionCoordinator`
 /// while preserving `HotkeyRouter` disposition semantics.
 final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable {
     let wrapped: any EventTapManaging
     private weak var dragCoordinator: DragInteractionCoordinator?
+    private let systemChromeClickTracker: SystemChromeClickTracker?
     let trackpadLock = OSAllocatedUnfairLock<RawTrackpadGestureMonitor?>(initialState: nil)
+    let deferredChromeCheckLock = OSAllocatedUnfairLock<(@Sendable (CGPoint, TimeInterval, Bool) -> Void)?>(initialState: nil)
 
-    init(wrapped: any EventTapManaging, dragCoordinator: DragInteractionCoordinator) {
+    init(
+        wrapped: any EventTapManaging,
+        dragCoordinator: DragInteractionCoordinator,
+        systemChromeClickTracker: SystemChromeClickTracker? = nil
+    ) {
         self.wrapped = wrapped
         self.dragCoordinator = dragCoordinator
+        self.systemChromeClickTracker = systemChromeClickTracker
     }
 
     func setTrackpadMonitor(_ monitor: RawTrackpadGestureMonitor?) {
         trackpadLock.withLock { $0 = monitor }
     }
 
+    func setDeferredSystemChromeCheck(_ handler: (@Sendable (CGPoint, TimeInterval, Bool) -> Void)?) {
+        deferredChromeCheckLock.withLock { $0 = handler }
+    }
+
     var isRunning: Bool { wrapped.isRunning }
     var timeoutRecoveryCount: Int { wrapped.timeoutRecoveryCount }
 
     func start(eventMask: CGEventMask, handler: @escaping EventTapCallback) throws {
-        try wrapped.start(eventMask: eventMask) { [weak dragCoordinator, trackpadLock] snapshot in
+        try wrapped.start(eventMask: eventMask) { [weak dragCoordinator, trackpadLock, systemChromeClickTracker, deferredChromeCheckLock] snapshot in
             switch snapshot.kind {
             case .leftMouseDown:
                 _ = trackpadLock.withLock { $0 }?.notifyPhysicalClick(timestamp: snapshot.timestamp)
@@ -219,6 +379,18 @@ final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable
                  .rightMouseDown, .rightMouseDragged, .rightMouseUp,
                  .otherMouseDown, .otherMouseDragged, .otherMouseUp,
                  .mouseMoved, .other:
+                break
+            }
+            switch snapshot.kind {
+            case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+                if let systemChromeClickTracker {
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    let isDown = (snapshot.kind == .leftMouseDown || snapshot.kind == .rightMouseDown)
+                    if !systemChromeClickTracker.recordFastGeometryClick(atCGPoint: snapshot.mouseLocation, uptime: uptime) {
+                        deferredChromeCheckLock.withLock { $0 }?(snapshot.mouseLocation, uptime, isDown)
+                    }
+                }
+            default:
                 break
             }
             return handler(snapshot)
@@ -496,6 +668,7 @@ public final class AppContainer: URLRouteHandling {
     public let windowHitTester: TrackedWindowHitTester
     public let dragDetector: TitleBarDragDetector
     public let dragCoordinator: DragInteractionCoordinator
+    let systemChromeClickTracker: SystemChromeClickTracker
     public let actionDispatcher: ClosureActionDispatcher
     public let hotkeyRouter: HotkeyRouter
     public let rawTrackpadGestureMonitor: RawTrackpadGestureMonitor
@@ -640,6 +813,20 @@ public final class AppContainer: URLRouteHandling {
     var bentoPaneStatesByStageDisplay: [StageDisplayKey: [UUID: BentoPaneRuntimeState]] = [:]
     var zoomedPaneIDByStageDisplay: [StageDisplayKey: UUID] = [:]
     var canvasBoundsOverrideByStageDisplay: [StageDisplayKey: PersistedRect] = [:]
+    struct ActivePresetContainerDragState {
+        let sdKey: StageDisplayKey
+        let initialBounds: PersistedRect
+        var baseBounds: PersistedRect
+        var didAutoUnmaximize: Bool
+        let safeArea: CGRect
+        let monitor: MonitorSnapshot
+        let stage: Stage
+    }
+    var activePresetContainerDrag: ActivePresetContainerDragState?
+    var liveContainerDragFrameTask: Task<Void, Never>?
+    var pendingContainerDragFrames: [WindowID: CGRect] = [:]
+    var lastObservedWindowFrameByID: [WindowID: CGRect] = [:]
+    var focusedTabTitleSyncTask: Task<Void, Never>?
     var canvasBoundsOverrideByStage: [StageID: PersistedRect] {
         get {
             var result: [StageID: PersistedRect] = [:]
@@ -972,13 +1159,17 @@ public final class AppContainer: URLRouteHandling {
         self.magicKeyManager = resolvedMagicKey
 
         let liveFrontOrderProvider: (@Sendable () -> [WindowID])?
+        let liveOnScreenCandidatesProvider: (@Sendable () -> [(windowID: WindowID, pid: pid_t, frame: CGRect)])?
         if runtimeConfiguration.orderPanelsOnScreen {
             liveFrontOrderProvider = { @Sendable in AppContainer.captureOnScreenFrontToBackWindowIDs() }
+            liveOnScreenCandidatesProvider = { @Sendable in AppContainer.captureOnScreenFrontToBackCandidates() }
         } else {
             liveFrontOrderProvider = nil
+            liveOnScreenCandidatesProvider = nil
         }
         let hitTester = TrackedWindowHitTester(
-            liveFrontToBackWindowIDsProvider: liveFrontOrderProvider
+            liveFrontToBackWindowIDsProvider: liveFrontOrderProvider,
+            liveOnScreenCandidatesProvider: liveOnScreenCandidatesProvider
         )
         self.windowHitTester = hitTester
         let detector = TitleBarDragDetector(hitTester: hitTester)
@@ -986,7 +1177,15 @@ public final class AppContainer: URLRouteHandling {
         let dragCoord = DragInteractionCoordinator(detector: detector, desktopExposure: resolvedExposureMonitor)
         self.dragCoordinator = dragCoord
 
-        let wrappedEventTap = DragForwardingEventTapManager(wrapped: rawEventTap, dragCoordinator: dragCoord)
+        let chromeTracker = SystemChromeClickTracker()
+        chromeTracker.updateMonitors(resolvedMonitorManager.connectedMonitors())
+        self.systemChromeClickTracker = chromeTracker
+
+        let wrappedEventTap = DragForwardingEventTapManager(
+            wrapped: rawEventTap,
+            dragCoordinator: dragCoord,
+            systemChromeClickTracker: chromeTracker
+        )
         self.eventTapManager = wrappedEventTap
 
         let box = self.weakBox
@@ -1742,6 +1941,10 @@ public final class AppContainer: URLRouteHandling {
             }
         }
         self.stageManager.followOnRuleRoute = preferencesStore.stageFollowOnRuleRoute
+        self.stageManager.isolateInactiveAppFocusSteals = !preferencesStore.followActivatedWindowStage
+        self.preferencesStore.onFollowActivatedWindowStageChanged = { [weakBox] followActivated in
+            weakBox.container?.stageManager.isolateInactiveAppFocusSteals = !followActivated
+        }
         self.monitorManager.setExcludedAndPinnedKeys(
             excluded: preferencesStore.excludedDisplayKeys,
             pinned: preferencesStore.pinnedDisplayKeys
@@ -2035,6 +2238,20 @@ public final class AppContainer: URLRouteHandling {
 
         applyAppAppearanceOverride(preferencesStore.appearanceOverride)
         box.container = self
+        wrappedEventTap.setDeferredSystemChromeCheck { [weakBox] cgPoint, uptime, isDown in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    _ = weakBox.container?.recordObservedPointerClickForSystemChrome(
+                        atCGPoint: cgPoint,
+                        isDown: isDown,
+                        uptime: uptime
+                    )
+                }
+            }
+        }
+        self.stageManager.hasRecentUserSystemChromeClickProvider = { [weakBox] in
+            weakBox.container?.hasRecentSystemChromeActivationClick() ?? false
+        }
         self.notificationBadgeMonitor.onBadgesChanged = { [weakBox] _ in
             weakBox.container?.refreshTabOverlayNotificationBadges()
         }
@@ -2090,6 +2307,7 @@ public final class AppContainer: URLRouteHandling {
         }
 
         await monitorManager.refresh()
+        systemChromeClickTracker.updateMonitors(monitorManager.connectedMonitors())
         _ = await permissionsManager.refreshAll(includeAutomation: false)
         installPermissionRecoveryHooksIfNeeded()
         permissionsManager.startMonitoring()
@@ -2185,6 +2403,33 @@ public final class AppContainer: URLRouteHandling {
         if runtimeConfiguration.orderPanelsOnScreen {
             scheduleLaunchThumbnailPrewarmIfEligible()
         }
+        if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
+            focusedTabTitleSyncTask?.cancel()
+            focusedTabTitleSyncTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled, !self.isShutDown else { break }
+                    guard self.isStarted,
+                          !self.stageManager.isSwitching,
+                          !self.desktopExposureMonitor.isExposureActive,
+                          (!self.presetPaneTabOverlayController.activeModels.isEmpty
+                              || !self.nativeTabGroupStripOverlayController.activeModels.isEmpty),
+                          let focusedWID = self.windowTracker.focusedWindowID,
+                          let tracked = self.windowTracker.window(for: focusedWID),
+                          tracked.pid > 0 else {
+                        continue
+                    }
+                    let isDisplayedInTabs = self.presetPaneTabOverlayController.activeModels.values.contains { model in
+                        model.tabs.contains { $0.windowID == focusedWID }
+                    } || self.nativeTabGroupStripOverlayController.activeModels.values.contains { model in
+                        model.windowIDs.contains(focusedWID)
+                    }
+                    if isDisplayedInTabs {
+                        await self.windowTracker.refresh(pid: tracked.pid)
+                    }
+                }
+            }
+        }
 
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
@@ -2256,6 +2501,13 @@ public final class AppContainer: URLRouteHandling {
         nativeStackHoverTargetWindowID = nil
         nativeStackHoverReadyTargetWindowID = nil
         nativeStackHoverCompletedTargetWindowID = nil
+        liveContainerDragFrameTask?.cancel()
+        liveContainerDragFrameTask = nil
+        activePresetContainerDrag = nil
+        pendingContainerDragFrames.removeAll()
+        lastObservedWindowFrameByID.removeAll()
+        focusedTabTitleSyncTask?.cancel()
+        focusedTabTitleSyncTask = nil
         multiDisplayUndoSnapshotOrder.removeAll()
         initialNativeSplitRatioByPairID.removeAll()
         resources.cleanup()
@@ -2492,6 +2744,101 @@ public final class AppContainer: URLRouteHandling {
             }
             .map(\.title))
         OpenStageLog.updateExcludedWindowTitles(excludedTitles)
+    }
+
+    func hasRecentSystemChromeActivationClick(within windowSeconds: TimeInterval = 2.0) -> Bool {
+        systemChromeClickTracker.hasRecentSystemChromeClick(within: windowSeconds)
+    }
+
+    @discardableResult
+    func recordObservedPointerClickForSystemChrome(
+        atCGPoint cgPoint: CGPoint,
+        isDown: Bool,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        windowServerWindows: [SystemChromeClickTracker.WindowServerEntry]? = nil
+    ) -> Bool {
+        let monitors = monitorManager.connectedMonitors()
+        if !monitors.isEmpty {
+            systemChromeClickTracker.updateMonitors(monitors)
+        }
+        let hitSystemChrome: Bool
+        if switcherController.isShowing || snapWheelController.isShowing {
+            hitSystemChrome = false
+        } else {
+            let resolvedWindows: [SystemChromeClickTracker.WindowServerEntry]
+            if let windowServerWindows {
+                resolvedWindows = windowServerWindows
+            } else if NSApp != nil {
+                resolvedWindows = Self.captureOnScreenSystemChromeEntries()
+            } else {
+                resolvedWindows = []
+            }
+            let selfPID = ProcessInfo.processInfo.processIdentifier
+            let cachedMonitors = monitors.map {
+                SystemChromeClickTracker.CachedMonitor(frame: $0.frame, safeArea: $0.safeAreaFrame)
+            }
+            hitSystemChrome = SystemChromeClickTracker.isWindowServerSystemChromeHit(
+                cgPoint,
+                windows: resolvedWindows,
+                selfPID: selfPID,
+                monitors: cachedMonitors
+            )
+        }
+        return systemChromeClickTracker.recordResolvedClick(
+            atCGPoint: cgPoint,
+            isDown: isDown,
+            isWindowServerSystemChrome: hitSystemChrome,
+            uptime: uptime
+        )
+    }
+
+    internal nonisolated static func captureOnScreenSystemChromeEntries() -> [SystemChromeClickTracker.WindowServerEntry] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { info -> SystemChromeClickTracker.WindowServerEntry? in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer >= 20, layer < 1000,
+                  let pidVal = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidVal > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                return nil
+            }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            return SystemChromeClickTracker.WindowServerEntry(
+                ownerPID: pid_t(pidVal),
+                layer: layer,
+                bounds: bounds,
+                alpha: alpha
+            )
+        }
+    }
+
+    internal nonisolated static func captureOnScreenFrontToBackCandidates() -> [(windowID: WindowID, pid: pid_t, frame: CGRect)] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return list.compactMap { info -> (windowID: WindowID, pid: pid_t, frame: CGRect)? in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0,
+                  let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num > 0,
+                  let pidVal = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidVal > 0,
+                  pidVal != selfPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width >= 80,
+                  bounds.height >= 60 else {
+                return nil
+            }
+            return (windowID: WindowID(num), pid: pid_t(pidVal), frame: bounds)
+        }
     }
 
     internal nonisolated static func captureOnScreenFrontToBackWindowIDs() -> [WindowID] {

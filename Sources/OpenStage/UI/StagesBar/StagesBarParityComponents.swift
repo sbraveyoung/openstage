@@ -69,6 +69,7 @@ public enum StagesBarNotchGeometry: Sendable {
 // MARK: - NewStageCardView `+` Drop Card (P2-3)
 
 public struct NewStageCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let isDropTargeted: Bool
     public let language: AppLanguage
     public let onCreateStage: () -> Void
@@ -84,34 +85,35 @@ public struct NewStageCardView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let title = isDropTargeted
+            ? L10n.string("stagesbar.drop_new_stage", language: language, fallback: "Drop to New Stage")
+            : L10n.string("stagesbar.new_stage", language: language, fallback: "New Stage")
         Button(action: onCreateStage) {
             VStack(spacing: 6) {
                 Image(systemName: isDropTargeted ? "plus.rectangle.on.rectangle.fill" : "plus.circle")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
-                Text(
-                    isDropTargeted
-                        ? L10n.string("stagesbar.drop_new_stage", language: language, fallback: "Drop to New Stage")
-                        : L10n.string("stagesbar.new_stage", language: language, fallback: "New Stage")
-                )
-                .font(.caption.weight(.medium))
-                .foregroundStyle(isDropTargeted ? Color.accentColor : .secondary)
+                    .foregroundStyle(isDropTargeted ? accent : .secondary)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isDropTargeted ? ObsidianTheme.accentText(for: colorScheme) : .secondary)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 14)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
                     .strokeBorder(
-                        isDropTargeted ? Color.accentColor : Color.primary.opacity(0.18),
+                        isDropTargeted ? accent : Color.primary.opacity(0.18),
                         style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [5, 4])
                     )
                     .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isDropTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                            .fill(isDropTargeted ? accent.opacity(0.14) : Color.primary.opacity(0.03))
                     )
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 }
 

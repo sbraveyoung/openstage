@@ -3380,8 +3380,9 @@ public final class SwitcherController {
             isFreshPanel = true
             let created = SwitcherPanel(
                 contentRect: panelRect,
-                cornerRadius: 20,
+                cornerRadius: ObsidianTheme.panelCornerRadius,
                 glassStyle: .hud,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.isReleasedWhenClosed = false

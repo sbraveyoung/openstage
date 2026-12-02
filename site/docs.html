@@ -249,12 +249,13 @@
     @media (max-width: 900px) {
       .docs-subgrid,
       .docs-subgrid-3 {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
     }
   </style>
 </head>
 <body data-page-title-key="doc.title.docs">
+  <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_content">跳至主要内容</a>
   <header class="site-header">
     <div class="header-inner">
       <a class="brand-link" href="index.html#overview">
@@ -295,7 +296,7 @@
     </div>
   </header>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <section class="glass-panel docs-hero">
       <div class="docs-hero-badges">
         <span class="badge badge-ok">GNU GPL-3.0 · v0.0.1</span>
@@ -329,9 +330,9 @@
             <span class="section-shortcut-hint"><kbd>⌥1</kbd></span>
           </div>
 
-          <div class="glass-card" style="padding: 16px;">
+          <div class="glass-card docs-cmd-card">
             <div class="copy-row">
-              <strong style="font-size: 0.94rem;" data-docs-i18n="start.cmd_title">本地编译、测试、DMG 打包与 E2E 命令</strong>
+              <strong class="docs-cmd-title" data-docs-i18n="start.cmd_title">本地编译、测试、DMG 打包与 E2E 命令</strong>
               <button class="btn btn-xs" type="button" data-copy-target="docs-build-commands" data-i18n="install.copy_btn">复制命令</button>
             </div>
             <pre id="docs-build-commands" class="code-block">swift test --disable-sandbox --no-parallel -j 2 -Xswiftc -warnings-as-errors
@@ -467,11 +468,11 @@ codesign --verify --deep --strict build/OpenStage.app
             </table>
           </div>
 
-          <div style="margin-top: 20px;">
-            <div class="docs-section-head" style="margin-bottom: 10px;">
+          <div class="docs-subsection-block">
+            <div class="docs-section-head docs-subsection-head">
               <div>
-                <h3 style="margin: 0; font-size: 1.08rem;" data-docs-i18n="gestures.title">38 种触控板多点手势总览（TrackpadGesture.swift）</h3>
-                <p class="docs-section-lead" style="font-size: 0.86rem;" data-docs-i18n="gestures.lead">底层通过 MultitouchSupport.framework 识别 7 大类共 38 种手势。默认仅启用「四指轻点 → 呼出快捷面板 SnapDeck」，绝不劫持系统三指切换空间或四指捏合启动台。</p>
+                <h3 class="docs-subsection-title" data-docs-i18n="gestures.title">38 种触控板多点手势总览（TrackpadGesture.swift）</h3>
+                <p class="docs-section-lead docs-subsection-lead" data-docs-i18n="gestures.lead">底层通过 MultitouchSupport.framework 识别 7 大类共 38 种手势。默认仅启用「四指轻点 → 呼出快捷面板 SnapDeck」，绝不劫持系统三指切换空间或四指捏合启动台。</p>
               </div>
               <span class="badge badge-ok">38 Gestures</span>
             </div>
@@ -547,7 +548,7 @@ codesign --verify --deep --strict build/OpenStage.app
             <span class="section-shortcut-hint"><kbd>⌥5</kbd></span>
           </div>
 
-          <div class="docs-subgrid-3" style="margin-top: 0; margin-bottom: 14px;">
+          <div class="docs-subgrid-3 docs-subgrid-flush-top">
             <article class="docs-mini-card">
               <h3 data-docs-i18n="ai.f1_t">国内 / 国际端点与钥匙串存储</h3>
               <p data-docs-i18n="ai.f1_d">支持一键切换国内直连（DeepSeek、Moonshot Kimi、智谱 GLM、通义千问 DashScope、MiniMax、SiliconFlow）与国际/自定义 OpenAI 兼容端点。API Key 仅存 macOS Keychain，零托管服务端与订阅付费。</p>

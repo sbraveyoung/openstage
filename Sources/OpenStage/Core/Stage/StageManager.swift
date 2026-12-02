@@ -136,6 +136,12 @@ public final class StageManager {
     public private(set) var selfHidingSuppressedPIDs: Set<pid_t> = []
     /// When `true`, newly created windows routed to an inactive Stage trigger an automatic switch to that Stage.
     public var followOnRuleRoute: Bool = false
+    /// When `true`, focused popups/activations from PIDs owned exclusively by inactive Stages are isolated back instead of polluting the active Stage.
+    public var isolateInactiveAppFocusSteals: Bool = false
+    /// Optional predicate returning `true` when the user recently clicked macOS system chrome
+    /// (menu bar, status item, tray popup, or Dock), temporarily allowing activation of inactive-Stage apps.
+    @ObservationIgnored
+    public var hasRecentUserSystemChromeClickProvider: (@MainActor () -> Bool)?
     /// Grace window after `switchToStage` completes before passive tracker leak-recapture re-stashes an escaped inactive window.
     @ObservationIgnored
     public var inactiveLeakGuardGraceSeconds: TimeInterval = 0.25
@@ -168,12 +174,19 @@ public final class StageManager {
         var repairAttemptedCount: Int
     }
 
+    private struct RecentClosedAppOrigin {
+        let stageID: StageID
+        let closedAtUptime: TimeInterval
+    }
+
     @ObservationIgnored
     private var lastOpenStageUnhideUptimeByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
     private var lastSwitchCompletedUptimeByStageID: [StageID: TimeInterval] = [:]
     @ObservationIgnored
     private var recentlyHiddenUptimeByPID: [pid_t: TimeInterval] = [:]
+    @ObservationIgnored
+    private var recentClosedStageByBundleID: [String: RecentClosedAppOrigin] = [:]
     @ObservationIgnored
     private var switchRequestSequence: UInt64 = 0
     @ObservationIgnored
@@ -481,6 +494,9 @@ public final class StageManager {
             }
         }
         stages[targetIdx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
+        if let bid = normalizedOriginBundleID(record.bundleIdentifier) {
+            recentClosedStageByBundleID.removeValue(forKey: bid)
+        }
         if let pending = pendingSwitchFrameRestorationByWindowID[tracked.windowID],
            pending.stageID != targetStageID {
             pendingSwitchFrameRestorationByWindowID.removeValue(forKey: tracked.windowID)
@@ -509,6 +525,11 @@ public final class StageManager {
         }
 
         let connectedMonitors = topologyProvider.connectedMonitors()
+        let monitorBounds = connectedMonitors.map(\.frame)
+        let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
+        let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true))
+            ? Self.captureWindowServerSnapshot()
+            : [:]
         let alreadyStashedIDs = Set(((try? stashJournal?.pendingRescueEntries()) ?? []).map(\.windowID))
         let activeVisibleSet = activeVisibleWindowIDsAcrossDisplays()
 
@@ -521,31 +542,51 @@ public final class StageManager {
                 if isWindowOnPinnedDisplay(tracked: tracked, record: record, monitors: connectedMonitors) {
                     continue
                 }
+                if let tracked, policy.isWindowSharedAcrossStages(tracked) {
+                    continue
+                }
 
                 let resolvedDisplayKey = resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage)
                 let activeOnWindowDisplay = resolvedDisplayKey.flatMap { activeStageIDByDisplay[$0] } ?? activeStageID
                 guard stage.id != activeOnWindowDisplay else {
                     continue
                 }
+                let isAlreadyStashed = alreadyStashedIDs.contains(wid)
+                let isLeakedDespiteJournal: Bool = {
+                    guard let wsEntry = wsSnapshot[wid],
+                          wsEntry.isOnscreen,
+                          wsEntry.alpha >= 0.05,
+                          wsEntry.frame.width >= 80,
+                          wsEntry.frame.height >= 60 else {
+                        return false
+                    }
+                    if let parker, !monitorBounds.isEmpty, parker.isFrameCornerParked(wsEntry.frame, in: monitorBounds) {
+                        return false
+                    }
+                    return monitorBounds.isEmpty || monitorBounds.contains(where: { $0.intersects(wsEntry.frame) })
+                }()
                 guard !activeVisibleSet.contains(wid),
-                      !alreadyStashedIDs.contains(wid),
-                      let tracked,
-                      !policy.isWindowSharedAcrossStages(tracked),
+                      (!isAlreadyStashed || isLeakedDespiteJournal),
+                      (tracked != nil || isLeakedDespiteJournal),
                       isEligibleForVisibilityTransition(tracked: tracked, record: identity) else {
                     continue
                 }
                 let displayUUID = resolveDisplayUUID(
                     for: tracked,
-                    fallbackDisplayKey: resolvedDisplayKey ?? stage.primaryDisplayKey
+                    fallbackDisplayKey: resolvedDisplayKey ?? identity.displayKey ?? stage.primaryDisplayKey
                 )
+                let resolvedPID = identity.pid > 0 ? identity.pid : (wsSnapshot[wid]?.pid ?? 0)
                 let safeOriginalFrame = nonParkedPersistedFrame(record?.lastKnownFrame)
-                    ?? nonParkedPersistedFrame(PersistedRect(tracked.frame))
+                    ?? nonParkedPersistedFrame(tracked.map { PersistedRect($0.frame) })
+                    ?? wsSnapshot[wid].flatMap { nonParkedPersistedFrame(PersistedRect($0.frame)) }
                     ?? record?.lastKnownFrame
-                    ?? PersistedRect(tracked.frame)
+                    ?? tracked.map { PersistedRect($0.frame) }
+                    ?? wsSnapshot[wid].map { PersistedRect($0.frame) }
+                    ?? identity.lastKnownFrame
                 inactiveStashRequests.append(
                     StashWindowRequest(
                         windowID: wid,
-                        pid: identity.pid,
+                        pid: resolvedPID,
                         bundleIdentifier: identity.bundleIdentifier,
                         stageID: stage.id,
                         displayUUID: displayUUID,
@@ -986,6 +1027,7 @@ public final class StageManager {
         }
         stagesNeedingDeferredRestore.remove(id)
         deferredRestoreDisplaysByStage.removeValue(forKey: id)
+        recentClosedStageByBundleID = recentClosedStageByBundleID.filter { $0.value.stageID != id }
 
         eventsSubject.send(.stagesUpdated(stages))
         for wid in removedSharedWindowIDs {
@@ -1362,6 +1404,9 @@ public final class StageManager {
         }
 
         stages[targetIdx].upsertWindow(windowID, record: record, atZIndex: zIndex, timestamp: timestamp)
+        if let bid = normalizedOriginBundleID(record.bundleIdentifier) {
+            recentClosedStageByBundleID.removeValue(forKey: bid)
+        }
         if let pending = pendingSwitchFrameRestorationByWindowID[windowID],
            pending.stageID != targetStageID {
             pendingSwitchFrameRestorationByWindowID.removeValue(forKey: windowID)
@@ -1783,7 +1828,7 @@ public final class StageManager {
                     }
                     let pendingEntry = pendingEntriesByID[wid]
                     let isLeakedViaTracker = tracked.map {
-                        isInactiveTrackedWindowLeakedOnScreen($0, pendingEntry: pendingEntry)
+                        isInactiveTrackedWindowLeakedOnScreen($0, pendingEntry: pendingEntry, wsSnapshot: wsSnapshot)
                     } ?? false
                     let isLeakedViaWS: Bool = {
                         guard let wsEntry = wsSnapshot[wid],
@@ -1794,12 +1839,6 @@ public final class StageManager {
                             return false
                         }
                         if let parker, !monitorBounds.isEmpty, parker.isFrameCornerParked(wsEntry.frame, in: monitorBounds) {
-                            return false
-                        }
-                        if NSApp != nil,
-                           let app = NSRunningApplication(processIdentifier: wsEntry.pid),
-                           !app.isTerminated,
-                           app.isHidden {
                             return false
                         }
                         return monitorBounds.isEmpty || monitorBounds.contains(where: { $0.intersects(wsEntry.frame) })
@@ -2624,19 +2663,20 @@ public final class StageManager {
     }
 
     /// Re-stashes inactive-stage windows belonging to `pid` when `pid` unhides in the background without an OpenStage switch.
-    public func reisolateUninvitedInactivePIDIfNeeded(_ pid: pid_t) {
+    @discardableResult
+    public func reisolateUninvitedInactivePIDIfNeeded(_ pid: pid_t) -> Bool {
         guard pid > 0,
               isBootstrapped,
               !isSwitching,
               !isReStashingLeakedWindows,
               !desktopExposure.isExposureActive,
               !wasPIDRecentlyUnhiddenByOpenStage(pid, within: 1.5) else {
-            return
+            return false
         }
         let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true))
             ? Self.captureWindowServerSnapshot()
             : [:]
-        _ = stashLeakedInactiveWindows(matchingPID: pid, wsSnapshot: wsSnapshot)
+        return stashLeakedInactiveWindows(matchingPID: pid, wsSnapshot: wsSnapshot)
     }
 
     public func recordApplicationSelfHidden(
@@ -3024,11 +3064,15 @@ public final class StageManager {
                 let siblingTargetID = (bypassTarget == nil && routedTarget == nil && rememberedTarget == nil)
                     ? inactiveSiblingOwnerStageID(for: tracked, focusedWindowID: focusedWindowID)
                     : nil
-                if let targetID = bypassTarget ?? routedTarget ?? siblingTargetID ?? fallbackTarget,
+                let recentClosedTargetID = (bypassTarget == nil && routedTarget == nil && rememberedTarget == nil && siblingTargetID == nil)
+                    ? recentClosedOriginStageID(for: tracked, focusedWindowID: focusedWindowID)
+                    : nil
+                if let targetID = bypassTarget ?? routedTarget ?? siblingTargetID ?? recentClosedTargetID ?? fallbackTarget,
                    let targetIdx = stages.firstIndex(where: { $0.id == targetID }) {
                     stages[targetIdx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
                     try stageStore.assignWindow(record, toStageID: targetID, zIndex: nil)
-                    if tracked.isFocused || focusedWindowID == tracked.windowID {
+                    let targetIsVisible = isStageVisibleForWindow(stages[targetIdx], tracked: tracked)
+                    if targetIsVisible && (tracked.isFocused || focusedWindowID == tracked.windowID) {
                         stages[targetIdx].recordFocus(
                             tracked.windowID,
                             displayKey: tracked.displayStableKey,
@@ -3041,7 +3085,7 @@ public final class StageManager {
                         zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
                     )
                     didMutate = true
-                    if siblingTargetID != nil && targetID == siblingTargetID {
+                    if !targetIsVisible && (siblingTargetID == targetID || recentClosedTargetID == targetID) {
                         leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID]))
                     }
                 }
@@ -3211,8 +3255,11 @@ public final class StageManager {
         let siblingTargetID = (bypassTargetID == nil && routedTargetID == nil && remembered?.stageIDs.first == nil)
             ? inactiveSiblingOwnerStageID(for: tracked, focusedWindowID: windowTracker.focusedWindowID)
             : nil
+        let recentClosedTargetID = (bypassTargetID == nil && routedTargetID == nil && remembered?.stageIDs.first == nil && siblingTargetID == nil)
+            ? recentClosedOriginStageID(for: tracked, focusedWindowID: windowTracker.focusedWindowID)
+            : nil
         let displayActiveID = resolvedDisplayKey(for: tracked).flatMap { activeStageID(forDisplayKey: $0) } ?? activeStageID
-        guard let targetID = bypassTargetID ?? routedTargetID ?? remembered?.stageIDs.first ?? siblingTargetID ?? displayActiveID,
+        guard let targetID = bypassTargetID ?? routedTargetID ?? remembered?.stageIDs.first ?? siblingTargetID ?? recentClosedTargetID ?? displayActiveID,
               let targetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
             return
         }
@@ -3263,7 +3310,7 @@ public final class StageManager {
                 )
                 _ = try? windowStash.stashWindows([req])
             }
-        } else if siblingTargetID != nil && !isTargetVisibleOnWindowDisplay {
+        } else if (siblingTargetID != nil || recentClosedTargetID != nil) && !isTargetVisibleOnWindowDisplay {
             stashLeakedInactiveWindowIfNeeded(
                 tracked,
                 owningStage: stages[targetIdx],
@@ -3272,12 +3319,25 @@ public final class StageManager {
         }
     }
 
-    /// Routes an unfocused secondary window (e.g. background modal or auxiliary sheet) back to
-    /// the sole inactive Stage already owning its PID so it cannot pollute the active Stage.
+    private var isInactiveFocusStealIsolationActive: Bool {
+        isolateInactiveAppFocusSteals && !(hasRecentUserSystemChromeClickProvider?() ?? false)
+    }
+
+    /// Routes a secondary/background window (e.g. background modal, auxiliary sheet, or isolated inactive-app focus steal)
+    /// back to an inactive Stage already owning its PID so it cannot pollute the active Stage.
     private func inactiveSiblingOwnerStageID(for tracked: TrackedWindow, focusedWindowID: WindowID?) -> StageID? {
-        guard tracked.pid > 0,
-              !tracked.isFocused,
-              focusedWindowID != tracked.windowID else {
+        guard tracked.pid > 0 else {
+            return nil
+        }
+        let allowFocusedInactiveRoute = isInactiveFocusStealIsolationActive
+            && !wasPIDRecentlyUnhiddenByOpenStage(tracked.pid, within: 1.5)
+        if !allowFocusedInactiveRoute {
+            guard !tracked.isFocused,
+                  focusedWindowID != tracked.windowID else {
+                return nil
+            }
+        }
+        guard !policy.isWindowSharedAcrossStages(tracked) else {
             return nil
         }
         var activeIDs = Set(activeStageIDByDisplay.values)
@@ -3293,7 +3353,96 @@ public final class StageManager {
             }
             inactiveOwnerIDs.append(stage.id)
         }
-        return inactiveOwnerIDs.count == 1 ? inactiveOwnerIDs[0] : nil
+        if inactiveOwnerIDs.count == 1 {
+            return inactiveOwnerIDs[0]
+        }
+        if allowFocusedInactiveRoute, !inactiveOwnerIDs.isEmpty {
+            return stages
+                .filter { inactiveOwnerIDs.contains($0.id) }
+                .max(by: { ($0.lastActiveAt ?? .distantPast) < ($1.lastActiveAt ?? .distantPast) })?
+                .id ?? inactiveOwnerIDs[0]
+        }
+        return nil
+    }
+
+    private func normalizedOriginBundleID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty,
+              trimmed != "com.openstage.macos" else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func recordRecentClosedOriginIfLastInStage(
+        bundleIdentifier: String?,
+        removedFrom stageID: StageID,
+        wasSharedAcrossMultipleStages: Bool
+    ) {
+        guard !wasSharedAcrossMultipleStages,
+              let normalized = normalizedOriginBundleID(bundleIdentifier) else {
+            return
+        }
+        let stillOwnedAnywhere = stages.contains { stage in
+            stage.windows.contains { wid in
+                normalizedOriginBundleID(stage.windowRecords[wid]?.bundleIdentifier) == normalized
+            }
+        }
+        guard !stillOwnedAnywhere else { return }
+        recentClosedStageByBundleID[normalized] = RecentClosedAppOrigin(
+            stageID: stageID,
+            closedAtUptime: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// Remembers an app's home Stage across auto-update restarts or temporary window recreation
+    /// so relaunched apps return to their original Stage instead of falling into whichever Stage is active.
+    private func recentClosedOriginStageID(for tracked: TrackedWindow, focusedWindowID: WindowID?) -> StageID? {
+        guard let normalized = normalizedOriginBundleID(tracked.bundleIdentifier),
+              !policy.isWindowSharedAcrossStages(tracked),
+              let origin = recentClosedStageByBundleID[normalized] else {
+            return nil
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - origin.closedAtUptime
+        guard elapsed <= 300.0,
+              stages.contains(where: { $0.id == origin.stageID }) else {
+            recentClosedStageByBundleID.removeValue(forKey: normalized)
+            return nil
+        }
+        var activeIDs = Set(activeStageIDByDisplay.values)
+        if let activeStageID {
+            activeIDs.insert(activeStageID)
+        }
+        if activeIDs.contains(origin.stageID) {
+            recentClosedStageByBundleID.removeValue(forKey: normalized)
+            return nil
+        }
+        let activeOwnsBundle = stages.contains { stage in
+            guard activeIDs.contains(stage.id) else { return false }
+            return stage.windows.contains { wid in
+                normalizedOriginBundleID(stage.windowRecords[wid]?.bundleIdentifier) == normalized
+            }
+        }
+        if activeOwnsBundle {
+            recentClosedStageByBundleID.removeValue(forKey: normalized)
+            return nil
+        }
+        let isFocusedWindow = tracked.isFocused || focusedWindowID == tracked.windowID
+        if isFocusedWindow && !(isInactiveFocusStealIsolationActive && elapsed <= 60.0) {
+            return nil
+        }
+        recentClosedStageByBundleID.removeValue(forKey: normalized)
+        return origin.stageID
+    }
+
+    public func recentClosedOriginStageID(forBundleIdentifier bundleIdentifier: String) -> StageID? {
+        guard let normalized = normalizedOriginBundleID(bundleIdentifier),
+              let origin = recentClosedStageByBundleID[normalized],
+              ProcessInfo.processInfo.systemUptime - origin.closedAtUptime <= 300.0,
+              stages.contains(where: { $0.id == origin.stageID }) else {
+            return nil
+        }
+        return origin.stageID
     }
 
     /// Drops window IDs that no longer exist in WindowServer (closed apps, helper windows, stale journal entries).
@@ -3303,21 +3452,43 @@ public final class StageManager {
         guard !liveWindowIDs.isEmpty else { return 0 }
         let timestamp = now()
         var removed = 0
+        var originCandidates: [(stageID: StageID, bundleID: String?, wasShared: Bool)] = []
+        let sharedCountByWID: [WindowID: Int] = {
+            var counts: [WindowID: Int] = [:]
+            for stage in stages {
+                for wid in stage.windows where !liveWindowIDs.contains(wid) {
+                    counts[wid, default: 0] += 1
+                }
+            }
+            return counts
+        }()
         for idx in stages.indices {
             let stale = stages[idx].windows.filter { !liveWindowIDs.contains($0) }
             guard !stale.isEmpty else { continue }
             let sid = stages[idx].id
-            for wid in stale where stages[idx].removeWindow(wid, timestamp: timestamp) {
-                showInAllStagesWindowIDs.remove(wid)
-                fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
-                pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
-                try stageStore.removeWindow(windowID: wid, fromStageID: sid)
-                removed += 1
+            for wid in stale {
+                let recordBundleID = stages[idx].windowRecords[wid]?.bundleIdentifier
+                let wasShared = (sharedCountByWID[wid] ?? 0) > 1 || showInAllStagesWindowIDs.contains(wid)
+                if stages[idx].removeWindow(wid, timestamp: timestamp) {
+                    showInAllStagesWindowIDs.remove(wid)
+                    fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
+                    pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                    try stageStore.removeWindow(windowID: wid, fromStageID: sid)
+                    originCandidates.append((sid, recordBundleID, wasShared))
+                    removed += 1
+                }
             }
             try stageStore.updateFocusAndZOrder(
                 stageID: sid,
                 focusedWindowID: stages[idx].focusedWindowID,
                 zOrderWindowIDs: stages[idx].zOrderWindowIDs
+            )
+        }
+        for candidate in originCandidates {
+            recordRecentClosedOriginIfLastInStage(
+                bundleIdentifier: candidate.bundleID,
+                removedFrom: candidate.stageID,
+                wasSharedAcrossMultipleStages: candidate.wasShared
             )
         }
         if removed > 0 {
@@ -3449,12 +3620,15 @@ public final class StageManager {
 
     private func handleWindowClosed(_ windowID: WindowID) throws {
         let timestamp = now()
+        let wasShared = showInAllStagesWindowIDs.contains(windowID)
         showInAllStagesWindowIDs.remove(windowID)
         fullscreenDetachedOriginStageByWindowID.removeValue(forKey: windowID)
         pendingSwitchFrameRestorationByWindowID.removeValue(forKey: windowID)
         var removedAny = false
+        var removedFrom: [(stageID: StageID, bundleID: String?)] = []
 
         for idx in stages.indices {
+            let recordBundleID = stages[idx].windowRecords[windowID]?.bundleIdentifier
             if stages[idx].removeWindow(windowID, timestamp: timestamp) {
                 let sid = stages[idx].id
                 try stageStore.removeWindow(windowID: windowID, fromStageID: sid)
@@ -3463,8 +3637,17 @@ public final class StageManager {
                     focusedWindowID: stages[idx].focusedWindowID,
                     zOrderWindowIDs: stages[idx].zOrderWindowIDs
                 )
+                removedFrom.append((sid, recordBundleID))
                 removedAny = true
             }
+        }
+
+        if !wasShared && removedFrom.count == 1 {
+            recordRecentClosedOriginIfLastInStage(
+                bundleIdentifier: removedFrom[0].bundleID,
+                removedFrom: removedFrom[0].stageID,
+                wasSharedAcrossMultipleStages: false
+            )
         }
 
         if removedAny {
@@ -3570,7 +3753,7 @@ public final class StageManager {
         if tracked?.isFullscreen == true || record.isNativeFullScreen {
             return false
         }
-        if tracked?.isMinimized == true || record.isMinimized {
+        if (tracked?.isMinimized ?? record.isMinimized) {
             return false
         }
         return nativeSpaceCoordinator.isWindowEligibleForStageStash(record)
@@ -3636,10 +3819,28 @@ public final class StageManager {
         return persisted
     }
 
+    private func pidOwnsAnyActiveVisibleWindow(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        let activeVisible = activeVisibleWindowIDsAcrossDisplays()
+        return activeVisible.contains { wid in
+            if windowTracker.window(for: wid)?.pid == pid {
+                return true
+            }
+            return stages.contains { $0.windowRecords[wid]?.pid == pid }
+        }
+    }
+
     private func shouldForceRecaptureFocusedLeak(
         tracked: TrackedWindow,
         stashedEntry: StashedWindowRecord?
     ) -> Bool {
+        if isInactiveFocusStealIsolationActive,
+           tracked.pid > 0,
+           !wasPIDRecentlyUnhiddenByOpenStage(tracked.pid, within: 1.5),
+           !policy.isWindowSharedAcrossStages(tracked),
+           !pidOwnsAnyActiveVisibleWindow(tracked.pid) {
+            return true
+        }
         guard NSApp != nil, lastSwitchCompletedUptime > 0 else {
             return false
         }
@@ -3652,9 +3853,21 @@ public final class StageManager {
 
     private func isInactiveTrackedWindowLeakedOnScreen(
         _ tracked: TrackedWindow,
-        pendingEntry: StashedWindowRecord?
+        pendingEntry: StashedWindowRecord?,
+        wsSnapshot: [WindowID: WindowServerSnapshotEntry]? = nil
     ) -> Bool {
-        guard !tracked.isHiddenByApp,
+        let usesLiveHostServices = NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true)
+        let wsEntry = wsSnapshot?[tracked.windowID]
+        let wsProvesOnScreen: Bool = {
+            if let wsEntry {
+                return wsEntry.isOnscreen && wsEntry.alpha >= 0.05 && wsEntry.frame.width >= 80 && wsEntry.frame.height >= 60
+            }
+            if wsSnapshot == nil && usesLiveHostServices {
+                return Self.isWindowOnScreenInWindowServer(tracked.windowID)
+            }
+            return false
+        }()
+        guard (!tracked.isHiddenByApp || wsProvesOnScreen),
               !tracked.isMinimized,
               !tracked.isFullscreen,
               !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID) else {
@@ -3663,16 +3876,15 @@ public final class StageManager {
         let monitors = activeNonMirroredMonitors()
         guard !monitors.isEmpty else { return false }
         let monitorBounds = monitors.map(\.frame)
-        let usesLiveHostServices = NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true)
-        let effectiveFrame: CGRect = usesLiveHostServices
-            ? (LiveWindowFrameParker.liveWindowServerFrameLookup(tracked.windowID) ?? tracked.frame)
-            : tracked.frame
+        let effectiveFrame: CGRect = wsEntry?.frame
+            ?? (usesLiveHostServices ? (LiveWindowFrameParker.liveWindowServerFrameLookup(tracked.windowID) ?? tracked.frame) : tracked.frame)
         if let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker,
            parker.isFrameCornerParked(effectiveFrame, in: monitorBounds) {
             return false
         }
         if tracked.pid > 0,
            usesLiveHostServices,
+           !wsProvesOnScreen,
            let app = NSRunningApplication(processIdentifier: tracked.pid),
            !app.isTerminated,
            app.isHidden {
@@ -3870,26 +4082,46 @@ public final class StageManager {
         }
     }
 
-    private func refocusActiveStagePrimaryWindowAfterLeakStash(excludingWindowID excludedWID: WindowID?) {
-        guard let targetFocusWID = activeStage?.focusedWindowID ?? activeVisibleWindowIDsAcrossDisplays().first,
-              targetFocusWID != excludedWID else {
-            return
+    public func restoreActiveStageFocusAfterBackgroundInterruption(excludingWindowID excludedWID: WindowID? = nil) async {
+        guard let target = resolveActiveStageFocusTarget(excludingWindowID: excludedWID) else { return }
+        await applyActiveStageFocusRestoration(windowID: target.windowID, pid: target.pid)
+    }
+
+    private func resolveActiveStageFocusTarget(excludingWindowID excludedWID: WindowID?) -> (windowID: WindowID, pid: pid_t?)? {
+        let activeVisible = activeVisibleWindowIDsAcrossDisplays()
+        let preferred = activeStage?.focusedWindowID.flatMap { wid in
+            wid != excludedWID && activeVisible.contains(wid) ? wid : nil
+        }
+        let fallback = activeVisible.first { $0 != excludedWID }
+        guard let targetFocusWID = preferred ?? fallback else {
+            return nil
         }
         let targetPID = windowTracker.window(for: targetFocusWID)?.pid
             ?? activeStage?.windowRecords[targetFocusWID]?.pid
+        return (targetFocusWID, targetPID)
+    }
+
+    private func applyActiveStageFocusRestoration(windowID targetFocusWID: WindowID, pid targetPID: pid_t?) async {
         let accessibility = windowAccessibility
         let liveAcc = accessibility as? WindowAccessibility
-        Task { @MainActor in
-            if NSApp != nil,
-               let targetPID, targetPID > 0,
-               let app = NSRunningApplication(processIdentifier: targetPID),
-               !app.isTerminated {
-                NSApp?.yieldActivation(to: app)
-                _ = app.activate()
-                await liveAcc?.setApplicationFrontmost(pid: targetPID)
-            }
-            try? await accessibility.raiseWindow(targetFocusWID)
-            try? await accessibility.focusWindow(targetFocusWID)
+        if NSApp != nil,
+           let targetPID, targetPID > 0,
+           let app = NSRunningApplication(processIdentifier: targetPID),
+           !app.isTerminated {
+            NSApp?.yieldActivation(to: app)
+            _ = app.activate()
+            await liveAcc?.setApplicationFrontmost(pid: targetPID)
+        }
+        try? await accessibility.raiseWindow(targetFocusWID)
+        try? await accessibility.focusWindow(targetFocusWID)
+    }
+
+    private func refocusActiveStagePrimaryWindowAfterLeakStash(excludingWindowID excludedWID: WindowID?) {
+        guard let target = resolveActiveStageFocusTarget(excludingWindowID: excludedWID) else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.applyActiveStageFocusRestoration(windowID: target.windowID, pid: target.pid)
         }
     }
 
@@ -3927,14 +4159,18 @@ public final class StageManager {
         let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && liveAccessibility?.usesLiveAXClient == true)
             ? Self.captureWindowServerSnapshot()
             : [:]
-        _ = stashLeakedInactiveWindows(matchingPID: nil, wsSnapshot: wsSnapshot)
+        let didStashLeaks = stashLeakedInactiveWindows(matchingPID: nil, wsSnapshot: wsSnapshot)
 
         let activeVisible = activeVisibleWindowIDsAcrossDisplays()
         let monitors = topologyProvider.connectedMonitors()
         let monitorBounds = monitors.map(\.frame)
         let boundsOrNil: [CGRect]? = monitorBounds.isEmpty ? nil : monitorBounds
         let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
+        var needsFollowUpSweep = didStashLeaks
         if parker == nil && pendingSwitchFrameRestorationByWindowID.isEmpty && monitorBounds.isEmpty {
+            if followUpAllowed && needsFollowUpSweep && switchRequestSequence == expectedSeq {
+                schedulePostSwitchVerificationSweep(delay: .milliseconds(550), followUpAllowed: false)
+            }
             return
         }
 
@@ -3949,7 +4185,6 @@ public final class StageManager {
             }
         }
 
-        var needsFollowUpSweep = false
         for stage in activeStagesToCheck {
             for wid in stage.windows where activeVisible.contains(wid) {
                 if switchRequestSequence != expectedSeq {
@@ -4082,7 +4317,7 @@ public final class StageManager {
 
                 let pendingEntry = pendingByID[wid]
                 let isLeakedViaTracker = tracked.map {
-                    isInactiveTrackedWindowLeakedOnScreen($0, pendingEntry: pendingEntry)
+                    isInactiveTrackedWindowLeakedOnScreen($0, pendingEntry: pendingEntry, wsSnapshot: wsSnapshot)
                 } ?? false
                 let isLeakedViaWS: Bool = {
                     guard let wsEntry = wsSnapshot[wid],
@@ -4093,12 +4328,6 @@ public final class StageManager {
                         return false
                     }
                     if let parker, !monitorBounds.isEmpty, parker.isFrameCornerParked(wsEntry.frame, in: monitorBounds) {
-                        return false
-                    }
-                    if NSApp != nil,
-                       let app = NSRunningApplication(processIdentifier: wsEntry.pid),
-                       !app.isTerminated,
-                       app.isHidden {
                         return false
                     }
                     return monitorBounds.isEmpty || monitorBounds.contains { $0.intersects(wsEntry.frame) }
@@ -4336,6 +4565,41 @@ public final class StageManager {
         let alpha: Double
     }
 
+    private static func parseWindowServerSnapshotEntry(_ info: [String: Any]) -> WindowServerSnapshotEntry? {
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+              let number = info[kCGWindowNumber as String] as? UInt32 else {
+            return nil
+        }
+        let pid = (info[kCGWindowOwnerPID as String] as? pid_t) ?? 0
+        var rect = CGRect.zero
+        if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+            _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+        }
+        let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+        return WindowServerSnapshotEntry(
+            windowID: WindowID(number),
+            pid: pid,
+            frame: rect,
+            isOnscreen: isOnscreen,
+            alpha: alpha
+        )
+    }
+
+    private static func isWindowOnScreenInWindowServer(_ windowID: WindowID) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            guard let entry = parseWindowServerSnapshotEntry(info),
+                  entry.windowID == windowID else {
+                continue
+            }
+            return entry.isOnscreen && entry.alpha >= 0.05 && entry.frame.width >= 80 && entry.frame.height >= 60
+        }
+        return false
+    }
+
     private static func captureWindowServerSnapshot() -> [WindowID: WindowServerSnapshotEntry] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return [:]
@@ -4343,25 +4607,8 @@ public final class StageManager {
         var result: [WindowID: WindowServerSnapshotEntry] = [:]
         result.reserveCapacity(list.count)
         for info in list {
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                  let number = info[kCGWindowNumber as String] as? UInt32 else {
-                continue
-            }
-            let pid = (info[kCGWindowOwnerPID as String] as? pid_t) ?? 0
-            var rect = CGRect.zero
-            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
-                _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
-            }
-            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            let wid = WindowID(number)
-            result[wid] = WindowServerSnapshotEntry(
-                windowID: wid,
-                pid: pid,
-                frame: rect,
-                isOnscreen: isOnscreen,
-                alpha: alpha
-            )
+            guard let entry = parseWindowServerSnapshotEntry(info) else { continue }
+            result[entry.windowID] = entry
         }
         return result
     }

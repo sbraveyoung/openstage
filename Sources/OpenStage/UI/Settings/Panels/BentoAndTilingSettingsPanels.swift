@@ -116,6 +116,7 @@ public struct BentoBoxSettingsPanel: View {
                                         set: { viewModel.updateBentoPresetHotkey($0, presetID: preset.id) }
                                     ),
                                     language: language,
+                                    useGlassBackground: false,
                                     onConflictCheck: { candidate in
                                         viewModel.conflictDescriptionForBentoPreset(candidate, excludingPresetID: preset.id)
                                     },
@@ -830,7 +831,7 @@ public struct BentoBoxSettingsPanel: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 200)
+                    .frame(maxWidth: 220)
                 }
 
                 if viewModel.preferencesStore.tabStackNewWindowPlacement == .adjacentPane {
@@ -966,6 +967,7 @@ public struct BentoBoxSettingsPanel: View {
 
     private func localizedNewWindowPlacementTitle(_ rule: TabStackNewWindowPlacement) -> String {
         switch rule {
+        case .keepFloating: return L10n.string("settings.bento_box.placement_rule.keep_floating", language: language)
         case .automatic: return L10n.string("settings.bento_box.placement_rule.automatic", language: language)
         case .activePane: return L10n.string("settings.bento_box.placement_rule.active_pane", language: language)
         case .adjacentPane: return L10n.string("settings.bento_box.placement_rule.adjacent_pane", language: language)
@@ -1001,11 +1003,13 @@ public struct BentoBoxSettingsPanel: View {
 }
 
 private struct BentoLayoutWireframeThumbnail: View {
+    @Environment(\.colorScheme) private var colorScheme
     let rootNode: BentoPresetNode
     let canvasBounds: PersistedRect
     let isSelected: Bool
 
     var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
@@ -1016,26 +1020,26 @@ private struct BentoLayoutWireframeThumbnail: View {
                 height: max(8, canvasBounds.height * h)
             )
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.18), lineWidth: isSelected ? 1.2 : 0.75)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                            .strokeBorder(isSelected ? accent : Color.primary.opacity(0.18), lineWidth: isSelected ? 1.2 : 0.75)
                     )
-                renderThumbnailNode(rootNode, in: canvasRect)
+                renderThumbnailNode(rootNode, in: canvasRect, accent: accent)
             }
         }
     }
 
-    private func renderThumbnailNode(_ node: BentoPresetNode, in rect: CGRect) -> AnyView {
+    private func renderThumbnailNode(_ node: BentoPresetNode, in rect: CGRect, accent: Color) -> AnyView {
         switch node {
         case .pane:
             return AnyView(
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.26) : Color.primary.opacity(0.14))
+                    .fill(isSelected ? accent.opacity(0.26) : Color.primary.opacity(0.14))
                     .overlay(
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.28), lineWidth: 0.6)
+                            .strokeBorder(isSelected ? accent.opacity(0.7) : Color.primary.opacity(0.28), lineWidth: 0.6)
                     )
                     .frame(width: max(3, rect.width - 2), height: max(3, rect.height - 2))
                     .offset(x: rect.minX + 1, y: rect.minY + 1)
@@ -1056,8 +1060,8 @@ private struct BentoLayoutWireframeThumbnail: View {
             }
             return AnyView(
                 ZStack(alignment: .topLeading) {
-                    renderThumbnailNode(first, in: firstRect)
-                    renderThumbnailNode(second, in: secondRect)
+                    renderThumbnailNode(first, in: firstRect, accent: accent)
+                    renderThumbnailNode(second, in: secondRect, accent: accent)
                 }
             )
         }
@@ -1065,6 +1069,7 @@ private struct BentoLayoutWireframeThumbnail: View {
 }
 
 private struct BentoTreePreviewView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let rootNode: BentoPresetNode
     let selectedPaneID: UUID?
     let untitledLabel: String
@@ -1072,12 +1077,13 @@ private struct BentoTreePreviewView: View {
     let onSelectPane: (UUID) -> Void
 
     var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         GeometryReader { proxy in
-            renderNode(rootNode, in: CGRect(origin: .zero, size: proxy.size))
+            renderNode(rootNode, in: CGRect(origin: .zero, size: proxy.size), accent: accent)
         }
     }
 
-    private func renderNode(_ node: BentoPresetNode, in rect: CGRect) -> AnyView {
+    private func renderNode(_ node: BentoPresetNode, in rect: CGRect, accent: Color) -> AnyView {
         switch node {
         case let .pane(id, title, pinnedBundleIDs, _):
             let isSelected = id == selectedPaneID
@@ -1098,15 +1104,16 @@ private struct BentoTreePreviewView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isSelected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .fill(isSelected ? accent.opacity(0.22) : Color.primary.opacity(0.06))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.18), lineWidth: isSelected ? 1.5 : 0.75)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .strokeBorder(isSelected ? accent : Color.primary.opacity(0.18), lineWidth: isSelected ? ObsidianTheme.activeBorderWidth : 0.75)
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(displayTitle)
                 .frame(width: max(12, rect.width - 6), height: max(12, rect.height - 6))
                 .position(x: rect.midX, y: rect.midY)
             )
@@ -1127,8 +1134,8 @@ private struct BentoTreePreviewView: View {
             }
             return AnyView(
                 ZStack {
-                    renderNode(first, in: firstRect)
-                    renderNode(second, in: secondRect)
+                    renderNode(first, in: firstRect, accent: accent)
+                    renderNode(second, in: secondRect, accent: accent)
                 }
             )
         }

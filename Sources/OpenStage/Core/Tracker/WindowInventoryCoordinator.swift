@@ -402,8 +402,12 @@ public actor WindowInventoryCoordinator {
             dirtyPIDs.insert(event.pid)
             scheduleCoalesceFlush(delay: coalesceInterval)
 
+        case .titleChanged:
+            dirtyPIDs.insert(event.pid)
+            scheduleCoalesceFlush(delay: min(coalesceInterval, .milliseconds(40)))
+
         case .windowCreated, .windowMoved, .windowResized, .windowMiniaturized,
-             .windowDeminiaturized, .titleChanged, .mainWindowChanged,
+             .windowDeminiaturized, .mainWindowChanged,
              .applicationActivated, .applicationDeactivated,
              .applicationHidden, .applicationShown:
             dirtyPIDs.insert(event.pid)

@@ -11,7 +11,7 @@ open class LiquidGlassPanel: NSPanel {
         styleMask: NSWindow.StyleMask = [.borderless, .nonactivatingPanel],
         backing: NSWindow.BackingStoreType = .buffered,
         defer flag: Bool = false,
-        cornerRadius: CGFloat = 16,
+        cornerRadius: CGFloat = ObsidianTheme.panelCornerRadius,
         glassStyle: SystemGlassStyle = .regular,
         tintColor: NSColor? = nil,
         forceVisualEffectFallback: Bool = false

@@ -623,7 +623,9 @@
 "snapwheel.sector.bottom_center" = "Bottom / Center";
 "snapwheel.sector.left" = "Left";
 "snapwheel.sector.right" = "Right";
-"snapwheel.sector.more_actions" = "More Actions…";
+"snapwheel.sector.proportions_menu" = "Proportions…";
+"snapwheel.sector.window_menu" = "Window…";
+"snapwheel.sector.layout_presets_menu" = "Layout & Presets…";
 "snapwheel.sector.left_two_thirds" = "Left 2/3";
 "snapwheel.sector.right_two_thirds" = "Right 2/3";
 "snapwheel.sector.almost_max" = "Almost Max";
@@ -642,7 +644,6 @@
 "snapwheel.sector.save_workspace" = "Save Workspace";
 "snapwheel.sector.stages_bar" = "StageStrip";
 "snapwheel.sector.switcher" = "Switcher";
-"snapwheel.sector.window_modes_menu" = "Window Modes…";
 "snapwheel.sector.cycle_mode" = "Cycle Mode";
 "snapwheel.sector.bento_trio" = "Grid Trio";
 "snapwheel.sector.dual_split" = "Dual Split";
@@ -913,6 +914,7 @@
 "settings.bento_box.reset_appearance_defaults" = "Reset to Defaults";
 "settings.bento_box.behavior_section" = "TabStack Placement & Drop Zones";
 "settings.bento_box.new_window_placement" = "New Window Placement";
+"settings.bento_box.placement_rule.keep_floating" = "Keep Floating (Manual)";
 "settings.bento_box.placement_rule.automatic" = "Automatic";
 "settings.bento_box.placement_rule.active_pane" = "Active Pane";
 "settings.bento_box.placement_rule.adjacent_pane" = "Adjacent Pane";
@@ -1165,3 +1167,5 @@
 "settings.reset.confirm_message" = "This restores StageStrip, shortcuts, SnapDeck, TabStack, and window rules to factory defaults. Export a backup first if you may want them back.";
 "settings.reset.confirm_action" = "Reset to Defaults";
 "settings.permissions.install_applications_already_installed" = "OpenStage is already running from /Applications.";
+"common.clear_shortcut" = "Clear Shortcut";
+"onboarding.stage_manager_disable_failed" = "Could not turn off macOS Stage Manager automatically. Please turn it off in System Settings → Desktop & Dock.";

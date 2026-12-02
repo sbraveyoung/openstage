@@ -112,10 +112,9 @@ extension AppContainer {
         // TabStack dual-target pane drop handling (#2: Join as Tab / Drop to Swap / Edge Split %).
         if let monForTab = monitorManager.monitor(containingCGPoint: event.location) ?? monitors.first(where: \.isMain) ?? monitors.first,
            let activeForTab = stageManager.activeStage(forDisplayKey: monForTab.stableKey) ?? stageManager.activeStage,
-           windowBehaviorRules.resolvedDisplayMode(for: monForTab.stableKey, stageMode: activeForTab.mode) == .tabbedLayout,
-           let targetOverlayPaneID = presetPaneTabOverlayController.paneID(containingCGPoint: event.location) {
+           windowBehaviorRules.resolvedDisplayMode(for: monForTab.stableKey, stageMode: activeForTab.mode) == .tabbedLayout {
             let draggedID = WindowID(event.window.windowID)
-            let isOptionHeld = event.modifiers.contains(.option)
+            let isOptionHeld = event.modifiers.contains(.option) || (NSApp != nil && NSEvent.modifierFlags.contains(.option))
             let sourceOverlayPaneID = presetPaneTabOverlayController.paneID(containingWindowID: draggedID)
                 ?? overlayToRealPaneID.first(where: { entry in
                     let sdKey = StageDisplayKey(
@@ -124,13 +123,35 @@ extension AppContainer {
                     )
                     return bentoPaneStatesByStageDisplay[sdKey]?[entry.value.realPaneID]?.windowIDs.contains(draggedID) == true
                 })?.key
-            if let resolvedDrop = resolveTabStackDrop(
-                atCGPoint: event.location,
-                targetOverlayPaneID: targetOverlayPaneID,
-                sourceOverlayPaneID: sourceOverlayPaneID,
-                optionPressed: isOptionHeld,
-                active: activeForTab
-            ) {
+            let requireIntentionalDockZone = (sourceOverlayPaneID == nil)
+                && (preferencesStore.tabStackNewWindowPlacement == .keepFloating
+                    || windowBehaviorRules.runtimeWindowBehaviorOverride(for: draggedID) == .keepFloating)
+            let clampedTabPoint: CGPoint
+            if event.location.y < monForTab.safeAreaFrame.minY {
+                clampedTabPoint = CGPoint(x: event.location.x, y: monForTab.safeAreaFrame.minY + 2)
+            } else {
+                clampedTabPoint = event.location
+            }
+            let directPaneID = presetPaneTabOverlayController.paneID(containingCGPoint: event.location)
+            let effectiveTabPoint = (directPaneID != nil) ? event.location : clampedTabPoint
+            let resolvedTargetPaneID = directPaneID ?? presetPaneTabOverlayController.paneID(containingCGPoint: clampedTabPoint)
+
+            if requireIntentionalDockZone && (event.kind == .began || event.kind == .moved) && resolvedTargetPaneID != nil {
+                if !presetPaneTabOverlayController.forceRevealTabBarsForDrag {
+                    presetPaneTabOverlayController.forceRevealTabBarsForDrag = true
+                    refreshActiveOverlaysFromStoredState()
+                }
+            }
+
+            if let targetOverlayPaneID = resolvedTargetPaneID,
+               let resolvedDrop = resolveTabStackDrop(
+                   atCGPoint: effectiveTabPoint,
+                   targetOverlayPaneID: targetOverlayPaneID,
+                   sourceOverlayPaneID: sourceOverlayPaneID,
+                   optionPressed: isOptionHeld,
+                   active: activeForTab,
+                   requireIntentionalDockZone: requireIntentionalDockZone
+               ) {
                 switch event.kind {
                 case .began, .moved:
                     presetPaneTabOverlayController.clearDropHighlights(except: targetOverlayPaneID)
@@ -165,6 +186,15 @@ extension AppContainer {
                 bspInsertionOverlayController.dismiss()
                 return
             }
+            if event.kind != .began && event.kind != .moved || !requireIntentionalDockZone || resolvedTargetPaneID == nil {
+                presetPaneTabOverlayController.clearAllDropHighlights()
+            } else {
+                presetPaneTabOverlayController.clearDropHighlights(except: nil)
+            }
+            tabStackDropOverlayController.dismiss()
+            snapOverlayController.dismiss()
+            bspInsertionOverlayController.dismiss()
+            return
         } else {
             presetPaneTabOverlayController.clearAllDropHighlights()
             tabStackDropOverlayController.dismiss()
@@ -268,8 +298,12 @@ extension AppContainer {
             bspInsertionOverlayController.dismiss()
             return
         }
+        let activeForMonitor = stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? stageManager.activeStage
+        let effectiveModeForMonitor = activeForMonitor.map {
+            windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: $0.mode)
+        } ?? .native
         let hitMods = SnapHitModifiers(shortcutModifiers: event.modifiers)
-        let resolvedZone = preferencesStore.dragToSnapEnabled
+        let resolvedZone = (preferencesStore.dragToSnapEnabled && effectiveModeForMonitor == .native)
             ? snapEngine.resolveZone(atCGPoint: event.location, in: monitor, modifiers: hitMods)
             : nil
 
@@ -364,10 +398,9 @@ extension AppContainer {
         }
         let targetStage = stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? active
         let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: targetStage.mode)
-        guard effectiveMode == .native else {
-            return nil
-        }
-        guard preferencesStore.tilingAutoBSPEnabled, preferencesStore.dragToTileEnabled else {
+        let allowsBSPInsertion = (effectiveMode == .bentoBox && preferencesStore.dragToTileEnabled)
+            || (effectiveMode == .native && preferencesStore.tilingAutoBSPEnabled && preferencesStore.dragToTileEnabled)
+        guard allowsBSPInsertion else {
             return nil
         }
         let sdKey = StageDisplayKey(stageID: targetStage.id, displayKey: monitor.stableKey)
@@ -396,6 +429,22 @@ extension AppContainer {
         let rect = target.value
         let width = max(1, rect.width)
         let height = max(1, rect.height)
+        let isFloatingPopupInTileGrid = (effectiveMode == .bentoBox)
+            && !tree.allWindowIDs.contains(draggedWindowID)
+            && (preferencesStore.tabStackNewWindowPlacement == .keepFloating
+                || windowBehaviorRules.runtimeWindowBehaviorOverride(for: draggedWindowID) == .keepFloating)
+        if isFloatingPopupInTileGrid {
+            guard rect.contains(location) else { return nil }
+            let horizBand = min(width * 0.25, 88.0)
+            let vertBand = min(height * 0.25, 88.0)
+            let distLeftPx = location.x - rect.minX
+            let distRightPx = rect.maxX - location.x
+            let distTopPx = location.y - rect.minY
+            let distBottomPx = rect.maxY - location.y
+            let nearEdge = min(distLeftPx, distRightPx) <= horizBand
+                || min(distTopPx, distBottomPx) <= vertBand
+            guard nearEdge else { return nil }
+        }
         let normX = min(max(0, (location.x - rect.minX) / width), 1)
         let normY = min(max(0, (location.y - rect.minY) / height), 1)
         let distLeft = normX
@@ -495,6 +544,9 @@ extension AppContainer {
         let sdKey = StageDisplayKey(stageID: stage.id, displayKey: monitor.stableKey)
         var tree = ensuredTileTree(for: stage, monitor: monitor)
         pushUndoSnapshot(reason: "bspInsert", for: stage)
+        if windowBehaviorRules.runtimeWindowBehaviorOverride(for: windowID) == .keepFloating {
+            windowBehaviorRules.setWindowFloating(false, windowID: windowID)
+        }
         if windowID != targetLeafID {
             _ = tileEngine.removeWindow(windowID, from: &tree)
         }
@@ -530,6 +582,8 @@ extension AppContainer {
             }
             await windowTracker.refreshNow()
         }
+        lastRetileStructureSignature = currentLayoutSignature()
+        scheduleWorkspaceLayoutSave(reason: .manual)
     }
 
     func resolveOverlaySplitContext(
@@ -1371,6 +1425,7 @@ extension AppContainer {
         await performOrSchedulePostAnimationRaise(
             specs: [(stageID: targetStage.id, orderedActiveWindows: activeWindows, focusedWindowID: focusedOnMonitor)]
         )
+        lastRetileStructureSignature = currentLayoutSignature()
         scheduleWorkspaceLayoutSave(reason: .manual)
         return true
     }
@@ -1665,7 +1720,109 @@ extension AppContainer {
         _ = await handleVirtualAppSnapZone(zone, targetWindowID: activeWID, monitor: resolved.monitor)
     }
 
+    func handlePresetContainerDragChanged(paneID: UUID, translation: CGSize) {
+        guard !desktopExposureMonitor.isExposureActive,
+              let active = stageManager.activeStage,
+              let resolved = resolveOverlayPaneContext(overlayPaneID: paneID, active: active) else {
+            return
+        }
+        let targetStage = resolved.stage
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: resolved.monitor.stableKey, stageMode: targetStage.mode)
+        guard let config = resolvedPresetAndTabConfig(for: targetStage, displayKey: resolved.monitor.stableKey, effectiveMode: effectiveMode) else {
+            return
+        }
+        let (safeArea, gap) = effectiveLayoutSafeArea(for: resolved.monitor)
+        guard safeArea.width > 1, safeArea.height > 1 else { return }
+
+        var state: ActivePresetContainerDragState
+        if let existing = activePresetContainerDrag, existing.sdKey == resolved.sdKey {
+            state = existing
+        } else {
+            let initial = canvasBoundsOverrideByStageDisplay[resolved.sdKey] ?? config.preset.canvasBounds
+            state = ActivePresetContainerDragState(
+                sdKey: resolved.sdKey,
+                initialBounds: initial,
+                baseBounds: initial,
+                didAutoUnmaximize: false,
+                safeArea: safeArea,
+                monitor: resolved.monitor,
+                stage: targetStage
+            )
+        }
+
+        if state.initialBounds.width >= 0.98 && state.initialBounds.height >= 0.98 && !state.didAutoUnmaximize {
+            guard hypot(translation.width, translation.height) >= 16 else {
+                activePresetContainerDrag = state
+                return
+            }
+            let unmaxWidth = 0.78
+            let unmaxHeight = 0.82
+            let cursorRelX: CGFloat = NSApp != nil
+                ? (NSEvent.mouseLocation.x - safeArea.minX) / safeArea.width
+                : 0.5
+            let clampedRelX = min(max(0.0, Double(cursorRelX)), 1.0)
+            let xFrac = min(max(0.0, clampedRelX - unmaxWidth * 0.5), 1.0 - unmaxWidth)
+            state.baseBounds = PersistedRect(x: xFrac, y: 0.0, width: unmaxWidth, height: unmaxHeight)
+            state.didAutoUnmaximize = true
+        }
+        activePresetContainerDrag = state
+
+        let dx = Double(translation.width / safeArea.width)
+        let dy = Double(translation.height / safeArea.height)
+        let maxX = max(0.0, 1.0 - state.baseBounds.width)
+        let maxY = max(0.0, 1.0 - state.baseBounds.height)
+        let nextBounds = BentoPreset.clampCanvasBounds(
+            PersistedRect(
+                x: min(max(0.0, state.baseBounds.x + dx), maxX),
+                y: min(max(0.0, state.baseBounds.y + dy), maxY),
+                width: state.baseBounds.width,
+                height: state.baseBounds.height
+            )
+        )
+        zoomedPaneIDByStageDisplay.removeValue(forKey: resolved.sdKey)
+        canvasBoundsOverrideByStageDisplay[resolved.sdKey] = nextBounds
+        refreshActiveOverlaysFromStoredState()
+
+        var solvedPreset = config.preset
+        solvedPreset.canvasBounds = nextBounds
+        let paneStates = bentoPaneStatesByStageDisplay[resolved.sdKey] ?? bentoSolver.initialPaneStates(for: solvedPreset)
+        let solved = bentoSolver.solve(
+            preset: solvedPreset,
+            in: safeArea,
+            gap: gap,
+            paneStates: paneStates,
+            tabBarConfig: currentTabBarLayoutConfig(
+                for: solvedPreset,
+                reserveOverride: config.reserveTabBarSpace,
+                heightOverride: config.tabBarHeight
+            )
+        )
+        let activeWindowIDs = Set(solved.panes.compactMap(\.activeWindowID))
+        for mutation in solved.windowMutations where activeWindowIDs.contains(mutation.windowID) {
+            pendingContainerDragFrames[mutation.windowID] = mutation.frame
+        }
+        guard liveContainerDragFrameTask == nil, !pendingContainerDragFrames.isEmpty else { return }
+        liveContainerDragFrameTask = Task { @MainActor [weak self] in
+            defer { self?.liveContainerDragFrameTask = nil }
+            while let self, !Task.isCancelled, !self.pendingContainerDragFrames.isEmpty {
+                let batch = self.pendingContainerDragFrames
+                self.pendingContainerDragFrames.removeAll()
+                for (wid, frame) in batch {
+                    guard !Task.isCancelled else { break }
+                    self.windowTracker.recordAppliedFrame(frame, for: wid, emitSnapshotEvent: false)
+                    _ = try? await self.windowAccessibility.applyFrame(frame, to: wid, animated: false)
+                }
+            }
+        }
+    }
+
     func handlePresetContainerDragEnded(paneID: UUID, translation: CGSize) async {
+        let latched = activePresetContainerDrag
+        activePresetContainerDrag = nil
+        liveContainerDragFrameTask?.cancel()
+        liveContainerDragFrameTask = nil
+        pendingContainerDragFrames.removeAll()
+
         guard let active = stageManager.activeStage,
               let resolved = resolveOverlayPaneContext(overlayPaneID: paneID, active: active) else {
             return
@@ -1678,23 +1835,62 @@ extension AppContainer {
         let (safeArea, _) = effectiveLayoutSafeArea(for: resolved.monitor)
         guard safeArea.width > 1, safeArea.height > 1 else { return }
 
-        let currentBounds = canvasBoundsOverrideByStageDisplay[resolved.sdKey] ?? config.preset.canvasBounds
+        let initialBounds = latched?.initialBounds ?? (canvasBoundsOverrideByStageDisplay[resolved.sdKey] ?? config.preset.canvasBounds)
+        let baseBounds: PersistedRect
+        if let latched, latched.sdKey == resolved.sdKey {
+            baseBounds = latched.baseBounds
+        } else if initialBounds.width >= 0.98 && initialBounds.height >= 0.98 && hypot(translation.width, translation.height) >= 16 {
+            baseBounds = PersistedRect(x: 0.11, y: 0.0, width: 0.78, height: 0.82)
+        } else {
+            baseBounds = initialBounds
+        }
+
         let dx = Double(translation.width / safeArea.width)
         let dy = Double(translation.height / safeArea.height)
-        guard abs(dx) > 0.001 || abs(dy) > 0.001 else { return }
+        if latched == nil && abs(dx) <= 0.001 && abs(dy) <= 0.001 && baseBounds == initialBounds {
+            return
+        }
 
-        let maxX = max(0.0, 1.0 - currentBounds.width)
-        let maxY = max(0.0, 1.0 - currentBounds.height)
-        let nextBounds = BentoPreset.clampCanvasBounds(
+        let maxX = max(0.0, 1.0 - baseBounds.width)
+        let maxY = max(0.0, 1.0 - baseBounds.height)
+        var nextBounds = BentoPreset.clampCanvasBounds(
             PersistedRect(
-                x: min(max(0.0, currentBounds.x + dx), maxX),
-                y: min(max(0.0, currentBounds.y + dy), maxY),
-                width: currentBounds.width,
-                height: currentBounds.height
+                x: min(max(0.0, baseBounds.x + dx), maxX),
+                y: min(max(0.0, baseBounds.y + dy), maxY),
+                width: baseBounds.width,
+                height: baseBounds.height
             )
         )
-        if nextBounds != currentBounds {
+        if nextBounds.y <= 0.008 && translation.height <= -28 && baseBounds.width < 0.98 {
+            nextBounds = PersistedRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        if nextBounds != initialBounds {
+            canvasBoundsOverrideByStageDisplay[resolved.sdKey] = initialBounds
             pushUndoSnapshot(reason: "containerDrag", for: targetStage)
+        }
+        zoomedPaneIDByStageDisplay.removeValue(forKey: resolved.sdKey)
+        canvasBoundsOverrideByStageDisplay[resolved.sdKey] = nextBounds
+        await retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        scheduleWorkspaceLayoutSave(reason: .manual)
+    }
+
+    func handlePresetContainerDoubleClick(paneID: UUID) async {
+        guard let active = stageManager.activeStage,
+              let resolved = resolveOverlayPaneContext(overlayPaneID: paneID, active: active) else {
+            return
+        }
+        let targetStage = resolved.stage
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: resolved.monitor.stableKey, stageMode: targetStage.mode)
+        guard let config = resolvedPresetAndTabConfig(for: targetStage, displayKey: resolved.monitor.stableKey, effectiveMode: effectiveMode) else {
+            return
+        }
+        let currentBounds = canvasBoundsOverrideByStageDisplay[resolved.sdKey] ?? config.preset.canvasBounds
+        let isCurrentlyFull = currentBounds.width >= 0.98 && currentBounds.height >= 0.98
+        let nextBounds = isCurrentlyFull
+            ? PersistedRect(x: 0.11, y: 0.08, width: 0.78, height: 0.84)
+            : PersistedRect(x: 0, y: 0, width: 1, height: 1)
+        if nextBounds != currentBounds {
+            pushUndoSnapshot(reason: "containerDoubleClick", for: targetStage)
         }
         zoomedPaneIDByStageDisplay.removeValue(forKey: resolved.sdKey)
         canvasBoundsOverrideByStageDisplay[resolved.sdKey] = nextBounds
@@ -1773,7 +1969,8 @@ extension AppContainer {
         targetOverlayPaneID: UUID,
         sourceOverlayPaneID: UUID?,
         optionPressed: Bool,
-        active: Stage
+        active: Stage,
+        requireIntentionalDockZone: Bool = false
     ) -> (resolution: TabStackDropResolution, pane: BentoSolvedPane)? {
         guard let resolvedTarget = resolveOverlayPaneContext(overlayPaneID: targetOverlayPaneID, active: active) else {
             return nil
@@ -1864,6 +2061,51 @@ extension AppContainer {
             )
         } else {
             sourcePaneEmptyAcrossOtherDisplays = false
+        }
+        if requireIntentionalDockZone {
+            let placement = presetPaneTabOverlayController.activeModels[targetOverlayPaneID]?.placement
+                ?? currentTabBarLayoutConfig(
+                    for: config.preset,
+                    reserveOverride: config.reserveTabBarSpace,
+                    heightOverride: config.tabBarHeight
+                ).placement
+            let baseStrip: CGRect
+            if !effectivePane.tabBarFrame.isEmpty {
+                baseStrip = effectivePane.tabBarFrame
+            } else {
+                baseStrip = PresetPaneTabOverlayController.resolveStripFrame(
+                    for: solvedPane,
+                    placement: placement,
+                    displayMode: presetPaneTabOverlayController.tabBarDisplayMode,
+                    visualStyle: presetPaneTabOverlayController.visualStyle
+                )
+            }
+            let dockTabBarRect: CGRect
+            switch placement {
+            case .top:
+                let h = min(solvedPane.frame.height, max(110.0, (baseStrip.maxY - solvedPane.frame.minY) + 48.0))
+                dockTabBarRect = CGRect(x: solvedPane.frame.minX, y: solvedPane.frame.minY, width: solvedPane.frame.width, height: h)
+            case .bottom:
+                let h = min(solvedPane.frame.height, max(110.0, (solvedPane.frame.maxY - baseStrip.minY) + 48.0))
+                dockTabBarRect = CGRect(x: solvedPane.frame.minX, y: solvedPane.frame.maxY - h, width: solvedPane.frame.width, height: h)
+            case .left:
+                let w = min(solvedPane.frame.width, max(120.0, (baseStrip.maxX - solvedPane.frame.minX) + 48.0))
+                dockTabBarRect = CGRect(x: solvedPane.frame.minX, y: solvedPane.frame.minY, width: w, height: solvedPane.frame.height)
+            case .right:
+                let w = min(solvedPane.frame.width, max(120.0, (solvedPane.frame.maxX - baseStrip.minX) + 48.0))
+                dockTabBarRect = CGRect(x: solvedPane.frame.maxX - w, y: solvedPane.frame.minY, width: w, height: solvedPane.frame.height)
+            }
+            guard let resolution = TabStackDropZoneResolver.resolveFloatingDockZone(
+                point: cgPoint,
+                in: effectivePane,
+                tabBarDockRect: dockTabBarRect,
+                isLockedStructure: config.preset.isLockedStructure,
+                splitDropZoneFraction: preferencesStore.bentoSplitDropZoneFraction,
+                optionPressed: optionPressed
+            ) else {
+                return nil
+            }
+            return (resolution, effectivePane)
         }
         let resolution = TabStackDropZoneResolver.resolve(
             point: cgPoint,

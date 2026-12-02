@@ -121,6 +121,9 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
                     return
                 }
                 guard let applied = try? axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID) else {
+                    if self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch {
+                        onRejectedByClamp?(windowID, pid)
+                    }
                     return
                 }
                 if !self.isFrameCornerParked(applied, in: validDisplays) {

@@ -5,10 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIGURATION="release"
 DISABLE_SANDBOX="${OPENSTAGE_SWIFTPM_DISABLE_SANDBOX:-0}"
 UNIVERSAL=0
+BUILD_DIR="${OPENSTAGE_BUILD_DIR:-$ROOT_DIR/build}"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build_app.sh [--configuration debug|release] [--disable-sandbox] [--universal]
+Usage: scripts/build_app.sh [--configuration debug|release] [--disable-sandbox] [--universal] [--output-dir <dir>]
 EOF
 }
 
@@ -29,6 +30,15 @@ while [[ $# -gt 0 ]]; do
         --universal)
             UNIVERSAL=1
             shift
+            ;;
+        --output-dir|-o)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Missing value for $1" >&2
+                usage >&2
+                exit 2
+            fi
+            BUILD_DIR="$2"
+            shift 2
             ;;
         --help|-h)
             usage
@@ -114,7 +124,6 @@ resolve_bin_dir() {
     swift build "${bin_args[@]}"
 }
 
-BUILD_DIR="$ROOT_DIR/build"
 APP_DIR="$BUILD_DIR/OpenStage.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"

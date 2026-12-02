@@ -83,9 +83,9 @@ public final class AIStagingGlassPanel: LiquidGlassPanel {
         styleMask: NSWindow.StyleMask = [.borderless, .nonactivatingPanel],
         backing: NSWindow.BackingStoreType = .buffered,
         defer flag: Bool = false,
-        cornerRadius: CGFloat = 20,
-        glassStyle: SystemGlassStyle = .regular,
-        tintColor: NSColor? = nil,
+        cornerRadius: CGFloat = ObsidianTheme.panelCornerRadius,
+        glassStyle: SystemGlassStyle = .hud,
+        tintColor: NSColor? = ObsidianTheme.panelTintNSColor,
         forceVisualEffectFallback: Bool = false
     ) {
         super.init(
@@ -865,9 +865,9 @@ public final class AIStagingPanelController {
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false,
-            cornerRadius: 20,
-            glassStyle: .regular,
-            tintColor: nil,
+            cornerRadius: ObsidianTheme.panelCornerRadius,
+            glassStyle: .hud,
+            tintColor: ObsidianTheme.panelTintNSColor,
             forceVisualEffectFallback: forceVisualEffectFallback
         )
         panel.setSwiftUIContent(

@@ -8,6 +8,7 @@
     'zh-Hans': {
       'doc.title.home': 'OpenStage v0.0.1 — 原生 macOS 多屏工作台与平铺窗口管理器',
       'doc.title.docs': 'OpenStage v0.0.1 — 文档、快捷键预设与 28 家 BYO-Key AI 服务商',
+      'nav.skip_to_content': '跳至主要内容',
       'nav.overview': '概览',
       'nav.stages': '工作台',
       'nav.layouts': '布局',
@@ -201,6 +202,7 @@
     'en': {
       'doc.title.home': 'OpenStage v0.0.1 — Native macOS Multi-Display Workspace & Tiling Window Manager',
       'doc.title.docs': 'OpenStage v0.0.1 — Docs, Shortcut Presets & 28 BYO-Key AI Providers',
+      'nav.skip_to_content': 'Skip to main content',
       'nav.overview': 'Overview',
       'nav.stages': 'Stages',
       'nav.layouts': 'Layouts',

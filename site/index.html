@@ -21,6 +21,7 @@
   <script defer src="app.js"></script>
 </head>
 <body data-page-title-key="doc.title.home">
+  <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_content">跳至主要内容</a>
   <header class="site-header">
     <div class="header-inner">
       <a class="brand-link" href="#overview">
@@ -67,7 +68,7 @@
     </div>
   </header>
 
-  <main class="container">
+  <main id="main-content" class="container" tabindex="-1">
     <!-- Section 1: Overview (⌥1) -->
     <section id="overview" class="page-section hero-section" data-section-index="1">
       <div class="glass-panel hero-panel">
@@ -410,8 +411,8 @@
         </article>
       </div>
 
-      <div id="privacy" style="margin-top: 28px;">
-        <h3 style="margin: 0 0 14px; font-size: 1.25rem;" data-i18n="privacy.title">系统权限、零遥测与 BYO-Key 数据边界</h3>
+      <div id="privacy" class="sub-section-block">
+        <h3 class="sub-section-title" data-i18n="privacy.title">系统权限、零遥测与 BYO-Key 数据边界</h3>
         <div class="feature-grid-2">
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p1_t">辅助功能（Accessibility）— 必需</h3>
@@ -446,7 +447,7 @@
       <div class="feature-grid-2">
         <div class="glass-card">
           <div class="copy-row">
-            <h3 style="margin: 0; font-size: 1.02rem;" data-i18n="install.build_title">从源码编译与 9 门禁验收</h3>
+            <h3 class="card-heading-sm" data-i18n="install.build_title">从源码编译与 9 门禁验收</h3>
             <button class="btn btn-xs" type="button" data-copy-target="build-commands" data-i18n="install.copy_btn">复制命令</button>
           </div>
           <pre id="build-commands" class="code-block">git clone https://github.com/sbraveyoung/openstage.git
@@ -458,12 +459,12 @@ codesign --verify --deep --strict build/OpenStage.app
 ./scripts/verify_e2e.sh --strict-m8 --skip-build</pre>
         </div>
 
-        <div class="glass-card" style="display: flex; flex-direction: column; justify-content: space-between; gap: 14px;">
+        <div class="glass-card install-docs-card">
           <div>
-            <h3 style="margin: 0 0 8px; font-size: 1.02rem;" data-i18n="install.docs_title">交互式文档与 LLM 摘要索引</h3>
-            <p style="margin: 0; font-size: 0.9rem; color: var(--text-secondary);" data-i18n="install.docs_desc">查看 68 个动作快捷键（Standard / European 预设切换）、38 种触控板手势、17 个吸附热区几何图、openstage:// URL 路由、28 家 BYO-Key AI 服务商以及面向 AI 的纯文本索引。</p>
+            <h3 class="install-docs-title" data-i18n="install.docs_title">交互式文档与 LLM 摘要索引</h3>
+            <p class="install-docs-desc" data-i18n="install.docs_desc">查看 68 个动作快捷键（Standard / European 预设切换）、38 种触控板手势、17 个吸附热区几何图、openstage:// URL 路由、28 家 BYO-Key AI 服务商以及面向 AI 的纯文本索引。</p>
           </div>
-          <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+          <div class="btn-row-wrap">
             <a class="btn btn-primary btn-sm" href="docs.html" data-i18n="install.btn_docs">打开完整文档与快捷键页</a>
             <a class="btn btn-sm" href="llms-zh.txt" data-i18n="install.btn_llms_zh">查看 llms-zh.txt</a>
             <a class="btn btn-sm" href="llms.txt" data-i18n="install.btn_llms_en">查看 llms.txt</a>
@@ -472,8 +473,8 @@ codesign --verify --deep --strict build/OpenStage.app
         </div>
       </div>
 
-      <div style="margin-top: 24px;">
-        <h3 style="margin: 0 0 12px; font-size: 1.2rem;" data-i18n="faq.title">常见问题（FAQ）</h3>
+      <div class="faq-section-block">
+        <h3 class="faq-section-title" data-i18n="faq.title">常见问题（FAQ）</h3>
         <div class="faq-list">
           <div class="faq-item">
             <button class="faq-trigger" type="button" aria-expanded="true" aria-controls="faq-a1">

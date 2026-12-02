@@ -179,6 +179,9 @@ public enum PostStartWalkthroughStep: Int, CaseIterable, Sendable, Identifiable 
 }
 
 public struct PostStartOnboardingView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public let language: AppLanguage
     public let initialKeyboardFlavor: ShortcutKeyboardFlavor
     public let onTryStagesBar: () -> Void
@@ -273,13 +276,16 @@ public struct PostStartOnboardingView: View {
         HStack(spacing: 6) {
             ForEach(OnboardingSandboxTaskKind.allCases) { task in
                 let done = sandbox.completedTasks.contains(task)
+                let label = taskLabel(task)
                 Button {
-                    currentStep = mappedStep(for: task)
+                    withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
+                        currentStep = mappedStep(for: task)
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(done ? .green : .secondary)
-                        Text(taskLabel(task))
+                            .foregroundStyle(done ? ObsidianTheme.accentText(for: colorScheme) : .secondary)
+                        Text(label)
                             .lineLimit(1)
                     }
                     .font(.caption2.weight(.medium))
@@ -287,10 +293,11 @@ public struct PostStartOnboardingView: View {
                     .padding(.vertical, 4)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(done ? Color.green.opacity(0.14) : Color.primary.opacity(0.06))
+                            .fill(done ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.14) : Color.primary.opacity(0.06))
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(label)
             }
         }
     }
@@ -345,7 +352,7 @@ public struct PostStartOnboardingView: View {
                             sandbox.switchStage(idx)
                         }
                         .buttonStyle(.bordered)
-                        .tint(isActive ? .accentColor : .secondary)
+                        .tint(isActive ? ObsidianTheme.primaryAccent(for: colorScheme) : .secondary)
                     }
                     Button {
                         sandbox.addStage()
@@ -353,6 +360,7 @@ public struct PostStartOnboardingView: View {
                         Image(systemName: "plus")
                     }
                     .buttonStyle(.bordered)
+                    .accessibilityLabel(L10n.string("stagesbar.new_stage", language: language, fallback: "New Stage"))
                 }
 
                 HStack(spacing: 8) {
@@ -379,13 +387,14 @@ public struct PostStartOnboardingView: View {
                                     Image(systemName: "arrow.right.circle")
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(card.appName)
                             }
                         }
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(card.stageIndex == sandbox.activeStageIndex ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
+                            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                                .fill(card.stageIndex == sandbox.activeStageIndex ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.14) : Color.primary.opacity(0.05))
                         )
                     }
                 }
@@ -438,13 +447,13 @@ public struct PostStartOnboardingView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, minHeight: sandbox.selectedLayoutMode == .bentoBox ? 84 : 60, alignment: .topLeading)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.accentColor.opacity(sandbox.selectedLayoutMode == .native ? 0.08 : 0.16))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .fill(ObsidianTheme.primaryAccent(for: colorScheme).opacity(sandbox.selectedLayoutMode == .native ? 0.08 : 0.16))
                     )
                 }
             }
             .padding(12)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+            .background(RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous).fill(Color.primary.opacity(0.04)))
         }
     }
 
@@ -467,7 +476,7 @@ public struct PostStartOnboardingView: View {
                         sandbox.triggerSnapSector(sector)
                     }
                     .buttonStyle(.bordered)
-                    .tint(sandbox.activeSnapSector == sector ? .accentColor : .secondary)
+                    .tint(sandbox.activeSnapSector == sector ? ObsidianTheme.primaryAccent(for: colorScheme) : .secondary)
                 }
             }
             .padding(12)

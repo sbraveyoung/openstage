@@ -27,11 +27,19 @@ public enum GlassSurfaceTone: Sendable, Equatable {
 
     public var tintColor: Color {
         switch self {
-        case .neutral: return .secondary
-        case .info: return .accentColor
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
+        case .neutral: return ObsidianTheme.secondaryText(for: .dark)
+        case .info, .success: return ObsidianTheme.primaryAccent(for: .dark)
+        case .warning: return ObsidianTheme.warning(for: .dark)
+        case .error: return ObsidianTheme.destructive(for: .dark)
+        }
+    }
+
+    public func resolvedTint(for colorScheme: ColorScheme) -> Color {
+        switch self {
+        case .neutral: return ObsidianTheme.secondaryText(for: colorScheme)
+        case .info, .success: return ObsidianTheme.primaryAccent(for: colorScheme)
+        case .warning: return ObsidianTheme.warning(for: colorScheme)
+        case .error: return ObsidianTheme.destructive(for: colorScheme)
         }
     }
 
@@ -50,6 +58,7 @@ public enum GlassSurfaceTone: Sendable, Equatable {
 /// without stacking a second `NSGlassEffectView`.
 public struct GlassCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     public var cornerRadius: CGFloat
@@ -59,7 +68,7 @@ public struct GlassCardModifier: ViewModifier {
     public var isInteractive: Bool
 
     public init(
-        cornerRadius: CGFloat = 14,
+        cornerRadius: CGFloat = ObsidianTheme.cardCornerRadius,
         padding: CGFloat = 16,
         tint: Color? = nil,
         isSelected: Bool = false,
@@ -74,50 +83,47 @@ public struct GlassCardModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let activeTint = tint ?? .accentColor
-        let fillColor: Color = {
-            if isSelected {
-                return activeTint.opacity(colorScheme == .dark ? 0.22 : 0.14)
-            }
-            if isInteractive && isHovered {
-                return Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.065)
-            }
-            return Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.04)
-        }()
+        let activeTint = tint ?? ObsidianTheme.primaryAccent(for: colorScheme)
+        let baseFill = (isInteractive && isHovered && !isSelected)
+            ? ObsidianTheme.elevatedBackground(for: colorScheme)
+            : ObsidianTheme.cardBackground(for: colorScheme)
         let borderColor: Color = {
             if isSelected {
-                return activeTint.opacity(0.65)
+                return activeTint.opacity(0.85)
             }
             if isInteractive && isHovered {
-                return Color.primary.opacity(colorScheme == .dark ? 0.20 : 0.16)
+                return ObsidianTheme.strongBorder(for: colorScheme)
             }
-            return Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09)
+            return ObsidianTheme.border(for: colorScheme)
         }()
-        let innerHighlight = Color.white.opacity(colorScheme == .dark ? 0.08 : 0.45)
+        let borderWidth: CGFloat = isSelected ? 1.25 : ObsidianTheme.borderWidth
+        let transition = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
 
         content
             .padding(padding)
             .background(
                 ZStack {
-                    shape.fill(fillColor)
-                    if let tint, !isSelected {
+                    shape.fill(baseFill)
+                    if isSelected {
+                        shape.fill(activeTint.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                    } else if let tint {
                         shape.fill(tint.opacity(colorScheme == .dark ? 0.08 : 0.06))
                     }
                     shape
-                        .strokeBorder(innerHighlight, lineWidth: 0.75)
-                        .padding(0.75)
-                    shape.strokeBorder(borderColor, lineWidth: 0.75)
+                        .strokeBorder(ObsidianTheme.specularTop(for: colorScheme), lineWidth: 0.5)
+                        .padding(0.5)
+                    shape.strokeBorder(borderColor, lineWidth: borderWidth)
                 }
             )
             .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.06),
-                radius: isInteractive && isHovered ? 8 : 4,
+                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.06),
+                radius: isInteractive && isHovered ? 4 : 2,
                 x: 0,
-                y: isInteractive && isHovered ? 3 : 1
+                y: 1
             )
             .contentShape(shape)
-            .animation(.easeOut(duration: 0.16), value: isHovered)
-            .animation(.easeOut(duration: 0.16), value: isSelected)
+            .animation(transition, value: isHovered)
+            .animation(transition, value: isSelected)
             .onHover { hovering in
                 guard isInteractive else { return }
                 isHovered = hovering
@@ -127,7 +133,7 @@ public struct GlassCardModifier: ViewModifier {
 
 public extension View {
     func glassCard(
-        cornerRadius: CGFloat = 14,
+        cornerRadius: CGFloat = ObsidianTheme.cardCornerRadius,
         padding: CGFloat = 16,
         tint: Color? = nil,
         isSelected: Bool = false,
@@ -155,7 +161,7 @@ public struct GlassCard<Content: View>: View {
     private let content: () -> Content
 
     public init(
-        cornerRadius: CGFloat = 14,
+        cornerRadius: CGFloat = ObsidianTheme.cardCornerRadius,
         padding: CGFloat = 16,
         tint: Color? = nil,
         isSelected: Bool = false,
@@ -184,6 +190,8 @@ public struct GlassCard<Content: View>: View {
 
 /// Subtle translucent feedback/status banner for Onboarding, Settings, and overlays.
 public struct GlassBanner<TrailingContent: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public var tone: GlassSurfaceTone
     public var iconName: String?
     public var message: String
@@ -194,7 +202,7 @@ public struct GlassBanner<TrailingContent: View>: View {
         tone: GlassSurfaceTone = .info,
         iconName: String? = nil,
         message: String,
-        cornerRadius: CGFloat = 11,
+        cornerRadius: CGFloat = ObsidianTheme.cardCornerRadius,
         @ViewBuilder trailing: @escaping () -> TrailingContent
     ) {
         self.tone = tone
@@ -206,9 +214,14 @@ public struct GlassBanner<TrailingContent: View>: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let toneColor = tone.resolvedTint(for: colorScheme)
+        let iconColor = (tone == .info || tone == .success)
+            ? ObsidianTheme.accentText(for: colorScheme)
+            : toneColor
+
         HStack(spacing: 10) {
             Image(systemName: iconName ?? tone.defaultSymbolName)
-                .foregroundStyle(tone.tintColor)
+                .foregroundStyle(iconColor)
                 .imageScale(.medium)
             Text(message)
                 .font(.callout)
@@ -216,14 +229,22 @@ public struct GlassBanner<TrailingContent: View>: View {
             Spacer(minLength: 8)
             trailing()
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 14)
+        .padding(.trailing, 12)
         .padding(.vertical, 10)
         .background(
             ZStack {
-                shape.fill(tone.tintColor.opacity(0.12))
-                shape.strokeBorder(tone.tintColor.opacity(0.30), lineWidth: 0.75)
+                shape.fill(ObsidianTheme.cardBackground(for: colorScheme))
+                shape.fill(toneColor.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                shape.strokeBorder(toneColor.opacity(0.45), lineWidth: ObsidianTheme.borderWidth)
             }
         )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(toneColor)
+                .frame(width: 3)
+        }
+        .clipShape(shape)
     }
 }
 
@@ -232,7 +253,7 @@ public extension GlassBanner where TrailingContent == EmptyView {
         tone: GlassSurfaceTone = .info,
         iconName: String? = nil,
         message: String,
-        cornerRadius: CGFloat = 11
+        cornerRadius: CGFloat = ObsidianTheme.cardCornerRadius
     ) {
         self.init(
             tone: tone,
@@ -244,8 +265,10 @@ public extension GlassBanner where TrailingContent == EmptyView {
     }
 }
 
-/// Crisp capsule badge with subtle hairline stroke for status/tag pills.
+/// Crisp machined badge with `4pt` corners and monospace digits for status/tag pills.
 public struct GlassStatusBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public var text: String
     public var tone: GlassSurfaceTone
     public var compact: Bool
@@ -261,19 +284,38 @@ public struct GlassStatusBadge: View {
     }
 
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+        let toneColor = tone.resolvedTint(for: colorScheme)
+        let textColor: Color = {
+            switch tone {
+            case .neutral:
+                return ObsidianTheme.secondaryText(for: colorScheme)
+            case .info, .success:
+                return ObsidianTheme.accentText(for: colorScheme)
+            case .warning, .error:
+                return toneColor
+            }
+        }()
+        let fillColor: Color = tone == .neutral
+            ? ObsidianTheme.wellBackground(for: colorScheme)
+            : toneColor.opacity(colorScheme == .dark ? 0.18 : 0.12)
+        let strokeColor: Color = tone == .neutral
+            ? ObsidianTheme.border(for: colorScheme)
+            : toneColor.opacity(0.55)
+
         Text(text)
-            .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+            .font((compact ? Font.caption2 : Font.caption).weight(.semibold).monospaced())
+            .monospacedDigit()
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, compact ? 7 : 10)
-            .padding(.vertical, compact ? 2.5 : 4)
-            .foregroundStyle(tone == .neutral ? Color.secondary : tone.tintColor)
+            .padding(.horizontal, compact ? 7 : 9)
+            .padding(.vertical, compact ? 2.5 : 3.5)
+            .foregroundStyle(textColor)
             .background(
-                Capsule(style: .continuous)
-                    .fill(tone.tintColor.opacity(0.15))
+                shape
+                    .fill(fillColor)
                     .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(tone.tintColor.opacity(0.30), lineWidth: 0.75)
+                        shape.strokeBorder(strokeColor, lineWidth: ObsidianTheme.borderWidth)
                     )
             )
     }
@@ -345,6 +387,7 @@ private extension MainActor {
 
 /// Renders the OpenStage app icon (`AppIcon.icns`) with a crisp squircle SF Symbol fallback in headless/test hosts.
 public struct OpenStageAppIconView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public var size: CGFloat
     public var searchDirectories: [URL]
     public var allowSourceTreeFallback: Bool
@@ -373,11 +416,12 @@ public struct OpenStageAppIconView: View {
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .shadow(color: .black.opacity(0.16), radius: size * 0.1, x: 0, y: size * 0.04)
         } else {
+            let accent = ObsidianTheme.primaryAccent(for: colorScheme)
             ZStack {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color.accentColor.opacity(0.92), Color.accentColor.opacity(0.68)],
+                            colors: [accent.opacity(0.92), accent.opacity(0.68)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )

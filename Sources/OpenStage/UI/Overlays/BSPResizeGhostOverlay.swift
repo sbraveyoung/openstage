@@ -105,6 +105,7 @@ public struct BSPResizeGhostItemView: View {
 
 /// SwiftUI outline view rendered inside `BSPResizeGhostOverlayController`'s glass panels.
 public struct BSPResizeGhostView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let model: BSPResizeGhostRectModel
 
     public init(model: BSPResizeGhostRectModel) {
@@ -112,11 +113,12 @@ public struct BSPResizeGhostView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.accentColor.opacity(0.08))
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.8), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                .fill(accent.opacity(0.08))
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                .strokeBorder(accent.opacity(0.8), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
 
             BSPResizeGhostItemView(model: model)
         }

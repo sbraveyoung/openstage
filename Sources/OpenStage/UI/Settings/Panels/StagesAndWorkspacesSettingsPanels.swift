@@ -341,7 +341,10 @@ public struct StagesSettingsPanel: View {
                     L10n.string("settings.stages.behavior.follow_activated", language: language, fallback: "Follow Stage when activating an app from Dock"),
                     isOn: Binding(
                         get: { viewModel.preferencesStore.followActivatedWindowStage },
-                        set: { viewModel.preferencesStore.followActivatedWindowStage = $0 }
+                        set: {
+                            viewModel.preferencesStore.followActivatedWindowStage = $0
+                            viewModel.stageManager.isolateInactiveAppFocusSteals = !$0
+                        }
                     )
                 )
                 Toggle(
@@ -401,6 +404,7 @@ public struct StagesSettingsPanel: View {
 }
 
 public struct WorkspacesSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var workspaceName: String = ""
     @State private var renamingWorkspaceID: UUID?
@@ -510,7 +514,7 @@ public struct WorkspacesSettingsPanel: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                             Text(
                                 String(
                                     format: L10n.string("workspace_restore.automation.denied_format", language: language),
@@ -636,6 +640,7 @@ public struct WorkspacesSettingsPanel: View {
                                         set: { viewModel.updateWorkspaceHotkey($0, id: setup.id) }
                                     ),
                                     language: language,
+                                    useGlassBackground: false,
                                     allowSingleKeyShortcuts: true,
                                     onConflictCheck: { candidate in
                                         viewModel.conflictDescriptionForSavedWorkspace(

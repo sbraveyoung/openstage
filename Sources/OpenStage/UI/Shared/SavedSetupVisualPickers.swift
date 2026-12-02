@@ -56,6 +56,7 @@ public final class ForegroundCommandArbiter {
 // MARK: - Visual Multi-Display Topology Mini-Map (P3-2)
 
 public struct DisplayTopologyMiniMapView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let monitors: [MonitorSnapshot]
     public let highlightedDisplayKey: String?
 
@@ -65,6 +66,8 @@ public struct DisplayTopologyMiniMapView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let accentLabel = ObsidianTheme.accentText(for: colorScheme)
         GeometryReader { geo in
             let union = monitors.reduce(CGRect.null) { acc, m in acc.union(m.frame) }
             let safeW = max(1, union.width)
@@ -83,15 +86,15 @@ public struct DisplayTopologyMiniMapView: View {
                         height: max(12, mon.frame.height * scale - 3)
                     )
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(isHighlighted ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.10))
+                        .fill(isHighlighted ? accent.opacity(0.22) : Color.primary.opacity(0.10))
                         .overlay(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(isHighlighted ? Color.accentColor : Color.primary.opacity(0.28), lineWidth: 1)
+                                .strokeBorder(isHighlighted ? accent : Color.primary.opacity(0.28), lineWidth: 1)
                         )
                         .overlay(
                             Text("\(mon.index)")
                                 .font(.caption2.weight(.bold))
-                                .foregroundStyle(isHighlighted ? Color.accentColor : .secondary)
+                                .foregroundStyle(isHighlighted ? accentLabel : .secondary)
                         )
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)

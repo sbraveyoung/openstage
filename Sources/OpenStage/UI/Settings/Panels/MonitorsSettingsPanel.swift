@@ -3,6 +3,7 @@ import OpenStageSystem
 import SwiftUI
 
 public struct MonitorsSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var nicknameDrafts: [String: String] = [:]
     @State private var isConfirmingForgetAll: Bool = false
@@ -29,7 +30,7 @@ public struct MonitorsSettingsPanel: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "display.trianglebadge.exclamationmark")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                             Text(L10n.string("monitors.reminder.title", language: language))
                                 .font(.subheadline.weight(.semibold))
                             Spacer()

@@ -399,7 +399,7 @@ struct Round7UXPolishTests {
         #expect(seven.overflow.count == 4) // Renders +4 in 4th tile
     }
 
-    @Test("#8: SnapWheel native fullscreen action preserves static presets while enriching live 12 o'clock & More Actions submenus")
+    @Test("#8: SnapWheel orthogonal preset enriches live Maximize submenu with Fill/AlmostMax/Center/Fullscreen and avoids cross-slot duplication")
     func snapWheelNativeFullscreenAction() throws {
         let target = SnapWheelActionTarget.toggleNativeFullscreen
         #expect(target.actionIdentifier == "toggle-native-fullscreen")
@@ -411,18 +411,22 @@ struct Round7UXPolishTests {
         #expect(L10n.localizedTitle(for: target, language: .simplifiedChinese) == "单应用原生全屏")
 
         // Static preset invariant preserved
-        #expect(SnapWheelConfiguration.twoRingPreset.outerSectors[1].subItems.count == 13)
+        #expect(SnapWheelConfiguration.twoRingPreset.outerSectors[1].subItems.count == 5)
+        #expect(SnapWheelConfiguration.twoRingPreset.outerSectors[2].subItems.count == 7)
+        #expect(SnapWheelConfiguration.twoRingPreset.outerSectors[5].subItems.count == 5)
 
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let liveConfig = harness.container.injectedLiveStagesConfiguration(from: .twoRingPreset)
         let topSector = try #require(liveConfig.outerSectors.first)
-        #expect(topSector.subItems.count == 2)
+        #expect(topSector.subItems.count == 4)
         #expect(topSector.subItems[0].action == .snapZone(.maximize))
-        #expect(topSector.subItems[1].action == .toggleNativeFullscreen)
+        #expect(topSector.subItems[1].action == .snapZone(.almostMaximize))
+        #expect(topSector.subItems[2].action == .snapZone(.center))
+        #expect(topSector.subItems[3].action == .toggleNativeFullscreen)
 
-        let moreSector = liveConfig.outerSectors.first { $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000102")! }
-        #expect(moreSector?.subItems.contains(where: { $0.action == .toggleNativeFullscreen }) == true)
+        let proportionsSector = liveConfig.outerSectors.first { $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000102")! }
+        #expect(proportionsSector?.subItems.contains(where: { $0.action == .toggleNativeFullscreen }) == false)
     }
 
     @Test("#9: Desktop feedback overlays omit fullScreenAuxiliary, StagesBar hides in fullscreen, and toggleWindowNativeFullscreen quarantines")

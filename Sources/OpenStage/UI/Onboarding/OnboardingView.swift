@@ -5,11 +5,14 @@ import SwiftUI
 
 /// PermissionFlow-style Liquid Glass onboarding wizard for OpenStage.
 public struct OnboardingView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var viewModel: OnboardingViewModel
     public var forceVisualEffectFallback: Bool
     public weak var controller: OnboardingWindowController?
     @State private var isShowingPostStartWalkthrough: Bool = false
     @State private var isAppleStageManagerEnabled: Bool = false
+    @State private var isDisablingAppleStageManager: Bool = false
 
     private static let quickSetupSummaryActions: [ShortcutAction] = [
         .nextStage,
@@ -39,11 +42,19 @@ public struct OnboardingView: View {
     public var body: some View {
         ZStack {
             SystemGlassBackground(
-                style: .regular,
+                style: .hud,
                 cornerRadius: 0,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             .ignoresSafeArea()
+
+            ObsidianTheme.panelBackground(
+                for: colorScheme,
+                opacity: colorScheme == .dark ? 0.78 : 0.84
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
 
             HStack(spacing: 0) {
                 sidebar
@@ -74,16 +85,38 @@ public struct OnboardingView: View {
                                 fallback: "macOS Stage Manager is currently enabled and may conflict with OpenStage window visibility."
                             )
                         ) {
-                            Button(L10n.string("onboarding.action.disable_stage_manager", language: language, fallback: "Disable Stage Manager")) {
+                            Button {
+                                guard !isDisablingAppleStageManager else { return }
+                                isDisablingAppleStageManager = true
                                 Task {
                                     let stillEnabled = await Task.detached(priority: .userInitiated) {
                                         _ = StageManagerConflictDetector.disableAppleStageManager()
                                         return StageManagerConflictDetector.isAppleStageManagerEnabled()
                                     }.value
+                                    isDisablingAppleStageManager = false
                                     isAppleStageManagerEnabled = stillEnabled
+                                    if stillEnabled {
+                                        viewModel.reportStatus(
+                                            L10n.string(
+                                                "onboarding.stage_manager_disable_failed",
+                                                language: language,
+                                                fallback: "Could not turn off macOS Stage Manager automatically. Please turn it off in System Settings → Desktop & Dock."
+                                            ),
+                                            isError: true
+                                        )
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if isDisablingAppleStageManager {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                    Text(L10n.string("onboarding.action.disable_stage_manager", language: language, fallback: "Disable Stage Manager"))
                                 }
                             }
                             .controlSize(.small)
+                            .disabled(isDisablingAppleStageManager)
                         }
                     }
                     stepHeader
@@ -99,6 +132,7 @@ public struct OnboardingView: View {
                 .padding([.horizontal, .bottom], 26)
             }
         }
+        .tint(ObsidianTheme.primaryAccent(for: colorScheme))
         .environment(\.openStageForceVisualEffectFallback, forceVisualEffectFallback)
         .scrollIndicators(.automatic)
         .frame(minWidth: 740, minHeight: 500)
@@ -165,14 +199,17 @@ public struct OnboardingView: View {
 
             ForEach(OnboardingStep.allCases) { step in
                 let isCurrent = viewModel.currentStep == step
+                let stepTitle = L10n.string(step.titleLocalizationKey, language: language)
                 Button {
-                    viewModel.currentStep = step
+                    withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
+                        viewModel.currentStep = step
+                    }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: stepStatusSymbol(for: step))
                             .foregroundStyle(stepStatusColor(for: step))
                             .frame(width: 18)
-                        Text(L10n.string(step.titleLocalizationKey, language: language))
+                        Text(stepTitle)
                             .font(.subheadline.weight(isCurrent ? .semibold : .regular))
                             .foregroundStyle(isCurrent ? .primary : .secondary)
                         Spacer()
@@ -180,18 +217,19 @@ public struct OnboardingView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isCurrent ? Color.accentColor.opacity(0.16) : Color.clear)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                            .fill(isCurrent ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.16) : Color.clear)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
                                     .strokeBorder(
-                                        isCurrent ? Color.accentColor.opacity(0.38) : Color.clear,
+                                        isCurrent ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.38) : Color.clear,
                                         lineWidth: 0.75
                                     )
                             )
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(stepTitle)
             }
 
             Spacer()
@@ -206,7 +244,7 @@ public struct OnboardingView: View {
                 ForEach(OnboardingStep.allCases) { step in
                     let isReached = step.rawValue <= viewModel.currentStep.rawValue
                     Capsule(style: .continuous)
-                        .fill(isReached ? Color.accentColor : Color.primary.opacity(0.14))
+                        .fill(isReached ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.primary.opacity(0.14))
                         .frame(height: 5)
                 }
             }
@@ -630,13 +668,15 @@ public struct OnboardingView: View {
     private func stepStatusColor(for step: OnboardingStep) -> Color {
         switch step {
         case .accessibility:
-            return viewModel.isAccessibilityGranted ? .green : .orange
+            return viewModel.isAccessibilityGranted
+                ? ObsidianTheme.accentText(for: colorScheme)
+                : ObsidianTheme.warning(for: colorScheme)
         case .screenRecording:
-            return viewModel.isScreenRecordingGranted ? .green : .secondary
+            return viewModel.isScreenRecordingGranted ? ObsidianTheme.accentText(for: colorScheme) : .secondary
         case .automation:
-            return viewModel.isAutomationGranted ? .green : .secondary
+            return viewModel.isAutomationGranted ? ObsidianTheme.accentText(for: colorScheme) : .secondary
         case .welcome, .quickSetup:
-            return viewModel.currentStep == step ? .accentColor : .secondary
+            return viewModel.currentStep == step ? ObsidianTheme.accentText(for: colorScheme) : .secondary
         }
     }
 }

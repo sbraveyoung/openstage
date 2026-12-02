@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// Clean-room Update & Support panel: local version/build info, runtime diagnostics,
 /// diagnostic export, SettingsBackup export/import/reset, and update check toggle.
 public struct UpdateSupportSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var showFactoryResetConfirmation: Bool = false
 
@@ -67,7 +68,7 @@ public struct UpdateSupportSettingsPanel: View {
                 }
                 if let reason = diag.degradationReason {
                     LabeledContent(L10n.string("settings.update_support.degradation_reason", language: language)) {
-                        Text(localizedDegradationReason(reason)).foregroundStyle(.orange)
+                        Text(localizedDegradationReason(reason)).foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                     }
                 }
                 LabeledContent(L10n.string("settings.update_support.tcc_accessibility", language: language)) {

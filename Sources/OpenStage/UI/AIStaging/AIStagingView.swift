@@ -6,6 +6,8 @@ import SwiftUI
 /// SwiftUI composer, `@` mention autocomplete, BYOAI Keychain settings drawer,
 /// and Review confirmation checklist hosted inside `AIStagingGlassPanel`.
 public struct AIStagingView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var viewModel: AIStagingViewModel
     @State private var newPromptName: String = ""
     @State private var showSavePromptField: Bool = false
@@ -32,6 +34,7 @@ public struct AIStagingView: View {
         }
         .padding(16)
         .frame(minWidth: 520, minHeight: 420)
+        .tint(ObsidianTheme.primaryAccent(for: colorScheme))
         .sheet(isPresented: $showPromptPreview) {
             if let preview = activePromptPreview {
                 AIStagingPromptPreviewSheetView(preview: preview) {
@@ -55,11 +58,22 @@ public struct AIStagingView: View {
             Label(L10n.string("aistaging.title", fallback: "AI Staging"), systemImage: "sparkles")
                 .font(.headline)
 
-            GlassStatusBadge(
-                "\(AIProviderMetadata.displayName(for: viewModel.selectedProvider)) · \(viewModel.modelIdentifier)",
-                tone: .neutral,
-                compact: true
-            )
+            Text("\(AIProviderMetadata.displayName(for: viewModel.selectedProvider)) · \(viewModel.modelIdentifier)")
+                .font(.caption.weight(.semibold).monospaced())
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                        .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                        )
+                )
+                .frame(maxWidth: 210, alignment: .leading)
 
             GlassStatusBadge(
                 viewModel.hasStoredAPIKey
@@ -84,11 +98,13 @@ public struct AIStagingView: View {
                 .contentShape(Rectangle())
 
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
                     viewModel.isProviderDrawerExpanded.toggle()
                 }
             } label: {
                 Image(systemName: "slider.horizontal.3")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help(L10n.string("aistaging.tooltip.configure_provider", fallback: "Configure AI Provider & Keychain API Key"))
@@ -99,6 +115,8 @@ public struct AIStagingView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help(L10n.string("common.close", fallback: "Close"))
@@ -430,12 +448,12 @@ public struct AIStagingView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
                             .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(step.validation.isValid ? Color.primary.opacity(0.05) : Color.red.opacity(0.08))
+                                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                                    .fill(step.validation.isValid ? Color.primary.opacity(0.05) : ObsidianTheme.destructive(for: colorScheme).opacity(0.08))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
                                             .strokeBorder(
-                                                step.validation.isValid ? Color.primary.opacity(0.10) : Color.red.opacity(0.28),
+                                                step.validation.isValid ? Color.primary.opacity(0.10) : ObsidianTheme.destructive(for: colorScheme).opacity(0.28),
                                                 lineWidth: 0.75
                                             )
                                     )
@@ -530,7 +548,7 @@ public struct AIStagingView: View {
             if let errorMessage = viewModel.errorMessage {
                 Text(errorMessage)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
                     .lineLimit(2)
             } else if let statusMessage = viewModel.statusMessage {
                 Text(statusMessage)
@@ -572,6 +590,8 @@ public struct AIStagingView: View {
 }
 
 private struct AIMentionSuggestionPill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let suggestion: AIMentionSuggestion
     let kindTitle: String
     let onSelect: () -> Void
@@ -579,6 +599,7 @@ private struct AIMentionSuggestionPill: View {
     @State private var isHovered = false
 
     var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         Button(action: onSelect) {
             HStack(spacing: 5) {
                 GlassStatusBadge(kindTitle, tone: .info, compact: true)
@@ -590,18 +611,19 @@ private struct AIMentionSuggestionPill: View {
             .padding(.vertical, 4)
             .background(
                 Capsule(style: .continuous)
-                    .fill(isHovered ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.07))
+                    .fill(isHovered ? accent.opacity(0.16) : Color.primary.opacity(0.07))
                     .overlay(
                         Capsule(style: .continuous)
                             .strokeBorder(
-                                isHovered ? Color.accentColor.opacity(0.45) : Color.white.opacity(0.16),
+                                isHovered ? accent.opacity(0.45) : Color.white.opacity(0.16),
                                 lineWidth: 0.75
                             )
                     )
             )
         }
         .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .accessibilityLabel(suggestion.title)
+        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
     }
 }

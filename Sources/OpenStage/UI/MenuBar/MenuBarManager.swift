@@ -1663,12 +1663,13 @@ private final class ClickableMenuRowView: NSView {
             : .secondaryLabelColor
 
         let font = NSFont.menuFont(ofSize: 13)
-        let checkAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: primaryColor
-        ]
         if isChecked {
-            NSString(string: "✓").draw(at: NSPoint(x: 11, y: 4), withAttributes: checkAttrs)
+            if let checkmark = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) {
+                let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [primaryColor]))
+                let configured = checkmark.withSymbolConfiguration(config) ?? checkmark
+                configured.draw(in: NSRect(x: 10, y: 5, width: 11, height: 11))
+            }
         }
 
         let titleParagraphStyle = NSMutableParagraphStyle()

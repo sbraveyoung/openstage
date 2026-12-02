@@ -690,25 +690,30 @@ struct Phase16SnapWheelE2ETests {
         await harness.container.handlePresetSelectPreset(TabbedLayoutPresetStore.dualSplitPresetID)
 
         #expect(wheel.show(atAppKitPoint: CGPoint(x: 960, y: 540), monitor: monitor, targetWindowID: win1) == true)
-        let modesSector = try #require(wheel.viewModel.configuration.outerSectors.last)
+        let modesSector = try #require(wheel.viewModel.configuration.outerSectors.first(where: {
+            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000108")!
+        }))
         let tabStackName = L10n.string("mode.tabstack", fallback: "TabStack")
         #expect(modesSector.label.contains(tabStackName))
 
-        // More Actions… contains Center and Window Behavior…
-        let moreIdx = try #require(wheel.viewModel.configuration.outerSectors.firstIndex(where: {
-            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000102")!
+        // Maximize tile (index 0) contains Center
+        let maxIdx = try #require(wheel.viewModel.configuration.outerSectors.firstIndex(where: {
+            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000101")!
         }))
-        let centerSubIdx = try #require(wheel.viewModel.configuration.outerSectors[moreIdx].subItems.firstIndex(where: {
+        let centerSubIdx = try #require(wheel.viewModel.configuration.outerSectors[maxIdx].subItems.firstIndex(where: {
             $0.action == .snapZone(.center)
         }))
         navigateToTwoRingOuterSubItem(
             controller: wheel,
-            outerIndex: moreIdx,
+            outerIndex: maxIdx,
             subIndex: centerSubIdx,
             config: wheel.viewModel.configuration
         )
+        let expectedCenterLabel = wheel.viewModel.configuration.outerSectors[maxIdx]
+            .subItems[centerSubIdx]
+            .localizedLabel(language: harness.container.preferencesStore.languageOverride)
         let centerOutcome = await wheel.commitSelection()
-        #expect(centerOutcome == .execute(.snapZone(.center), sectorLabel: "Center"))
+        #expect(centerOutcome == .execute(.snapZone(.center), sectorLabel: expectedCenterLabel))
 
         let appliedFrame = try #require(harness.axClient.setFrameHistory.last(where: { $0.windowID == win1 })?.frame)
         #expect(monitor.safeAreaFrame.contains(appliedFrame))
@@ -1249,16 +1254,16 @@ struct Phase16SnapWheelE2ETests {
         #expect(wheel.show(atAppKitPoint: CGPoint(x: 960, y: 540), monitor: monitor, targetWindowID: win1) == true)
 
         let config = wheel.viewModel.configuration
-        let moreIdx = try #require(config.outerSectors.firstIndex(where: {
-            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000102")!
+        let windowIdx = try #require(config.outerSectors.firstIndex(where: {
+            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000103")!
         }))
-        let wbSubIdx = try #require(config.outerSectors[moreIdx].subItems.firstIndex(where: {
+        let wbSubIdx = try #require(config.outerSectors[windowIdx].subItems.firstIndex(where: {
             $0.action == .openWindowBehaviorPopover
         }))
 
-        navigateToTwoRingOuterSubItem(controller: wheel, outerIndex: moreIdx, subIndex: wbSubIdx, config: config)
+        navigateToTwoRingOuterSubItem(controller: wheel, outerIndex: windowIdx, subIndex: wbSubIdx, config: config)
         let outcome = await wheel.commitSelection()
-        #expect(outcome == .execute(.openWindowBehaviorPopover, sectorLabel: config.outerSectors[moreIdx].subItems[wbSubIdx].label))
+        #expect(outcome == .execute(.openWindowBehaviorPopover, sectorLabel: config.outerSectors[windowIdx].subItems[wbSubIdx].label))
 
         let popover = harness.container.windowBehaviorPopoverController
         defer { popover.dismiss() }

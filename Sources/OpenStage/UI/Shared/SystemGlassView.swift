@@ -96,7 +96,7 @@ public final class SystemGlassView: NSView {
     public init(
         frame frameRect: NSRect = .zero,
         style: SystemGlassStyle = .regular,
-        cornerRadius: CGFloat = 16,
+        cornerRadius: CGFloat = ObsidianTheme.panelCornerRadius,
         tintColor: NSColor? = nil,
         forceVisualEffectFallback: Bool = false
     ) {
@@ -243,7 +243,7 @@ public struct SystemGlassBackground: NSViewRepresentable {
 
     public init(
         style: SystemGlassStyle = .regular,
-        cornerRadius: CGFloat = 16,
+        cornerRadius: CGFloat = ObsidianTheme.panelCornerRadius,
         tintColor: NSColor? = nil,
         forceVisualEffectFallback: Bool = false
     ) {

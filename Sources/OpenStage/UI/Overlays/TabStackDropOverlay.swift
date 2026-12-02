@@ -49,6 +49,7 @@ public struct TabStackDropOverlayModel: Sendable, Equatable {
 
 /// Dual-target TabStack drop overlay rendering Join as Tab, dashed Drop to Swap, live Split %, and Source: Pane Closes (#2).
 public struct TabStackDropOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let model: TabStackDropOverlayModel
 
     public init(model: TabStackDropOverlayModel) {
@@ -56,18 +57,20 @@ public struct TabStackDropOverlayView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let warn = ObsidianTheme.warning(for: colorScheme)
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
                 .fill(Color.primary.opacity(0.06))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
                 )
 
             if model.resolution.highlight == .split || model.resolution.highlight == .splitRejectedLocked {
                 let preview = model.splitPreviewLocalRect
                 let isLocked = (model.resolution.highlight == .splitRejectedLocked)
-                let tint: Color = isLocked ? .orange : .accentColor
+                let tint: Color = isLocked ? warn : accent
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(tint.opacity(0.22))
@@ -79,11 +82,11 @@ public struct TabStackDropOverlayView: View {
                     GlassCard(cornerRadius: 10, padding: 10) {
                         HStack(spacing: 6) {
                             Image(systemName: isLocked ? "lock.fill" : splitSymbolName)
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: ObsidianTheme.hudSubtitleFontSize, weight: .semibold))
                             Text(splitLabelText(isLocked: isLocked))
                                 .font(.caption.weight(.semibold))
                         }
-                        .foregroundStyle(isLocked ? Color.orange : Color.primary)
+                        .foregroundStyle(isLocked ? warn : Color.primary)
                     }
                 }
                 .frame(width: max(40, preview.width), height: max(40, preview.height))
@@ -96,7 +99,7 @@ public struct TabStackDropOverlayView: View {
                 // Primary center Join-as-Tab pill
                 HStack(spacing: 6) {
                     Image(systemName: "plus.rectangle.on.rectangle")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
                     Text(L10n.string("overlay.tabstack_drop.join_as_tab", language: model.language))
                         .font(.subheadline.weight(.semibold))
                 }
@@ -106,7 +109,7 @@ public struct TabStackDropOverlayView: View {
                     Capsule(style: .continuous)
                         .fill(
                             model.resolution.highlight == .joinAsTab
-                                ? Color.accentColor.opacity(0.85)
+                                ? accent.opacity(0.85)
                                 : Color.black.opacity(0.35)
                         )
                 )
@@ -126,7 +129,7 @@ public struct TabStackDropOverlayView: View {
                     let swapActive = (model.resolution.highlight == .swap)
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: ObsidianTheme.hudBodyFontSize, weight: .semibold))
                         Text(L10n.string("overlay.tabstack_drop.drop_to_swap", language: model.language))
                             .font(.caption.weight(.semibold))
                     }
@@ -134,12 +137,12 @@ public struct TabStackDropOverlayView: View {
                     .padding(.vertical, 9)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(swapActive ? Color.accentColor.opacity(0.28) : Color.black.opacity(0.22))
+                            .fill(swapActive ? accent.opacity(0.28) : Color.black.opacity(0.22))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(
-                                swapActive ? Color.accentColor : Color.white.opacity(0.45),
+                                swapActive ? accent : Color.white.opacity(0.45),
                                 style: StrokeStyle(lineWidth: swapActive ? 2.0 : 1.5, dash: [6, 4])
                             )
                     )
@@ -151,7 +154,7 @@ public struct TabStackDropOverlayView: View {
                 if model.resolution.sourcePaneWillClose {
                     HStack(spacing: 5) {
                         Image(systemName: "rectangle.badge.minus")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
                         Text(L10n.string("overlay.tabstack_drop.source_pane_closes", language: model.language))
                             .font(.caption2.weight(.medium))
                     }
@@ -159,11 +162,11 @@ public struct TabStackDropOverlayView: View {
                     .padding(.vertical, 4)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(Color.orange.opacity(0.24))
+                            .fill(warn.opacity(0.24))
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(Color.orange.opacity(0.6), lineWidth: 1)
+                            .strokeBorder(warn.opacity(0.6), lineWidth: 1)
                     )
                     .foregroundStyle(.white)
                     .padding(.bottom, 8)
@@ -273,15 +276,23 @@ public final class TabStackDropOverlayController {
         primaryDisplayHeight: CGFloat,
         language: AppLanguage
     ) {
+        // Anchor the drop preview strictly to contentFrame when available so the frosted
+        // glass overlay never covers the tab bar during Chrome-style reordering or merges.
+        let hasDistinctContentFrame = pane.contentFrame.width >= 40 && pane.contentFrame.height >= 40
+        let overlayCGFrame = hasDistinctContentFrame ? pane.contentFrame : pane.frame
+        let clampedPreview = resolution.previewCGFrame.intersection(overlayCGFrame)
+        let effectivePreviewCGFrame = (!clampedPreview.isNull && clampedPreview.width >= 1 && clampedPreview.height >= 1)
+            ? clampedPreview
+            : overlayCGFrame
         let paneAppKit = SafeAreaCalculator.toAppKitCoordinates(
-            pane.frame,
+            overlayCGFrame,
             primaryDisplayHeight: primaryDisplayHeight
         )
         let model = TabStackDropOverlayModel(
             paneID: pane.id,
-            paneCGFrame: pane.frame,
+            paneCGFrame: overlayCGFrame,
             paneAppKitFrame: paneAppKit,
-            previewCGFrame: resolution.previewCGFrame,
+            previewCGFrame: effectivePreviewCGFrame,
             resolution: resolution,
             language: language
         )

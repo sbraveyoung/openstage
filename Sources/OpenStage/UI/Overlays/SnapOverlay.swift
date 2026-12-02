@@ -31,6 +31,7 @@ public struct SnapOverlayModel: Sendable, Equatable {
 
 /// SwiftUI badge content rendered inside `SnapOverlayController`'s `LiquidGlassPanel`.
 public struct SnapOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let model: SnapOverlayModel
 
     public init(model: SnapOverlayModel) {
@@ -39,10 +40,10 @@ public struct SnapOverlayView: View {
 
     public var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 2)
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                .strokeBorder(ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.75), lineWidth: 2)
 
-            GlassCard(cornerRadius: 12, padding: 14) {
+            GlassCard(cornerRadius: ObsidianTheme.panelCornerRadius, padding: 14) {
                 VStack(spacing: 8) {
                     Image(systemName: model.symbolName)
                         .font(.system(size: 28, weight: .semibold))

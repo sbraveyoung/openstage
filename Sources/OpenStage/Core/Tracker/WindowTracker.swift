@@ -20,9 +20,12 @@ private final class TrackerResources: @unchecked Sendable {
         var axEventsTask: Task<Void, Never>?
         var recoveryTask: Task<Void, Never>?
         var topologyRefreshTask: Task<Void, Never>?
+        var unattachedReconcileTask: Task<Void, Never>?
         var topologyCancellable: CancellableBox?
         var launchObserver: WorkspaceObserverBox?
         var terminateObserver: WorkspaceObserverBox?
+        var activateObserver: WorkspaceObserverBox?
+        var unhideObserver: WorkspaceObserverBox?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -72,13 +75,22 @@ private final class TrackerResources: @unchecked Sendable {
         lock.withLock { $0.recoveryTask }
     }
 
-    func setObservers(launch: NSObjectProtocol?, terminate: NSObjectProtocol?) {
+    func setObservers(
+        launch: NSObjectProtocol?,
+        terminate: NSObjectProtocol?,
+        activate: NSObjectProtocol? = nil,
+        unhide: NSObjectProtocol? = nil
+    ) {
         let wrappedLaunch = launch.map(WorkspaceObserverBox.init(rawValue:))
         let wrappedTerminate = terminate.map(WorkspaceObserverBox.init(rawValue:))
-        let old = lock.withLock { state -> (WorkspaceObserverBox?, WorkspaceObserverBox?) in
-            let prev = (state.launchObserver, state.terminateObserver)
+        let wrappedActivate = activate.map(WorkspaceObserverBox.init(rawValue:))
+        let wrappedUnhide = unhide.map(WorkspaceObserverBox.init(rawValue:))
+        let old = lock.withLock { state -> (WorkspaceObserverBox?, WorkspaceObserverBox?, WorkspaceObserverBox?, WorkspaceObserverBox?) in
+            let prev = (state.launchObserver, state.terminateObserver, state.activateObserver, state.unhideObserver)
             state.launchObserver = wrappedLaunch
             state.terminateObserver = wrappedTerminate
+            state.activateObserver = wrappedActivate
+            state.unhideObserver = wrappedUnhide
             return prev
         }
         if let prevLaunch = old.0 {
@@ -87,6 +99,21 @@ private final class TrackerResources: @unchecked Sendable {
         if let prevTerm = old.1 {
             NSWorkspace.shared.notificationCenter.removeObserver(prevTerm.rawValue)
         }
+        if let prevActivate = old.2 {
+            NSWorkspace.shared.notificationCenter.removeObserver(prevActivate.rawValue)
+        }
+        if let prevUnhide = old.3 {
+            NSWorkspace.shared.notificationCenter.removeObserver(prevUnhide.rawValue)
+        }
+    }
+
+    func setUnattachedReconcileTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.unattachedReconcileTask
+            state.unattachedReconcileTask = task
+            return prev
+        }
+        old?.cancel()
     }
 
     func cancelAndCleanup() {
@@ -99,12 +126,19 @@ private final class TrackerResources: @unchecked Sendable {
         resources.axEventsTask?.cancel()
         resources.recoveryTask?.cancel()
         resources.topologyRefreshTask?.cancel()
+        resources.unattachedReconcileTask?.cancel()
         resources.topologyCancellable?.rawValue.cancel()
         if let launch = resources.launchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(launch.rawValue)
         }
         if let terminate = resources.terminateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(terminate.rawValue)
+        }
+        if let activate = resources.activateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activate.rawValue)
+        }
+        if let unhide = resources.unhideObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(unhide.rawValue)
         }
     }
 }
@@ -230,9 +264,44 @@ public final class WindowTracker {
     @discardableResult
     public func refreshAll() async -> [TrackedWindow] {
         guard !isPausedForPermissionLoss else { return windows }
+        if isTracking {
+            let startEpoch = trackingEpoch
+            let attached = observerAuthority.attachedPIDs()
+            let regularApps = appProvider.runningApplications().filter(\.isRegularActivationPolicy)
+            for app in regularApps where !attached.contains(app.pid) {
+                guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled, trackingEpoch == startEpoch else {
+                    break
+                }
+                try? await observerAuthority.attach(pid: app.pid)
+            }
+        }
         let result = await coordinator.refreshAllWithSequence()
         applySnapshot(result.windows, sequence: result.sequence)
         return result.windows
+    }
+
+    public func reconcileUnattachedRegularApplications() async {
+        guard isTracking, !isPausedForPermissionLoss else { return }
+        let startEpoch = trackingEpoch
+        let attached = observerAuthority.attachedPIDs()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let regularApps = appProvider.runningApplications().filter {
+            $0.isRegularActivationPolicy
+                && $0.pid != selfPID
+                && $0.bundleIdentifier?.lowercased() != "com.openstage.macos"
+        }
+        for app in regularApps where !attached.contains(app.pid) || windows(for: app.pid).isEmpty {
+            guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled, trackingEpoch == startEpoch else {
+                return
+            }
+            if !attached.contains(app.pid) {
+                try? await observerAuthority.attach(pid: app.pid)
+                guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled, trackingEpoch == startEpoch else {
+                    return
+                }
+            }
+            await refresh(pid: app.pid)
+        }
     }
 
     public func refreshNow() async {
@@ -456,6 +525,45 @@ public final class WindowTracker {
             queue: .main
         ) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                  app.bundleIdentifier?.lowercased() != "com.openstage.macos" else {
+                return
+            }
+            let pid = app.processIdentifier
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let startEpoch = self.trackingEpoch
+                for delayMs in [0, 400, 1500, 3500] {
+                    if delayMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                    }
+                    guard self.isTracking,
+                          !self.isPausedForPermissionLoss,
+                          self.trackingEpoch == startEpoch,
+                          !Task.isCancelled else {
+                        return
+                    }
+                    guard self.appProvider.application(for: pid)?.isRegularActivationPolicy == true else {
+                        continue
+                    }
+                    if !self.observerAuthority.attachedPIDs().contains(pid) {
+                        try? await self.observerAuthority.attach(pid: pid)
+                    }
+                    guard self.isTracking,
+                          !self.isPausedForPermissionLoss,
+                          self.trackingEpoch == startEpoch else {
+                        return
+                    }
+                    await self.refresh(pid: pid)
+                    if self.observerAuthority.attachedPIDs().contains(pid) && !self.windows(for: pid).isEmpty {
+                        break
+                    }
+                }
+            }
+        }
+
+        let ensureAttachedOnWake: @Sendable (Notification) -> Void = { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.activationPolicy == .regular,
                   app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
                   app.bundleIdentifier?.lowercased() != "com.openstage.macos" else {
@@ -466,15 +574,28 @@ public final class WindowTracker {
                 guard let self,
                       self.isTracking,
                       !self.isPausedForPermissionLoss else { return }
-                let startEpoch = self.trackingEpoch
-                try? await self.observerAuthority.attach(pid: pid)
-                if !self.isTracking || self.isPausedForPermissionLoss || self.trackingEpoch != startEpoch {
-                    await self.observerAuthority.detach(pid: pid)
-                    return
+                if !self.observerAuthority.attachedPIDs().contains(pid) || self.windows(for: pid).isEmpty {
+                    let startEpoch = self.trackingEpoch
+                    try? await self.observerAuthority.attach(pid: pid)
+                    guard self.isTracking,
+                          !self.isPausedForPermissionLoss,
+                          self.trackingEpoch == startEpoch else { return }
+                    await self.refresh(pid: pid)
                 }
-                await self.coordinator.refresh(pid: pid)
             }
         }
+        let activateToken = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main,
+            using: ensureAttachedOnWake
+        )
+        let unhideToken = center.addObserver(
+            forName: NSWorkspace.didUnhideApplicationNotification,
+            object: nil,
+            queue: .main,
+            using: ensureAttachedOnWake
+        )
 
         let terminateToken = center.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
@@ -494,7 +615,21 @@ public final class WindowTracker {
             }
         }
 
-        resources.setObservers(launch: launchToken, terminate: terminateToken)
+        resources.setObservers(
+            launch: launchToken,
+            terminate: terminateToken,
+            activate: activateToken,
+            unhide: unhideToken
+        )
+
+        let reconcileTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !Task.isCancelled, self.isTracking else { break }
+                await self.reconcileUnattachedRegularApplications()
+            }
+        }
+        resources.setUnattachedReconcileTask(reconcileTask)
     }
 
     private func applyInventoryEvent(_ event: WindowInventoryEvent, sequence: UInt64) {

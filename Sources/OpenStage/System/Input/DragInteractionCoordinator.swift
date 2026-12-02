@@ -176,13 +176,56 @@ public final class DragInteractionCoordinator: @unchecked Sendable {
         location: CGPoint,
         modifiers: ShortcutModifiers = []
     ) -> DragInteractionEvent? {
-        // Red Line 4 gate: suppress drag interactions while desktop exposure / Space transition is active
         if desktopExposure.isExposureActive {
             return cancelActiveDragIfNeeded()
         }
 
         let startEpoch = lock.withLock { $0.cancellationEpoch }
         let phase = detector.processPointerEvent(kind: kind, location: location)
+        return emitPhase(
+            phase,
+            kindForIdle: kind,
+            location: location,
+            modifiers: modifiers,
+            startEpoch: startEpoch
+        )
+    }
+
+    @discardableResult
+    public func processObservedWindowMove(
+        window: DraggedWindowCandidate,
+        previousFrame: CGRect,
+        currentFrame: CGRect,
+        location: CGPoint,
+        modifiers: ShortcutModifiers = []
+    ) -> DragInteractionEvent? {
+        if desktopExposure.isExposureActive {
+            return cancelActiveDragIfNeeded()
+        }
+
+        let startEpoch = lock.withLock { $0.cancellationEpoch }
+        let phase = detector.processObservedWindowMove(
+            window: window,
+            previousFrame: previousFrame,
+            currentFrame: currentFrame,
+            pointerLocation: location
+        )
+        return emitPhase(
+            phase,
+            kindForIdle: nil,
+            location: location,
+            modifiers: modifiers,
+            startEpoch: startEpoch
+        )
+    }
+
+    private func emitPhase(
+        _ phase: DragDetectionPhase,
+        kindForIdle: EventTapEventKind?,
+        location: CGPoint,
+        modifiers: ShortcutModifiers,
+        startEpoch: UInt64
+    ) -> DragInteractionEvent? {
         let edge = computeEdgeProximity(for: location)
 
         let (emittedEvent, listeners) = lock.withLock { state -> (DragInteractionEvent?, [@Sendable (DragInteractionEvent) -> Void]) in
@@ -208,6 +251,9 @@ public final class DragInteractionCoordinator: @unchecked Sendable {
 
             switch phase {
             case .idle:
+                guard let kind = kindForIdle else {
+                    return (nil, [])
+                }
                 if let previous = state.activeDrag {
                     state.activeDrag = nil
                     let endKind: DragInteractionEvent.Kind = (kind == .leftMouseUp) ? .ended : .cancelled

@@ -345,6 +345,7 @@ public final class WorkspaceRestoreHUDController {
 }
 
 private struct WorkspaceRestoreHUDView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let setupName: String
     let progress: WorkspaceRestoreProgress?
     let lastResult: WorkspaceRestoreResult?
@@ -393,7 +394,11 @@ private struct WorkspaceRestoreHUDView: View {
             HStack(spacing: 8) {
                 Image(systemName: deniedBrowserBundleIDs.isEmpty ? "rectangle.3.group.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(deniedBrowserBundleIDs.isEmpty ? Color.accentColor : Color.orange)
+                    .foregroundStyle(
+                        deniedBrowserBundleIDs.isEmpty
+                            ? ObsidianTheme.primaryAccent(for: colorScheme)
+                            : ObsidianTheme.warning(for: colorScheme)
+                    )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(setupName)
@@ -420,12 +425,14 @@ private struct WorkspaceRestoreHUDView: View {
                     onDismiss()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
                         .foregroundStyle(.secondary)
-                        .padding(5)
+                        .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
                         .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("common.close", language: language))
                 .compactHoverTooltip(L10n.string("common.close", language: language), placement: .bottom)
             }
 
@@ -473,7 +480,10 @@ private struct WorkspaceRestoreHUDView: View {
                     }
                 }
                 .padding(8)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(
+                    ObsidianTheme.warning(for: colorScheme).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                )
             }
         }
         .padding(.horizontal, 14)

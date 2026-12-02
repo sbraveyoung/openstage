@@ -1237,16 +1237,16 @@ struct Phase16PairwiseTier3E2ETests {
         #expect(wheel.show(atAppKitPoint: CGPoint(x: 700, y: 500), monitor: monitor, targetWindowID: w1) == true)
 
         let config = wheel.viewModel.configuration
-        let moreIdx = try #require(config.outerSectors.firstIndex(where: {
-            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000102")!
+        let windowIdx = try #require(config.outerSectors.firstIndex(where: {
+            $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000103")!
         }))
-        let wbIdx = try #require(config.outerSectors[moreIdx].subItems.firstIndex(where: { $0.action == .openWindowBehaviorPopover }))
-        let parentAngle = SnapWheelGeometry.sectorCenterAngle(index: moreIdx, totalSectors: config.outerSectors.count)
+        let wbIdx = try #require(config.outerSectors[windowIdx].subItems.firstIndex(where: { $0.action == .openWindowBehaviorPopover }))
+        let parentAngle = SnapWheelGeometry.sectorCenterAngle(index: windowIdx, totalSectors: config.outerSectors.count)
         let outerMidR = (config.innerRingRadius + config.outerRingRadius) * 0.5
         let subMidR = config.outerRingRadius + config.submenuBandWidth * 0.5
         wheel.handlePointerMoved(localAppKitPoint: CGPoint(x: outerMidR * CGFloat(sin(parentAngle)), y: outerMidR * CGFloat(cos(parentAngle))))
         wheel.handlePointerMoved(localAppKitPoint: CGPoint(x: subMidR * CGFloat(sin(parentAngle)), y: subMidR * CGFloat(cos(parentAngle))))
-        let subRange = SnapWheelGeometry.outerSubItemAngleRange(parentIndex: moreIdx, parentCount: config.outerSectors.count, subIndex: wbIdx, subCount: config.outerSectors[moreIdx].subItems.count)
+        let subRange = SnapWheelGeometry.outerSubItemAngleRange(parentIndex: windowIdx, parentCount: config.outerSectors.count, subIndex: wbIdx, subCount: config.outerSectors[windowIdx].subItems.count)
         wheel.handlePointerMoved(localAppKitPoint: CGPoint(x: subMidR * CGFloat(sin(subRange.midAngle)), y: subMidR * CGFloat(cos(subRange.midAngle))))
 
         let outcome = await wheel.commitSelection()

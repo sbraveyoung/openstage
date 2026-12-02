@@ -251,7 +251,7 @@ public enum FuzzyMatcher: Sendable {
     public static func highlightedAttributedString(
         _ text: String,
         matchedIndices: [Int],
-        highlightColor: Color = .accentColor
+        highlightColor: Color = ObsidianTheme.primaryAccent(for: .dark)
     ) -> AttributedString {
         var result = AttributedString(text)
         guard !matchedIndices.isEmpty, !text.isEmpty else {

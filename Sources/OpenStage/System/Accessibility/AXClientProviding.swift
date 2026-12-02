@@ -154,6 +154,7 @@ private let axObserverCallback: AXObserverCallback = { _, element, notification,
 public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     private struct PerPIDState: Sendable {
         var windowsByID: [WindowID: AXElementBox] = [:]
+        var observedTitleWindows: [WindowID: AXElementBox] = [:]
         var observer: AXObserverBox?
         var onEvent: (@Sendable (AXObserverNotificationEvent) -> Void)?
     }
@@ -219,6 +220,13 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         }
         for state in states {
             if let obs = state.observer {
+                for box in state.observedTitleWindows.values {
+                    _ = AXUIElementRemoveNotificationCompat(
+                        observer: obs.observer,
+                        element: box.element,
+                        notification: kAXTitleChangedNotification as CFString
+                    )
+                }
                 CFRunLoopRemoveSource(obs.runLoop.runLoop, obs.source.source, .defaultMode)
                 CFRunLoopSourceInvalidate(obs.source.source)
                 Unmanaged<ObserverCallbackContext>.fromOpaque(obs.callbackContextPtr.rawValue).release()
@@ -806,16 +814,25 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             state.onEvent = onEvent
             map[pid] = state
         }
+        syncPerWindowTitleNotifications(pid: pid)
     }
 
     public func detachObserver(pid: pid_t) throws {
-        let removedBox: AXObserverBox? = lock.withLock { map in
-            guard let state = map.removeValue(forKey: pid) else { return nil }
-            return state.observer
+        let removedState: PerPIDState? = lock.withLock { map in
+            map.removeValue(forKey: pid)
         }
 
-        guard let removedBox else { return }
+        guard let removedBox = removedState?.observer else { return }
 
+        if let removedTitleWindows = removedState?.observedTitleWindows {
+            for box in removedTitleWindows.values {
+                _ = AXUIElementRemoveNotificationCompat(
+                    observer: removedBox.observer,
+                    element: box.element,
+                    notification: kAXTitleChangedNotification as CFString
+                )
+            }
+        }
         let appElement = makeApplicationElement(pid: pid)
         for notification in Self.observedNotifications {
             _ = AXUIElementRemoveNotificationCompat(
@@ -1101,12 +1118,74 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             state.windowsByID[windowID] = box
             map[pid] = state
         }
+        syncPerWindowTitleNotifications(pid: pid)
     }
 
     private func updateWindowCache(pid: pid_t, entries: [(WindowID, AXElementBox)]) {
         lock.withLock { map in
             var state = map[pid] ?? PerPIDState()
             state.windowsByID = Dictionary(entries, uniquingKeysWith: { _, latest in latest })
+            map[pid] = state
+        }
+        syncPerWindowTitleNotifications(pid: pid)
+    }
+
+    private func syncPerWindowTitleNotifications(pid: pid_t) {
+        let snapshot = lock.withLock { map -> (observerBox: AXObserverBox, currentWindows: [WindowID: AXElementBox], observed: [WindowID: AXElementBox])? in
+            guard let state = map[pid], let obs = state.observer else { return nil }
+            return (obs, state.windowsByID, state.observedTitleWindows)
+        }
+        guard let snapshot else { return }
+        let contextPtr = snapshot.observerBox.callbackContextPtr.rawValue
+
+        var toAdd: [(WindowID, AXElementBox)] = []
+        var toRemove: [WindowID: AXElementBox] = [:]
+
+        for (wid, existingBox) in snapshot.observed {
+            guard let currentBox = snapshot.currentWindows[wid] else {
+                toRemove[wid] = existingBox
+                continue
+            }
+            if !CFEqual(currentBox.element, existingBox.element) {
+                toRemove[wid] = existingBox
+                toAdd.append((wid, currentBox))
+            }
+        }
+        for (wid, currentBox) in snapshot.currentWindows where snapshot.observed[wid] == nil {
+            toAdd.append((wid, currentBox))
+        }
+        guard !toAdd.isEmpty || !toRemove.isEmpty else { return }
+
+        for (_, box) in toRemove {
+            _ = AXUIElementRemoveNotificationCompat(
+                observer: snapshot.observerBox.observer,
+                element: box.element,
+                notification: kAXTitleChangedNotification as CFString
+            )
+        }
+        var actuallyAdded: [(WindowID, AXElementBox)] = []
+        for (wid, box) in toAdd {
+            let err = AXObserverAddNotification(
+                snapshot.observerBox.observer,
+                box.element,
+                kAXTitleChangedNotification as CFString,
+                contextPtr
+            )
+            if err == .success || err == .notificationAlreadyRegistered {
+                actuallyAdded.append((wid, box))
+            }
+        }
+
+        let removedIDs = Array(toRemove.keys)
+        let addedEntries = actuallyAdded
+        lock.withLock { map in
+            guard var state = map[pid] else { return }
+            for wid in removedIDs {
+                state.observedTitleWindows.removeValue(forKey: wid)
+            }
+            for (wid, box) in addedEntries {
+                state.observedTitleWindows[wid] = box
+            }
             map[pid] = state
         }
     }
@@ -1118,6 +1197,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             for (windowID, box) in state.windowsByID {
                 if CFEqual(box.element, destroyedBox.element) {
                     state.windowsByID.removeValue(forKey: windowID)
+                    state.observedTitleWindows.removeValue(forKey: windowID)
                     map[pid] = state
                     return windowID
                 }

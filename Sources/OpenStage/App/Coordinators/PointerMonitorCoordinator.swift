@@ -14,6 +14,7 @@ extension AppContainer {
     func installLivePointerMonitors() {
         var monitors: [Any] = []
         let moveDrainLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let pendingReleaseModifiersLock = OSAllocatedUnfairLock<ShortcutModifiers?>(initialState: nil)
         let schedulePointerMoveDrain: @Sendable () -> Void = { [weak self] in
             let shouldSchedule = moveDrainLock.withLock { scheduled -> Bool in
                 if scheduled { return false }
@@ -24,8 +25,19 @@ extension AppContainer {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     moveDrainLock.withLock { $0 = false }
+                    let releasedModifiers = pendingReleaseModifiersLock.withLock { pending -> ShortcutModifiers? in
+                        defer { pending = nil }
+                        return pending
+                    }
                     guard let self else { return }
                     let pt = NSEvent.mouseLocation
+                    if (releasedModifiers != nil || (NSEvent.pressedMouseButtons & 1) == 0),
+                       self.dragCoordinator.isDragging {
+                        let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: self.monitorManager.connectedMonitors())
+                        let cgPt = CGPoint(x: pt.x, y: primaryHeight - pt.y)
+                        let mods = releasedModifiers ?? ShortcutModifiers(nsEventFlags: NSEvent.modifierFlags)
+                        _ = self.dragCoordinator.processPointerEvent(kind: .leftMouseUp, location: cgPt, modifiers: mods)
+                    }
                     self.stagesBarController.handleCursorMoved(toAppKitPoint: pt)
                     if self.switcherController.isShowing {
                         self.switcherController.handlePointerMoved(globalAppKitPoint: pt)
@@ -55,6 +67,10 @@ extension AppContainer {
         if let localMove = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp],
             handler: { event in
+                if event.type == .leftMouseUp {
+                    let mods = ShortcutModifiers(nsEventFlags: event.modifierFlags)
+                    pendingReleaseModifiersLock.withLock { $0 = mods }
+                }
                 schedulePointerMoveDrain()
                 return event
             }
@@ -62,8 +78,29 @@ extension AppContainer {
             monitors.append(localMove)
         }
         if let globalMove = NSEvent.addGlobalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp],
-            handler: { _ in
+            matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp],
+            handler: { [weak self] event in
+                if event.type == .leftMouseDown || event.type == .leftMouseUp {
+                    let isDown = (event.type == .leftMouseDown)
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    let pt = NSEvent.mouseLocation
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, !self.hotkeyRouter.isEventTapRunning else { return }
+                            let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: self.monitorManager.connectedMonitors())
+                            let cgPt = CGPoint(x: pt.x, y: primaryHeight - pt.y)
+                            _ = self.recordObservedPointerClickForSystemChrome(
+                                atCGPoint: cgPt,
+                                isDown: isDown,
+                                uptime: uptime
+                            )
+                        }
+                    }
+                }
+                if event.type == .leftMouseUp {
+                    let mods = ShortcutModifiers(nsEventFlags: event.modifierFlags)
+                    pendingReleaseModifiersLock.withLock { $0 = mods }
+                }
                 schedulePointerMoveDrain()
             }
         ) {

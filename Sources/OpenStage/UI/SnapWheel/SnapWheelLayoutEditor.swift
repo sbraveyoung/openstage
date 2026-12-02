@@ -339,6 +339,7 @@ public final class SnapWheelEditorViewModel {
 
 /// Visual SwiftUI editor for configuring SnapWheel sectors, outer submenus, radii, and haptics.
 public struct SnapWheelLayoutEditorView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SnapWheelEditorViewModel
 
     public init(viewModel: SnapWheelEditorViewModel) {
@@ -416,8 +417,14 @@ public struct SnapWheelLayoutEditorView: View {
                             viewModel.removeSector(id: sector.id)
                         } label: {
                             Image(systemName: "trash")
+                                .frame(
+                                    minWidth: ObsidianTheme.iconButtonMinHitSize,
+                                    minHeight: ObsidianTheme.iconButtonMinHitSize
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel(L10n.string("common.delete", fallback: "Delete"))
                         .disabled(viewModel.draft.sectors.count <= SnapWheelConfiguration.minSectorCount)
                     }
                     .tag(sector.id)
@@ -495,20 +502,26 @@ public struct SnapWheelLayoutEditorView: View {
                     ForEach(Array(viewModel.validationErrors.enumerated()), id: \.offset) { _, error in
                         Text(error.localizedDescription)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
                     }
                 }
                 .padding(8)
-                .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                .background(
+                    ObsidianTheme.destructive(for: colorScheme).opacity(0.1),
+                    in: RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius)
+                )
             }
 
             if let saveError = viewModel.lastSaveErrorMessage, !saveError.isEmpty {
                 Text(saveError)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        ObsidianTheme.destructive(for: colorScheme).opacity(0.1),
+                        in: RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius)
+                    )
             }
 
             HStack {

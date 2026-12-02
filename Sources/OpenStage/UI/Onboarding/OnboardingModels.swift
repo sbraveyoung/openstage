@@ -258,6 +258,11 @@ public final class OnboardingViewModel {
         }
     }
 
+    public func reportStatus(_ message: String, isError: Bool) {
+        lastStatusMessage = message
+        lastStatusIsError = isError
+    }
+
     public func setLaunchAtLogin(_ enabled: Bool) {
         do {
             try launchAtLogin.setEnabled(enabled)

@@ -65,6 +65,8 @@ public struct BSPJunctionHandleModel: Identifiable, Sendable, Equatable {
 
 /// Interactive circular knob rendered at a 4-pane horizontal×vertical BSP divider junction (P3-4).
 public struct BSPJunctionHandleView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let model: BSPJunctionHandleModel
     public let onDragChanged: @MainActor (CGSize) -> Void
     public let onDragEnded: @MainActor (CGSize) -> Void
@@ -83,8 +85,9 @@ public struct BSPJunctionHandleView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         Circle()
-            .fill(isDragging ? Color.accentColor.opacity(0.9) : Color.accentColor.opacity(0.65))
+            .fill(isDragging ? accent.opacity(0.9) : accent.opacity(0.65))
             .overlay(
                 Circle()
                     .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.0)
@@ -93,7 +96,7 @@ public struct BSPJunctionHandleView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Circle())
             .opacity((isHovered || isDragging) ? 1.0 : 0.0)
-            .animation(.easeOut(duration: 0.14), value: isHovered || isDragging)
+            .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered || isDragging)
             .onHover { hovering in
                 isHovered = hovering
             }
@@ -157,6 +160,8 @@ private final class BSPResizeCursorCoordinator {
 
 /// Interactive stealth pill handle rendered along a BSP split divider (invisible when idle, appears on hover/drag).
 public struct BSPResizeHandleView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let model: BSPResizeHandleModel
     public let onDragChanged: @MainActor (CGSize) -> Void
     public let onDragEnded: @MainActor (CGSize) -> Void
@@ -178,9 +183,10 @@ public struct BSPResizeHandleView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         ZStack {
             Capsule(style: .continuous)
-                .fill(model.isDragging ? Color.accentColor.opacity(0.9) : Color.accentColor.opacity(0.55))
+                .fill(model.isDragging ? accent.opacity(0.9) : accent.opacity(0.55))
                 .overlay(
                     Capsule(style: .continuous)
                         .strokeBorder(Color.white.opacity(model.isDragging ? 0.55 : 0.25), lineWidth: 0.75)
@@ -194,7 +200,7 @@ public struct BSPResizeHandleView: View {
                         : min(model.visibleThickness, max(3, model.appKitFrame.height))
                 )
                 .opacity((isHovered || model.isDragging) ? 1.0 : 0.0)
-                .animation(.easeOut(duration: 0.14), value: isHovered || model.isDragging)
+                .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered || model.isDragging)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())

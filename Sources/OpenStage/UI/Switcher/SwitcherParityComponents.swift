@@ -139,6 +139,8 @@ public struct SwitcherKeepOpenDetector: Sendable, Equatable {
 // MARK: - SwitcherFooter (P2-1)
 
 public struct SwitcherFooterView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let language: AppLanguage
     public let isKeepOpenPinned: Bool
     public let canBringToActiveStage: Bool
@@ -199,22 +201,22 @@ public struct SwitcherFooterView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.05))
+        .background(
+            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                        .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                )
+        )
     }
 
     private func hintBadge(_ keys: String, _ label: String, highlighted: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            Text(keys)
-                .font(.caption2.weight(.semibold).monospaced())
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(highlighted ? Color.accentColor.opacity(0.28) : Color.primary.opacity(0.10))
-                )
+        HStack(spacing: 5) {
+            ObsidianKeycapBadge(keys, highlighted: highlighted)
             Text(label)
                 .font(.caption2)
-                .foregroundStyle(highlighted ? Color.accentColor : .secondary)
+                .foregroundStyle(highlighted ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.secondaryText(for: colorScheme))
         }
     }
 }
@@ -222,6 +224,9 @@ public struct SwitcherFooterView: View {
 // MARK: - Split List+Preview View (P2-1)
 
 public struct SwitcherListPreviewPane: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public let selectedItem: SwitcherWindowItem?
     public let thumbnail: CGImage?
     public let language: AppLanguage
@@ -255,38 +260,43 @@ public struct SwitcherListPreviewPane: View {
     }
 
     public var body: some View {
+        let previewShape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
             if let item = selectedItem {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+                    previewShape
+                        .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                        .overlay(
+                            previewShape
+                                .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                        )
                     Group {
                         if let thumbnail {
                             Image(decorative: thumbnail, scale: 1.0)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                        .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: 0.75)
                                 )
-                                .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 2)
+                                .shadow(color: Color.black.opacity(0.28), radius: 5, x: 0, y: 2)
                                 .padding(8)
                         } else {
                             VStack(spacing: 6) {
                                 Image(systemName: "macwindow")
                                     .font(.system(size: 36, weight: .light))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
                                 Text(item.appName)
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
                             }
                         }
                     }
                     .id(item.windowID)
                     .transition(.opacity)
                 }
-                .animation(.easeOut(duration: 0.14), value: item.windowID)
+                .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: item.windowID)
                 .frame(maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -301,8 +311,8 @@ public struct SwitcherListPreviewPane: View {
                             Text("•")
                                 .foregroundStyle(.tertiary)
                             Text(item.stageName)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
+                                .font(.caption.weight(.semibold).monospaced())
+                                .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
                         }
                         if item.needsAttention {
                             GlassStatusBadge(
@@ -332,6 +342,7 @@ public struct SwitcherListPreviewPane: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .accessibilityLabel(L10n.string("stagesbar.tooltip.close_window", language: language, fallback: "Close Window"))
                     .compactHoverTooltip(
                         L10n.string("stagesbar.tooltip.close_window", language: language, fallback: "Close Window"),
                         placement: .top
@@ -358,7 +369,7 @@ public struct SwitcherListPreviewPane: View {
             HStack(spacing: 6) {
                 Image(systemName: "safari")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
                 Text(L10n.string("switcher.browser_tabs.title", language: language, fallback: "Browser Tabs"))
                     .font(.caption.weight(.semibold))
                 Spacer()
@@ -410,7 +421,7 @@ public struct SwitcherListPreviewPane: View {
                                 } label: {
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(tab.isActive ? Color.accentColor : Color.secondary.opacity(0.35))
+                                            .fill(tab.isActive ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.secondary.opacity(0.35))
                                             .frame(width: 5, height: 5)
                                         Text(tab.title)
                                             .font(.caption2.weight(tab.isActive ? .semibold : .regular))
@@ -427,12 +438,13 @@ public struct SwitcherListPreviewPane: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 3)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(tab.isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                                        RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                            .fill(tab.isActive ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.12) : Color.primary.opacity(0.04))
                                     )
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(tab.title)
                             }
                         }
                     }
@@ -464,10 +476,11 @@ public final class SwitcherLandingHighlighter {
     }
 
     public func highlightLandingWindow(cgFrame: CGRect, primaryDisplayHeight: CGFloat) {
+        let resolvedScheme: ColorScheme = (NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) ? .dark : .light
         overlayController.flash(
             cgFrame: cgFrame,
             primaryDisplayHeight: primaryDisplayHeight,
-            accentColor: .accentColor,
+            accentColor: ObsidianTheme.primaryAccent(for: resolvedScheme),
             duration: 0.55
         )
     }

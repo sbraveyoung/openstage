@@ -1519,8 +1519,9 @@ public final class StagesBarController {
             isFreshPanel = true
             let created = StagesBarPanel(
                 contentRect: frame,
-                cornerRadius: 20,
-                glassStyle: .regular,
+                cornerRadius: ObsidianTheme.panelCornerRadius,
+                glassStyle: .hud,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.level = .floating

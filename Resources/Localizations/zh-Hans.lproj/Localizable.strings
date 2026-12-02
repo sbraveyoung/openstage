@@ -623,7 +623,9 @@
 "snapwheel.sector.bottom_center" = "底部 / 居中";
 "snapwheel.sector.left" = "左侧";
 "snapwheel.sector.right" = "右侧";
-"snapwheel.sector.more_actions" = "更多操作…";
+"snapwheel.sector.proportions_menu" = "比例分屏…";
+"snapwheel.sector.window_menu" = "窗口控制…";
+"snapwheel.sector.layout_presets_menu" = "模式与布局…";
 "snapwheel.sector.left_two_thirds" = "左三分之二";
 "snapwheel.sector.right_two_thirds" = "右三分之二";
 "snapwheel.sector.almost_max" = "接近最大化";
@@ -642,7 +644,6 @@
 "snapwheel.sector.save_workspace" = "保存工作区";
 "snapwheel.sector.stages_bar" = "工作台栏";
 "snapwheel.sector.switcher" = "切换器";
-"snapwheel.sector.window_modes_menu" = "窗口模式…";
 "snapwheel.sector.cycle_mode" = "切换模式";
 "snapwheel.sector.bento_trio" = "三分格";
 "snapwheel.sector.dual_split" = "左右双分屏";
@@ -913,6 +914,7 @@
 "settings.bento_box.reset_appearance_defaults" = "恢复默认外观";
 "settings.bento_box.behavior_section" = "TabStack 放置规则与拖放区";
 "settings.bento_box.new_window_placement" = "新窗口放置位置";
+"settings.bento_box.placement_rule.keep_floating" = "保持悬浮（手动拖入）";
 "settings.bento_box.placement_rule.automatic" = "自动";
 "settings.bento_box.placement_rule.active_pane" = "当前区域";
 "settings.bento_box.placement_rule.adjacent_pane" = "相邻区域";
@@ -1165,3 +1167,5 @@
 "settings.reset.confirm_message" = "这会将 StageStrip、快捷键、SnapDeck、TabStack 与窗口规则全部恢复为出厂默认值。如需保留当前配置，请先导出备份。";
 "settings.reset.confirm_action" = "确认重置";
 "settings.permissions.install_applications_already_installed" = "OpenStage 已在 /Applications 目录中运行。";
+"common.clear_shortcut" = "清除快捷键";
+"onboarding.stage_manager_disable_failed" = "未能自动关闭 macOS 台前调度，请前往“系统设置 → 桌面与程序坞”手动关闭。";

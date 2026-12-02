@@ -196,6 +196,7 @@ public struct InstalledApplicationPickerSheet: View {
 
 /// Interactive visual BSP divider canvas allowing users to drag split dividers directly inside Settings.
 public struct EditableBentoPresetBSPCanvas: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let preset: BentoPreset
     public let selectedPaneID: UUID?
     public let onUpdateSplitRatio: (UUID, Double) -> Void
@@ -220,6 +221,7 @@ public struct EditableBentoPresetBSPCanvas: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         GeometryReader { geo in
             let bounds = CGRect(origin: .zero, size: geo.size)
             let solver = BentoLayoutSolver(defaultTabBarHeight: 0)
@@ -241,7 +243,7 @@ public struct EditableBentoPresetBSPCanvas: View {
                         .frame(width: max(20, bounds.width), height: max(20, bounds.height))
 
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+                        .strokeBorder(accent.opacity(0.35), lineWidth: 1)
                         .frame(width: max(20, canvasRect.width), height: max(20, canvasRect.height))
                         .position(x: canvasRect.midX, y: canvasRect.midY)
                 }
@@ -249,10 +251,10 @@ public struct EditableBentoPresetBSPCanvas: View {
                 ForEach(solved.panes, id: \.id) { pane in
                     let isSelected = selectedPaneID == pane.id
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor.opacity(isSelected ? 0.24 : 0.12))
+                        .fill(accent.opacity(isSelected ? 0.24 : 0.12))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.accentColor.opacity(isSelected ? 0.95 : 0.42), lineWidth: isSelected ? 1.8 : 1)
+                                .strokeBorder(accent.opacity(isSelected ? 0.95 : 0.42), lineWidth: isSelected ? 1.8 : 1)
                         )
                         .overlay(
                             VStack(spacing: 3) {
@@ -324,7 +326,7 @@ public struct EditableBentoPresetBSPCanvas: View {
                     let hitW: CGFloat = isHorizontal ? max(12, handle.dividerFrame.width) : max(24, handle.dividerFrame.width)
                     let hitH: CGFloat = isHorizontal ? max(24, handle.dividerFrame.height) : max(12, handle.dividerFrame.height)
                     Capsule(style: .continuous)
-                        .fill(preset.isLockedStructure ? Color.secondary.opacity(0.35) : Color.accentColor)
+                        .fill(preset.isLockedStructure ? Color.secondary.opacity(0.35) : accent)
                         .frame(width: isHorizontal ? 4 : max(24, hitW * 0.4), height: isHorizontal ? max(24, hitH * 0.4) : 4)
                         .frame(width: hitW, height: hitH)
                         .contentShape(Rectangle())

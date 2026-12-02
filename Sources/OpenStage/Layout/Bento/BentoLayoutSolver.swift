@@ -47,6 +47,7 @@ public enum BentoTabTextColorOption: String, Codable, Sendable, CaseIterable, Ha
 
 /// New window placement rule for TabStack (#11).
 public enum TabStackNewWindowPlacement: String, Codable, Sendable, CaseIterable, Hashable {
+    case keepFloating
     case automatic
     case activePane
     case adjacentPane
@@ -280,6 +281,97 @@ public enum TabStackDropZoneResolver: Sendable {
             showSwapZone: showSwapZone,
             splitZonePercent: splitZonePct
         )
+    }
+
+    /// Resolves an intentional dock zone when dragging a floating/unassigned window over a TabStack pane.
+    /// Occupied pane interiors return `nil` unless Option is held or cursor enters the dock strip / outer split edge, so users can freely reposition floating popups without auto-snapping.
+    public static func resolveFloatingDockZone(
+        point: CGPoint,
+        in pane: BentoSolvedPane,
+        tabBarDockRect: CGRect,
+        isLockedStructure: Bool,
+        splitDropZoneFraction: Double,
+        optionPressed: Bool = false
+    ) -> TabStackDropResolution? {
+        let clampedFrac = min(max(0.0, splitDropZoneFraction), 0.40)
+        let splitZonePct = Int((clampedFrac * 100.0).rounded())
+
+        if pane.runtime.windowIDs.isEmpty || optionPressed {
+            return TabStackDropResolution(
+                target: .joinAsTab(paneID: pane.id),
+                highlight: .joinAsTab,
+                sourcePaneWillClose: false,
+                previewCGFrame: pane.frame,
+                showSwapZone: false,
+                splitZonePercent: splitZonePct
+            )
+        }
+
+        if !tabBarDockRect.isEmpty && tabBarDockRect.contains(point) {
+            return TabStackDropResolution(
+                target: .joinAsTab(paneID: pane.id),
+                highlight: .joinAsTab,
+                sourcePaneWillClose: false,
+                previewCGFrame: pane.frame,
+                showSwapZone: false,
+                splitZonePercent: splitZonePct
+            )
+        }
+
+        if !isLockedStructure && clampedFrac > 0.001 {
+            let content = pane.contentFrame.isEmpty ? pane.frame : pane.contentFrame
+            if content.width > 20, content.height > 20 {
+                let floatingEdgeFrac = min(clampedFrac, 0.12)
+                let horizBand = min(content.width * CGFloat(floatingEdgeFrac), 72.0)
+                let vertBand = min(content.height * CGFloat(floatingEdgeFrac), 72.0)
+                let distLeft = max(0, point.x - content.minX)
+                let distRight = max(0, content.maxX - point.x)
+                let distTop = max(0, point.y - content.minY)
+                let distBottom = max(0, content.maxY - point.y)
+                let minHorizDist = min(distLeft, distRight)
+                let minVertDist = min(distTop, distBottom)
+                let inHoriz = minHorizDist <= horizBand
+                let inVert = minVertDist <= vertBand
+
+                if inHoriz || inVert {
+                    let chooseHorizontal: Bool
+                    if inHoriz && inVert {
+                        let horizRatio = minHorizDist / max(1, horizBand)
+                        let vertRatio = minVertDist / max(1, vertBand)
+                        chooseHorizontal = horizRatio <= vertRatio
+                    } else {
+                        chooseHorizontal = inHoriz
+                    }
+
+                    let axis: BentoSplitAxisRecord
+                    let slot: TileChildSlot
+                    if chooseHorizontal {
+                        axis = .horizontal
+                        slot = distLeft <= distRight ? .first : .second
+                    } else {
+                        axis = .vertical
+                        slot = distTop <= distBottom ? .first : .second
+                    }
+
+                    let (firstRect, secondRect, _) = LayoutGeometry.splitRect(
+                        pane.frame,
+                        axis: LayoutSplitAxis(record: axis),
+                        ratio: 0.5
+                    )
+                    let splitPreview = (slot == .first) ? firstRect : secondRect
+                    return TabStackDropResolution(
+                        target: .split(targetPaneID: pane.id, axis: axis, slot: slot, ratio: 0.5, zonePercent: 50),
+                        highlight: .split,
+                        sourcePaneWillClose: false,
+                        previewCGFrame: splitPreview,
+                        showSwapZone: false,
+                        splitZonePercent: splitZonePct
+                    )
+                }
+            }
+        }
+
+        return nil
     }
 }
 
@@ -1295,6 +1387,8 @@ public struct BentoLayoutSolver: Sendable, Equatable {
             let targetPaneID: UUID?
             let resolvedActiveOrFirst = (activePaneID.flatMap { paneOrder.contains($0) ? $0 : nil }) ?? paneOrder.first
             switch newWindowPlacement {
+            case .keepFloating:
+                targetPaneID = nil
             case .automatic:
                 if !hadExistingPaneAssignments,
                    let emptyPane = paneOrder.first(where: { (paneStates[$0]?.windowIDs.isEmpty ?? true) }) {

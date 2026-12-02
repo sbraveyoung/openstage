@@ -53,6 +53,7 @@ public struct NativeTabGroupStripModel: Identifiable, Sendable, Equatable {
 
 /// SwiftUI view for a floating Native-mode tab group strip supporting tab switching, `⌘`-click multi-select Split View, tear-off, and in-group split.
 public struct NativeTabGroupStripOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let model: NativeTabGroupStripModel
     public let onSelectTab: @MainActor (UUID, WindowID) -> Void
     public let onSplitGroup: @MainActor (UUID) -> Void
@@ -107,12 +108,12 @@ public struct NativeTabGroupStripOverlayView: View {
                                 HStack(spacing: 3) {
                                     if activePair != nil {
                                         Image(systemName: "rectangle.split.2x1")
-                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
                                             .foregroundStyle(.secondary)
                                     }
                                     if let badge = model.notificationBadgesByWindowID[wid], !badge.isEmpty {
                                         Circle()
-                                            .fill(Color(red: 1.0, green: 0.231, blue: 0.188))
+                                            .fill(ObsidianTheme.notificationDotRed)
                                             .frame(width: 6.5, height: 6.5)
                                             .overlay(
                                                 Circle()
@@ -138,6 +139,7 @@ public struct NativeTabGroupStripOverlayView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.string("overlay.preset_tab.detach_help", language: model.language))
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -145,13 +147,13 @@ public struct NativeTabGroupStripOverlayView: View {
                             Capsule(style: .continuous)
                                 .fill(
                                     isCmdSelected
-                                        ? Color.accentColor.opacity(0.36)
-                                        : (isActive ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.08))
+                                        ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.36)
+                                        : (isActive ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.24) : Color.primary.opacity(0.08))
                                 )
                         )
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(isCmdSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                                .strokeBorder(isCmdSelected ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.clear, lineWidth: 1)
                         )
                         .contextMenu {
                             if let onSplitTabs {
@@ -226,6 +228,7 @@ public struct NativeTabGroupStripOverlayView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L10n.string("overlay.native_tab.split_help", language: model.language))
             .compactHoverTooltip(
                 L10n.string("overlay.native_tab.split_help", language: model.language),
                 placement: .bottom
@@ -251,13 +254,14 @@ public struct NativeTabGroupStripOverlayView: View {
 
 /// Draggable live divider rendered between paired NativeStack split windows (#14).
 private struct NativeSplitDividerView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let isHovered: Bool
     let isDragging: Bool
 
     var body: some View {
         ZStack {
             Capsule(style: .continuous)
-                .fill((isHovered || isDragging) ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.35))
+                .fill((isHovered || isDragging) ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.9) : Color.primary.opacity(0.35))
                 .frame(width: 4, height: 42)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -3,6 +3,7 @@ import OpenStagePersistence
 import SwiftUI
 
 public struct AIStagingSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var newPromptName: String = ""
     @State private var newPromptBody: String = ""
@@ -144,7 +145,7 @@ public struct AIStagingSettingsPanel: View {
                         : L10n.string("settings.ai_staging.api_key_missing", language: language)
                 )
                 .font(.caption)
-                .foregroundStyle(viewModel.hasStoredAPIKey ? .green : .secondary)
+                .foregroundStyle(viewModel.hasStoredAPIKey ? ObsidianTheme.accentText(for: colorScheme) : .secondary)
             }
 
             Section(L10n.string("settings.ai_staging.privacy_section", language: language)) {

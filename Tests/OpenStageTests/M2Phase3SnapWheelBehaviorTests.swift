@@ -107,10 +107,10 @@ struct M2Phase3SnapWheelBehaviorTests {
         let preset = SnapWheelConfiguration.twoRingPreset
         #expect(preset.sectors.count == 8)
         #expect(preset.outerSectors.count == 8)
-        #expect(preset.outerSectors[1].subItems.count == 13)
+        #expect(preset.outerSectors[1].subItems.count == 5)
         #expect(preset.outerSectors.map(\.label) == [
-            "Maximize", "More Actions…", "Retile", "Move to Stage…",
-            "Switch Stage…", "Open Settings", "Workspaces & AI…", "Window Modes…"
+            "Maximize", "Proportions…", "Window…", "Move to Stage…",
+            "Switch Stage…", "Layout & Presets…", "Workspaces & AI…", "Open Settings"
         ])
 
         let vmGlass = SnapWheelViewModel(configuration: preset)
@@ -252,18 +252,18 @@ struct M2Phase3SnapWheelBehaviorTests {
         #expect(adapted.sectors.allSatisfy { if case .moveToPane = $0.action { return true }; return false })
         #expect(adapted.outerSectors[0].action == SnapWheelActionTarget.togglePaneZoom)
         #expect(adapted.outerSectors[0].localizedLabel(language: .english) == "Fullscreen Tab Group")
-        #expect(adapted.outerSectors[7].localizedLabel(language: .english).contains("TabStack"))
+        #expect(adapted.outerSectors[5].localizedLabel(language: .english).contains("TabStack"))
 
         let prevLang = container.preferencesStore.languageOverride
         defer { container.preferencesStore.languageOverride = prevLang }
         container.preferencesStore.languageOverride = .english
         let adaptedEN = container.injectedLiveStagesConfiguration(from: .twoRingPreset, monitor: mainMonitor, targetWindowID: w1)
-        #expect(adaptedEN.outerSectors[7].localizedLabel(language: .english) == "Window Modes… (TabStack)")
+        #expect(adaptedEN.outerSectors[5].localizedLabel(language: .english) == "Layout & Presets… (TabStack)")
 
         container.preferencesStore.languageOverride = .simplifiedChinese
         _ = try container.stageManager.setStageMode(id: activeStageID, mode: .native)
         let adaptedZHNative = container.injectedLiveStagesConfiguration(from: .twoRingPreset, monitor: mainMonitor, targetWindowID: w1)
-        #expect(adaptedZHNative.outerSectors[7].localizedLabel(language: .simplifiedChinese) == "窗口模式… (macOS 原生)")
+        #expect(adaptedZHNative.outerSectors[5].localizedLabel(language: .simplifiedChinese) == "模式与布局… (macOS 原生)")
         _ = try container.stageManager.setStageMode(id: activeStageID, mode: .tabbedLayout)
         container.preferencesStore.languageOverride = prevLang
 
@@ -447,10 +447,10 @@ struct M2Phase3SnapWheelBehaviorTests {
 
         container.tabStackHiddenWindowIDs.insert(w1)
 
-        // Entry 1: SnapWheel More Actions… includes Window Behavior…
+        // Entry 1: SnapWheel Window… includes Window Behavior…
         let wheelConfig = container.injectedLiveStagesConfiguration(from: .twoRingPreset, monitor: container.activeNonMirroredMonitors().first, targetWindowID: w1)
-        let moreActions = wheelConfig.outerSectors[1].subItems
-        #expect(moreActions.contains(where: { $0.action == .openWindowBehaviorPopover }))
+        let windowMenu = wheelConfig.outerSectors[2].subItems
+        #expect(windowMenu.contains(where: { $0.action == .openWindowBehaviorPopover }))
         let behaviorExecuted = await container.snapWheelActionExecutor.execute(.openWindowBehaviorPopover, targetWindowID: w1, monitor: container.activeNonMirroredMonitors().first)
         #expect(behaviorExecuted == true)
         #expect(container.windowBehaviorPopoverController.isShowing == true)
@@ -738,9 +738,9 @@ struct M2Phase3SnapWheelBehaviorTests {
         #expect(displayTargets.count == 2)
         #expect(sendTo?.subItems.contains(where: { $0.action == .shortcut(.moveFocusedWindowToNewStage) }) == true)
 
-        let moreActions = adapted.outerSectors[1].subItems
-        #expect(moreActions.contains(where: { $0.action == .openWindowBehaviorPopover }))
-        #expect(adapted.outerSectors[7].localizedLabel(language: .english).contains("macOS Native"))
+        let windowActions = adapted.outerSectors[2].subItems
+        #expect(windowActions.contains(where: { $0.action == .openWindowBehaviorPopover }))
+        #expect(adapted.outerSectors[5].localizedLabel(language: .english).contains("macOS Native"))
     }
 
     @Test("R2 #6: First tile->float restores clamped savedNativeFramesByStage & SettingsViewModel Window Rules CRUD + SnapWheel haptics UI")
@@ -888,10 +888,14 @@ struct M2Phase3SnapWheelBehaviorTests {
         // Unmodified built-in sectors and sub-items continue to localize cleanly in EN and zh-Hans
         #expect(reloaded.sectors[1].localizedLabel(language: .english) == "Top Right")
         #expect(reloaded.sectors[1].localizedLabel(language: .simplifiedChinese) == "右上角")
-        #expect(reloaded.outerSectors[1].localizedLabel(language: .english) == "More Actions…")
-        #expect(reloaded.outerSectors[1].localizedLabel(language: .simplifiedChinese) == "更多操作…")
+        #expect(reloaded.outerSectors[1].localizedLabel(language: .english) == "Proportions…")
+        #expect(reloaded.outerSectors[1].localizedLabel(language: .simplifiedChinese) == "比例分屏…")
         #expect(reloaded.outerSectors[1].subItems[0].localizedLabel(language: .english) == "Left Third")
         #expect(reloaded.outerSectors[1].subItems[0].localizedLabel(language: .simplifiedChinese) == "左侧三分之一")
+        #expect(reloaded.outerSectors[2].localizedLabel(language: .english) == "Window…")
+        #expect(reloaded.outerSectors[2].localizedLabel(language: .simplifiedChinese) == "窗口控制…")
+        #expect(reloaded.outerSectors[5].localizedLabel(language: .english) == "Layout & Presets…")
+        #expect(reloaded.outerSectors[5].localizedLabel(language: .simplifiedChinese) == "模式与布局…")
 
         // Also test sub-item rename & record roundtrip (on defaultPreset inner sub-item via updateSubItem)
         let defaultStore = SnapWheelConfigStore(

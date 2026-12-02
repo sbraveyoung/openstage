@@ -274,7 +274,7 @@ struct M4BOperatingSurfacesIconsTests {
         #expect(controller.wheelFrame.width > controller.wheelFrame.height)
         #expect(countSystemGlassViews(in: controller.activePanel?.contentView) == 1)
 
-        // Hover outer sector 1 ("More Actions…", 45°) and dwell past antiMisfireDwellMilliseconds (90ms)
+        // Hover outer sector 1 ("Proportions…", 45°) and dwell past antiMisfireDwellMilliseconds (90ms)
         let angle = Double.pi / 4.0
         let outerR: CGFloat = 140
         let outerPt = CGPoint(x: outerR * CGFloat(sin(angle)), y: outerR * CGFloat(cos(angle)))
@@ -359,7 +359,7 @@ struct M4BOperatingSurfacesIconsTests {
         try backupService.export(document: doc, to: backupURL)
         let validated = try backupService.importDocument(from: backupURL)
         #expect(validated.snapWheelConfig?.triggerModeRawValue == "hold")
-        #expect(validated.snapWheelConfig?.outerSectors[1].subItems.count == 13)
+        #expect(validated.snapWheelConfig?.outerSectors[1].subItems.count == 5)
 
         // Rejects > 16 subItems
         var tooManySubsDoc = doc
@@ -392,12 +392,16 @@ struct M4BOperatingSurfacesIconsTests {
     func snapWheelLocalizedSectorLabels() {
         let twoRing = SnapWheelConfiguration.twoRingPreset
         #expect(twoRing.sectors[0].label == "Top Half")
-        #expect(twoRing.outerSectors[1].label == "More Actions…")
+        #expect(twoRing.outerSectors[1].label == "Proportions…")
 
         #expect(twoRing.sectors[0].localizedLabel(language: .english) == "Top Half")
         #expect(twoRing.sectors[0].localizedLabel(language: .simplifiedChinese) == "上半屏")
-        #expect(twoRing.outerSectors[1].localizedLabel(language: .english) == "More Actions…")
-        #expect(twoRing.outerSectors[1].localizedLabel(language: .simplifiedChinese) == "更多操作…")
+        #expect(twoRing.outerSectors[1].localizedLabel(language: .english) == "Proportions…")
+        #expect(twoRing.outerSectors[1].localizedLabel(language: .simplifiedChinese) == "比例分屏…")
+        #expect(twoRing.outerSectors[2].localizedLabel(language: .english) == "Window…")
+        #expect(twoRing.outerSectors[2].localizedLabel(language: .simplifiedChinese) == "窗口控制…")
+        #expect(twoRing.outerSectors[5].localizedLabel(language: .english) == "Layout & Presets…")
+        #expect(twoRing.outerSectors[5].localizedLabel(language: .simplifiedChinese) == "模式与布局…")
 
         let custom = SnapWheelSector(label: "My Custom Slice", action: .snapZone(.center))
         #expect(custom.localizedLabel(language: .simplifiedChinese) == "My Custom Slice")

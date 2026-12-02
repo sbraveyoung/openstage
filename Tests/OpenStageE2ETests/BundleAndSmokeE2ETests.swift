@@ -220,10 +220,14 @@ struct BundleAndSmokeE2ETests {
         let clangCacheURL = scratch.root.appendingPathComponent("clang-cache", isDirectory: true)
         let swiftpmCacheURL = scratch.root.appendingPathComponent("swiftpm-cache", isDirectory: true)
         let shimBinURL = scratch.root.appendingPathComponent("shim-bin", isDirectory: true)
+        let adhocBuildURL = scratch.root.appendingPathComponent("adhoc-build", isDirectory: true)
+        let adhocAppBundleURL = adhocBuildURL.appendingPathComponent("OpenStage.app", isDirectory: true)
+        let adhocAppBinaryURL = adhocAppBundleURL.appendingPathComponent("Contents/MacOS/OpenStage", isDirectory: false)
         try FileManager.default.createDirectory(at: swiftScratchURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: clangCacheURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: swiftpmCacheURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: shimBinURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: adhocBuildURL, withIntermediateDirectories: true)
 
         let securityShimURL = shimBinURL.appendingPathComponent("security", isDirectory: false)
         let securityShimScript = """
@@ -248,6 +252,7 @@ struct BundleAndSmokeE2ETests {
             "SWIFTPM_SCRATCH_PATH": swiftScratchURL.path,
             "CLANG_MODULE_CACHE_PATH": clangCacheURL.path,
             "SWIFTPM_MODULECACHE_OVERRIDE": swiftpmCacheURL.path,
+            "OPENSTAGE_BUILD_DIR": adhocBuildURL.path,
         ]
 
         let buildResult = try runProcess(
@@ -265,17 +270,17 @@ struct BundleAndSmokeE2ETests {
             buildResult.stdout.contains("No Developer ID / Apple Development identity found; using Ad-hoc signing..."),
             "Expected Ad-hoc fallback diagnostic in build_app.sh output; got: \(buildResult.stdout)"
         )
-        #expect(FileManager.default.isExecutableFile(atPath: appBinaryURL.path))
+        #expect(FileManager.default.isExecutableFile(atPath: adhocAppBinaryURL.path))
 
         let verifyResult = try runProcess(
             executable: "/usr/bin/codesign",
-            arguments: ["--verify", "--deep", "--strict", appBundleURL.path]
+            arguments: ["--verify", "--deep", "--strict", adhocAppBundleURL.path]
         )
         #expect(verifyResult.terminationStatus == 0, "codesign verify failed after Ad-hoc fallback: \(verifyResult.stderr)")
 
         let entResult = try runProcess(
             executable: "/usr/bin/codesign",
-            arguments: ["-dv", "--entitlements", ":-", appBundleURL.path]
+            arguments: ["-dv", "--entitlements", ":-", adhocAppBundleURL.path]
         )
         #expect(entResult.terminationStatus == 0)
         #expect(entResult.stderr.contains("Signature=adhoc"), "Expected Signature=adhoc, got: \(entResult.stderr)")

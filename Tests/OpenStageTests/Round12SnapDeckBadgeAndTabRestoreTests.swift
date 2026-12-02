@@ -115,46 +115,49 @@ struct Round12SnapDeckBadgeAndTabRestoreTests {
         #expect(pill5.minY > pill0.minY)
         #expect(pill0.height >= 22.0)
 
+        let maxIdx = try #require(
+            presentedConfig.outerSectors.firstIndex(where: { $0.id == UUID(uuidString: "51000000-0000-4000-8000-000000000101")! })
+        )
         let centerSubIdx = try #require(
-            presentedConfig.outerSectors[moreIdx].subItems.firstIndex(where: { $0.action == .snapZone(.center) })
+            presentedConfig.outerSectors[maxIdx].subItems.firstIndex(where: { $0.action == .snapZone(.center) })
         )
         let settingsIdx = try #require(
             presentedConfig.outerSectors.firstIndex(where: { $0.subItems.isEmpty && $0.action == .shortcut(.openSettings) })
         )
 
-        let liveLayout = SnapDeckLayoutGeometry.layout(for: presentedConfig, activeSubmenuParent: .outer(moreIdx))
-        let moreRect = try #require(liveLayout.outerTileRects[moreIdx])
+        let liveLayout = SnapDeckLayoutGeometry.layout(for: presentedConfig, activeSubmenuParent: .outer(maxIdx))
+        let maxRect = try #require(liveLayout.outerTileRects[maxIdx])
         let settingsRect = try #require(liveLayout.outerTileRects[settingsIdx])
         let centerSubRect = try #require(liveLayout.submenuItemRects[centerSubIdx])
 
-        // 1. Hover Row 0 "More Actions…" -> opens drawer
+        // 1. Hover Row 0 "Maximize" -> opens 4-item submenu drawer containing Center
         deck.handleDeckLocalPointerMoved(
-            deckLocalPoint: CGPoint(x: moreRect.midX, y: moreRect.midY),
+            deckLocalPoint: CGPoint(x: maxRect.midX, y: maxRect.midY),
             timestamp: 200.00
         )
-        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(moreIdx))
+        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(maxIdx))
 
-        // 2. Enter Row 1 "Open Settings" moving downward, then glide purely horizontally across Row 1 (dy = 0)
+        // 2. Enter Row 1 "Open Settings" moving diagonally/downward, then glide purely horizontally across Row 1 (dy = 0)
         deck.handleDeckLocalPointerMoved(
             deckLocalPoint: CGPoint(x: settingsRect.minX + 6, y: settingsRect.midY),
             timestamp: 200.03
         )
-        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(moreIdx))
+        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(maxIdx))
 
         deck.handleDeckLocalPointerMoved(
             deckLocalPoint: CGPoint(x: settingsRect.midX + 8, y: settingsRect.midY),
             timestamp: 200.06
         )
-        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(moreIdx))
+        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(maxIdx))
 
         // 3. Drop into "Center" submenu pill & commit
         deck.handleDeckLocalPointerMoved(
             deckLocalPoint: CGPoint(x: centerSubRect.midX, y: centerSubRect.midY),
             timestamp: 200.09
         )
-        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(moreIdx))
+        #expect(deck.viewModel.activeDeckSubmenuParent == .outer(maxIdx))
         let outcome = await deck.commitSelection()
-        #expect(outcome == .execute(.snapZone(.center), sectorLabel: presentedConfig.outerSectors[moreIdx].subItems[centerSubIdx].label))
+        #expect(outcome == .execute(.snapZone(.center), sectorLabel: presentedConfig.outerSectors[maxIdx].subItems[centerSubIdx].label))
 
         let mainMonitor = try #require(harness.container.activeMonitor(for: wechatWID))
         let expectedCenter = harness.container.snapEngine.targetFrame(

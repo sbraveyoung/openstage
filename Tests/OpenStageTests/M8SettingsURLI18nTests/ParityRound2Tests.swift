@@ -211,7 +211,7 @@ struct ParityRound2Tests {
         var guardState = SnapWheelTrajectoryGuard()
         _ = guardState.update(localAppKitPoint: .zero, timestamp: 5.0, configuration: config)
 
-        // Outer index 1 ("More Actions…") sits at 45 degrees (8 sectors, 45 degrees each).
+        // Outer index 1 ("Proportions…") sits at 45 degrees (8 sectors, 45 degrees each).
         let enter = guardState.update(
             localAppKitPoint: point(radius: 130, degreesClockwiseFromTop: 45),
             timestamp: 5.10,
@@ -239,7 +239,7 @@ struct ParityRound2Tests {
         #expect(subIndex != nil)
         if case let .execute(target, _) = guardState.resolveCommit(configuration: config) {
             if case .snapZone = target {} else if case .shortcut = target {} else {
-                Issue.record("Expected a snap zone or shortcut from More Actions submenu, got \(target)")
+                Issue.record("Expected a snap zone or shortcut from Proportions submenu, got \(target)")
             }
         } else {
             Issue.record("Expected submenu commit to execute")
@@ -247,8 +247,8 @@ struct ParityRound2Tests {
 
         // Verify outer sector slots & style defaults
         #expect(config.outerSectors.map(\.label) == [
-            "Maximize", "More Actions…", "Retile", "Move to Stage…",
-            "Switch Stage…", "Open Settings", "Workspaces & AI…", "Window Modes…"
+            "Maximize", "Proportions…", "Window…", "Move to Stage…",
+            "Switch Stage…", "Layout & Presets…", "Workspaces & AI…", "Open Settings"
         ])
         #expect(config.stylePreset == .glass)
         #expect(config.middleClickTriggerEnabled == true)

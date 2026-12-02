@@ -98,8 +98,8 @@ struct M4DragAndDesktopExposureTests {
         // Resize border exclusion (within top 6pt) is ignored
         #expect(detector.processPointerEvent(kind: .leftMouseDown, location: CGPoint(x: 200, y: 103)) == .idle)
 
-        // Window body (below 38pt titlebar) is ignored
-        #expect(detector.processPointerEvent(kind: .leftMouseDown, location: CGPoint(x: 200, y: 160)) == .idle)
+        // Window body (below 64pt default titlebar/toolbar) is ignored
+        #expect(detector.processPointerEvent(kind: .leftMouseDown, location: CGPoint(x: 200, y: 180)) == .idle)
 
         // Valid titlebar press enters candidate, below hysteresis stays candidate, >= 6pt transitions to dragging
         let start = CGPoint(x: 250, y: 120)

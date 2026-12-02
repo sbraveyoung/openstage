@@ -116,9 +116,19 @@ public final class KeyRecorderNSView: NSView {
             )
             : nil
         self.labelField = NSTextField(labelWithString: placeholder)
-        self.clearButton = NSButton(title: "✕", target: nil, action: nil)
+        let clearTitle = L10n.string("common.clear_shortcut", fallback: "Clear Shortcut")
+        if let symbol = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: clearTitle) {
+            let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            self.clearButton = NSButton(image: symbol.withSymbolConfiguration(config) ?? symbol, target: nil, action: nil)
+        } else {
+            self.clearButton = NSButton(frame: .zero)
+        }
+        self.clearButton.title = ""
+        self.clearButton.setAccessibilityLabel(clearTitle)
 
         super.init(frame: frameRect)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(placeholder)
         setupHierarchy()
         refreshDisplay()
     }
@@ -431,13 +441,16 @@ public final class KeyRecorderNSView: NSView {
         applySurfaceTint(nil)
 
         if let combo {
-            labelField.stringValue = translator.displayString(for: combo)
+            let display = translator.displayString(for: combo)
+            labelField.stringValue = display
             labelField.textColor = .labelColor
             clearButton.isHidden = false
+            setAccessibilityLabel("\(placeholder): \(display)")
         } else {
             labelField.stringValue = placeholder
             labelField.textColor = .secondaryLabelColor
             clearButton.isHidden = true
+            setAccessibilityLabel(placeholder)
         }
     }
 }

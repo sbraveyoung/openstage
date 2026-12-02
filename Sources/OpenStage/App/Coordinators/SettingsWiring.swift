@@ -48,15 +48,27 @@ extension AppContainer {
         guard !permissionHooksInstalled else { return }
         permissionHooksInstalled = true
 
-        let previousInitiallyGranted = permissionsManager.onAccessibilityInitiallyGranted
-        permissionsManager.onAccessibilityInitiallyGranted = { [weak self] in
-            previousInitiallyGranted?()
+        let handleAccessibilityAvailable: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
             self.accessibilityPermissionFlowController.dismiss()
             self.notificationBadgeMonitor.refreshNow()
-            guard self.isStarted, self.runtimeConfiguration.enableLiveInputHooks else { return }
-            self.startHotkeyRouterFailSoft()
-            self.syncTrackpadGestureMonitorState()
+            guard self.isStarted else { return }
+            if self.runtimeConfiguration.enableLiveInputHooks {
+                self.startHotkeyRouterFailSoft()
+                self.syncTrackpadGestureMonitorState()
+            }
+            Task { @MainActor [weak self] in
+                await self?.windowTracker.waitForPendingRecovery()
+                guard let self, self.isStarted, self.shouldAutoRetileAnyActiveMonitor() else { return }
+                self.lastRetileStructureSignature = nil
+                self.scheduleAutoRetile(delayMilliseconds: 150)
+            }
+        }
+
+        let previousInitiallyGranted = permissionsManager.onAccessibilityInitiallyGranted
+        permissionsManager.onAccessibilityInitiallyGranted = {
+            previousInitiallyGranted?()
+            handleAccessibilityAvailable()
         }
 
         let previousLost = permissionsManager.onAccessibilityLost
@@ -66,17 +78,20 @@ extension AppContainer {
             self.hotkeyRouter.stop()
             self.rawTrackpadGestureMonitor.stop()
             self.systemTrackpadGestureMonitor.stop()
+            self.tileAnimator.cancelAll()
+            self.autoRetileTask?.cancel()
+            self.autoRetileTask = nil
+            self.lastRetileStructureSignature = nil
+            self.presetPaneTabOverlayController.dismiss()
+            self.bspResizeOverlayController.dismiss()
+            self.bspResizeGhostOverlayController.dismiss()
+            self.nativeTabGroupStripOverlayController.dismiss()
         }
 
         let previousRecovered = permissionsManager.onAccessibilityRecovered
-        permissionsManager.onAccessibilityRecovered = { [weak self] in
+        permissionsManager.onAccessibilityRecovered = {
             previousRecovered?()
-            guard let self else { return }
-            self.accessibilityPermissionFlowController.dismiss()
-            self.notificationBadgeMonitor.refreshNow()
-            guard self.isStarted, self.runtimeConfiguration.enableLiveInputHooks else { return }
-            self.startHotkeyRouterFailSoft()
-            self.syncTrackpadGestureMonitorState()
+            handleAccessibilityAvailable()
         }
     }
 
@@ -917,11 +932,55 @@ extension AppContainer {
             .sink { [weak container] _ in
                 Task { @MainActor [weak container] in
                     guard let container else { return }
+                    container.systemChromeClickTracker.updateMonitors(container.monitorManager.connectedMonitors())
                     container.present7DayDisconnectedReminderIfNeeded()
                     guard container.shouldAutoRetileAnyActiveMonitor() else { return }
                     container.scheduleAutoRetile(delayMilliseconds: 120)
                 }
             }
+    }
+
+    func refreshTabOverlaysIfTitlesChanged(for windows: [TrackedWindow]) {
+        guard !windows.isEmpty else { return }
+        var resolvedTitleByID: [WindowID: String] = [:]
+        for window in windows {
+            let trimmedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTitle.isEmpty {
+                resolvedTitleByID[window.windowID] = trimmedTitle
+            } else if let appName = window.appName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !appName.isEmpty {
+                resolvedTitleByID[window.windowID] = appName
+            }
+        }
+        guard !resolvedTitleByID.isEmpty else { return }
+
+        var presetTitleChanged = false
+        for model in presetPaneTabOverlayController.activeModels.values {
+            for tab in model.tabs {
+                if let latestTitle = resolvedTitleByID[tab.windowID], latestTitle != tab.title {
+                    presetTitleChanged = true
+                    break
+                }
+            }
+            if presetTitleChanged { break }
+        }
+        if presetTitleChanged {
+            refreshActiveOverlaysFromStoredState()
+        }
+
+        var nativeTitleChanged = false
+        for model in nativeTabGroupStripOverlayController.activeModels.values {
+            for (wid, displayedTitle) in model.titlesByWindowID {
+                if let latestTitle = resolvedTitleByID[wid], latestTitle != displayedTitle {
+                    nativeTitleChanged = true
+                    break
+                }
+            }
+            if nativeTitleChanged { break }
+        }
+        if nativeTitleChanged {
+            refreshNativeTabGroupStrips()
+        }
     }
 
     func handleTrackerEventForAutoRetile(_ event: WindowInventoryEvent) {
@@ -940,6 +999,7 @@ extension AppContainer {
             }
         case let .windowClosed(window):
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
+            _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
             _ = removeWindowFromNativeTabGroup(
                 window.windowID,
@@ -950,6 +1010,32 @@ extension AppContainer {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowUpdated(window):
+            if NSApp != nil,
+               !desktopExposureMonitor.isExposureActive,
+               (NSEvent.pressedMouseButtons & 1) != 0,
+               stageWindowPolicy.shouldManageWindow(window) {
+                if let prevFrame = lastObservedWindowFrameByID[window.windowID] {
+                    let monitors = monitorManager.connectedMonitors()
+                    let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitors)
+                    let mousePt = NSEvent.mouseLocation
+                    let cgPoint = CGPoint(x: mousePt.x, y: primaryHeight - mousePt.y)
+                    let mods = ShortcutModifiers(nsEventFlags: NSEvent.modifierFlags)
+                    if let dragEvent = dragCoordinator.processObservedWindowMove(
+                        window: DraggedWindowCandidate(windowID: window.windowID.rawValue, frame: window.frame),
+                        previousFrame: prevFrame,
+                        currentFrame: window.frame,
+                        location: cgPoint,
+                        modifiers: mods
+                    ), dragEvent.kind == .began || dragEvent.kind == .moved {
+                        lastObservedWindowFrameByID[window.windowID] = window.frame
+                    }
+                } else {
+                    lastObservedWindowFrameByID[window.windowID] = window.frame
+                }
+            } else {
+                lastObservedWindowFrameByID[window.windowID] = window.frame
+            }
+            refreshTabOverlaysIfTitlesChanged(for: [window])
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -965,6 +1051,7 @@ extension AppContainer {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .snapshotUpdated(windows):
+            refreshTabOverlaysIfTitlesChanged(for: windows)
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -983,7 +1070,16 @@ extension AppContainer {
             if let windowID,
                !stageManager.isSwitching,
                !desktopExposureMonitor.isExposureActive {
-                activateTabbedPaneForWindowIfNeeded(windowID: windowID, stageID: nil)
+                if hasRecentSystemChromeActivationClick(),
+                   let tracked = windowTracker.window(for: windowID),
+                   let owningStage = stageManager.stageContaining(windowID: windowID),
+                   !stageManager.isWindowCurrentlyVisibleInStage(windowID, stageID: owningStage.id) {
+                    Task { @MainActor [weak self] in
+                        await self?.handleApplicationActivated(pid: tracked.pid)
+                    }
+                } else {
+                    activateTabbedPaneForWindowIfNeeded(windowID: windowID, stageID: nil)
+                }
             }
         }
     }
@@ -1156,10 +1252,21 @@ extension AppContainer {
             }
         }
 
+        presetPaneTabOverlayController.onContainerDragChanged = { [weak self] paneID, translation in
+            self?.handlePresetContainerDragChanged(paneID: paneID, translation: translation)
+        }
+
         presetPaneTabOverlayController.onContainerDragEnded = { [weak self] paneID, translation in
             guard let self else { return }
             Task { @MainActor [weak self] in
                 await self?.handlePresetContainerDragEnded(paneID: paneID, translation: translation)
+            }
+        }
+
+        presetPaneTabOverlayController.onContainerDoubleClick = { [weak self] paneID in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handlePresetContainerDoubleClick(paneID: paneID)
             }
         }
 
@@ -1406,7 +1513,7 @@ extension AppContainer {
     }
 
     private static let twoRingMaximizeSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000101")!
-    private static let twoRingMoreActionsSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000102")!
+    private static let twoRingWindowControlSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000103")!
     private static let twoRingWindowModesSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000108")!
 
     func shortcutCombo(for target: SnapWheelActionTarget) -> ShortcutKeyCombo? {
@@ -1651,17 +1758,17 @@ extension AppContainer {
             updated.outerSectors[moveIdx].subItems = Array(subItems.prefix(SnapWheelConfiguration.maxSubItemCount))
         }
 
-        // Feature #18: Inject `Window Behavior…` into `More Actions…`
-        if let moreIdx = updated.outerSectors.firstIndex(where: { $0.id == Self.twoRingMoreActionsSectorID }) {
-            var moreSubItems = updated.outerSectors[moreIdx].subItems
-            let windowBehaviorActionID = UUID(uuidString: "52000000-0000-4000-8000-000000000109")!
-            if !moreSubItems.contains(where: { $0.action == .openWindowBehaviorPopover }),
-               moreSubItems.count < SnapWheelConfiguration.maxSubItemCount {
+        // Ensure `Window Behavior…` is available inside `Window…` even on empty or upgraded configs.
+        if let windowIdx = updated.outerSectors.firstIndex(where: { $0.id == Self.twoRingWindowControlSectorID }) {
+            var windowSubItems = updated.outerSectors[windowIdx].subItems
+            let windowBehaviorActionID = UUID(uuidString: "51000000-0000-4000-8000-000000001034")!
+            if !windowSubItems.contains(where: { $0.action == .openWindowBehaviorPopover }),
+               windowSubItems.count < SnapWheelConfiguration.maxSubItemCount {
                 let behaviorTitle = L10n.string("window_behavior.menu_item", language: lang, fallback: "Window Behavior…")
-                moreSubItems.append(
+                windowSubItems.append(
                     SnapWheelSector(
                         id: windowBehaviorActionID,
-                        orderIndex: moreSubItems.count,
+                        orderIndex: windowSubItems.count,
                         label: behaviorTitle,
                         iconName: "slider.horizontal.3",
                         action: .openWindowBehaviorPopover,
@@ -1669,26 +1776,7 @@ extension AppContainer {
                     )
                 )
             }
-            let nativeFullscreenActionID = UUID(uuidString: "52000000-0000-4000-8000-000000000110")!
-            if !moreSubItems.contains(where: { $0.action == .toggleNativeFullscreen }),
-               moreSubItems.count < SnapWheelConfiguration.maxSubItemCount {
-                let fullscreenTitle = L10n.string(
-                    "snapwheel.action.native_fullscreen",
-                    language: lang,
-                    fallback: "macOS Full Screen"
-                )
-                moreSubItems.append(
-                    SnapWheelSector(
-                        id: nativeFullscreenActionID,
-                        orderIndex: moreSubItems.count,
-                        label: fullscreenTitle,
-                        iconName: "macwindow.on.rectangle",
-                        action: .toggleNativeFullscreen,
-                        localizationKeyOverride: "snapwheel.action.native_fullscreen"
-                    )
-                )
-            }
-            updated.outerSectors[moreIdx].subItems = moreSubItems
+            updated.outerSectors[windowIdx].subItems = windowSubItems
         }
 
         // Feature #16: TabStack Context Adaptation (only unmodified default twoRingPreset sectors; user-customized slots untouched)
@@ -1789,7 +1877,7 @@ extension AppContainer {
             }
         }
 
-        // Feature #8 (Round 7): 12 o'clock sector fans out Desktop Fill / Zoom + macOS Native Full Screen.
+        // Orthogonal Maximize / Full Screen / Stretch / Center submenu on tile 0 (zero overlap with other tiles).
         let defaultMaximizeSector = SnapWheelConfiguration.twoRingPreset.outerSectors.first
         if let defaultMax = defaultMaximizeSector,
            let maxIdx = updated.outerSectors.firstIndex(where: { $0.id == Self.twoRingMaximizeSectorID }),
@@ -1815,15 +1903,31 @@ extension AppContainer {
                     localizationKeyOverride: "snapwheel.action.fill_desktop"
                 )
             }
+            let almostMaxItem = SnapWheelSector(
+                id: UUID(uuidString: "52000000-0000-4000-8000-000000000113")!,
+                orderIndex: 1,
+                label: L10n.string("snapwheel.sector.almost_max", language: lang, fallback: "Almost Max"),
+                iconName: SnapZone.almostMaximize.symbolName,
+                action: .snapZone(.almostMaximize),
+                localizationKeyOverride: "snapwheel.sector.almost_max"
+            )
+            let centerItem = SnapWheelSector(
+                id: UUID(uuidString: "52000000-0000-4000-8000-000000000114")!,
+                orderIndex: 2,
+                label: L10n.string("snap_zone.center", language: lang, fallback: "Center"),
+                iconName: SnapZone.center.symbolName,
+                action: .snapZone(.center),
+                localizationKeyOverride: "snap_zone.center"
+            )
             let nativeFullscreenItem = SnapWheelSector(
                 id: UUID(uuidString: "52000000-0000-4000-8000-000000000112")!,
-                orderIndex: 1,
+                orderIndex: 3,
                 label: L10n.string("snapwheel.action.native_fullscreen", language: lang, fallback: "macOS Full Screen"),
                 iconName: "macwindow.on.rectangle",
                 action: .toggleNativeFullscreen,
                 localizationKeyOverride: "snapwheel.action.native_fullscreen"
             )
-            updated.outerSectors[maxIdx].subItems = [primarySubItem, nativeFullscreenItem]
+            updated.outerSectors[maxIdx].subItems = [primarySubItem, almostMaxItem, centerItem, nativeFullscreenItem]
         }
 
         let maxStageSwitchItems = max(1, SnapWheelConfiguration.maxSubItemCount - 3)
@@ -1890,9 +1994,9 @@ extension AppContainer {
             case .tabbedLayout: "mode.tabstack"
             }
             let modeDisplayName = L10n.string(modeKey, language: lang)
-            let baseModesTitle = L10n.string("snapwheel.sector.window_modes_menu", language: lang, fallback: "Window Modes…")
+            let baseModesTitle = L10n.string("snapwheel.sector.layout_presets_menu", language: lang, fallback: "Layout & Presets…")
             updated.outerSectors[modeIdx].label = "\(baseModesTitle) (\(modeDisplayName))"
-            updated.outerSectors[modeIdx].localizationKeyOverride = "compound:snapwheel.sector.window_modes_menu|\(modeKey)"
+            updated.outerSectors[modeIdx].localizationKeyOverride = "compound:snapwheel.sector.layout_presets_menu|\(modeKey)"
 
             var subItems: [SnapWheelSector] = [
                 SnapWheelSector(
@@ -1920,36 +2024,12 @@ extension AppContainer {
                     localizationKeyOverride: "mode.tabstack"
                 ),
                 SnapWheelSector(
-                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000101")!,
+                    id: UUID(uuidString: "51000000-0000-4000-8000-000000001085")!,
                     orderIndex: 3,
-                    label: L10n.string("settings.bento_box.region_full_screen", language: lang, fallback: "Full Screen"),
-                    iconName: "arrow.up.left.and.arrow.down.right",
-                    action: .snapZone(.maximize),
-                    localizationKeyOverride: "settings.bento_box.region_full_screen"
-                ),
-                SnapWheelSector(
-                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000102")!,
-                    orderIndex: 4,
-                    label: L10n.string("settings.bento_box.region_center", language: lang, fallback: "Center"),
-                    iconName: "rectangle.center.inset.filled",
-                    action: .snapZone(.center),
-                    localizationKeyOverride: "settings.bento_box.region_center"
-                ),
-                SnapWheelSector(
-                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000103")!,
-                    orderIndex: 5,
-                    label: L10n.string("settings.bento_box.region_left_two_thirds", language: lang, fallback: "Left Two-Thirds"),
-                    iconName: "rectangle.lefthalf.inset.filled",
-                    action: .snapZone(.leftTwoThirds),
-                    localizationKeyOverride: "settings.bento_box.region_left_two_thirds"
-                ),
-                SnapWheelSector(
-                    id: UUID(uuidString: "52000000-0000-4000-8000-000000000104")!,
-                    orderIndex: 6,
-                    label: L10n.string("settings.bento_box.region_right_two_thirds", language: lang, fallback: "Right Two-Thirds"),
-                    iconName: "rectangle.righthalf.inset.filled",
-                    action: .snapZone(.rightTwoThirds),
-                    localizationKeyOverride: "settings.bento_box.region_right_two_thirds"
+                    label: L10n.string("snapwheel.sector.retile", language: lang, fallback: "Retile"),
+                    iconName: "arrow.triangle.2.circlepath",
+                    action: .shortcut(.retileStage),
+                    localizationKeyOverride: "snapwheel.sector.retile"
                 )
             ]
 

@@ -346,24 +346,24 @@ struct Round10SnapDeckAndIsolationTests {
 
         // Hover Row 0 "Move to Stage…" (outer[3]) -> opens submenu drawer
         let moveRect = try #require(twoRingLayout.outerTileRects[3])
-        let modesRect = try #require(twoRingLayout.outerTileRects[7])
+        let openSettingsRect = try #require(twoRingLayout.outerTileRects[7])
         deck.handleDeckLocalPointerMoved(
             deckLocalPoint: CGPoint(x: moveRect.midX, y: moveRect.midY),
             timestamp: 100.00
         )
         #expect(deck.viewModel.activeDeckSubmenuParent == .outer(3))
 
-        // Immediately move downward through Row 1 "Window Modes…" (outer[7]) toward bottom drawer -> corridor grace preserves .outer(3)
+        // Immediately move downward through Row 1 "Open Settings" (outer[7]) toward bottom drawer -> corridor grace preserves .outer(3)
         deck.handleDeckLocalPointerMoved(
-            deckLocalPoint: CGPoint(x: modesRect.midX, y: modesRect.midY),
+            deckLocalPoint: CGPoint(x: openSettingsRect.midX, y: openSettingsRect.midY),
             timestamp: 100.03
         )
         #expect(deck.viewModel.activeDeckSubmenuParent == .outer(3))
 
-        // Click Row 0 "More Actions…" (outer[1], .submenuOnly) in toggle mode -> pins without dismissing
-        let moreRect = try #require(twoRingLayout.outerTileRects[1])
+        // Click Row 0 "Proportions…" (outer[1], .submenuOnly) in toggle mode -> pins without dismissing
+        let proportionsRect = try #require(twoRingLayout.outerTileRects[1])
         deck.handleDeckLocalPointerMoved(
-            deckLocalPoint: CGPoint(x: moreRect.midX, y: moreRect.midY),
+            deckLocalPoint: CGPoint(x: proportionsRect.midX, y: proportionsRect.midY),
             timestamp: 101.00
         )
         let pinOutcome = await deck.commitSelection()
@@ -373,16 +373,15 @@ struct Round10SnapDeckAndIsolationTests {
         #expect(deck.viewModel.activeDeckSubmenuParent == .outer(1))
 
         // Hovering another card while pinned keeps .outer(1) submenu open
-        let settingsRect = try #require(twoRingLayout.outerTileRects[5])
         deck.handleDeckLocalPointerMoved(
-            deckLocalPoint: CGPoint(x: settingsRect.midX, y: settingsRect.midY),
+            deckLocalPoint: CGPoint(x: openSettingsRect.midX, y: openSettingsRect.midY),
             timestamp: 101.50
         )
         #expect(deck.viewModel.activeDeckSubmenuParent == .outer(1))
 
-        // Clicking "More Actions…" again unpins it cleanly
+        // Clicking "Proportions…" again unpins it cleanly
         deck.handleDeckLocalPointerMoved(
-            deckLocalPoint: CGPoint(x: moreRect.midX, y: moreRect.midY),
+            deckLocalPoint: CGPoint(x: proportionsRect.midX, y: proportionsRect.midY),
             timestamp: 101.60
         )
         _ = await deck.commitSelection()

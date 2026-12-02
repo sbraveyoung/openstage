@@ -34,7 +34,7 @@ public struct TitleBarDragConfiguration: Sendable, Equatable {
     public var dragHysteresisThreshold: CGFloat
 
     public init(
-        defaultTitleBarHeight: CGFloat = 38,
+        defaultTitleBarHeight: CGFloat = 64,
         resizeBorderExclusion: CGFloat = 6,
         dragHysteresisThreshold: CGFloat = 6
     ) {

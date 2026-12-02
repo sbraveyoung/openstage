@@ -396,6 +396,7 @@ public final class WindowBehaviorPopoverController {
 }
 
 public struct WindowBehaviorPopoverView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let context: WindowBehaviorTargetContext
     public let language: AppLanguage
     public let onApplySession: @MainActor (WindowID, WindowBehaviorModeRecord) -> Void
@@ -467,7 +468,7 @@ public struct WindowBehaviorPopoverView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(ObsidianTheme.primaryAccent(for: colorScheme))
                     .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -487,8 +488,14 @@ public struct WindowBehaviorPopoverView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 15))
                         .foregroundStyle(.secondary)
+                        .frame(
+                            minWidth: ObsidianTheme.iconButtonMinHitSize,
+                            minHeight: ObsidianTheme.iconButtonMinHitSize
+                        )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("common.close", language: language))
                 .compactHoverTooltip(L10n.string("common.close", language: language), placement: .bottom)
             }
 
@@ -559,7 +566,7 @@ public struct WindowBehaviorPopoverView: View {
                     if titleMatchKind == .regex && !isRegexValid {
                         Text(L10n.string("window_behavior.invalid_regex", language: language))
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
                     }
                 }
             }

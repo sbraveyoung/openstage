@@ -11,6 +11,7 @@ public extension WindowLayoutCandidate {
     init(
         trackedWindow: TrackedWindow,
         isHiddenByAppOverride: Bool? = nil,
+        isMinimizedOverride: Bool? = nil,
         isResizable: Bool = true,
         isMovable: Bool = true
     ) {
@@ -24,7 +25,7 @@ public extension WindowLayoutCandidate {
             subrole: trackedWindow.fingerprint.subrole,
             frame: trackedWindow.frame,
             displayStableKey: trackedWindow.displayStableKey,
-            isMinimized: trackedWindow.isMinimized,
+            isMinimized: isMinimizedOverride ?? trackedWindow.isMinimized,
             isFullscreen: trackedWindow.isFullscreen,
             isHiddenByApp: isHiddenByAppOverride ?? trackedWindow.isHiddenByApp,
             isResizable: isResizable,

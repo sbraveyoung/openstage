@@ -53,6 +53,7 @@ public struct BSPInsertionOverlayModel: Sendable, Equatable {
 
 /// SwiftUI visual indicator for the target BSP insertion slot.
 public struct BSPInsertionOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let model: BSPInsertionOverlayModel
 
     public init(model: BSPInsertionOverlayModel) {
@@ -60,11 +61,12 @@ public struct BSPInsertionOverlayView: View {
     }
 
     public var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         ZStack {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.accentColor.opacity(0.14))
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(0.85), style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                .fill(accent.opacity(0.14))
+            RoundedRectangle(cornerRadius: ObsidianTheme.panelCornerRadius, style: .continuous)
+                .strokeBorder(accent.opacity(0.85), style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
 
             GlassCard(cornerRadius: 10, padding: 12) {
                 VStack(spacing: 6) {

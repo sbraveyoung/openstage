@@ -81,7 +81,7 @@ public struct SnapDeckComputedLayout: Sendable, Equatable {
 
 /// Pure geometric layout & hit-test calculator for rectangular screen-matrix `SnapDeck`.
 public enum SnapDeckLayoutGeometry: Sendable {
-    public static let cornerRadius: CGFloat = 20.0
+    public static let cornerRadius: CGFloat = 12.0
     public static let outerPadding: CGFloat = 14.0
     public static let headerHeight: CGFloat = 36.0
     public static let screenGridHeight: CGFloat = 176.0

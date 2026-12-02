@@ -182,6 +182,8 @@ public struct SnapWheelCapsulePlacement: Sendable, Equatable {
 /// Rectangular screen-matrix liquid glass SnapDeck (`快捷面板`) view with live target header,
 /// 3×3 spatial snap grid, 2×4 quick action dock, and inline fixed-height submenu drawer.
 public struct SnapWheelView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openStageForceVisualEffectFallback) private var envForceVisualEffectFallback
     @State private var languageRevision: UInt64 = 0
     @State private var standaloneSubmenuParent: SnapDeckSubmenuParent?
@@ -282,17 +284,23 @@ public struct SnapWheelView: View {
 
     private var accentColor: Color {
         if let palette = activeConfig.customPalette {
-            return SnapWheelCustomPalette.color(fromHex: palette.accentHighlightHex, fallback: .accentColor)
+            return SnapWheelCustomPalette.color(fromHex: palette.accentHighlightHex, fallback: ObsidianTheme.primaryAccent(for: colorScheme))
         }
-        return Color(red: 0.36, green: 0.78, blue: 1.0)
+        return ObsidianTheme.primaryAccent(for: colorScheme)
     }
 
-    private var studioPrismRimGradient: LinearGradient {
+    private var accentLabelColor: Color {
+        if activeConfig.customPalette != nil {
+            return accentColor
+        }
+        return ObsidianTheme.accentText(for: colorScheme)
+    }
+
+    private var obsidianRimGradient: LinearGradient {
         LinearGradient(
             colors: [
-                Color(red: 0.45, green: 0.85, blue: 1.0).opacity(0.58),
-                Color(red: 0.48, green: 0.52, blue: 0.98).opacity(0.36),
-                Color.white.opacity(0.28)
+                ObsidianTheme.strongBorder(for: colorScheme),
+                ObsidianTheme.border(for: colorScheme)
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -358,29 +366,46 @@ public struct SnapWheelView: View {
     @ViewBuilder
     private func backdropLayer(isClassic: Bool, isHostedLive: Bool, size: CGSize) -> some View {
         let shape = RoundedRectangle(cornerRadius: SnapDeckLayoutGeometry.cornerRadius, style: .continuous)
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
         if isClassic {
             shape
-                .fill(Color.black.opacity(0.86))
-                .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 1))
+                .fill(ObsidianTheme.panelBackground(for: .dark, opacity: 0.94))
+                .overlay(shape.strokeBorder(ObsidianTheme.border(for: .dark), lineWidth: ObsidianTheme.borderWidth))
                 .frame(width: size.width, height: size.height)
         } else if !isHostedLive {
             SystemGlassBackground(
                 style: .hud,
                 cornerRadius: SnapDeckLayoutGeometry.cornerRadius,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: envForceVisualEffectFallback
             )
             .clipShape(shape)
-            .overlay(shape.strokeBorder(studioPrismRimGradient, lineWidth: 1.15))
+            .overlay(shape.fill(ObsidianTheme.panelBackground(for: surfaceScheme, opacity: 0.92)).allowsHitTesting(false))
+            .overlay(
+                shape
+                    .strokeBorder(ObsidianTheme.specularTop(for: surfaceScheme), lineWidth: 0.5)
+                    .padding(0.5)
+                    .allowsHitTesting(false)
+            )
+            .overlay(shape.strokeBorder(obsidianRimGradient, lineWidth: ObsidianTheme.borderWidth).allowsHitTesting(false))
             .frame(width: size.width, height: size.height)
         } else {
             shape
-                .strokeBorder(studioPrismRimGradient, lineWidth: 1.15)
+                .fill(ObsidianTheme.panelBackground(for: surfaceScheme, opacity: 0.92))
+                .overlay(
+                    shape
+                        .strokeBorder(ObsidianTheme.specularTop(for: surfaceScheme), lineWidth: 0.5)
+                        .padding(0.5)
+                )
+                .overlay(shape.strokeBorder(obsidianRimGradient, lineWidth: ObsidianTheme.borderWidth))
+                .allowsHitTesting(false)
                 .frame(width: size.width, height: size.height)
         }
     }
 
     @ViewBuilder
     private func targetWindowHeader(layout: SnapDeckComputedLayout, isClassic: Bool) -> some View {
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
         let info = viewModel?.targetWindowInfo
         let appIcon = resolvedAppIcon(bundleIdentifier: info?.bundleIdentifier)
         let titleText: String = {
@@ -409,41 +434,41 @@ public struct SnapWheelView: View {
             } else {
                 Image(systemName: "macwindow")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.75))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                     .frame(width: 20, height: 20)
             }
 
             HStack(spacing: 6) {
                 Text(L10n.string("snapdeck.header.target_prefix", language: language, fallback: "Target"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.55))
+                    .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
 
                 Text(titleText)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.96))
+                    .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
+                    .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
                     .lineLimit(1)
 
                 if !subtitleText.isEmpty {
                     Text(subtitleText)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .regular))
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
 
                 if let stageName = info?.stageName, !stageName.isEmpty {
                     Text(stageName)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(accentColor)
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(accentLabelColor)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            Capsule(style: .continuous)
-                                .fill(accentColor.opacity(0.16))
+                            RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                .fill(accentColor.opacity(surfaceScheme == .dark ? 0.16 : 0.12))
                         )
                         .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(accentColor.opacity(0.36), lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                .strokeBorder(accentColor.opacity(0.45), lineWidth: ObsidianTheme.borderWidth)
                         )
                         .lineLimit(1)
                 }
@@ -452,23 +477,34 @@ public struct SnapWheelView: View {
             Spacer(minLength: 6)
 
             Text(L10n.string("snapdeck.header.esc_hint", language: language, fallback: "Esc"))
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.60))
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold, design: .monospaced))
+                .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2.5)
                 .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.white.opacity(isClassic ? 0.10 : 0.08))
+                    RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                        .fill(ObsidianTheme.wellBackground(for: surfaceScheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
+                        )
                 )
 
             Button {
                 viewModel?.dismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.82))
-                    .frame(width: 24, height: 24)
-                    .background(Circle().fill(Color.white.opacity(0.10)))
+                    .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold))
+                    .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
+                    .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
+                    .background(
+                        RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                            .fill(ObsidianTheme.elevatedBackground(for: surfaceScheme))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                    .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
+                            )
+                    )
             }
             .buttonStyle(.plain)
             .compactHoverTooltip(L10n.string("snapdeck.header.close", language: language, fallback: "Close SnapDeck"), placement: .bottom)
@@ -476,11 +512,11 @@ public struct SnapWheelView: View {
         .padding(.horizontal, 10)
         .frame(width: rect.width, height: rect.height)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(isClassic ? 0.06 : 0.07))
+            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                .fill(ObsidianTheme.cardBackground(for: surfaceScheme))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                        .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
                 )
         )
         .position(x: rect.midX, y: rect.midY)
@@ -494,22 +530,13 @@ public struct SnapWheelView: View {
         isClassic: Bool
     ) -> some View {
         let bezelRect = layout.screenGridRect
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
 
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Color.black.opacity(isClassic ? 0.34 : 0.22))
+        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius + 2, style: .continuous)
+            .fill(ObsidianTheme.wellBackground(for: surfaceScheme))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                accentColor.opacity(0.32),
-                                Color.white.opacity(0.14)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.0
-                    )
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius + 2, style: .continuous)
+                    .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
             )
             .frame(width: bezelRect.width, height: bezelRect.height)
             .position(x: bezelRect.midX, y: bezelRect.midY)
@@ -561,21 +588,21 @@ public struct SnapWheelView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: isCenterActive ? "xmark.circle.fill" : "xmark.circle")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .medium))
                 Text(L10n.string("snapdeck.grid.cancel_center", language: language, fallback: "Cancel"))
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: ObsidianTheme.hudBodyFontSize, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(Color.white.opacity(isCenterActive ? 0.92 : 0.68))
+            .foregroundStyle(isCenterActive ? ObsidianTheme.primaryText(for: surfaceScheme) : ObsidianTheme.secondaryText(for: surfaceScheme))
             .frame(width: centerRect.width, height: centerRect.height)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.white.opacity(isCenterActive ? 0.14 : 0.06))
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                    .fill(isCenterActive ? ObsidianTheme.elevatedBackground(for: surfaceScheme) : ObsidianTheme.cardBackground(for: surfaceScheme).opacity(0.65))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
                             .strokeBorder(
-                                Color.white.opacity(isCenterActive ? 0.34 : 0.14),
-                                lineWidth: isCenterActive ? 1.1 : 0.75
+                                isCenterActive ? ObsidianTheme.strongBorder(for: surfaceScheme) : ObsidianTheme.border(for: surfaceScheme),
+                                lineWidth: ObsidianTheme.borderWidth
                             )
                     )
             )
@@ -639,24 +666,29 @@ public struct SnapWheelView: View {
         onHover: @escaping () -> Void,
         onClick: @escaping () -> Void
     ) -> some View {
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
+        let transition = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
+        let cardBase = ObsidianTheme.cardBackground(for: surfaceScheme)
         let baseFill: Color = {
             if isSelected {
-                return accentColor.opacity(isClassic ? 0.36 : 0.28)
+                return accentColor.opacity(surfaceScheme == .dark ? 0.22 : 0.14)
             }
             if isPinned {
-                return accentColor.opacity(isClassic ? 0.20 : 0.16)
+                return accentColor.opacity(surfaceScheme == .dark ? 0.14 : 0.09)
             }
-            return Color.white.opacity(isClassic ? 0.09 : 0.08)
+            return cardBase
         }()
         let borderColor: Color = {
             if isSelected {
-                return Color(red: 0.52, green: 0.88, blue: 1.0).opacity(0.85)
+                return accentColor
             }
             if isPinned {
-                return accentColor.opacity(0.60)
+                return accentColor.opacity(0.65)
             }
-            return Color.white.opacity(isClassic ? 0.16 : 0.13)
+            return ObsidianTheme.border(for: surfaceScheme)
         }()
+        let textOpacity: Double = sector.isEnabled ? 1.0 : 0.42
+        let tileShape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
 
         Button(action: onClick) {
             HStack(spacing: compactStyle ? 6 : 8) {
@@ -665,12 +697,12 @@ public struct SnapWheelView: View {
                     symbolLoader: symbolLoader,
                     pointSize: compactStyle ? 13 : 15
                 )
-                .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.96 : 0.42))
+                .foregroundStyle((isSelected ? accentLabelColor : ObsidianTheme.primaryText(for: surfaceScheme)).opacity(textOpacity))
                 .frame(width: compactStyle ? 18 : 20, height: compactStyle ? 18 : 20)
 
                 Text(sector.localizedLabel())
-                    .font(.system(size: compactStyle ? 11.5 : 12.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.96 : 0.45))
+                    .font(.system(size: compactStyle ? ObsidianTheme.hudCaptionFontSize : ObsidianTheme.hudBodyFontSize, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme).opacity(textOpacity))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                     .truncationMode(.tail)
@@ -679,24 +711,25 @@ public struct SnapWheelView: View {
 
                 if !sector.subItems.isEmpty {
                     Image(systemName: isPinned ? "chevron.down.circle.fill" : "chevron.down")
-                        .font(.system(size: isPinned ? 10.5 : 9.5, weight: .semibold))
-                        .foregroundStyle((isSelected || isPinned) ? accentColor : Color.white.opacity(0.55))
+                        .font(.system(size: isPinned ? ObsidianTheme.hudCaptionFontSize : ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                        .foregroundStyle((isSelected || isPinned) ? accentLabelColor : ObsidianTheme.secondaryText(for: surfaceScheme))
                 }
             }
             .padding(.horizontal, compactStyle ? 8 : 10)
             .frame(width: rect.width, height: rect.height)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(baseFill)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(borderColor, lineWidth: isSelected ? 1.25 : 0.75)
-                    )
+                ZStack {
+                    tileShape.fill(cardBase)
+                    if isSelected || isPinned {
+                        tileShape.fill(baseFill)
+                    }
+                    tileShape.strokeBorder(borderColor, lineWidth: isSelected ? 1.25 : ObsidianTheme.borderWidth)
+                }
             )
-            .scaleEffect(isSelected ? 1.015 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: isSelected)
+            .animation(transition, value: isSelected)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(sector.localizedLabel())
         .onHover { hovering in
             if hovering && viewModel?.controller == nil {
                 onHover()
@@ -714,11 +747,12 @@ public struct SnapWheelView: View {
         isClassic: Bool
     ) -> some View {
         let drawerRect = layout.submenuDrawerRect
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color.black.opacity(isClassic ? 0.30 : 0.20))
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
+        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius + 2, style: .continuous)
+            .fill(ObsidianTheme.wellBackground(for: surfaceScheme))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius + 2, style: .continuous)
+                    .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
             )
             .frame(width: drawerRect.width, height: drawerRect.height)
             .position(x: drawerRect.midX, y: drawerRect.midY)
@@ -784,21 +818,22 @@ public struct SnapWheelView: View {
     private func submenuHeaderView(
         parent: SnapWheelSector,
         headerRect: CGRect,
-        isClassic _: Bool
+        isClassic: Bool
     ) -> some View {
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
         HStack(spacing: 6) {
             Self.symbolView(for: parent, symbolLoader: symbolLoader, pointSize: 12)
-                .foregroundStyle(accentColor)
+                .foregroundStyle(accentLabelColor)
             Text(parent.localizedLabel())
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.94))
+                .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
                 .lineLimit(1)
             Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.45))
+                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
             Text(L10n.string("snapdeck.drawer.submenu_hint", language: language, fallback: "Submenu"))
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.55))
+                .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                 .lineLimit(1)
             Spacer(minLength: 4)
         }
@@ -817,6 +852,9 @@ public struct SnapWheelView: View {
         onHover: @escaping () -> Void,
         onClick: @escaping () -> Void
     ) -> some View {
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
+        let pillShape = RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+        let cardBase = ObsidianTheme.cardBackground(for: surfaceScheme)
         let tokens: [String] = {
             guard !compact,
                   sector.isEnabled,
@@ -829,12 +867,12 @@ public struct SnapWheelView: View {
         Button(action: onClick) {
             HStack(spacing: 5) {
                 Self.symbolView(for: sector, symbolLoader: symbolLoader, pointSize: compact ? 11 : 12.5)
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.94 : 0.42))
+                    .foregroundStyle((isSelected ? accentLabelColor : ObsidianTheme.primaryText(for: surfaceScheme)).opacity(sector.isEnabled ? 1.0 : 0.42))
                     .frame(width: 15, height: 15)
 
                 Text(sector.localizedLabel())
-                    .font(.system(size: compact ? 10.5 : 11.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.94 : 0.42))
+                    .font(.system(size: compact ? ObsidianTheme.hudCaptionFontSize : ObsidianTheme.hudBodyFontSize, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme).opacity(sector.isEnabled ? 1.0 : 0.42))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .truncationMode(.tail)
@@ -843,32 +881,28 @@ public struct SnapWheelView: View {
 
                 if !tokens.isEmpty && rect.width >= 115 {
                     Text(tokens.joined())
-                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.white.opacity(0.70))
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                         .lineLimit(1)
                 }
             }
             .padding(.horizontal, 7)
             .frame(width: rect.width, height: rect.height)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? accentColor.opacity(isClassic ? 0.36 : 0.28)
-                            : Color.white.opacity(isClassic ? 0.08 : 0.07)
+                ZStack {
+                    pillShape.fill(cardBase)
+                    if isSelected {
+                        pillShape.fill(accentColor.opacity(surfaceScheme == .dark ? 0.22 : 0.14))
+                    }
+                    pillShape.strokeBorder(
+                        isSelected ? accentColor : ObsidianTheme.border(for: surfaceScheme),
+                        lineWidth: isSelected ? 1.2 : ObsidianTheme.borderWidth
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                isSelected
-                                    ? Color(red: 0.52, green: 0.88, blue: 1.0).opacity(0.85)
-                                    : Color.white.opacity(0.12),
-                                lineWidth: isSelected ? 1.15 : 0.65
-                            )
-                    )
+                }
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(sector.localizedLabel())
         .onHover { hovering in
             if hovering && viewModel?.controller == nil {
                 onHover()
@@ -884,6 +918,7 @@ public struct SnapWheelView: View {
         selection: SnapWheelSelectionState,
         isClassic: Bool
     ) -> some View {
+        let surfaceScheme: ColorScheme = isClassic ? .dark : colorScheme
         let hovered = Self.activeSelectedSector(config: config, selection: selection)
         let effectiveShortcutLookup = viewModel?.shortcutLookup ?? shortcutLookup
         let keycapTokens: [String] = {
@@ -898,49 +933,57 @@ public struct SnapWheelView: View {
         HStack(spacing: 12) {
             if let hovered {
                 Self.symbolView(for: hovered, symbolLoader: symbolLoader, pointSize: 18)
-                    .foregroundStyle(hovered.isEnabled ? accentColor : Color.white.opacity(0.45))
+                    .foregroundStyle(hovered.isEnabled ? accentLabelColor : ObsidianTheme.secondaryText(for: surfaceScheme))
                     .frame(width: 34, height: 34)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(accentColor.opacity(isClassic ? 0.20 : 0.14))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .fill(accentColor.opacity(surfaceScheme == .dark ? 0.16 : 0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                                    .strokeBorder(accentColor.opacity(0.40), lineWidth: ObsidianTheme.borderWidth)
+                            )
                     )
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(hovered.localizedLabel())
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(hovered.isEnabled ? 0.96 : 0.52))
+                        .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
+                        .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme).opacity(hovered.isEnabled ? 1.0 : 0.52))
                         .lineLimit(1)
 
                     if let reason = hovered.disabledReason, !reason.isEmpty, !hovered.isEnabled {
                         Text(reason)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.65))
+                            .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .regular))
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                             .lineLimit(2)
                     } else {
                         Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
                             .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.60))
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                             .lineLimit(1)
                     }
                 }
             } else {
                 Image(systemName: "rectangle.grid.3x2")
                     .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(accentColor.opacity(0.88))
+                    .foregroundStyle(accentLabelColor)
                     .frame(width: 34, height: 34)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.white.opacity(0.07))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .fill(ObsidianTheme.cardBackground(for: surfaceScheme))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                                    .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
+                            )
                     )
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.string("snapdeck.drawer.idle_title", language: language, fallback: "Select a screen tile or command card"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
                         .lineLimit(1)
                     Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
                         .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.60))
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                         .lineLimit(2)
                 }
             }
@@ -951,17 +994,17 @@ public struct SnapWheelView: View {
                 HStack(spacing: 3) {
                     ForEach(Array(keycapTokens.enumerated()), id: \.offset) { _, token in
                         Text(token)
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
+                                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                    .fill(ObsidianTheme.cardBackground(for: surfaceScheme))
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6)
+                                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                    .strokeBorder(ObsidianTheme.border(for: surfaceScheme), lineWidth: ObsidianTheme.borderWidth)
                             )
                     }
                 }
@@ -1454,7 +1497,7 @@ public struct SnapWheelActionCapsuleView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
                     .foregroundStyle(Color.white.opacity((sector?.isEnabled ?? true) ? 0.96 : 0.56))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

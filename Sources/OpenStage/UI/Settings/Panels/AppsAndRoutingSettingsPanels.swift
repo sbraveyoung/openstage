@@ -4,6 +4,7 @@ import OpenStageSystem
 import SwiftUI
 
 public struct AppsSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var actionName: String = ""
     @State private var actionKind: UserActionKindRecord = .openApplication
@@ -162,7 +163,7 @@ public struct AppsSettingsPanel: View {
                             : L10n.string("settings.app_routing.regex_invalid", language: language)
                     )
                     .font(.caption)
-                    .foregroundStyle(regexValid ? .green : .red)
+                    .foregroundStyle(regexValid ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.destructive(for: colorScheme))
                 }
             }
             TextField(
@@ -568,7 +569,7 @@ public struct AppsSettingsPanel: View {
                 if ruleMatchKind == .regex && !isRuleRegexValid {
                     Text(L10n.string("window_behavior.invalid_regex", language: language))
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
                 }
             }
 
@@ -900,6 +901,7 @@ public struct ExcludeAppsSettingsPanel: View {
 }
 
 public struct AppRoutingSettingsPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var viewModel: SettingsViewModel
     @State private var bundleID: String = ""
     @State private var titleRegex: String = ""
@@ -955,7 +957,7 @@ public struct AppRoutingSettingsPanel: View {
                                 : L10n.string("settings.app_routing.regex_invalid", language: language)
                         )
                         .font(.caption)
-                        .foregroundStyle(regexValid ? .green : .red)
+                        .foregroundStyle(regexValid ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.destructive(for: colorScheme))
                     }
                 }
                 TextField(

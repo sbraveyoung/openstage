@@ -43,7 +43,7 @@ public final class SettingsPreferencesStore {
         public var stageOptionScrollEnabled: Bool = true
         public var stageSwitchOnSend: Bool = false
         public var stageFollowOnRuleRoute: Bool = true
-        public var followActivatedWindowStage: Bool = true
+        public var followActivatedWindowStage: Bool = false
         public var stageScopedCmdBacktick: Bool = true
         public var highlightSwitchedWindow: Bool = true
         public var appearanceOverrideRaw: String = AppAppearanceOverride.system.rawValue
@@ -75,7 +75,7 @@ public final class SettingsPreferencesStore {
             self.stageOptionScrollEnabled = try c.decodeIfPresent(Bool.self, forKey: .stageOptionScrollEnabled) ?? true
             self.stageSwitchOnSend = try c.decodeIfPresent(Bool.self, forKey: .stageSwitchOnSend) ?? false
             self.stageFollowOnRuleRoute = try c.decodeIfPresent(Bool.self, forKey: .stageFollowOnRuleRoute) ?? true
-            self.followActivatedWindowStage = try c.decodeIfPresent(Bool.self, forKey: .followActivatedWindowStage) ?? true
+            self.followActivatedWindowStage = try c.decodeIfPresent(Bool.self, forKey: .followActivatedWindowStage) ?? false
             self.stageScopedCmdBacktick = try c.decodeIfPresent(Bool.self, forKey: .stageScopedCmdBacktick) ?? true
             self.highlightSwitchedWindow = try c.decodeIfPresent(Bool.self, forKey: .highlightSwitchedWindow) ?? true
             self.appearanceOverrideRaw = try c.decodeIfPresent(String.self, forKey: .appearanceOverrideRaw) ?? AppAppearanceOverride.system.rawValue
@@ -381,8 +381,12 @@ public final class SettingsPreferencesStore {
         didSet { persist() }
     }
     public var followActivatedWindowStage: Bool {
-        didSet { persist() }
+        didSet {
+            persist()
+            onFollowActivatedWindowStageChanged?(followActivatedWindowStage)
+        }
     }
+    public var onFollowActivatedWindowStageChanged: ((Bool) -> Void)?
     public var stageScopedCmdBacktick: Bool {
         didSet { persist() }
     }
@@ -696,6 +700,24 @@ public final class SettingsPreferencesStore {
             }
         }
 
+        let keepFloatingMigrationKey = "openstage.migrated.keepNewWindowsFloatingV2"
+        if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: keepFloatingMigrationKey) {
+            userDefaults.set(true, forKey: keepFloatingMigrationKey)
+            if self.tabStackNewWindowPlacement != .keepFloating {
+                self.tabStackNewWindowPlacement = .keepFloating
+                persist()
+            }
+        }
+
+        let noAutoSwitchInactiveMigrationKey = "openstage.migrated.noAutoSwitchInactiveAppV1"
+        if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: noAutoSwitchInactiveMigrationKey) {
+            userDefaults.set(true, forKey: noAutoSwitchInactiveMigrationKey)
+            if self.followActivatedWindowStage {
+                self.followActivatedWindowStage = false
+                persist()
+            }
+        }
+
         L10n.activeLanguageOverride = self.languageOverride
     }
 
@@ -968,7 +990,7 @@ public final class SettingsPreferencesStore {
         stageOptionScrollEnabled = true
         stageSwitchOnSend = false
         stageFollowOnRuleRoute = true
-        followActivatedWindowStage = true
+        followActivatedWindowStage = false
         stageScopedCmdBacktick = true
         highlightSwitchedWindow = true
         appearanceOverride = .system

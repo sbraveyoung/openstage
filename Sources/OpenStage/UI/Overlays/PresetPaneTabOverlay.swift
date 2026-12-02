@@ -104,13 +104,13 @@ public struct BentoTabBarVisualStyle: Sendable, Equatable {
         self.iconRailWidth = min(max(32.0, iconRailWidth), 48.0)
     }
 
-    public static func swiftUIColor(for option: BentoTabTextColorOption) -> Color {
+    public static func swiftUIColor(for option: BentoTabTextColorOption, colorScheme: ColorScheme = .dark) -> Color {
         switch option {
         case .primary: return .primary
         case .secondary: return .secondary
         case .white: return .white
         case .black: return .black
-        case .accent: return .accentColor
+        case .accent: return ObsidianTheme.accentText(for: colorScheme)
         }
     }
 }
@@ -213,6 +213,8 @@ final class OptionModifierMonitor {
 
 /// Full-size frosted glass placeholder displayed over an empty Bento/TabStack pane's content frame (#1).
 public struct EmptyPanePlaceholderView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     public let model: EmptyPanePlaceholderModel
     public let onLaunchApp: @MainActor (UUID, String) -> Void
     public let onRemovePane: (@MainActor (UUID) -> Void)?
@@ -234,15 +236,17 @@ public struct EmptyPanePlaceholderView: View {
     }
 
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+        let borderColor: Color = model.dropHighlight != nil
+            ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.85)
+            : ObsidianTheme.border(for: colorScheme)
         ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(0.05 * model.visualStyle.paneOpacity))
+            shape
+                .fill(ObsidianTheme.wellBackground(for: colorScheme).opacity(max(0.65, model.visualStyle.paneOpacity * 0.85)))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    shape
                         .strokeBorder(
-                            model.dropHighlight != nil
-                                ? Color.accentColor.opacity(0.75)
-                                : Color.white.opacity(0.14),
+                            borderColor,
                             style: StrokeStyle(lineWidth: model.dropHighlight != nil ? 2 : 1, dash: [6, 5])
                         )
                 )
@@ -500,6 +504,9 @@ public struct HorizontalTabLayoutMetrics: Equatable, Sendable {
 /// SwiftUI view for a single Bento/Tabbed pane's tab bar, macOS-style top-left traffic lights,
 /// split/remove menu, hover window-tiling menu trigger, app icons, tear-off controls, and launcher.
 public struct PresetPaneTabOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public let model: PresetPaneTabOverlayModel
     public let onSelectTab: @MainActor (UUID, Int) -> Void
     public let onTearOffTab: @MainActor (UUID, WindowID) -> Void
@@ -519,7 +526,9 @@ public struct PresetPaneTabOverlayView: View {
     public let onTabDragEnded: (@MainActor (UUID, WindowID, Int, CGSize, CGPoint, Bool) -> Void)?
     public let onSelectPreset: (@MainActor (UUID) -> Void)?
     public let onSelectCanvasBounds: (@MainActor (UUID, PersistedRect) -> Void)?
+    public let onContainerDragChanged: (@MainActor (UUID, CGSize) -> Void)?
     public let onContainerDragEnded: (@MainActor (UUID, CGSize) -> Void)?
+    public let onContainerDoubleClick: (@MainActor (UUID) -> Void)?
     public let onQuitApp: (@MainActor (WindowID, Bool) -> Void)?
     public let onReflowAsGrid: (@MainActor () -> Void)?
     public let onRaiseFloats: (@MainActor () -> Void)?
@@ -533,9 +542,13 @@ public struct PresetPaneTabOverlayView: View {
     @State private var launcherQuery: String = ""
     @FocusState private var isLauncherSearchFocused: Bool
     @State private var draggingWindowID: WindowID?
+    @State private var draggingSourceIndex: Int?
     @State private var dragTranslation: CGSize = .zero
+    @State private var measuredChipFrames: [WindowID: CGRect] = [:]
+    @State private var liveReorderTargetIndex: Int?
     @State private var isHoveringTrafficLights: Bool = false
     @State private var optionMonitor = OptionModifierMonitor()
+    @State private var containerDragStartAppKit: CGPoint?
 
     public init(
         model: PresetPaneTabOverlayModel,
@@ -557,7 +570,9 @@ public struct PresetPaneTabOverlayView: View {
         onTabDragEnded: (@MainActor (UUID, WindowID, Int, CGSize, CGPoint, Bool) -> Void)? = nil,
         onSelectPreset: (@MainActor (UUID) -> Void)? = nil,
         onSelectCanvasBounds: (@MainActor (UUID, PersistedRect) -> Void)? = nil,
+        onContainerDragChanged: (@MainActor (UUID, CGSize) -> Void)? = nil,
         onContainerDragEnded: (@MainActor (UUID, CGSize) -> Void)? = nil,
+        onContainerDoubleClick: (@MainActor (UUID) -> Void)? = nil,
         onQuitApp: (@MainActor (WindowID, Bool) -> Void)? = nil,
         onReflowAsGrid: (@MainActor () -> Void)? = nil,
         onRaiseFloats: (@MainActor () -> Void)? = nil,
@@ -588,7 +603,9 @@ public struct PresetPaneTabOverlayView: View {
         self.onTabDragEnded = onTabDragEnded
         self.onSelectPreset = onSelectPreset
         self.onSelectCanvasBounds = onSelectCanvasBounds
+        self.onContainerDragChanged = onContainerDragChanged
         self.onContainerDragEnded = onContainerDragEnded
+        self.onContainerDoubleClick = onContainerDoubleClick
         self.onQuitApp = onQuitApp
         self.onReflowAsGrid = onReflowAsGrid
         self.onRaiseFloats = onRaiseFloats
@@ -651,14 +668,20 @@ public struct PresetPaneTabOverlayView: View {
         }
         .coordinateSpace(name: PresetPaneTabOverlayCoordinateSpace.strip)
         .background(
-            model.isAutoHideRevealed
-                ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor).opacity(max(0.92, model.visualStyle.tabBarOpacity)))
-                : AnyShapeStyle(Color.clear)
+            ObsidianTheme.panelBackground(
+                for: colorScheme,
+                opacity: model.isAutoHideRevealed
+                    ? max(0.94, model.visualStyle.tabBarOpacity)
+                    : max(0.84, model.visualStyle.tabBarOpacity * 0.94)
+            )
         )
         .opacity(model.isAutoHideRevealed ? 1.0 : model.visualStyle.tabBarOpacity)
         .overlay(
             UnevenRoundedRectangle(cornerRadii: stripCornerRadii, style: .continuous)
-                .strokeBorder(highlightBorderColor, lineWidth: model.dropHighlight == nil ? 0 : 1.5)
+                .strokeBorder(
+                    model.dropHighlight == nil ? ObsidianTheme.border(for: colorScheme) : highlightBorderColor,
+                    lineWidth: model.dropHighlight == nil ? ObsidianTheme.borderWidth : 1.5
+                )
         )
         .onPreferenceChange(PresetPaneTabChipLayoutPreferenceKey.self) { preference in
             let stripBounds = CGRect(origin: .zero, size: barSize)
@@ -678,6 +701,11 @@ public struct PresetPaneTabOverlayView: View {
                 if !clipped.isNull && clipped.width >= 1 && clipped.height >= 1 {
                     clippedFrames[windowID] = clipped
                 }
+            }
+            if model.tabs.isEmpty {
+                measuredChipFrames = [:]
+            } else if !clippedFrames.isEmpty {
+                measuredChipFrames = clippedFrames
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -704,10 +732,33 @@ public struct PresetPaneTabOverlayView: View {
         Color.clear
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                onContainerDoubleClick?(model.paneID)
+            }
             .gesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                DragGesture(minimumDistance: 5, coordinateSpace: .global)
+                    .onChanged { _ in
+                        let current = NSEvent.mouseLocation
+                        let start: CGPoint
+                        if let latched = containerDragStartAppKit {
+                            start = latched
+                        } else {
+                            containerDragStartAppKit = current
+                            start = current
+                        }
+                        let delta = CGSize(width: current.x - start.x, height: start.y - current.y)
+                        onContainerDragChanged?(model.paneID, delta)
+                    }
                     .onEnded { value in
-                        onContainerDragEnded?(model.paneID, value.translation)
+                        let current = NSEvent.mouseLocation
+                        let finalDelta: CGSize
+                        if let start = containerDragStartAppKit {
+                            finalDelta = CGSize(width: current.x - start.x, height: start.y - current.y)
+                        } else {
+                            finalDelta = value.translation
+                        }
+                        containerDragStartAppKit = nil
+                        onContainerDragEnded?(model.paneID, finalDelta)
                     }
             )
     }
@@ -893,7 +944,8 @@ public struct PresetPaneTabOverlayView: View {
                 )
             }
 
-            Spacer(minLength: 4)
+            trailingContainerDragSpace
+                .frame(minHeight: 16)
         }
         .padding(.horizontal, (iconsOnly ? 3 : 7) + (iconsOnly ? 0 : min(model.visualStyle.tabBarPadding * 0.5, 12)))
         .padding(.vertical, 6 + min(model.visualStyle.tabBarPadding, 24))
@@ -905,21 +957,23 @@ public struct PresetPaneTabOverlayView: View {
         let helpKey = isVerticalRail
             ? "overlay.preset_tab.switch_to_horizontal_tabs"
             : "overlay.preset_tab.switch_to_vertical_tabs"
+        let helpText = L10n.string(helpKey, language: model.language)
         return Button {
             onToggleVerticalTabs?(model.paneID)
         } label: {
             Image(systemName: "sidebar.left")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(isVerticalRail ? Color.accentColor : Color.secondary)
-                .frame(width: 20, height: 20)
+                .font(.system(size: ObsidianTheme.hudBodyFontSize, weight: .semibold))
+                .foregroundStyle(isVerticalRail ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.secondary)
+                .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
                 .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isVerticalRail ? Color.accentColor.opacity(0.14) : Color.clear)
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .fill(isVerticalRail ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.14) : Color.clear)
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .compactHoverTooltip(L10n.string(helpKey, language: model.language), placement: tooltipPlacement)
+        .accessibilityLabel(helpText)
+        .compactHoverTooltip(helpText, placement: tooltipPlacement)
     }
 
     private var verticalRailCollapseButton: some View {
@@ -931,32 +985,32 @@ public struct PresetPaneTabOverlayView: View {
             onToggleVerticalRailCompact?(model.paneID)
         } label: {
             Image(systemName: isCollapsed ? "chevron.right.to.line" : "chevron.left.to.line")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 20, height: 20)
+                .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(helpText)
         .compactHoverTooltip(helpText, placement: tooltipPlacement)
     }
 
     private var paneActionMenuButton: some View {
-        Menu {
+        let splitMenuHelp = L10n.string("overlay.preset_tab.split_menu_help", language: model.language)
+        return Menu {
             paneSplitContextMenuItems
         } label: {
             Image(systemName: "rectangle.split.2x1")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 20, height: 20)
+                .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .compactHoverTooltip(
-            L10n.string("overlay.preset_tab.split_menu_help", language: model.language),
-            placement: tooltipPlacement
-        )
+        .accessibilityLabel(splitMenuHelp)
+        .compactHoverTooltip(splitMenuHelp, placement: tooltipPlacement)
     }
 
     private func trafficLightCluster(isCompactVertical: Bool = false) -> some View {
@@ -982,7 +1036,7 @@ public struct PresetPaneTabOverlayView: View {
 
         return HStack(spacing: dotSpacing) {
             trafficLightButton(
-                color: Color(red: 1.0, green: 0.373, blue: 0.341),
+                color: ObsidianTheme.trafficRed,
                 symbolName: "xmark",
                 diameter: dotDiameter,
                 symbolSize: mainSymbolSize,
@@ -1003,7 +1057,7 @@ public struct PresetPaneTabOverlayView: View {
             }
 
             trafficLightButton(
-                color: Color(red: 0.996, green: 0.737, blue: 0.180),
+                color: ObsidianTheme.trafficYellow,
                 symbolName: "minus",
                 diameter: dotDiameter,
                 symbolSize: mainSymbolSize,
@@ -1018,7 +1072,7 @@ public struct PresetPaneTabOverlayView: View {
             }
 
             trafficLightButton(
-                color: Color(red: 0.157, green: 0.784, blue: 0.251),
+                color: ObsidianTheme.trafficGreen,
                 symbolName: model.isZoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                 diameter: dotDiameter,
                 symbolSize: zoomSymbolSize,
@@ -1167,13 +1221,13 @@ public struct PresetPaneTabOverlayView: View {
     @ViewBuilder
     private func notificationDotBadge(diameter: CGFloat) -> some View {
         Circle()
-            .fill(Color(red: 1.0, green: 0.231, blue: 0.188))
+            .fill(ObsidianTheme.destructive(for: colorScheme))
             .frame(width: diameter, height: diameter)
             .overlay(
                 Circle()
-                    .strokeBorder(Color.black.opacity(0.42), lineWidth: 0.9)
+                    .strokeBorder(ObsidianTheme.panelBackground(for: colorScheme, opacity: 1.0), lineWidth: 1.2)
             )
-            .shadow(color: Color(red: 1.0, green: 0.231, blue: 0.188).opacity(0.45), radius: 1.5, x: 0, y: 0)
+            .shadow(color: ObsidianTheme.destructive(for: colorScheme).opacity(0.45), radius: 1.5, x: 0, y: 0)
             .allowsHitTesting(false)
     }
 
@@ -1194,72 +1248,182 @@ public struct PresetPaneTabOverlayView: View {
             }
             return baseTooltipText
         }()
-        Button {
-            onSelectTab(model.paneID, index)
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Group {
-                    if let icon = Self.appIcon(for: tab.bundleIdentifier, pid: tab.pid) {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .interpolation(.high)
-                            .antialiased(true)
-                            .frame(width: 22, height: 22)
-                    } else {
-                        Image(systemName: "macwindow")
-                            .font(.system(size: 16, weight: .medium))
+        withChromeTabReorderBehavior(
+            tab: tab,
+            index: index,
+            defaultSpan: 28,
+            spacing: 4
+        ) {
+            Button {
+                onSelectTab(model.paneID, index)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Group {
+                        if let icon = Self.appIcon(for: tab.bundleIdentifier, pid: tab.pid) {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .interpolation(.high)
+                                .antialiased(true)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 16, weight: .medium))
+                        }
+                    }
+                    if tab.hasNotificationBadge {
+                        notificationDotBadge(diameter: 7.0)
+                            .offset(x: 2.5, y: -2.0)
                     }
                 }
-                if tab.hasNotificationBadge {
-                    notificationDotBadge(diameter: 7.0)
-                        .offset(x: 2.5, y: -2.0)
-                }
-            }
-            .frame(width: 28, height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(tabPillFillColor(isActive: tab.isActive))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(tabPillBorderColor(isActive: tab.isActive), lineWidth: 0.75)
-            )
-        }
-        .buttonStyle(.plain)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: PresetPaneTabChipLayoutPreferenceKey.self,
-                    value: PresetPaneTabChipLayoutPreference(
-                        chipFrames: [tab.windowID: proxy.frame(in: .named(PresetPaneTabOverlayCoordinateSpace.strip))],
-                        viewportFrame: nil
-                    )
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .fill(tabPillFillColor(isActive: tab.isActive))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .strokeBorder(tabPillBorderColor(isActive: tab.isActive), lineWidth: ObsidianTheme.borderWidth)
                 )
             }
-        )
+            .buttonStyle(.plain)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: PresetPaneTabChipLayoutPreferenceKey.self,
+                        value: PresetPaneTabChipLayoutPreference(
+                            chipFrames: [tab.windowID: proxy.frame(in: .named(PresetPaneTabOverlayCoordinateSpace.strip))],
+                            viewportFrame: nil
+                        )
+                    )
+                }
+            )
+        }
         .compactHoverTooltip(tooltipText, placement: tooltipPlacement)
         .contextMenu {
             tabContextMenuItems(tab, index: index)
         }
     }
 
+    private func chromeReorderSiblingShift(
+        forIndex index: Int,
+        tabID: WindowID,
+        defaultSpan: CGFloat,
+        spacing: CGFloat
+    ) -> CGFloat {
+        guard draggingWindowID != tabID,
+              let srcIdx = draggingSourceIndex,
+              let dstIdx = liveReorderTargetIndex,
+              srcIdx != dstIdx,
+              model.tabs.indices.contains(srcIdx) else {
+            return 0
+        }
+        let draggedID = model.tabs[srcIdx].windowID
+        let draggedRect = measuredChipFrames[draggedID]
+        let measuredSpan = isVerticalRail ? draggedRect?.height : draggedRect?.width
+        let effectiveSpan = max(16, (measuredSpan ?? defaultSpan) + spacing)
+        if dstIdx > srcIdx, index > srcIdx, index <= dstIdx {
+            return -effectiveSpan
+        }
+        if dstIdx < srcIdx, index < srcIdx, index >= dstIdx {
+            return effectiveSpan
+        }
+        return 0
+    }
+
+    private func withChromeTabReorderBehavior<Content: View>(
+        tab: PresetPaneTabItemModel,
+        index: Int,
+        defaultSpan: CGFloat,
+        spacing: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isDragged = (draggingWindowID == tab.windowID)
+        let isDetachedAxis = isDragged && liveReorderTargetIndex == nil
+        let siblingShift = chromeReorderSiblingShift(
+            forIndex: index,
+            tabID: tab.windowID,
+            defaultSpan: defaultSpan,
+            spacing: spacing
+        )
+        let offsetX: CGFloat = isDragged
+            ? (!isVerticalRail || isDetachedAxis ? dragTranslation.width : 0)
+            : (isVerticalRail ? 0 : siblingShift)
+        let offsetY: CGFloat = isDragged
+            ? (isVerticalRail || isDetachedAxis ? dragTranslation.height : 0)
+            : (isVerticalRail ? siblingShift : 0)
+        return content()
+            .scaleEffect(isDragged ? 1.03 : 1.0)
+            .opacity(isDragged ? 0.94 : 1.0)
+            .shadow(color: isDragged ? Color.black.opacity(0.22) : .clear, radius: isDragged ? 6 : 0, x: 0, y: isDragged ? 2 : 0)
+            .offset(x: offsetX, y: offsetY)
+            .zIndex(isDragged ? 20 : 0)
+            .animation(
+                (isDragged || reduceMotion) ? nil : .interactiveSpring(response: 0.2, dampingFraction: 0.85),
+                value: liveReorderTargetIndex
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                    .onChanged { value in
+                        let translation = value.translation
+                        draggingWindowID = tab.windowID
+                        draggingSourceIndex = index
+                        dragTranslation = translation
+                        let delta = isVerticalRail ? translation.height : translation.width
+                        let perpDrift = abs(isVerticalRail ? translation.width : translation.height)
+                        if perpDrift <= 28, model.tabs.count > 1 {
+                            liveReorderTargetIndex = PresetPaneTabOverlayController.computeReorderTargetIndex(
+                                sourceIndex: index,
+                                tabs: model.tabs,
+                                chipFrames: measuredChipFrames,
+                                delta: delta,
+                                isVertical: isVerticalRail
+                            )
+                        } else {
+                            liveReorderTargetIndex = nil
+                        }
+                        onTabDragChanged?(
+                            model.paneID,
+                            tab.windowID,
+                            NSEvent.mouseLocation,
+                            NSEvent.modifierFlags.contains(.option)
+                        )
+                    }
+                    .onEnded { value in
+                        let translation = value.translation
+                        draggingWindowID = nil
+                        draggingSourceIndex = nil
+                        dragTranslation = .zero
+                        liveReorderTargetIndex = nil
+                        onTabDragEnded?(
+                            model.paneID,
+                            tab.windowID,
+                            index,
+                            translation,
+                            NSEvent.mouseLocation,
+                            NSEvent.modifierFlags.contains(.option)
+                        )
+                    }
+            )
+    }
+
     private func tabPillFillColor(isActive: Bool) -> Color {
         if !isActive {
-            return Color.primary.opacity(0.08)
+            return ObsidianTheme.wellBackground(for: colorScheme).opacity(0.55)
         }
+        let card = ObsidianTheme.cardBackground(for: colorScheme)
         switch model.visualStyle.tabTintMode {
-        case .neutral: return Color.primary.opacity(0.20)
-        case .accent: return Color.accentColor.opacity(0.26)
+        case .neutral: return card
+        case .accent: return ObsidianTheme.elevatedBackground(for: colorScheme)
         }
     }
 
     private func tabPillBorderColor(isActive: Bool) -> Color {
         if !isActive {
-            return Color.white.opacity(0.14)
+            return ObsidianTheme.border(for: colorScheme).opacity(0.65)
         }
         switch model.visualStyle.tabTintMode {
-        case .neutral: return Color.primary.opacity(0.45)
-        case .accent: return Color.accentColor.opacity(0.55)
+        case .neutral: return ObsidianTheme.strongBorder(for: colorScheme)
+        case .accent: return ObsidianTheme.primaryAccent(for: colorScheme)
         }
     }
 
@@ -1339,12 +1503,13 @@ public struct PresetPaneTabOverlayView: View {
             ? nil
             : (isCompressedHorizontal ? nil : (model.visualStyle.tabWidthStyle == .narrow ? 136 : nil))
         let textColor = BentoTabBarVisualStyle.swiftUIColor(
-            for: tab.isActive ? model.visualStyle.activeTextColor : model.visualStyle.inactiveTextColor
+            for: tab.isActive ? model.visualStyle.activeTextColor : model.visualStyle.inactiveTextColor,
+            colorScheme: colorScheme
         )
-        let chipContent = HStack(spacing: isVerticalRail ? 6 : 4) {
+        let chipCard = HStack(spacing: isVerticalRail ? 6 : 4) {
             if isVerticalRail {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(tab.isActive ? Color.accentColor : Color.clear)
+                    .fill(tab.isActive ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.clear)
                     .frame(width: 3, height: 14)
             }
             Button {
@@ -1386,25 +1551,31 @@ public struct PresetPaneTabOverlayView: View {
             .buttonStyle(.plain)
 
             if tab.sharedStageCount > 1 && showsDetachButton {
-                Button {
-                    onShowInStages?(tab.windowID)
-                } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: "square.on.square")
-                            .font(.system(size: 8, weight: .semibold))
-                        Text("\(tab.sharedStageCount)")
+                if showsDetachButton {
+                    Button {
+                        onShowInStages?(tab.windowID)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: "square.on.square")
+                                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                            Text("\(tab.sharedStageCount)")
+                        }
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(
+                            ObsidianTheme.primaryAccent(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.12),
+                            in: RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                        )
                     }
-                    .font(.system(size: 9 * labelScale, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.string("window_stages.shared_badge_tooltip", language: model.language))
+                    .compactHoverTooltip(
+                        L10n.string("window_stages.shared_badge_tooltip", language: model.language),
+                        placement: tooltipPlacement
+                    )
                 }
-                .buttonStyle(.plain)
-                .compactHoverTooltip(
-                    L10n.string("window_stages.shared_badge_tooltip", language: model.language),
-                    placement: tooltipPlacement
-                )
             }
 
             if isVerticalRail {
@@ -1428,30 +1599,30 @@ public struct PresetPaneTabOverlayView: View {
         )
         .frame(maxWidth: isVerticalRail ? .infinity : nil, alignment: .leading)
         .background(
-            Group {
-                if isVerticalRail {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(tabPillFillColor(isActive: tab.isActive))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(
-                                    tabPillBorderColor(isActive: tab.isActive),
-                                    lineWidth: 0.75
-                                )
-                        )
-                } else {
-                    Capsule(style: .continuous)
-                        .fill(tabPillFillColor(isActive: tab.isActive))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    tabPillBorderColor(isActive: tab.isActive),
-                                    lineWidth: 0.75
-                                )
-                        )
-                }
-            }
+            RoundedRectangle(
+                cornerRadius: isVerticalRail ? ObsidianTheme.cardCornerRadius : ObsidianTheme.tabCornerRadius,
+                style: .continuous
+            )
+            .fill(tabPillFillColor(isActive: tab.isActive))
+            .overlay(
+                RoundedRectangle(
+                    cornerRadius: isVerticalRail ? ObsidianTheme.cardCornerRadius : ObsidianTheme.tabCornerRadius,
+                    style: .continuous
+                )
+                .strokeBorder(
+                    tabPillBorderColor(isActive: tab.isActive),
+                    lineWidth: ObsidianTheme.borderWidth
+                )
+            )
         )
+        .overlay(alignment: .bottom) {
+            if !isVerticalRail && tab.isActive {
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(ObsidianTheme.primaryAccent(for: colorScheme))
+                    .frame(height: 1.5)
+                    .padding(.horizontal, 6)
+            }
+        }
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -1463,38 +1634,14 @@ public struct PresetPaneTabOverlayView: View {
                 )
             }
         )
-        .offset(
-            x: !isVerticalRail && draggingWindowID == tab.windowID ? dragTranslation.width : 0,
-            y: isVerticalRail && draggingWindowID == tab.windowID ? dragTranslation.height : 0
-        )
-        .opacity(draggingWindowID == tab.windowID ? 0.85 : 1.0)
-        .zIndex(draggingWindowID == tab.windowID ? 10 : 0)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                .onChanged { value in
-                    draggingWindowID = tab.windowID
-                    dragTranslation = value.translation
-                    onTabDragChanged?(
-                        model.paneID,
-                        tab.windowID,
-                        NSEvent.mouseLocation,
-                        NSEvent.modifierFlags.contains(.option)
-                    )
-                }
-                .onEnded { value in
-                    let translation = value.translation
-                    draggingWindowID = nil
-                    dragTranslation = .zero
-                    onTabDragEnded?(
-                        model.paneID,
-                        tab.windowID,
-                        index,
-                        translation,
-                        NSEvent.mouseLocation,
-                        NSEvent.modifierFlags.contains(.option)
-                    )
-                }
-        )
+        let chipContent = withChromeTabReorderBehavior(
+            tab: tab,
+            index: index,
+            defaultSpan: isVerticalRail ? (28 * labelScale) : (allocatedWidth ?? 96),
+            spacing: isVerticalRail ? 4 : (horizontalMetrics?.spacing ?? 5)
+        ) {
+            chipCard
+        }
         .contextMenu {
             tabContextMenuItems(tab, index: index)
         }
@@ -1540,7 +1687,14 @@ public struct PresetPaneTabOverlayView: View {
                     .frame(width: 82)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.06)))
+                    .background(
+                        RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                            .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                    .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                            )
+                    )
                     .focused($isLauncherSearchFocused)
                     .onChange(of: isLauncherSearchFocused) { _, focused in
                         if focused {
@@ -1564,11 +1718,11 @@ public struct PresetPaneTabOverlayView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.primary.opacity(0.09))
+                        RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                            .fill(ObsidianTheme.cardBackground(for: colorScheme))
                             .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                    .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
                             )
                     )
                 }
@@ -1598,10 +1752,10 @@ public struct PresetPaneTabOverlayView: View {
 
     private var highlightBorderColor: Color {
         switch model.dropHighlight {
-        case .mergeTab: return .accentColor
-        case .optionSwap: return .orange
-        case .splitPane: return .green
-        case .splitRejectedLocked: return .red
+        case .mergeTab: return ObsidianTheme.primaryAccent(for: colorScheme)
+        case .optionSwap: return ObsidianTheme.warning(for: colorScheme)
+        case .splitPane: return ObsidianTheme.primaryAccent(for: colorScheme)
+        case .splitRejectedLocked: return ObsidianTheme.destructive(for: colorScheme)
         case .none: return .clear
         }
     }
@@ -1700,12 +1854,13 @@ private struct DetachTabButtonView: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "arrow.up.right.square")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
                 .foregroundStyle(isHovering ? .primary : .secondary)
-                .frame(width: 16, height: 16)
+                .frame(width: 20, height: 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(helpText)
         .onHover { hovering in
             isHovering = hovering
         }
@@ -1882,6 +2037,7 @@ private struct PaneZoomHoverMenuView: View {
 }
 
 private struct ZoomMenuTileButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     let caption: String?
     let helpText: String
     let normalizedRects: [CGRect]
@@ -1890,22 +2046,23 @@ private struct ZoomMenuTileButton: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         Button(action: action) {
             VStack(spacing: 3) {
                 GeometryReader { proxy in
                     ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
                             .fill(Color.primary.opacity(isHovered ? 0.10 : 0.05))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
                                     .strokeBorder(
-                                        isHovered ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.22),
+                                        isHovered ? accent.opacity(0.65) : Color.primary.opacity(0.22),
                                         lineWidth: 0.9
                                     )
                             )
                         ForEach(Array(normalizedRects.enumerated()), id: \.offset) { _, norm in
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(isHovered ? Color.accentColor : Color.primary.opacity(0.45))
+                                .fill(isHovered ? accent : Color.primary.opacity(0.45))
                                 .frame(
                                     width: max(4, proxy.size.width * norm.width),
                                     height: max(4, proxy.size.height * norm.height)
@@ -1921,7 +2078,7 @@ private struct ZoomMenuTileButton: View {
 
                 if let caption {
                     Text(caption)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .medium))
                         .foregroundStyle(isEnabled ? .primary : .tertiary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -1930,14 +2087,15 @@ private struct ZoomMenuTileButton: View {
             .padding(3)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered ? Color.accentColor.opacity(0.14) : Color.clear)
+                RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                    .fill(isHovered ? accent.opacity(0.14) : Color.clear)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1.0 : 0.45)
+        .accessibilityLabel(helpText)
         .compactHoverTooltip(helpText, placement: .bottom)
         .onHover { hovering in
             isHovered = hovering
@@ -1946,6 +2104,7 @@ private struct ZoomMenuTileButton: View {
 }
 
 private struct ZoomMenuActionRowButton: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let systemImage: String
     let isEnabled: Bool
@@ -1953,11 +2112,12 @@ private struct ZoomMenuActionRowButton: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: systemImage)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(isEnabled ? (isHovered ? Color.accentColor : Color.secondary) : Color.secondary.opacity(0.45))
+                    .foregroundStyle(isEnabled ? (isHovered ? accent : Color.secondary) : Color.secondary.opacity(0.45))
                     .frame(width: 14)
                 Text(title)
                     .font(.caption.weight(.medium))
@@ -1968,13 +2128,14 @@ private struct ZoomMenuActionRowButton: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered && isEnabled ? Color.accentColor.opacity(0.16) : Color.clear)
+                RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                    .fill(isHovered && isEnabled ? accent.opacity(0.16) : Color.clear)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
+        .accessibilityLabel(title)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -2092,7 +2253,9 @@ public final class PresetPaneTabOverlayController {
     public var onToggleNativeFullscreen: (@MainActor (WindowID) -> Void)?
     public var onSelectPreset: (@MainActor (UUID) -> Void)?
     public var onSelectCanvasBounds: (@MainActor (UUID, PersistedRect) -> Void)?
+    public var onContainerDragChanged: (@MainActor (UUID, CGSize) -> Void)?
     public var onContainerDragEnded: (@MainActor (UUID, CGSize) -> Void)?
+    public var onContainerDoubleClick: (@MainActor (UUID) -> Void)?
     public var onQuitApp: (@MainActor (WindowID, Bool) -> Void)?
     public var onReflowAsGrid: (@MainActor () -> Void)?
     public var onRaiseFloats: (@MainActor () -> Void)?
@@ -2109,6 +2272,7 @@ public final class PresetPaneTabOverlayController {
     public var tabBarDisplayMode: BentoTabBarDisplayMode = .iconAndTitle
     public var hideSingleWindowTabBar: Bool = false
     public var autoHideTabBar: Bool = false
+    public var forceRevealTabBarsForDrag: Bool = false
     public var showEmptyPaneCloseButton: Bool = true
     public var visualStyle: BentoTabBarVisualStyle = .default
     public var language: AppLanguage = .english
@@ -2272,7 +2436,7 @@ public final class PresetPaneTabOverlayController {
 
         // 2. Determine which panes should show their floating tab strip vs auto-hide edge handle (#9).
         let candidatePanes = layout.panes.filter { pane in
-            if hideSingleWindowTabBar && pane.runtime.windowIDs.count == 1 && dropHighlights[pane.id] == nil {
+            if !forceRevealTabBarsForDrag && hideSingleWindowTabBar && pane.runtime.windowIDs.count == 1 && dropHighlights[pane.id] == nil {
                 return false
             }
             return true
@@ -2281,7 +2445,7 @@ public final class PresetPaneTabOverlayController {
         var visibleBarPanes: [BentoSolvedPane] = []
         var handleOnlyPanes: [BentoSolvedPane] = []
         for pane in candidatePanes {
-            if autoHideTabBar {
+            if autoHideTabBar && !forceRevealTabBarsForDrag {
                 let isRevealed = revealedAutoHidePaneID == pane.id
                     || pinnedOpenAutoHidePaneIDs.contains(pane.id)
                     || activeLauncherPopoverPaneIDs.contains(pane.id)
@@ -2418,7 +2582,13 @@ public final class PresetPaneTabOverlayController {
     }
 
     public func clearAllDropHighlights() {
+        let wasForcedReveal = forceRevealTabBarsForDrag
+        forceRevealTabBarsForDrag = false
+        let hadHighlights = !dropHighlights.isEmpty
         clearDropHighlights(except: nil)
+        if wasForcedReveal && !hadHighlights {
+            refreshLastLayoutIfNeeded()
+        }
     }
 
     public static func resolveStripFrame(
@@ -3187,8 +3357,9 @@ public final class PresetPaneTabOverlayController {
         } else {
             let created = LiquidGlassPanel(
                 contentRect: anchorFrame,
-                cornerRadius: 12,
-                glassStyle: .regular,
+                cornerRadius: ObsidianTheme.panelCornerRadius,
+                glassStyle: .hud,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.ignoresMouseEvents = false
@@ -3227,6 +3398,62 @@ public final class PresetPaneTabOverlayController {
         CGPoint(x: appKitPoint.x, y: primaryDisplayHeight - appKitPoint.y)
     }
 
+    /// Computes the Chrome-style intra-strip destination index using measured tab chip midpoints
+    /// when available, falling back to fixed stride steps when headless frames are unavailable.
+    public static func computeReorderTargetIndex(
+        sourceIndex: Int,
+        tabs: [PresetPaneTabItemModel],
+        chipFrames: [WindowID: CGRect],
+        delta: CGFloat,
+        isVertical: Bool
+    ) -> Int {
+        guard tabs.count > 1, tabs.indices.contains(sourceIndex) else {
+            return sourceIndex
+        }
+        let axisMin: (CGRect) -> CGFloat = { rect in isVertical ? rect.minY : rect.minX }
+        let axisMax: (CGRect) -> CGFloat = { rect in isVertical ? rect.maxY : rect.maxX }
+        let axisMid: (CGRect) -> CGFloat = { rect in isVertical ? rect.midY : rect.midX }
+        let sourceID = tabs[sourceIndex].windowID
+        let measuredOthers = tabs.indices.filter { $0 != sourceIndex && chipFrames[tabs[$0].windowID] != nil }
+        if let sourceRect = chipFrames[sourceID], !measuredOthers.isEmpty {
+            if delta < 0 {
+                let draggedLeading = axisMin(sourceRect) + delta
+                if let earlier = measuredOthers.first(where: { idx in
+                    idx < sourceIndex && draggedLeading < axisMid(chipFrames[tabs[idx].windowID]!)
+                }) {
+                    return earlier
+                }
+            }
+            if delta > 0 {
+                let draggedTrailing = axisMax(sourceRect) + delta
+                if let later = measuredOthers.last(where: { idx in
+                    idx > sourceIndex && draggedTrailing > axisMid(chipFrames[tabs[idx].windowID]!)
+                }) {
+                    return later
+                }
+            }
+            return sourceIndex
+        }
+        guard abs(delta) >= 28 else {
+            return sourceIndex
+        }
+        let rawSteps = Int((delta / 72.0).rounded())
+        let nonZeroSteps = rawSteps != 0 ? rawSteps : (delta > 0 ? 1 : -1)
+        return min(max(0, sourceIndex + nonZeroSteps), tabs.count - 1)
+    }
+
+    private func isPointInsideTabReorderStrip(_ cgPoint: CGPoint, forPane paneID: UUID) -> Bool {
+        guard let model = activeModels[paneID], !model.tabs.isEmpty else {
+            return false
+        }
+        // Align strip tolerance with `perpDrift <= 28` in `PresetPaneTabOverlayView` so
+        // intra-strip Chrome-style dragging never flashes frosted drop overlays prematurely.
+        let isVertical = (model.placement == .left || model.placement == .right)
+        return model.cgTabBarFrame
+            .insetBy(dx: isVertical ? -28 : -16, dy: isVertical ? -16 : -28)
+            .contains(cgPoint)
+    }
+
     public func handleTabDragChanged(
         sourcePaneID: UUID,
         windowID: WindowID,
@@ -3234,11 +3461,16 @@ public final class PresetPaneTabOverlayController {
         optionPressed: Bool
     ) {
         setAutoHidePinnedOpen(true, forPane: sourcePaneID)
+        let cgPoint = cgPoint(fromAppKitPoint: globalAppKitPoint)
+        if isPointInsideTabReorderStrip(cgPoint, forPane: sourcePaneID) {
+            clearAllDropHighlights()
+            onTabDualDragCancel?()
+            return
+        }
         if let onTabDualDragChanged {
             onTabDualDragChanged(sourcePaneID, windowID, globalAppKitPoint, optionPressed)
             return
         }
-        let cgPoint = cgPoint(fromAppKitPoint: globalAppKitPoint)
         let targetPaneID = paneID(containingCGPoint: cgPoint)
         for existingPaneID in Array(dropHighlights.keys) where existingPaneID != targetPaneID {
             setDropHighlight(nil, forPane: existingPaneID)
@@ -3259,20 +3491,26 @@ public final class PresetPaneTabOverlayController {
         setAutoHidePinnedOpen(false, forPane: sourcePaneID)
         clearAllDropHighlights()
         let cgPoint = cgPoint(fromAppKitPoint: globalAppKitPoint)
-        let isInsideSourceStrip = activeModels[sourcePaneID]?.cgTabBarFrame.insetBy(dx: -8, dy: -8).contains(cgPoint) ?? false
         let sourcePlacement = lastPlacementByPaneID[sourcePaneID] ?? tabBarPlacement
-        if isInsideSourceStrip, let tabs = activeModels[sourcePaneID]?.tabs, tabs.count > 1 {
-            let delta = (sourcePlacement == .left || sourcePlacement == .right) ? translation.height : translation.width
-            if abs(delta) >= 28 {
-                let rawSteps = Int((delta / 72.0).rounded())
-                let nonZeroSteps = rawSteps != 0 ? rawSteps : (delta > 0 ? 1 : -1)
-                let targetIndex = min(max(0, sourceIndex + nonZeroSteps), tabs.count - 1)
+        let isVertical = (sourcePlacement == .left || sourcePlacement == .right)
+        let delta = isVertical ? translation.height : translation.width
+        let chipFrames = liveTabChipSnapshotsByPaneID[sourcePaneID]?.frames ?? [:]
+        if isPointInsideTabReorderStrip(cgPoint, forPane: sourcePaneID),
+           let tabs = activeModels[sourcePaneID]?.tabs {
+            onTabDualDragCancel?()
+            if tabs.count > 1 {
+                let targetIndex = Self.computeReorderTargetIndex(
+                    sourceIndex: sourceIndex,
+                    tabs: tabs,
+                    chipFrames: chipFrames,
+                    delta: delta,
+                    isVertical: isVertical
+                )
                 if targetIndex != sourceIndex {
-                    onTabDualDragCancel?()
                     triggerReorderTab(paneID: sourcePaneID, windowID: windowID, toIndex: targetIndex)
-                    return
                 }
             }
+            return
         }
         if let onTabDualDragEnded {
             onTabDualDragEnded(sourcePaneID, windowID, sourceIndex, translation, globalAppKitPoint, optionPressed)
@@ -3282,20 +3520,23 @@ public final class PresetPaneTabOverlayController {
             triggerTearOffTab(paneID: sourcePaneID, windowID: windowID)
             return
         }
-        if targetPaneID == sourcePaneID {
-            let tabCount = activeModels[sourcePaneID]?.tabs.count ?? 0
-            let delta = (sourcePlacement == .left || sourcePlacement == .right) ? translation.height : translation.width
-            guard tabCount > 1, abs(delta) >= 28 else { return }
-            let rawSteps = Int((delta / 72.0).rounded())
-            let nonZeroSteps = rawSteps != 0 ? rawSteps : (delta > 0 ? 1 : -1)
-            let targetIndex = min(max(0, sourceIndex + nonZeroSteps), tabCount - 1)
+        if targetPaneID == sourcePaneID, let tabs = activeModels[sourcePaneID]?.tabs, tabs.count > 1 {
+            let targetIndex = Self.computeReorderTargetIndex(
+                sourceIndex: sourceIndex,
+                tabs: tabs,
+                chipFrames: chipFrames,
+                delta: delta,
+                isVertical: isVertical
+            )
             if targetIndex != sourceIndex {
                 triggerReorderTab(paneID: sourcePaneID, windowID: windowID, toIndex: targetIndex)
             }
-        } else if optionPressed {
-            triggerOptionSwap(sourcePaneID: sourcePaneID, targetPaneID: targetPaneID)
-        } else {
-            triggerMergeDrop(windowID: windowID, fromPane: sourcePaneID, ontoPane: targetPaneID)
+        } else if targetPaneID != sourcePaneID {
+            if optionPressed {
+                triggerOptionSwap(sourcePaneID: sourcePaneID, targetPaneID: targetPaneID)
+            } else {
+                triggerMergeDrop(windowID: windowID, fromPane: sourcePaneID, ontoPane: targetPaneID)
+            }
         }
     }
 
@@ -3528,8 +3769,14 @@ public final class PresetPaneTabOverlayController {
             onSelectCanvasBounds: { [weak self] paneID, bounds in
                 self?.onSelectCanvasBounds?(paneID, bounds)
             },
+            onContainerDragChanged: { [weak self] paneID, translation in
+                self?.onContainerDragChanged?(paneID, translation)
+            },
             onContainerDragEnded: { [weak self] paneID, translation in
                 self?.onContainerDragEnded?(paneID, translation)
+            },
+            onContainerDoubleClick: { [weak self] paneID in
+                self?.onContainerDoubleClick?(paneID)
             },
             onQuitApp: { [weak self] windowID, relaunch in
                 self?.triggerQuitApp(windowID, relaunch: relaunch)
@@ -3646,8 +3893,9 @@ public final class PresetPaneTabOverlayController {
         } else {
             let created = PresetPaneTabPanel(
                 contentRect: model.appKitTabBarFrame,
-                cornerRadius: 8,
-                glassStyle: .regular,
+                cornerRadius: ObsidianTheme.cardCornerRadius,
+                glassStyle: .hud,
+                tintColor: ObsidianTheme.panelTintNSColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.allowsKeyFocus = allowKeyFocus
@@ -3675,9 +3923,21 @@ public final class PresetPaneTabOverlayController {
     private func orderTabPanel(_ panel: LiquidGlassPanel, for model: PresetPaneTabOverlayModel) {
         if !model.tabs.isEmpty,
            let targetWID = (model.tabs.first(where: \.isActive) ?? model.tabs.first)?.windowID {
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
             panel.order(.above, relativeTo: Int(targetWID.rawValue))
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
         } else if let placeholder = emptyPlaceholderPanels[model.paneID] {
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
             panel.order(.above, relativeTo: placeholder.windowNumber)
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            }
         } else {
             panel.orderFrontRegardless()
         }
@@ -3693,7 +3953,13 @@ public final class PresetPaneTabOverlayController {
         }
         for (paneID, handlePanel) in autoHideHandlePanels {
             if let pane = solvedPanesByID[paneID], let activeWID = pane.activeWindowID {
+                if !handlePanel.isVisible {
+                    handlePanel.orderFrontRegardless()
+                }
                 handlePanel.order(.above, relativeTo: Int(activeWID.rawValue))
+                if !handlePanel.isVisible {
+                    handlePanel.orderFrontRegardless()
+                }
             } else {
                 handlePanel.orderFrontRegardless()
             }
@@ -3713,7 +3979,13 @@ public final class PresetPaneTabOverlayController {
         }
         for (paneID, handlePanel) in autoHideHandlePanels {
             guard let pane = solvedPanesByID[paneID], pane.activeWindowID == windowID else { continue }
+            if !handlePanel.isVisible {
+                handlePanel.orderFrontRegardless()
+            }
             handlePanel.order(.above, relativeTo: Int(windowID.rawValue))
+            if !handlePanel.isVisible {
+                handlePanel.orderFrontRegardless()
+            }
             return
         }
     }

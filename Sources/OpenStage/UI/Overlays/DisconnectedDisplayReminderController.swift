@@ -189,6 +189,7 @@ public final class DisconnectedDisplayReminderController {
 }
 
 private struct DisconnectedDisplayReminderView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let records: [KnownDisplayRecord]
     let heldCountsByKey: [String: Int]
     let language: AppLanguage
@@ -200,8 +201,8 @@ private struct DisconnectedDisplayReminderView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "display.trianglebadge.exclamationmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.orange)
+                    .font(.system(size: ObsidianTheme.hudTitleFontSize, weight: .semibold))
+                    .foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.string("monitors.reminder.title", language: language))
                         .font(.system(size: 13, weight: .semibold))

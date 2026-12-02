@@ -47,6 +47,7 @@ private enum SwitcherAppIconCache {
 public struct SwitcherView: View {
     @Bindable public var viewModel: SwitcherViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFieldFocused: Bool
     @State private var isSearchTextFieldMounted: Bool = false
     @State private var languageRevision: UInt64 = 0
@@ -56,12 +57,14 @@ public struct SwitcherView: View {
         self.viewModel = viewModel
     }
 
-    private var adaptiveTintColor: Color {
+    private var adaptivePanelOpacity: Double {
         let clamped = min(max(0.0, viewModel.backgroundTint), 1.0)
-        let opacity = clamped * 0.65
-        return colorScheme == .dark
-            ? Color.black.opacity(opacity)
-            : Color.white.opacity(opacity)
+        let base = colorScheme == .dark ? 0.86 : 0.90
+        return min(0.98, base + clamped * 0.12)
+    }
+
+    private var footerOverlayTint: Color {
+        ObsidianTheme.primaryAccent(for: colorScheme)
     }
 
     public var body: some View {
@@ -112,21 +115,13 @@ public struct SwitcherView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(adaptiveTintColor)
-                .allowsHitTesting(false)
-        )
+        .tint(footerOverlayTint)
+        .obsidianPanelChrome(cornerRadius: ObsidianTheme.panelCornerRadius, opacity: adaptivePanelOpacity)
         .onContinuousHover { phase in
             if case .active = phase {
                 viewModel.controller?.handlePointerMoved(globalAppKitPoint: NSEvent.mouseLocation)
             }
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        )
         .onAppear {
             if viewModel.isInteractiveMode {
                 focusSearchFieldAndMoveCaretToEndIfNeeded()
@@ -165,7 +160,7 @@ public struct SwitcherView: View {
             onBringToActiveStage: { viewModel.bringSelectedWindowToActiveStage() },
             onToggleKeepOpen: { viewModel.toggleKeepOpenPinned() }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous))
     }
 
     private var headerToolbar: some View {
@@ -222,11 +217,16 @@ public struct SwitcherView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                    .fill(ObsidianTheme.wellBackground(for: colorScheme))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                (viewModel.isInteractiveMode && isSearchFieldFocused)
+                                    ? ObsidianTheme.primaryAccent(for: colorScheme)
+                                    : ObsidianTheme.border(for: colorScheme),
+                                lineWidth: (viewModel.isInteractiveMode && isSearchFieldFocused) ? 1.25 : ObsidianTheme.borderWidth
+                            )
                     )
             )
             .contentShape(Rectangle())
@@ -297,10 +297,11 @@ public struct SwitcherView: View {
                 }
             } label: {
                 Image(systemName: "arrow.up.arrow.down.circle")
-                    .font(.system(size: 16))
+                    .font(.system(size: ObsidianTheme.hudTitleFontSize))
             }
             .menuStyle(.borderlessButton)
-            .frame(width: 28)
+            .frame(width: 28, height: 28)
+            .accessibilityLabel(L10n.string("settings.switcher.sort_order", fallback: "Sort Order"))
             .compactHoverTooltip(
                 L10n.string("settings.switcher.sort_order", fallback: "Sort Order"),
                 placement: .bottom
@@ -447,17 +448,18 @@ public struct SwitcherView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                .animation(.spring(response: 0.22, dampingFraction: 0.84), value: viewModel.selectedItemKey)
-                .animation(.spring(response: 0.22, dampingFraction: 0.84), value: viewModel.selectedAppBundleID)
+                .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: viewModel.selectedItemKey)
+                .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: viewModel.selectedAppBundleID)
             }
             .scrollIndicators(.automatic)
             .onChange(of: viewModel.keyboardSelectionGeneration) { _, _ in
+                let scrollAnimation = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
                 if let key = viewModel.selectedItemKey {
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(scrollAnimation) {
                         proxy.scrollTo(key, anchor: .center)
                     }
                 } else if let appID = viewModel.selectedAppBundleID {
-                    withAnimation(.easeOut(duration: 0.12)) {
+                    withAnimation(scrollAnimation) {
                         proxy.scrollTo("app:\(appID)", anchor: .center)
                     }
                 }
@@ -572,6 +574,9 @@ public struct SwitcherView: View {
 }
 
 private struct SwitcherSelectableChromeModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let cornerRadius: CGFloat
     let isSelected: Bool
     let isHovered: Bool
@@ -590,45 +595,51 @@ private struct SwitcherSelectableChromeModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let baseFillOpacity = isHovered ? hoverFillOpacity : idleFillOpacity
-        let baseBorderOpacity = isHovered ? hoverBorderOpacity : idleBorderOpacity
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let baseFill = isHovered
+            ? ObsidianTheme.elevatedBackground(for: colorScheme)
+            : ObsidianTheme.cardBackground(for: colorScheme)
+        let baseBorder = isHovered
+            ? ObsidianTheme.strongBorder(for: colorScheme)
+            : ObsidianTheme.border(for: colorScheme)
         let shadowColor: Color = isSelected
-            ? Color.accentColor.opacity(selectedShadowOpacity)
-            : Color.black.opacity(isHovered ? 0.14 : idleShadowOpacity)
+            ? accent.opacity(selectedShadowOpacity)
+            : Color.black.opacity(isHovered ? 0.18 : idleShadowOpacity)
         let shadowRadius: CGFloat = isSelected
-            ? selectedShadowRadius
-            : (isHovered ? hoverShadowRadius : idleShadowRadius)
-        let shadowY: CGFloat = (isSelected || isHovered) ? 2 : (idleShadowRadius > 0 ? 1 : 0)
-        let scaleValue: CGFloat = applyHoverScale
-            ? (isSelected ? 1.015 : (isHovered ? 1.008 : 1.0))
+            ? min(selectedShadowRadius, 5)
+            : (isHovered ? min(hoverShadowRadius, 3) : idleShadowRadius)
+        let shadowY: CGFloat = (isSelected || isHovered) ? 1 : (idleShadowRadius > 0 ? 1 : 0)
+        let scaleValue: CGFloat = (applyHoverScale && !reduceMotion)
+            ? (isSelected ? 1.01 : (isHovered ? 1.005 : 1.0))
             : 1.0
+        let transition = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
 
         return content
-            .background(shape.fill(Color.primary.opacity(baseFillOpacity)))
-            .background(selectionFillLayer(shape: shape))
-            .overlay(shape.strokeBorder(Color.white.opacity(baseBorderOpacity), lineWidth: 0.75))
-            .overlay(selectionBorderLayer(shape: shape))
+            .background(shape.fill(baseFill))
+            .background(selectionFillLayer(shape: shape, accent: accent))
+            .overlay(shape.strokeBorder(baseBorder, lineWidth: ObsidianTheme.borderWidth))
+            .overlay(selectionBorderLayer(shape: shape, accent: accent))
             .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
             .scaleEffect(scaleValue)
             .contentShape(shape)
-            .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.85), value: isHovered)
-            .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.85), value: isSelected)
+            .animation(transition, value: isHovered)
+            .animation(transition, value: isSelected)
     }
 
     @ViewBuilder
-    private func selectionFillLayer(shape: RoundedRectangle) -> some View {
+    private func selectionFillLayer(shape: RoundedRectangle, accent: Color) -> some View {
         if isSelected {
             shape
-                .fill(Color.accentColor.opacity(0.24))
+                .fill(accent.opacity(colorScheme == .dark ? 0.18 : 0.12))
                 .matchedGeometryEffect(id: "switcherSelectionFill", in: selectionNamespace)
         }
     }
 
     @ViewBuilder
-    private func selectionBorderLayer(shape: RoundedRectangle) -> some View {
+    private func selectionBorderLayer(shape: RoundedRectangle, accent: Color) -> some View {
         if isSelected {
             shape
-                .strokeBorder(Color.accentColor, lineWidth: selectedBorderWidth)
+                .strokeBorder(accent, lineWidth: selectedBorderWidth)
                 .matchedGeometryEffect(id: "switcherSelectionBorder", in: selectionNamespace)
         }
     }
@@ -651,7 +662,7 @@ private struct SwitcherGridCardView: View {
                 SwitcherThumbnailView(item: item, thumbnail: thumbnail, iconSize: 34)
                     .frame(height: 108)
                     .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous))
 
                 if item.needsAttention {
                     GlassStatusBadge(
@@ -694,17 +705,17 @@ private struct SwitcherGridCardView: View {
         .padding(8)
         .modifier(
             SwitcherSelectableChromeModifier(
-                cornerRadius: 12,
+                cornerRadius: ObsidianTheme.cardCornerRadius,
                 isSelected: isSelected,
                 isHovered: isHovered,
                 idleFillOpacity: 0.06,
                 hoverFillOpacity: 0.10,
                 idleBorderOpacity: 0.12,
                 hoverBorderOpacity: 0.22,
-                selectedBorderWidth: 2,
+                selectedBorderWidth: ObsidianTheme.activeBorderWidth,
                 selectedShadowOpacity: 0.28,
-                selectedShadowRadius: 8,
-                hoverShadowRadius: 5,
+                selectedShadowRadius: 5,
+                hoverShadowRadius: 3,
                 idleShadowOpacity: 0.05,
                 idleShadowRadius: 2,
                 applyHoverScale: true,
@@ -794,16 +805,16 @@ private struct SwitcherListRowView: View {
         .padding(.vertical, 7)
         .modifier(
             SwitcherSelectableChromeModifier(
-                cornerRadius: 10,
+                cornerRadius: ObsidianTheme.tabCornerRadius,
                 isSelected: isSelected,
                 isHovered: isHovered,
                 idleFillOpacity: 0.05,
                 hoverFillOpacity: 0.09,
                 idleBorderOpacity: 0.10,
                 hoverBorderOpacity: 0.20,
-                selectedBorderWidth: 1.5,
+                selectedBorderWidth: ObsidianTheme.activeBorderWidth,
                 selectedShadowOpacity: 0.24,
-                selectedShadowRadius: 6,
+                selectedShadowRadius: 5,
                 hoverShadowRadius: 0,
                 idleShadowOpacity: 0,
                 idleShadowRadius: 0,
@@ -820,6 +831,7 @@ private struct SwitcherListRowView: View {
 }
 
 private struct SwitcherAppRowView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let app: SwitcherAppItem
     let isSelected: Bool
     let selectionNamespace: Namespace.ID
@@ -851,16 +863,16 @@ private struct SwitcherAppRowView: View {
                 L10n.string("switcher.action.launch", fallback: "Launch"),
                 systemImage: "arrow.up.forward.app"
             )
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .font(.caption2.weight(.semibold).monospaced())
+                .foregroundStyle(isSelected ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.secondaryText(for: colorScheme))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.07))
+                    RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                        .fill(isSelected ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(colorScheme == .dark ? 0.18 : 0.12) : ObsidianTheme.wellBackground(for: colorScheme))
                         .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                                .strokeBorder(isSelected ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.65) : ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
                         )
                 )
         }
@@ -868,16 +880,16 @@ private struct SwitcherAppRowView: View {
         .padding(.vertical, 7)
         .modifier(
             SwitcherSelectableChromeModifier(
-                cornerRadius: 10,
+                cornerRadius: ObsidianTheme.tabCornerRadius,
                 isSelected: isSelected,
                 isHovered: isHovered,
                 idleFillOpacity: 0.05,
                 hoverFillOpacity: 0.09,
                 idleBorderOpacity: 0.10,
                 hoverBorderOpacity: 0.20,
-                selectedBorderWidth: 1.5,
+                selectedBorderWidth: ObsidianTheme.activeBorderWidth,
                 selectedShadowOpacity: 0.24,
-                selectedShadowRadius: 6,
+                selectedShadowRadius: 5,
                 hoverShadowRadius: 0,
                 idleShadowOpacity: 0,
                 idleShadowRadius: 0,

@@ -744,6 +744,7 @@ public struct SnapWheelSectorRecord: Codable, Sendable, Equatable {
     public var iconName: String?
     public var actionIdentifier: String
     public var subItems: [SnapWheelSectorRecord]
+    public var localizationKeyOverride: String?
 
     public init(
         id: UUID = UUID(),
@@ -751,7 +752,8 @@ public struct SnapWheelSectorRecord: Codable, Sendable, Equatable {
         label: String,
         iconName: String? = nil,
         actionIdentifier: String,
-        subItems: [SnapWheelSectorRecord] = []
+        subItems: [SnapWheelSectorRecord] = [],
+        localizationKeyOverride: String? = nil
     ) {
         self.id = id
         self.orderIndex = orderIndex
@@ -759,6 +761,7 @@ public struct SnapWheelSectorRecord: Codable, Sendable, Equatable {
         self.iconName = iconName
         self.actionIdentifier = actionIdentifier
         self.subItems = subItems
+        self.localizationKeyOverride = localizationKeyOverride
     }
 }
 

@@ -60,6 +60,8 @@ struct Round6UXPolishTests {
             "Stage 1",
             "Stage 2",
             "More Actions",
+            "Proportions",
+            "Layout & Presets",
             "Window Modes"
         ]
 

@@ -386,7 +386,8 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             label: record.label,
             iconName: record.iconName,
             action: parsedAction,
-            subItems: sortedSubs
+            subItems: sortedSubs,
+            localizationKeyOverride: record.localizationKeyOverride
         )
     }
 
@@ -402,7 +403,8 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             label: label,
             iconName: iconName,
             actionIdentifier: action.actionIdentifier,
-            subItems: mappedSubs
+            subItems: mappedSubs,
+            localizationKeyOverride: localizationKeyOverride
         )
     }
 
@@ -471,7 +473,7 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000000008"): ("snapwheel.sector.top_left", "Top Left"),
             // twoRingPreset outer sectors & sub-items
             uuid("000000000101"): ("snap_zone.maximize", "Maximize"),
-            uuid("000000000102"): ("snapwheel.sector.more_actions", "More Actions…"),
+            uuid("000000000102"): ("snapwheel.sector.proportions_menu", "Proportions…"),
             uuid("000000001021"): ("snap_zone.leftThird", "Left Third"),
             uuid("000000001022"): ("snap_zone.centerThird", "Center Third"),
             uuid("000000001023"): ("snap_zone.rightThird", "Right Third"),
@@ -485,7 +487,8 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000001031"): ("snapwheel.sector.prev_display", "Prev Display"),
             uuid("000000001032"): ("snapwheel.sector.minimize", "Minimize"),
             uuid("000000001033"): ("snapwheel.sector.close_window", "Close Window"),
-            uuid("000000000103"): ("snapwheel.sector.retile", "Retile"),
+            uuid("000000001034"): ("window_behavior.menu_item", "Window Behavior…"),
+            uuid("000000000103"): ("snapwheel.sector.window_menu", "Window…"),
             uuid("000000000104"): ("snapwheel.sector.move_to_stage_menu", "Move to Stage…"),
             uuid("000000001041"): ("snapwheel.sector.next_stage", "Next Stage"),
             uuid("000000001042"): ("snapwheel.sector.prev_stage", "Previous Stage"),
@@ -508,11 +511,12 @@ public struct SnapWheelSector: Identifiable, Codable, Sendable, Equatable, Hasha
             uuid("000000001072"): ("snapwheel.sector.save_workspace", "Save Workspace"),
             uuid("000000001073"): ("snapwheel.sector.stages_bar", "StageStrip"),
             uuid("000000001074"): ("snapwheel.sector.switcher", "Switcher"),
-            uuid("000000000108"): ("snapwheel.sector.window_modes_menu", "Window Modes…"),
+            uuid("000000000108"): ("snapwheel.sector.layout_presets_menu", "Layout & Presets…"),
             uuid("000000001081"): ("mode.native", "macOS Native"),
             uuid("000000001082"): ("mode.bento_box", "TileGrid"),
             uuid("000000001083"): ("mode.tabstack", "TabStack"),
             uuid("000000001084"): ("snapwheel.sector.cycle_mode", "Cycle Mode"),
+            uuid("000000001085"): ("snapwheel.sector.retile", "Retile"),
             // defaultPreset sectors & sub-items
             uuid("000000000001", prefix: "50000000-0000-4000-8000-"): ("snapwheel.sector.top_max", "Top / Max"),
             uuid("000000000101", prefix: "50000000-0000-4000-8000-"): ("snap_zone.maximize", "Maximize"),
@@ -954,18 +958,23 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
         "Maximize", "Almost Maximize", "Thirds", "Move to Stage",
         "Center", "Window Mode", "More Actions", "AI Staging"
     ]
+    fileprivate static let legacyV234OuterLabels = [
+        "Maximize", "More Actions…", "Retile", "Move to Stage…",
+        "Switch Stage…", "Open Settings", "Workspaces & AI…", "Window Modes…"
+    ]
 
-    /// Two concentric rings: inner ring of 8 primary snap zones and
-    /// outer ring of Maximize, More Actions…, Retile, Move to Stage…, Switch Stage…, Open Settings,
-    /// Workspaces & AI…, and Window Modes…. Index 0 is at 12 o'clock, clockwise.
+    /// Two orthogonal decks: inner 8-way geometric snap zones and
+    /// 8 non-overlapping outer action tiles (Maximize, Proportions…, Window…, Move to Stage…,
+    /// Switch Stage…, Layout & Presets…, Workspaces & AI…, Open Settings). Index 0 is top-left / 12 o'clock.
     public static var twoRingPreset: SnapWheelConfiguration {
-        func leaf(_ n: Int, _ label: String, _ icon: String?, _ action: SnapWheelActionTarget, order: Int) -> SnapWheelSector {
+        func leaf(_ n: Int, _ label: String, _ icon: String?, _ action: SnapWheelActionTarget, order: Int, l10nKey: String? = nil) -> SnapWheelSector {
             SnapWheelSector(
                 id: UUID(uuidString: String(format: "51000000-0000-4000-8000-%012d", n))!,
                 orderIndex: order,
                 label: label,
                 iconName: icon,
-                action: action
+                action: action,
+                localizationKeyOverride: l10nKey
             )
         }
         func snapLeaf(_ n: Int, _ label: String, _ zone: SnapZone, order: Int) -> SnapWheelSector {
@@ -988,26 +997,33 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
             SnapWheelSector(
                 id: UUID(uuidString: "51000000-0000-4000-8000-000000000102")!,
                 orderIndex: 1,
-                label: "More Actions…",
-                iconName: "ellipsis.circle",
+                label: "Proportions…",
+                iconName: "rectangle.split.3x1",
                 action: .submenuOnly,
                 subItems: [
                     snapLeaf(1021, "Left Third", .leftThird, order: 0),
                     snapLeaf(1022, "Center Third", .centerThird, order: 1),
                     snapLeaf(1023, "Right Third", .rightThird, order: 2),
                     snapLeaf(1024, "Left 2/3", .leftTwoThirds, order: 3),
-                    snapLeaf(1025, "Right 2/3", .rightTwoThirds, order: 4),
-                    snapLeaf(1026, "Almost Max", .almostMaximize, order: 5),
-                    snapLeaf(1027, "Center", .center, order: 6),
-                    leaf(1028, "Toggle Float", "macwindow.on.rectangle", .shortcut(.toggleWindowFloat), order: 7),
-                    leaf(1029, "Undo Layout", "arrow.uturn.backward", .shortcut(.undoLayout), order: 8),
-                    leaf(1030, "Next Display", "display", .shortcut(.moveWindowToNextDisplay), order: 9),
-                    leaf(1031, "Prev Display", "display.trianglebadge.exclamationmark", .shortcut(.moveWindowToPreviousDisplay), order: 10),
-                    leaf(1032, "Minimize", "minus.circle", .shortcut(.minimizeFocusedWindow), order: 11),
-                    leaf(1033, "Close Window", "xmark.circle", .shortcut(.closeFocusedWindow), order: 12)
+                    snapLeaf(1025, "Right 2/3", .rightTwoThirds, order: 4)
                 ]
             ),
-            leaf(103, "Retile", "arrow.triangle.2.circlepath", .shortcut(.retileStage), order: 2),
+            SnapWheelSector(
+                id: UUID(uuidString: "51000000-0000-4000-8000-000000000103")!,
+                orderIndex: 2,
+                label: "Window…",
+                iconName: "macwindow",
+                action: .submenuOnly,
+                subItems: [
+                    leaf(1028, "Toggle Float", "macwindow.on.rectangle", .shortcut(.toggleWindowFloat), order: 0),
+                    leaf(1034, "Window Behavior…", "slider.horizontal.3", .openWindowBehaviorPopover, order: 1, l10nKey: "window_behavior.menu_item"),
+                    leaf(1030, "Next Display", "display", .shortcut(.moveWindowToNextDisplay), order: 2),
+                    leaf(1031, "Prev Display", "display.trianglebadge.exclamationmark", .shortcut(.moveWindowToPreviousDisplay), order: 3),
+                    leaf(1029, "Undo Layout", "arrow.uturn.backward", .shortcut(.undoLayout), order: 4),
+                    leaf(1032, "Minimize", "minus.circle", .shortcut(.minimizeFocusedWindow), order: 5),
+                    leaf(1033, "Close Window", "xmark.circle", .shortcut(.closeFocusedWindow), order: 6)
+                ]
+            ),
             SnapWheelSector(
                 id: moveToStageSubmenuSectorID,
                 orderIndex: 3,
@@ -1040,7 +1056,20 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
                     leaf(1058, "New Stage", "plus.circle", .shortcut(.createStage), order: 7)
                 ]
             ),
-            leaf(106, "Open Settings", "gearshape", .shortcut(.openSettings), order: 5),
+            SnapWheelSector(
+                id: UUID(uuidString: "51000000-0000-4000-8000-000000000108")!,
+                orderIndex: 5,
+                label: "Layout & Presets…",
+                iconName: "rectangle.3.group",
+                action: .submenuOnly,
+                subItems: [
+                    leaf(1081, "macOS Native", "macwindow", .shortcut(.setModeNative), order: 0),
+                    leaf(1082, "TileGrid", "rectangle.grid.2x2", .shortcut(.setModeBentoBox), order: 1),
+                    leaf(1083, "TabStack", "rectangle.topthird.inset.filled", .shortcut(.setModeTabbedLayout), order: 2),
+                    leaf(1085, "Retile", "arrow.triangle.2.circlepath", .shortcut(.retileStage), order: 3),
+                    leaf(1084, "Cycle Mode", "arrow.2.circlepath", .shortcut(.cycleWindowMode), order: 4)
+                ]
+            ),
             SnapWheelSector(
                 id: UUID(uuidString: "51000000-0000-4000-8000-000000000107")!,
                 orderIndex: 6,
@@ -1054,19 +1083,7 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
                     leaf(1074, "Switcher", "rectangle.on.rectangle", .shortcut(.showSwitcher), order: 3)
                 ]
             ),
-            SnapWheelSector(
-                id: UUID(uuidString: "51000000-0000-4000-8000-000000000108")!,
-                orderIndex: 7,
-                label: "Window Modes…",
-                iconName: "rectangle.3.group",
-                action: .submenuOnly,
-                subItems: [
-                    leaf(1081, "macOS Native", "macwindow", .shortcut(.setModeNative), order: 0),
-                    leaf(1082, "TileGrid", "rectangle.grid.2x2", .shortcut(.setModeBentoBox), order: 1),
-                    leaf(1083, "TabStack", "rectangle.topthird.inset.filled", .shortcut(.setModeTabbedLayout), order: 2),
-                    leaf(1084, "Cycle Mode", "arrow.2.circlepath", .shortcut(.cycleWindowMode), order: 3)
-                ]
-            )
+            leaf(106, "Open Settings", "gearshape", .shortcut(.openSettings), order: 7)
         ]
 
         return SnapWheelConfiguration(
@@ -1435,7 +1452,8 @@ public final class SnapWheelConfigStore: @unchecked Sendable {
                     }
                 }
             } else if let target = legacyUpgradeTarget,
-                      loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyPre234OuterLabels {
+                      loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyPre234OuterLabels
+                          || loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyV234OuterLabels {
                 loaded.outerSectors = target.outerSectors
                 loaded.submenuBandWidth = target.submenuBandWidth
             }

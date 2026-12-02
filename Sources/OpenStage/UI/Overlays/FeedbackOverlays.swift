@@ -312,7 +312,7 @@ public final class WindowHighlightOverlayController {
     public func flash(
         cgFrame: CGRect,
         primaryDisplayHeight: CGFloat,
-        accentColor: Color = .accentColor,
+        accentColor: Color = ObsidianTheme.primaryAccent(for: .dark),
         duration: TimeInterval = 0.55
     ) {
         guard cgFrame.width > 10, cgFrame.height > 10 else { return }

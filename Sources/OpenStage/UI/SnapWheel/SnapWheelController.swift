@@ -1645,6 +1645,7 @@ public final class SnapWheelController {
     private func presentPanel(frame: CGRect, cornerRadius: CGFloat) {
         let isClassic = viewModel.configuration.stylePreset == .classic
         let glassStyle: SystemGlassStyle = isClassic ? .clear : .hud
+        let tintColor: NSColor? = isClassic ? nil : ObsidianTheme.panelTintNSColor
         let panel: LiquidGlassPanel
         let isFreshPanel: Bool
         if let existing = activePanel {
@@ -1655,6 +1656,7 @@ public final class SnapWheelController {
             panel.setFrame(frame, display: orderPanelsOnScreen)
             panel.glassView.cornerRadius = cornerRadius
             panel.glassView.glassStyle = glassStyle
+            panel.glassView.tintColor = tintColor
             panel.hasShadow = !isClassic
         } else {
             isFreshPanel = true
@@ -1662,6 +1664,7 @@ public final class SnapWheelController {
                 contentRect: frame,
                 cornerRadius: cornerRadius,
                 glassStyle: glassStyle,
+                tintColor: tintColor,
                 forceVisualEffectFallback: forceVisualEffectFallback
             )
             created.isReleasedWhenClosed = false

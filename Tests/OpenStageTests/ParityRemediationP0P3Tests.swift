@@ -1648,7 +1648,7 @@ struct ParityRemediationP0P3Tests {
         #expect(s2Windows.contains(w2))
     }
 
-    @Test("Round3 #4: SnapWheel Window Modes submenu exposes regions + presets <=16 items and FirstMouseHostingView accepts first mouse")
+    @Test("Round3 #4: SnapWheel Layout & Presets submenu exposes modes, retile, and presets <=16 items without duplicate snap zones, and FirstMouseHostingView accepts first mouse")
     @MainActor
     func feedbackRound3SnapWheelRegionsPresetsAndFirstMouse() async throws {
         let harness = M8AppTestHarness()
@@ -1656,23 +1656,31 @@ struct ParityRemediationP0P3Tests {
         await harness.container.start()
 
         let configured = harness.container.injectedLiveStagesConfiguration(from: .twoRingPreset)
-        let windowModesID = UUID(uuidString: "51000000-0000-4000-8000-000000000108")!
-        let modeSector = try #require(configured.outerSectors.first(where: { $0.id == windowModesID }))
+        let layoutPresetsID = UUID(uuidString: "51000000-0000-4000-8000-000000000108")!
+        let modeSector = try #require(configured.outerSectors.first(where: { $0.id == layoutPresetsID }))
         #expect(modeSector.subItems.count <= SnapWheelConfiguration.maxSubItemCount)
 
         let targets = modeSector.subItems.map(\.action)
         #expect(targets.contains(.shortcut(.setModeNative)))
         #expect(targets.contains(.shortcut(.setModeBentoBox)))
         #expect(targets.contains(.shortcut(.setModeTabbedLayout)))
-        #expect(targets.contains(.snapZone(.maximize)))
-        #expect(targets.contains(.snapZone(.center)))
-        #expect(targets.contains(.snapZone(.leftTwoThirds)))
-        #expect(targets.contains(.snapZone(.rightTwoThirds)))
+        #expect(targets.contains(.shortcut(.retileStage)))
+        #expect(!targets.contains(.snapZone(.maximize)))
+        #expect(!targets.contains(.snapZone(.center)))
+        #expect(!targets.contains(.snapZone(.leftTwoThirds)))
+        #expect(!targets.contains(.snapZone(.rightTwoThirds)))
         let hasPresetItem = targets.contains {
             if case .bentoPreset = $0 { return true }
             return false
         }
         #expect(hasPresetItem == true)
+
+        let maximizeSector = try #require(configured.outerSectors.first)
+        let maxSubTargets = maximizeSector.subItems.map(\.action)
+        #expect(maxSubTargets.contains(.snapZone(.maximize)))
+        #expect(maxSubTargets.contains(.snapZone(.almostMaximize)))
+        #expect(maxSubTargets.contains(.snapZone(.center)))
+        #expect(maxSubTargets.contains(.toggleNativeFullscreen))
 
         let hosting = FirstMouseHostingView(rootView: EmptyView())
         #expect(hosting.acceptsFirstMouse(for: nil) == true)
@@ -1879,6 +1887,8 @@ struct ParityRemediationP0P3Tests {
         await harness.container.windowTracker.refreshAll()
 
         try await Task.sleep(for: .milliseconds(400))
+
+        harness.container.preferencesStore.followActivatedWindowStage = true
 
         // Fullscreen-only Chrome still does NOT pull away from Stage 2
         await harness.container.handleApplicationActivated(pid: 8862)

@@ -432,6 +432,7 @@ public struct GeneralSettingsPanel: View {
 
 /// Interactive browser-tab live preview card shared between General -> Permissions and Workspaces Settings (#5).
 struct BrowserTabsLivePreviewCard: View {
+    @Environment(\.colorScheme) private var colorScheme
     let language: AppLanguage
     let onOpenAutomationSettings: () -> Void
 
@@ -443,11 +444,11 @@ struct BrowserTabsLivePreviewCard: View {
     @State private var failureDetails: [(bundleID: String, reason: String)] = []
 
     var body: some View {
-        GlassCard(cornerRadius: 10, padding: 12) {
+        GlassCard(cornerRadius: ObsidianTheme.cardCornerRadius, padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "safari")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L10n.string("settings.browser_tabs.preview_title", language: language, fallback: "Live Browser Tabs Preview"))
                             .font(.subheadline.weight(.semibold))
@@ -486,7 +487,7 @@ struct BrowserTabsLivePreviewCard: View {
                     } else if !deniedBundleIDs.isEmpty && browserGroups.isEmpty {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                             Text(L10n.string("settings.browser_tabs.permission_required", language: language, fallback: "Grant Automation permission to preview and switch browser tabs."))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -503,7 +504,7 @@ struct BrowserTabsLivePreviewCard: View {
                             .joined(separator: "; ")
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(ObsidianTheme.warning(for: colorScheme))
                             Text(
                                 String(
                                     format: L10n.string(
@@ -546,7 +547,7 @@ struct BrowserTabsLivePreviewCard: View {
                                             } label: {
                                                 HStack(spacing: 6) {
                                                     Circle()
-                                                        .fill(tab.isActive ? Color.accentColor : Color.secondary.opacity(0.35))
+                                                        .fill(tab.isActive ? ObsidianTheme.primaryAccent(for: colorScheme) : Color.secondary.opacity(0.35))
                                                         .frame(width: 6, height: 6)
                                                     Text(tab.title)
                                                         .font(.caption.weight(tab.isActive ? .semibold : .regular))
@@ -563,12 +564,13 @@ struct BrowserTabsLivePreviewCard: View {
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 4)
                                                 .background(
-                                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                        .fill(tab.isActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                                                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                                        .fill(tab.isActive ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.12) : Color.primary.opacity(0.05))
                                                 )
                                                 .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
+                                            .accessibilityLabel(tab.title)
                                         }
                                     }
                                 }
