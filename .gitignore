@@ -30,3 +30,7 @@ DerivedData/
 *~
 .env
 .env.local
+
+# Local AI Tool Caches & Temp Artifacts
+.agents/
+.playwright-mcp/
