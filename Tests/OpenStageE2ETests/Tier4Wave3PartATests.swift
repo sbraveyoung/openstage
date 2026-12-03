@@ -982,13 +982,13 @@ struct Tier4Wave3PartATests {
                 if let matched = browserSpecs.first(where: { script.contains("tell application id \"\($0.browser.primaryBundleID)\"") }) {
                     if matched.browser.dialect == .gecko {
                         return AppleScriptExecutionResult(
-                            stdout: "BS_WIN\t1\t\(matched.title)\n",
+                            stdout: "OS_WIN\t1\t\(matched.title)\n",
                             stderr: "",
                             terminationStatus: 0
                         )
                     }
                     return AppleScriptExecutionResult(
-                        stdout: "BS_WIN\t1\t\(matched.title)\nBS_TAB\t1\t1\t\(matched.url)\t\(matched.title)\n",
+                        stdout: "OS_WIN\t1\t\(matched.title)\nOS_TAB\t1\t1\t\(matched.url)\t\(matched.title)\n",
                         stderr: "",
                         terminationStatus: 0
                     )

@@ -39,7 +39,7 @@ struct BrowserTabScriptingTests {
         // 1. Safari
         executor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tDocs Window\nBS_TAB\t1\t0\thttps://example.com\tExample\nBS_TAB\t1\t1\thttps://developer.apple.com\tApple Dev\n",
+                stdout: "OS_WIN\t1\tDocs Window\nOS_TAB\t1\t0\thttps://example.com\tExample\nOS_TAB\t1\t1\thttps://developer.apple.com\tApple Dev\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -55,7 +55,7 @@ struct BrowserTabScriptingTests {
         for bundleID in ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "com.vivaldi.Vivaldi"] {
             executor.enqueueResult(
                 AppleScriptExecutionResult(
-                    stdout: "BS_WIN\t1\tWork\nBS_TAB\t1\t1\thttps://github.com\tGitHub\n",
+                    stdout: "OS_WIN\t1\tWork\nOS_TAB\t1\t1\thttps://github.com\tGitHub\n",
                     stderr: "",
                     terminationStatus: 0
                 )
@@ -68,7 +68,7 @@ struct BrowserTabScriptingTests {
         // 3. Arc (uses `active tab` without `active tab index`)
         executor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tSpace\nBS_TAB\t1\t1\thttps://arc.net\tArc\n",
+                stdout: "OS_WIN\t1\tSpace\nOS_TAB\t1\t1\thttps://arc.net\tArc\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -81,7 +81,7 @@ struct BrowserTabScriptingTests {
         // 4. Zen/Firefox (.gecko: captures window titles, restores via `open location`)
         executor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tZen Browser\n",
+                stdout: "OS_WIN\t1\tZen Browser\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -164,7 +164,7 @@ struct BrowserTabScriptingTests {
 
         // parseSaveOutput also drops unsafe URLs emitted in stdout
         let parsed = BrowserTabScripting.parseSaveOutput(
-            "BS_WIN\t1\tMain\nBS_TAB\t1\t0\tjavascript:alert(1)\tBad\nBS_TAB\t1\t1\thttps://safe.example\tGood\n",
+            "OS_WIN\t1\tMain\nOS_TAB\t1\t0\tjavascript:alert(1)\tBad\nOS_TAB\t1\t1\thttps://safe.example\tGood\n",
             bundleIdentifier: "com.apple.Safari"
         )
         #expect(parsed.count == 1)
@@ -190,7 +190,7 @@ struct BrowserTabScriptingTests {
         )
         // Success for Brave
         executor.enqueueResult(
-            AppleScriptExecutionResult(stdout: "BS_WIN\t1\tBraveWin\nBS_TAB\t1\t1\thttps://brave.com\tBrave\n", stderr: "", terminationStatus: 0)
+            AppleScriptExecutionResult(stdout: "OS_WIN\t1\tBraveWin\nOS_TAB\t1\t1\thttps://brave.com\tBrave\n", stderr: "", terminationStatus: 0)
         )
 
         let outcomes = await scripting.captureTabsSafely(

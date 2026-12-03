@@ -58,6 +58,15 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          body: |
+            Universal macOS build (`arm64` + `x86_64`), GNU GPL-3.0-or-later, zero telemetry/DRM.
+
+            > **Gatekeeper note (Ad-hoc signed release)**
+            > These GitHub Actions DMGs are Ad-hoc signed (`codesign -s -`). After dragging `OpenStage.app` into `/Applications`, if macOS shows *"OpenStage can't be opened"* or *"damaged"*, run once in Terminal:
+            > ```bash
+            > xattr -cr /Applications/OpenStage.app
+            > ```
+            > 首次打开如遇 macOS 安全提示，将 `OpenStage.app` 拖入 `/Applications` 后在终端执行上述 `xattr -cr` 命令即可。
           files: |
             build/OpenStage-${{ steps.meta.outputs.version }}.dmg
             build/SHA256SUMS.txt

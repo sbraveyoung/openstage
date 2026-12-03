@@ -666,7 +666,7 @@ struct Phase16ContinuityWorkspacesE2ETests {
         ], for: pid)
         harness.appleScriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tOpenStage Docs\nBS_TAB\t1\t1\thttps://github.com/sbraveyoung/openstage\tOpenStage\n",
+                stdout: "OS_WIN\t1\tOpenStage Docs\nOS_TAB\t1\t1\thttps://github.com/sbraveyoung/openstage\tOpenStage\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -837,7 +837,7 @@ struct Phase16ContinuityWorkspacesE2ETests {
 
         executor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tWork\nBS_TAB\t1\t1\thttps://swift.org/documentation\tSwift\nBS_TAB\t1\t0\tjavascript:alert(1)\tBad\n",
+                stdout: "OS_WIN\t1\tWork\nOS_TAB\t1\t1\thttps://swift.org/documentation\tSwift\nOS_TAB\t1\t0\tjavascript:alert(1)\tBad\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -946,7 +946,7 @@ struct Phase16ContinuityWorkspacesE2ETests {
             AXWindowSnapshot(windowID: safariWin, pid: pid, title: "Docs", role: "AXWindow", subrole: "AXStandardWindow", frame: CGRect(x: 40, y: 40, width: 800, height: 600), isMain: true, isFocused: true)
         ], for: pid)
         harness.appleScriptExecutor.enqueueResult(
-            AppleScriptExecutionResult(stdout: "BS_WIN\t1\tDocs\nBS_TAB\t1\t1\thttps://swift.org\tSwift\n", stderr: "", terminationStatus: 0)
+            AppleScriptExecutionResult(stdout: "OS_WIN\t1\tDocs\nOS_TAB\t1\t1\thttps://swift.org\tSwift\n", stderr: "", terminationStatus: 0)
         )
 
         await harness.start()

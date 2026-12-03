@@ -827,7 +827,7 @@ struct Tier2Wave3F15F16Tests {
         )
         harness.scriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tResearch\nBS_TAB\t1\t1\thttps://swift.org\tSwift.org\n",
+                stdout: "OS_WIN\t1\tResearch\nOS_TAB\t1\t1\thttps://swift.org\tSwift.org\n",
                 stderr: "",
                 terminationStatus: 0
             )
@@ -979,7 +979,7 @@ struct Tier2Wave3F15F16Tests {
         harness.scriptExecutor.clearCalls()
         harness.scriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tZen Workspace\n",
+                stdout: "OS_WIN\t1\tZen Workspace\n",
                 stderr: "",
                 terminationStatus: 0
             )

@@ -200,7 +200,7 @@ struct M4Phase5ScenarioE2ETests {
         // Capture returns 1 Safari tab.
         harness.appleScriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tDocs\nBS_TAB\t1\t1\thttps://swift.org\tSwift\n",
+                stdout: "OS_WIN\t1\tDocs\nOS_TAB\t1\t1\thttps://swift.org\tSwift\n",
                 stderr: "",
                 terminationStatus: 0
             )

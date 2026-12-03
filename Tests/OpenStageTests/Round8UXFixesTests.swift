@@ -61,11 +61,11 @@ struct Round8UXFixesTests {
 
         // Parse realistic multi-window tab-delimited output including CJK titles & query URLs.
         let sampleOutput = [
-            "BS_WIN\t1\t工作区 — 调研",
-            "BS_TAB\t1\t1\thttps://example.com/search?q=openstage&lang=zh\tOpenStage 文档",
-            "BS_TAB\t1\t0\thttps://github.com/example/openstage\t仓库主页",
-            "BS_WIN\t2\t",
-            "BS_TAB\t2\t1\thttps://stock.cheesefortune.com/security/index/399006.SZ?blank=true&type=2\t创业板指 | 芝士财富"
+            "OS_WIN\t1\t工作区 — 调研",
+            "OS_TAB\t1\t1\thttps://example.com/search?q=openstage&lang=zh\tOpenStage 文档",
+            "OS_TAB\t1\t0\thttps://github.com/example/openstage\t仓库主页",
+            "OS_WIN\t2\t",
+            "OS_TAB\t2\t1\thttps://example.com/finance/index/399006.SZ?blank=true&type=2\t市场指数 | 示例站点"
         ].joined(separator: "\n")
         let parsed = BrowserTabScripting.parseSaveOutput(sampleOutput, bundleIdentifier: "com.google.Chrome")
         #expect(parsed.count == 2)

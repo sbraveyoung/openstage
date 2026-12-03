@@ -5,7 +5,7 @@
 ## 1. 仓库结构与硬性架构红线
 - **六层无环 SwiftPM 目标**：`OpenStagePersistence` → `OpenStageSystem` → `OpenStageLayout` → `OpenStageCore` → `OpenStageUI` → `OpenStage`（`Package.swift`），**严禁引入第三方 SwiftPM 依赖**（仅使用 Apple 系统框架，私有 SPI 隔离在 `Sources/OpenStage/System/`）。
 - **双语词条对齐**：新增 `Resources/Localizations/en.lproj/Localizable.strings` 键值，必须同步在 `Resources/Localizations/zh-Hans.lproj/Localizable.strings` 补全对应中文键。
-- **规范单源说明**：`ui-ux-pro-max` 为本项目 macOS 原生端 UI/UX 主力 Skill，静态官网 `site/` 采用 `impeccable`（忽略 `.agents/skills/` 下 `ui-styling`、`design`、`design-system`、`banner-design` 等重复设计 Skill）；`.rulesync/rules/overview.md` 中的 TypeScript 样板对本 Swift 6 仓库不生效。
+- **规范单源说明**：`ui-ux-pro-max` 为本项目 macOS 原生端 UI/UX 主力 Skill，静态官网 `site/` 采用 `impeccable`（忽略 `.agents/skills/` 下 `ui-styling`、`design`、`design-system`、`banner-design` 等重复设计 Skill）。
 
 ## 2. 命令速查（Commands Cheat Sheet）
 > 本机未安装 `swiftlint` / `swiftformat`；以 Swift 6 严格警告即错误作为静态编译门禁。

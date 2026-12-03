@@ -674,7 +674,7 @@ struct Batch2ACoreSystemOverlayTests {
         #expect(harness.container.appRoutingRuleStore.floatingBundleIDs().isEmpty)
         #expect(harness.container.tabbedPresetStore.allStageAssignments().isEmpty)
 
-        // 4. BrowserTabScripting OS_WIN / OS_TAB + legacy BS_WIN / BS_TAB compatibility
+        // 4. BrowserTabScripting OS_WIN / OS_TAB parsing and unknown prefix safety
         let scripting = BrowserTabScripting(executor: FakeAppleScriptExecutor())
         let safariScript = scripting.buildSaveScript(bundleIdentifier: "com.apple.Safari", dialect: .safari)
         #expect(safariScript.contains("\"OS_WIN\" & tabChar &"))
@@ -683,12 +683,13 @@ struct Batch2ACoreSystemOverlayTests {
             "OS_WIN\t1\tDocs\nOS_TAB\t1\t1\thttps://apple.com\tApple\n",
             bundleIdentifier: "com.apple.Safari"
         )
-        let bsParsed = BrowserTabScripting.parseSaveOutput(
-            "BS_WIN\t1\tDocs\nBS_TAB\t1\t1\thttps://apple.com\tApple\n",
+        let unknownParsed = BrowserTabScripting.parseSaveOutput(
+            "LEGACY_WIN\t1\tDocs\nLEGACY_TAB\t1\t1\thttps://apple.com\tApple\n",
             bundleIdentifier: "com.apple.Safari"
         )
-        #expect(osParsed.count == 1 && bsParsed.count == 1)
-        #expect(osParsed[0].tabs == bsParsed[0].tabs)
+        #expect(osParsed.count == 1)
+        #expect(osParsed[0].tabs.first?.urlString == "https://apple.com")
+        #expect(unknownParsed.isEmpty)
     }
 
     @Test("P1-7: Overlays fix 4-pane junction drag, 1-window Native strip close, toast width, edge clamping & hostingView reuse")

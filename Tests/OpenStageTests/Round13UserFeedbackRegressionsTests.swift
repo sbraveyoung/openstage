@@ -490,7 +490,7 @@ struct Round13UserFeedbackRegressionsTests {
         #expect(overlayCtrl.activePanels.isEmpty)
     }
 
-    @Test("#6: Redesigned SnapDeck outer tiles are orthogonal with zero duplicate actions across submenus and migrate legacy v2.3.4 configs")
+    @Test("#6: Redesigned SnapDeck outer tiles are orthogonal with zero duplicate actions across submenus and migrate legacy preset configs")
     @MainActor
     func redesignedSnapDeckOrthogonalityAndMigration() throws {
         let harness = M8AppTestHarness()
@@ -520,7 +520,7 @@ struct Round13UserFeedbackRegressionsTests {
         }
         #expect(Set(seenLeafActions).count == seenLeafActions.count)
 
-        // Legacy v2.3.4 preset upgrades cleanly on load while preserving user's inner customization
+        // Legacy outer-deck preset upgrades cleanly on load while preserving user's inner customization
         let dir = try makeTempDir("snap-upgrade")
         defer { try? FileManager.default.removeItem(at: dir) }
         let paths = AppSupportPaths(rootURL: dir)

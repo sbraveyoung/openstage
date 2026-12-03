@@ -1094,7 +1094,7 @@ public struct BrowserTabScripting: Sendable {
             guard let marker = parts.first else { continue }
 
             switch marker {
-            case "OS_WIN", "BS_WIN":
+            case "OS_WIN":
                 guard parts.count >= 2, let winIdx = Int(parts[1]) else { continue }
                 let rawTitle = parts.count >= 3 ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines) : ""
                 if titlesByWindow[winIdx] == nil {
@@ -1105,7 +1105,7 @@ public struct BrowserTabScripting: Sendable {
                     tabsByWindow[winIdx] = []
                 }
 
-            case "OS_TAB", "BS_TAB":
+            case "OS_TAB":
                 guard parts.count >= 4, let winIdx = Int(parts[1]) else { continue }
                 let isActive = (parts[2] == "1")
                 let rawURL = parts[3]

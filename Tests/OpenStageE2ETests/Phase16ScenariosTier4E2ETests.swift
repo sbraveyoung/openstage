@@ -740,7 +740,7 @@ struct Phase16ScenariosTier4E2ETests {
         ], for: pid)
         harness.appleScriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tOpenStage Repo\nBS_TAB\t1\t1\thttps://github.com/sbraveyoung/openstage\tOpenStage\n",
+                stdout: "OS_WIN\t1\tOpenStage Repo\nOS_TAB\t1\t1\thttps://github.com/sbraveyoung/openstage\tOpenStage\n",
                 stderr: "",
                 terminationStatus: 0
             )

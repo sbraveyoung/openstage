@@ -85,8 +85,8 @@ struct Wave0To4UIDesignSystemAuditTests {
         #expect((recorder.accessibilityLabel() ?? "").isEmpty == false)
     }
 
-    @Test("Wave 0-3: Settings panels disallow nested double-glass KeyRecorderView and .rulesync avoids TS boilerplate")
-    func doubleGlassAndRulesyncContract() throws {
+    @Test("Wave 0-3: Settings panels disallow nested double-glass KeyRecorderView")
+    func doubleGlassKeyRecorderContract() throws {
         let settingsFiles = Self.swiftFiles(under: "Sources/OpenStage/UI/Settings")
         #expect(!settingsFiles.isEmpty)
         for url in settingsFiles {
@@ -101,11 +101,6 @@ struct Wave0To4UIDesignSystemAuditTests {
                 )
             }
         }
-
-        let overviewURL = Self.repoRootURL().appendingPathComponent(".rulesync/rules/overview.md")
-        let overview = try String(contentsOf: overviewURL, encoding: .utf8)
-        #expect(!overview.contains("Use TypeScript for all new code"))
-        #expect(overview.contains("Swift 6"))
     }
 
     @Test("Wave 0-3: Zero bare Color.accentColor, Color.orange/red/green, or unapproved Color(red:) remain in migrated UI modules")

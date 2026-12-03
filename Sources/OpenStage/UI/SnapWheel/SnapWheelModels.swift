@@ -954,11 +954,11 @@ public struct SnapWheelConfiguration: Codable, Sendable, Equatable {
     public static let moveToStageSubmenuSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000104")!
     public static let switchStageSubmenuSectorID = UUID(uuidString: "51000000-0000-4000-8000-000000000105")!
 
-    fileprivate static let legacyPre234OuterLabels = [
+    fileprivate static let legacyV1OuterLabels = [
         "Maximize", "Almost Maximize", "Thirds", "Move to Stage",
         "Center", "Window Mode", "More Actions", "AI Staging"
     ]
-    fileprivate static let legacyV234OuterLabels = [
+    fileprivate static let legacyV2OuterLabels = [
         "Maximize", "More Actions…", "Retile", "Move to Stage…",
         "Switch Stage…", "Open Settings", "Workspaces & AI…", "Window Modes…"
     ]
@@ -1452,8 +1452,8 @@ public final class SnapWheelConfigStore: @unchecked Sendable {
                     }
                 }
             } else if let target = legacyUpgradeTarget,
-                      loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyPre234OuterLabels
-                          || loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyV234OuterLabels {
+                      loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyV1OuterLabels
+                          || loaded.outerSectors.map(\.label) == SnapWheelConfiguration.legacyV2OuterLabels {
                 loaded.outerSectors = target.outerSectors
                 loaded.submenuBandWidth = target.submenuBandWidth
             }

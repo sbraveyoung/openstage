@@ -40,7 +40,7 @@ struct SavedSetupLibraryAndRestoreTests {
 
         harness.scriptExecutor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tDocs\nBS_TAB\t1\t1\thttps://swift.org/documentation\tSwift Docs\n",
+                stdout: "OS_WIN\t1\tDocs\nOS_TAB\t1\t1\thttps://swift.org/documentation\tSwift Docs\n",
                 stderr: "",
                 terminationStatus: 0
             )

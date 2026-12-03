@@ -34,3 +34,7 @@ DerivedData/
 # Local AI Tool Caches & Temp Artifacts
 .agents/
 .playwright-mcp/
+.rulesync/
+.specify/
+openspec/
+rulesync.jsonc

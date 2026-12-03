@@ -781,10 +781,11 @@ public final class ShortcutPresetStore: @unchecked Sendable {
             }
         }
 
-        let parityV4Flag = "openstage.migrated.shortcuts234V4"
-        if !defaults.bool(forKey: parityV4Flag) {
-            defaults.set(true, forKey: parityV4Flag)
-            if preset.id == BuiltInShortcutPresetKind.openStageDefault.rawValue {
+        let defaultShortcutsV4Flag = "openstage.migrated.defaultShortcutsV4"
+        if !defaults.bool(forKey: defaultShortcutsV4Flag) {
+            defaults.set(true, forKey: defaultShortcutsV4Flag)
+            if !defaults.bool(forKey: "openstage.migrated.phase1ActionsV5"),
+               preset.id == BuiltInShortcutPresetKind.openStageDefault.rawValue {
                 let targetPreset = ShortcutPreset.builtIn(.openStageDefault, superkey: preset.superkey)
                 let preservedGestures = preset.gestureBindings
                 preset = targetPreset

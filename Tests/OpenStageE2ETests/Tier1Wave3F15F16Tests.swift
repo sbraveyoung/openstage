@@ -1195,19 +1195,19 @@ struct Tier1Wave3F15F16Tests {
 
             // 1. Capture / Save tabs
             if browser.dialect == .gecko {
-                // Zen/Firefox exposes window names (BS_WIN) with limited dictionary (no tab/URL scripting dictionary).
+                // Zen/Firefox exposes window names (OS_WIN) with limited dictionary (no tab/URL scripting dictionary).
                 executor.enqueueResult(
                     AppleScriptExecutionResult(
-                        stdout: "BS_WIN\t1\tZen Workspace",
+                        stdout: "OS_WIN\t1\tZen Workspace",
                         stderr: "",
                         terminationStatus: 0
                     )
                 )
             } else {
                 let stdout = [
-                    "BS_WIN\t1\t\(browser.rawValue) Window",
-                    "BS_TAB\t1\t1\t\(primaryURL)\tTab One",
-                    "BS_TAB\t1\t0\t\(secondaryURL)\tTab Two"
+                    "OS_WIN\t1\t\(browser.rawValue) Window",
+                    "OS_TAB\t1\t1\t\(primaryURL)\tTab One",
+                    "OS_TAB\t1\t0\t\(secondaryURL)\tTab Two"
                 ].joined(separator: "\n")
                 executor.enqueueResult(AppleScriptExecutionResult(stdout: stdout, stderr: "", terminationStatus: 0))
             }

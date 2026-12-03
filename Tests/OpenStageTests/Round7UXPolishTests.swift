@@ -238,7 +238,7 @@ struct Round7UXPolishTests {
         let executor = FakeAppleScriptExecutor()
         executor.enqueueResult(
             AppleScriptExecutionResult(
-                stdout: "BS_WIN\t1\tMain\nBS_TAB\t1\t0\thttps://example.com\tExample\nBS_TAB\t1\t1\thttps://apple.com\tApple\n",
+                stdout: "OS_WIN\t1\tMain\nOS_TAB\t1\t0\thttps://example.com\tExample\nOS_TAB\t1\t1\thttps://apple.com\tApple\n",
                 stderr: "",
                 terminationStatus: 0
             )

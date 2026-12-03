@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - opensource-release
   pull_request:
     branches:
       - main
