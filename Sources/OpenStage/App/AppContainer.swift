@@ -692,6 +692,7 @@ public final class AppContainer: URLRouteHandling {
     public let stageExcludedApps: StageExcludedApps
     public let tileIgnoredApps: TileIgnoredApps
     public let stageWindowPolicy: RuleBackedStageWindowPolicy
+    public let runningAppProvider: any RunningApplicationProviding
     public let windowInventoryCoordinator: WindowInventoryCoordinator
     public let windowTracker: WindowTracker
     public let stageManager: StageManager
@@ -867,7 +868,22 @@ public final class AppContainer: URLRouteHandling {
             }
         }
     }
-    var tabStackHiddenWindowIDs: Set<WindowID> = []
+    let alphaHiddenTabWindowIDsLock = OSAllocatedUnfairLock<Set<WindowID>>(initialState: [])
+    var tabStackHiddenWindowIDs: Set<WindowID> = [] {
+        didSet {
+            syncAlphaHiddenTabWindowIDsLock()
+        }
+    }
+    var retainedAlphaZeroTabWindowIDs: Set<WindowID> = [] {
+        didSet {
+            syncAlphaHiddenTabWindowIDsLock()
+        }
+    }
+
+    private func syncAlphaHiddenTabWindowIDsLock() {
+        let snapshot = tabStackHiddenWindowIDs.union(retainedAlphaZeroTabWindowIDs)
+        alphaHiddenTabWindowIDsLock.withLock { $0 = snapshot }
+    }
     var lastKnownBentoPresetIDByStage: [StageID: UUID] = [:]
     var lastKnownBentoPresetByStage: [StageID: BentoPreset] = [:]
     var overlayToRealPaneID: [UUID: (displayKey: String, realPaneID: UUID)] = [:]
@@ -912,6 +928,29 @@ public final class AppContainer: URLRouteHandling {
     var initialNativeSplitRatioByPairID: [UUID: Double] = [:]
     var isDragInteractionActive = false
     var lastRetileStructureSignature: StageLayoutSignature?
+    var lastActivatedStageUptimeByID: [StageID: TimeInterval] = [:]
+    var postSwitchLayoutSettleTask: Task<Void, Never>?
+    var deferredReisolationTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var lastObservedFrontmostPID: pid_t = 0
+    var lastObservedFrontmostBundleID: String?
+    var lastFinderActiveUptime: TimeInterval = 0
+
+    nonisolated func protectedAlphaHiddenWindowIDs() -> Set<WindowID> {
+        let stashed = stashJournal.cachedStashedWindowIDs()
+        let tabHidden = alphaHiddenTabWindowIDsLock.withLock { $0 }
+        return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
+    }
+
+    func restoreTabStackAlphaAndUnhide(_ windowID: WindowID, respectAlphaStash: Bool = false) {
+        let wasTracked = tabStackHiddenWindowIDs.contains(windowID)
+            || retainedAlphaZeroTabWindowIDs.contains(windowID)
+        guard wasTracked else { return }
+        if !respectAlphaStash || !isWindowAlphaOffscreenStashed(windowID) {
+            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
+            retainedAlphaZeroTabWindowIDs.remove(windowID)
+        }
+        tabStackHiddenWindowIDs.remove(windowID)
+    }
     var appTerminationCancellable: AnyCancellable?
     var permissionHooksInstalled = false
     let resources = AppContainerResources()
@@ -1036,8 +1075,11 @@ public final class AppContainer: URLRouteHandling {
         )
         self.axThreadRegistry = resolvedAXRegistry
         let journalRef = self.stashJournal
+        let tabHiddenLockRef = self.alphaHiddenTabWindowIDsLock
         let stashedProvider: @Sendable () -> Set<WindowID> = {
-            journalRef.cachedStashedWindowIDs()
+            let stashed = journalRef.cachedStashedWindowIDs()
+            let tabHidden = tabHiddenLockRef.withLock { $0 }
+            return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
         }
         let resolvedAXClient = axClient ?? LiveAXClient(stashedWindowIDsProvider: stashedProvider)
         if let liveAX = resolvedAXClient as? LiveAXClient {
@@ -1283,6 +1325,7 @@ public final class AppContainer: URLRouteHandling {
         self.stageWindowPolicy = stagePolicy
 
         let resolvedAppProvider = runningAppProvider ?? LiveRunningApplicationProvider()
+        self.runningAppProvider = resolvedAppProvider
         let inventoryCoord = WindowInventoryCoordinator(
             axClient: resolvedAXClient,
             scheduler: resolvedAXRegistry,
@@ -2489,6 +2532,16 @@ public final class AppContainer: URLRouteHandling {
         stageModeTransitionTask = nil
         stageActivationLayoutTask?.cancel()
         stageActivationLayoutTask = nil
+        postSwitchLayoutSettleTask?.cancel()
+        postSwitchLayoutSettleTask = nil
+        for (_, task) in deferredReisolationTasksByPID {
+            task.cancel()
+        }
+        deferredReisolationTasksByPID.removeAll()
+        lastObservedFrontmostPID = 0
+        lastObservedFrontmostBundleID = nil
+        lastFinderActiveUptime = 0
+        retainedAlphaZeroTabWindowIDs.removeAll()
         windowStageAssignmentsTask?.cancel()
         windowStageAssignmentsTask = nil
         exposureRecoveryTask?.cancel()
@@ -2644,7 +2697,7 @@ public final class AppContainer: URLRouteHandling {
         let stashResult = (try? windowSpaceStash.restoreAllStashedWindows(fallbackTargetSpaceID: nil))
         let restoredStashCount = stashResult?.restoredWindowIDs.count ?? 0
 
-        let hiddenTabIDs = Array(tabStackHiddenWindowIDs)
+        let hiddenTabIDs = Array(tabStackHiddenWindowIDs.union(retainedAlphaZeroTabWindowIDs))
         var restoredTabStackCount = 0
         for wid in hiddenTabIDs {
             if windowSpaceBridge.setWindowAlpha(1.0, for: wid) {
@@ -2652,6 +2705,7 @@ public final class AppContainer: URLRouteHandling {
             }
         }
         tabStackHiddenWindowIDs.removeAll()
+        retainedAlphaZeroTabWindowIDs.removeAll()
         restoreSavedNativeFramesSynchronouslyOnQuit()
 
         let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())

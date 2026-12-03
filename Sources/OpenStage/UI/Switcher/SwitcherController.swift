@@ -192,9 +192,16 @@ public final class LiveSwitcherInputMonitor: SwitcherInputMonitoring, @unchecked
     }
 
     internal nonisolated static func isScreenshotShortcut(keyCode: UInt16, modifiers: ShortcutModifiers) -> Bool {
-        guard keyCode == 20 || keyCode == 21 || keyCode == 23 else { return false }
         let primary = modifiers.intersection([.command, .option, .control, .shift])
-        return primary == [.command, .shift] || primary == [.command, .control, .shift]
+        // macOS built-in screenshot keys (3 / 4 / 5) with ⌘⇧ or ⌃⌘⇧
+        if keyCode == 20 || keyCode == 21 || keyCode == 23 {
+            return primary == [.command, .shift] || primary == [.command, .control, .shift]
+        }
+        // WeChat / QQ screenshot shortcut (⌃⌘A)
+        if keyCode == 0 {
+            return primary == [.command, .control]
+        }
+        return false
     }
 
     internal nonisolated static func digitInfoForKeyCode(_ keyCode: UInt16) -> (index: Int, character: String)? {
@@ -415,6 +422,7 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         var closeVerificationTasks: [WindowID: InFlightThumbnailTask] = [:]
         var focusRetryTask: Task<Void, Never>?
         var browserTabsTask: Task<Void, Never>?
+        var selectedThumbnailUpgradeTask: Task<Void, Never>?
         var inputMonitor: SwitcherInputMonitorBox?
         var dismissEventMonitors: [SwitcherMonitorTokenBox] = []
         var dismissNotificationObservers: [SwitcherMonitorTokenBox] = []
@@ -503,14 +511,17 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
     }
 
     func cancelAllThumbnailTasks() {
-        let (entries, batch) = lock.withLock { state -> ([InFlightThumbnailTask], InFlightThumbnailTask?) in
+        let (entries, batch, upgradeTask) = lock.withLock { state -> ([InFlightThumbnailTask], InFlightThumbnailTask?, Task<Void, Never>?) in
             let all = Array(state.thumbnailTasks.values)
             let prevBatch = state.thumbnailBatchTask
+            let prevUpgrade = state.selectedThumbnailUpgradeTask
             state.thumbnailTasks.removeAll()
             state.thumbnailBatchTask = nil
-            return (all, prevBatch)
+            state.selectedThumbnailUpgradeTask = nil
+            return (all, prevBatch, prevUpgrade)
         }
         batch?.task.cancel()
+        upgradeTask?.cancel()
         for entry in entries {
             entry.task.cancel()
         }
@@ -600,6 +611,19 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         setBrowserTabsTask(nil)
     }
 
+    func setSelectedThumbnailUpgradeTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.selectedThumbnailUpgradeTask
+            state.selectedThumbnailUpgradeTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func cancelSelectedThumbnailUpgradeTask() {
+        setSelectedThumbnailUpgradeTask(nil)
+    }
+
     func replaceDismissalMonitors(
         eventMonitors: [SwitcherMonitorTokenBox],
         notificationObservers: [SwitcherMonitorTokenBox]
@@ -637,6 +661,7 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
         closeVerificationTasks: [Task<Void, Never>],
         focusRetryTask: Task<Void, Never>?,
         browserTabsTask: Task<Void, Never>?,
+        selectedThumbnailUpgradeTask: Task<Void, Never>?,
         inputMonitor: SwitcherInputMonitorBox?,
         dismissEventMonitors: [SwitcherMonitorTokenBox],
         dismissNotificationObservers: [SwitcherMonitorTokenBox]
@@ -654,6 +679,7 @@ private final class SwitcherTeardownResources: @unchecked Sendable {
                 Array(state.closeVerificationTasks.values.map(\.task)),
                 state.focusRetryTask,
                 state.browserTabsTask,
+                state.selectedThumbnailUpgradeTask,
                 state.inputMonitor,
                 state.dismissEventMonitors,
                 state.dismissNotificationObservers
@@ -925,8 +951,13 @@ public final class SwitcherController {
         selectedWindowID = itemKey?.windowID
         selectedAppBundleID = appBundleID
         refreshSelectedBrowserTabsIfNeeded()
-        if isShowing && enableLiveThumbnails && layoutMode == .listPreview && selectedWindowID != nil {
-            refreshThumbnails(generation: presentationGeneration)
+        if isShowing,
+           enableLiveThumbnails,
+           layoutMode == .listPreview,
+           let targetID = selectedWindowID {
+            scheduleSelectedThumbnailUpgrade(windowID: targetID, generation: presentationGeneration)
+        } else {
+            resources.cancelSelectedThumbnailUpgradeTask()
         }
     }
 
@@ -1025,7 +1056,7 @@ public final class SwitcherController {
         var lastUsedTick: UInt64
     }
 
-    private static let maxCachedThumbnailCount = 24
+    private static let maxCachedThumbnailCount = 64
     private static let thumbnailCacheTTLSeconds: TimeInterval = 5.0
     private static let maxConcurrentThumbnailCaptures = 4
 
@@ -1323,6 +1354,7 @@ public final class SwitcherController {
         }
         captured.focusRetryTask?.cancel()
         captured.browserTabsTask?.cancel()
+        captured.selectedThumbnailUpgradeTask?.cancel()
         if let token = captured.exposureToken {
             captured.exposureProvider?.provider.removeObserver(token)
         }
@@ -1926,7 +1958,13 @@ public final class SwitcherController {
             viewModel.selectedBrowserTabsState = .idle
             return
         }
-        viewModel.selectedBrowserTabsState = .loading
+        let alreadyShowingSameBrowser: Bool = {
+            if case let .loaded(existing) = viewModel.selectedBrowserTabsState,
+               existing.first?.bundleIdentifier == bundleID {
+                return true
+            }
+            return false
+        }()
         let generation = presentationGeneration
         let task = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(140))
@@ -1936,6 +1974,9 @@ public final class SwitcherController {
                   self.presentationGeneration == generation,
                   self.selectedWindowID == selectedID else {
                 return
+            }
+            if !alreadyShowingSameBrowser {
+                self.viewModel.selectedBrowserTabsState = .loading
             }
             let state = await browserTabsLoader(bundleID)
             guard !Task.isCancelled,
@@ -3003,33 +3044,29 @@ public final class SwitcherController {
         }
     }
 
-    private func pruneThumbnailCache(
+    internal func pruneThumbnailCache(
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
         keepingOnly allowedIDs: Set<WindowID>? = nil
     ) {
+        _ = nowUptime
         var nextThumbnails = thumbnails
-        for wid in Array(nextThumbnails.keys) {
-            if let allowedIDs, !allowedIDs.contains(wid) {
-                nextThumbnails.removeValue(forKey: wid)
-                thumbnailCacheMeta.removeValue(forKey: wid)
-                continue
-            }
-            if let meta = thumbnailCacheMeta[wid],
-               nowUptime - meta.capturedAt >= Self.thumbnailCacheTTLSeconds {
+        if let allowedIDs {
+            for wid in Array(nextThumbnails.keys) where !allowedIDs.contains(wid) {
                 nextThumbnails.removeValue(forKey: wid)
                 thumbnailCacheMeta.removeValue(forKey: wid)
             }
         }
         thumbnailCacheMeta = thumbnailCacheMeta.filter { nextThumbnails[$0.key] != nil }
 
-        if nextThumbnails.count > Self.maxCachedThumbnailCount {
+        let effectiveCap = max(Self.maxCachedThumbnailCount, flattenedItems.count)
+        if nextThumbnails.count > effectiveCap {
             let sortedByOldestUse = nextThumbnails.keys.sorted { lhs, rhs in
                 let lTick = thumbnailCacheMeta[lhs]?.lastUsedTick ?? 0
                 let rTick = thumbnailCacheMeta[rhs]?.lastUsedTick ?? 0
                 if lTick != rTick { return lTick < rTick }
                 return lhs.rawValue < rhs.rawValue
             }
-            let excess = nextThumbnails.count - Self.maxCachedThumbnailCount
+            let excess = nextThumbnails.count - effectiveCap
             for wid in sortedByOldestUse.prefix(excess) {
                 nextThumbnails.removeValue(forKey: wid)
                 thumbnailCacheMeta.removeValue(forKey: wid)
@@ -3039,6 +3076,55 @@ public final class SwitcherController {
         if nextThumbnails.count != thumbnails.count {
             thumbnails = nextThumbnails
         }
+    }
+
+    private func scheduleSelectedThumbnailUpgrade(windowID targetID: WindowID, generation: UInt64) {
+        resources.cancelSelectedThumbnailUpgradeTask()
+        guard enableLiveThumbnails,
+              isShowing,
+              layoutMode == .listPreview,
+              generation == presentationGeneration,
+              selectedWindowID == targetID else {
+            return
+        }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let desiredSize = targetThumbnailSize(for: targetID)
+        if thumbnails[targetID] != nil,
+           let meta = thumbnailCacheMeta[targetID],
+           (nowUptime - meta.capturedAt) < Self.thumbnailCacheTTLSeconds,
+           meta.maxSize.width >= desiredSize.width,
+           meta.maxSize.height >= desiredSize.height {
+            thumbnailCacheMeta[targetID]?.lastUsedTick = nextThumbnailLRUTick()
+            return
+        }
+        let provider = thumbnailProvider
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled,
+                  let self,
+                  self.enableLiveThumbnails,
+                  self.isShowing,
+                  self.layoutMode == .listPreview,
+                  self.presentationGeneration == generation,
+                  self.selectedWindowID == targetID else {
+                return
+            }
+            let image = await provider.captureThumbnail(windowID: targetID, maxSize: desiredSize)
+            guard !Task.isCancelled,
+                  self.enableLiveThumbnails,
+                  self.isShowing,
+                  self.presentationGeneration == generation else {
+                return
+            }
+            self.applyCapturedThumbnail(
+                image,
+                for: targetID,
+                captureSize: desiredSize,
+                generation: generation,
+                taskID: UUID()
+            )
+        }
+        resources.setSelectedThumbnailUpgradeTask(task)
     }
 
     private func refreshThumbnails(generation: UInt64) {

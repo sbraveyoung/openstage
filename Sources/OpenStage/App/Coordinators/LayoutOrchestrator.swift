@@ -642,9 +642,7 @@ extension AppContainer {
         }
 
         for wid in deduplicated {
-            if tabStackHiddenWindowIDs.remove(wid) != nil {
-                _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
-            }
+            restoreTabStackAlphaAndUnhide(wid)
         }
         isSuppressingNativeTabGroupMoveCleanup = true
         defer { isSuppressingNativeTabGroupMoveCleanup = false }
@@ -657,9 +655,7 @@ extension AppContainer {
     /// Moves only a single window to `stageID`, keeping any sibling tabs in the source Tabbed pane intact.
     func moveSingleWindow(_ windowID: WindowID, toStageID stageID: StageID) async {
         let sourceStageID = stageManager.stageContaining(windowID: windowID)?.id ?? stageManager.activeStageID
-        if tabStackHiddenWindowIDs.remove(windowID) != nil {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-        }
+        restoreTabStackAlphaAndUnhide(windowID)
         let moveGroupPartners = removeWindowFromNativeTabGroup(
             windowID,
             asClosed: false,
@@ -1235,6 +1231,7 @@ extension AppContainer {
         let isActiveOnAnyDisplay = (switchedStage.id == stageManager.activeStageID)
             || stageManager.activeStageIDByDisplay.values.contains(switchedStage.id)
         guard isActiveOnAnyDisplay else { return }
+        lastActivatedStageUptimeByID[switchedStage.id] = ProcessInfo.processInfo.systemUptime
 
         let initialMonitors = activeNonMirroredMonitors()
         let usesTabbedOnActiveMonitor = initialMonitors.isEmpty
@@ -1287,13 +1284,91 @@ extension AppContainer {
         if restoredStages.isEmpty {
             await restoreSavedNativeFramesIfNeeded(for: switchedStage)
         }
+        if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+            _ = await claimPendingRebootBlueprintsIfNeeded(for: windowTracker.windows)
+        }
         if shouldAutoRetileAnyActiveMonitor() {
+            lastRetileStructureSignature = nil
             await retileActiveStage(forceInNativeMode: false, recordUndo: false, activateFocusedTab: true)
+            schedulePostSwitchLayoutSettleIfNeeded(stageID: switchedStage.id)
         } else {
             restoreAllTabStackHiddenWindows()
             lastRetileStructureSignature = currentLayoutSignature()
             refreshNativeTabGroupStrips()
         }
+    }
+
+    func schedulePostSwitchLayoutSettleIfNeeded(stageID: StageID) {
+        postSwitchLayoutSettleTask?.cancel()
+        postSwitchLayoutSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isShutDown,
+                  !self.stageManager.isSwitching,
+                  !self.isDragInteractionActive,
+                  self.stageManager.isStageVisibleOnAnyDisplay(stageID),
+                  self.shouldAutoRetileAnyActiveMonitor() else {
+                return
+            }
+            await self.windowTracker.refreshAll()
+            guard !Task.isCancelled,
+                  !self.isShutDown,
+                  !self.stageManager.isSwitching,
+                  self.stageManager.isStageVisibleOnAnyDisplay(stageID) else {
+                return
+            }
+            if !self.pendingPaneTabBlueprintsBySDKey.isEmpty || !self.pendingStageWindowBlueprintsByStageID.isEmpty {
+                _ = await self.claimPendingRebootBlueprintsIfNeeded(for: self.windowTracker.windows)
+            }
+            let needsResnap = (self.currentLayoutSignature() != self.lastRetileStructureSignature)
+                || self.hasPostSwitchPaneFrameMismatch(for: stageID)
+            if needsResnap {
+                self.lastRetileStructureSignature = nil
+                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false, activateFocusedTab: false)
+            }
+        }
+    }
+
+    private func hasPostSwitchPaneFrameMismatch(for stageID: StageID) -> Bool {
+        let monitors = activeNonMirroredMonitors()
+        guard let stage = stageManager.stage(for: stageID) else { return false }
+        for mon in monitors {
+            let monStage = stageManager.activeStage(forDisplayKey: mon.stableKey) ?? stage
+            guard monStage.id == stageID else { continue }
+            let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: monStage.mode)
+            guard effectiveMode == .tabbedLayout || effectiveMode == .bentoBox,
+                  let paneStates = bentoPaneStatesByStageDisplay[StageDisplayKey(stageID: stageID, displayKey: mon.stableKey)],
+                  let config = resolvedPresetAndTabConfig(for: monStage, displayKey: mon.stableKey, effectiveMode: effectiveMode) else {
+                continue
+            }
+            let (safeArea, gap) = effectiveLayoutSafeArea(for: mon)
+            let solved = bentoSolver.solve(
+                preset: config.preset,
+                in: safeArea,
+                gap: gap,
+                paneStates: paneStates,
+                tabBarConfig: currentTabBarLayoutConfig(
+                    for: config.preset,
+                    reserveOverride: config.reserveTabBarSpace,
+                    heightOverride: config.tabBarHeight
+                )
+            )
+            for mutation in solved.windowMutations {
+                guard let live = windowTracker.window(for: mutation.windowID),
+                      !live.isMinimized,
+                      !live.isHiddenByApp else {
+                    continue
+                }
+                if abs(live.frame.origin.x - mutation.frame.origin.x) > 4
+                    || abs(live.frame.origin.y - mutation.frame.origin.y) > 4
+                    || abs(live.frame.width - mutation.frame.width) > 4
+                    || abs(live.frame.height - mutation.frame.height) > 4 {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func handleStageModeTransition(
@@ -1430,9 +1505,7 @@ extension AppContainer {
                 ) {
                     for wid in group.windowIDs {
                         convertedFrames[wid] = group.frame
-                        if tabStackHiddenWindowIDs.remove(wid) != nil {
-                            _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
-                        }
+                        restoreTabStackAlphaAndUnhide(wid)
                     }
                 }
             }
@@ -2205,35 +2278,61 @@ extension AppContainer {
                             continue
                         }
                         retainedWindowIDs.insert(wid)
-                    } else if stashedWindowIDs.contains(wid),
-                              !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) {
-                        if let record = stage.windowRecords[wid] {
-                            if let recordKey = record.displayKey, !recordKey.isEmpty, recordKey != mon.stableKey, monitors.count > 1 {
-                                continue
+                    } else {
+                        let record = stage.windowRecords[wid]
+                        let isRecentlyActivatedStage = lastActivatedStageUptimeByID[stage.id].map {
+                            (ProcessInfo.processInfo.systemUptime - $0) <= 3.0
+                        } ?? false
+                        let recordPID = record?.pid ?? 0
+                        let pidRecentlyUnhidden = recordPID > 0
+                            && stageManager.wasPIDRecentlyUnhiddenByOpenStage(recordPID, within: 3.0)
+                        let appStillRunning: Bool = {
+                            guard isRecentlyActivatedStage, let record else { return false }
+                            let running = runningAppProvider.runningApplications()
+                            if record.pid > 0 && running.contains(where: { $0.pid == record.pid }) {
+                                return true
                             }
-                            if record.isNativeFullScreen {
-                                continue
+                            let normalizedBundle = record.bundleIdentifier
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .lowercased()
+                            return !normalizedBundle.isEmpty && running.contains {
+                                ($0.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") == normalizedBundle
                             }
-                            let candidate = WindowLayoutCandidate(
-                                windowID: wid,
-                                pid: record.pid,
-                                bundleIdentifier: record.bundleIdentifier,
-                                appName: record.appName,
-                                title: record.title ?? "",
-                                displayStableKey: record.displayKey ?? mon.stableKey,
-                                isMinimized: false,
-                                isFullscreen: record.isNativeFullScreen
-                            )
-                            let decision = windowBehaviorRules.evaluate(
-                                candidate,
-                                stageMode: effectiveMode,
-                                displayStableKey: record.displayKey ?? mon.stableKey
-                            )
-                            if decision.disposition == .float || decision.disposition == .exclude || decision.disposition == .ignoreTile {
-                                continue
+                        }()
+                        let shouldRetainPendingUnhide = stashedWindowIDs.contains(wid)
+                            || stageManager.isWindowStashedOrHidden(wid)
+                            || pidRecentlyUnhidden
+                            || appStillRunning
+                        if shouldRetainPendingUnhide,
+                           !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) {
+                            if let record {
+                                if let recordKey = record.displayKey, !recordKey.isEmpty, recordKey != mon.stableKey, monitors.count > 1 {
+                                    continue
+                                }
+                                if record.isNativeFullScreen {
+                                    continue
+                                }
+                                let candidate = WindowLayoutCandidate(
+                                    windowID: wid,
+                                    pid: record.pid,
+                                    bundleIdentifier: record.bundleIdentifier,
+                                    appName: record.appName,
+                                    title: record.title ?? "",
+                                    displayStableKey: record.displayKey ?? mon.stableKey,
+                                    isMinimized: false,
+                                    isFullscreen: record.isNativeFullScreen
+                                )
+                                let decision = windowBehaviorRules.evaluate(
+                                    candidate,
+                                    stageMode: effectiveMode,
+                                    displayStableKey: record.displayKey ?? mon.stableKey
+                                )
+                                if decision.disposition == .float || decision.disposition == .exclude || decision.disposition == .ignoreTile {
+                                    continue
+                                }
                             }
+                            retainedWindowIDs.insert(wid)
                         }
-                        retainedWindowIDs.insert(wid)
                     }
                 }
                 let preSolved = bentoSolver.solve(
@@ -3365,7 +3464,11 @@ extension AppContainer {
                 object: nil,
                 queue: .main
             ) { [weak self] notification in
-                let unhiddenPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier ?? 0
+                let unhiddenApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let unhiddenPID = unhiddenApp?.processIdentifier ?? 0
+                let notificationBundleID = unhiddenApp?.bundleIdentifier?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
                 Task { @MainActor [weak self] in
                     guard let self, self.isStarted, !self.stageManager.isSwitching else { return }
                     let isExplicitSystemChromeClick = self.hasRecentSystemChromeActivationClick()
@@ -3394,7 +3497,23 @@ extension AppContainer {
                         }
                         return
                     }
-                    if self.stageManager.wasPIDRecentlyHiddenBySwitch(unhiddenPID, within: 1.5) {
+                    let unhiddenBundleID = notificationBundleID
+                        ?? self.windowTracker.windows.first(where: { $0.pid == unhiddenPID })?.bundleIdentifier?.lowercased()
+                    if self.isLikelyFinderInitiatedHandoff(toPID: unhiddenPID, bundleID: unhiddenBundleID) {
+                        self.stageManager.recordRecentUserInitiatedOpen(pid: unhiddenPID, duration: 2.0)
+                    }
+                    if self.stageManager.hasRecentUserInitiatedOpen(forPID: unhiddenPID) {
+                        try? await Task.sleep(for: .milliseconds(180))
+                        guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                        await self.windowTracker.refresh(pid: unhiddenPID)
+                        self.stageManager.reconcileTrackedWindowsNow()
+                        await self.stageManager.waitForPendingTrackerEvents()
+                        _ = self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
+                        return
+                    }
+                    if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
+                        self.scheduleDeferredInactivePIDReisolation(for: unhiddenPID)
+                    } else if self.stageManager.wasPIDRecentlyHiddenBySwitch(unhiddenPID, within: 1.5) {
                         self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
                     } else if !self.preferencesStore.followActivatedWindowStage {
                         if !self.stageManager.wasPIDRecentlyUnhiddenByOpenStage(unhiddenPID, within: 1.5) {
@@ -3403,7 +3522,9 @@ extension AppContainer {
                     } else {
                         try? await Task.sleep(for: .milliseconds(50))
                         guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
-                        if NSWorkspace.shared.frontmostApplication?.processIdentifier != unhiddenPID {
+                        if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
+                            self.scheduleDeferredInactivePIDReisolation(for: unhiddenPID)
+                        } else if NSWorkspace.shared.frontmostApplication?.processIdentifier != unhiddenPID {
                             self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
                         }
                     }
@@ -3554,8 +3675,69 @@ extension AppContainer {
         LiveUCKeyTranslator.warmKeyboardLayoutCache()
     }
 
+    private func isLikelyFinderInitiatedHandoff(
+        toPID pid: pid_t,
+        bundleID: String?,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        let normalized = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized != "com.openstage.macos",
+              normalized != "com.apple.finder" else {
+            return false
+        }
+        if lastObservedFrontmostBundleID == "com.apple.finder", lastObservedFrontmostPID != pid {
+            return true
+        }
+        if lastFinderActiveUptime > 0, (nowUptime - lastFinderActiveUptime) <= 1.5 {
+            return true
+        }
+        if runtimeConfiguration.observeSystemNotifications,
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() == "com.apple.finder" {
+            return true
+        }
+        return false
+    }
+
+    private func pidOwnsVisibleStageWindow(_ pid: pid_t, in visibleStageIDs: Set<StageID>) -> Bool {
+        let visibleNonFullscreen = windowTracker.windows.contains { win in
+            guard win.pid == pid,
+                  !win.isFullscreen,
+                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: win.windowID),
+                  let owner = stageManager.stageContaining(windowID: win.windowID) else {
+                return false
+            }
+            return visibleStageIDs.contains(owner.id)
+                && stageManager.isWindowCurrentlyVisibleInStage(win.windowID, stageID: owner.id)
+        }
+        if visibleNonFullscreen {
+            return true
+        }
+        return stageManager.stages.contains { stage in
+            guard visibleStageIDs.contains(stage.id) else { return false }
+            return stage.windows.contains { wid in
+                guard stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: stage.id),
+                      let rec = stage.windowRecords[wid] else { return false }
+                return !rec.isNativeFullScreen && rec.pid == pid
+            }
+        }
+    }
+
     func handleApplicationActivated(pid: pid_t) async {
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        let activatedBundleID = runningAppProvider.application(for: pid)?.bundleIdentifier?.lowercased()
+            ?? windowTracker.windows.first(where: { $0.pid == pid })?.bundleIdentifier?.lowercased()
+            ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased()
+        if isStarted, pid > 0, pid != selfPID, activatedBundleID != "com.openstage.macos" {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if isLikelyFinderInitiatedHandoff(toPID: pid, bundleID: activatedBundleID, nowUptime: nowUptime) {
+                stageManager.recordRecentUserInitiatedOpen(pid: pid, duration: 2.0)
+            }
+            if activatedBundleID == "com.apple.finder" {
+                lastFinderActiveUptime = nowUptime
+            }
+            lastObservedFrontmostPID = pid
+            lastObservedFrontmostBundleID = activatedBundleID
+        }
         let isExplicitSystemChromeClick = hasRecentSystemChromeActivationClick()
         let postSwitchCooldownCleared = isExplicitSystemChromeClick
             || ((ProcessInfo.processInfo.systemUptime - stageManager.lastSwitchCompletedUptime) >= 0.30
@@ -3572,8 +3754,6 @@ extension AppContainer {
         }
         stageManager.isolateInactiveAppFocusSteals = !preferencesStore.followActivatedWindowStage
         let shouldFollowActivatedStage = preferencesStore.followActivatedWindowStage || isExplicitSystemChromeClick
-        let activatedBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased()
-            ?? windowTracker.windows.first(where: { $0.pid == pid })?.bundleIdentifier?.lowercased()
         if activatedBundleID == "com.openstage.macos" {
             return
         }
@@ -3673,7 +3853,41 @@ extension AppContainer {
             }
         }
 
+        if !hasRecentSystemChromeActivationClick(),
+           stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+            scheduleDeferredInactivePIDReisolation(for: pid)
+            return
+        }
+
         if !shouldFollowActivatedStage {
+            await windowTracker.refresh(pid: pid)
+            stageManager.reconcileTrackedWindowsNow()
+            await stageManager.waitForPendingTrackerEvents()
+            if !pidOwnsVisibleStageWindow(pid, in: seenVisibleStageIDs),
+               stageManager.hasRecentUserInitiatedOpen(forPID: pid) {
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled,
+                      isStarted,
+                      !stageManager.isSwitching,
+                      stageManager.activeStageID == activeStageID else {
+                    return
+                }
+                await windowTracker.refresh(pid: pid)
+                stageManager.reconcileTrackedWindowsNow()
+                await stageManager.waitForPendingTrackerEvents()
+            }
+            if pidOwnsVisibleStageWindow(pid, in: seenVisibleStageIDs) {
+                if let activeOwnedWID = windowTracker.focusedWindowID.flatMap({ wid -> WindowID? in
+                    guard let owner = stageManager.stageContaining(windowID: wid),
+                          seenVisibleStageIDs.contains(owner.id),
+                          windowTracker.window(for: wid)?.pid == pid else { return nil }
+                    return wid
+                }) {
+                    activateTabbedPaneForWindowIfNeeded(windowID: activeOwnedWID, stageID: nil)
+                }
+                _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                return
+            }
             let hasInactiveOwnedWindow = trackedAppWindows.contains { win in
                 if let stage = stageManager.stageContaining(windowID: win.windowID) {
                     return !seenVisibleStageIDs.contains(stage.id)
@@ -3687,19 +3901,27 @@ extension AppContainer {
                 }
             }
             if hasInactiveOwnedWindow, !stageManager.wasPIDRecentlyUnhiddenByOpenStage(pid, within: 1.5) {
-                _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
-                let excludedWID = windowTracker.focusedWindowID.flatMap { wid in
-                    stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: activeStageID) ? nil : wid
-                }
-                await stageManager.restoreActiveStageFocusAfterBackgroundInterruption(excludingWindowID: excludedWID)
-                try? await Task.sleep(for: .milliseconds(120))
-                if !Task.isCancelled,
-                   isStarted,
-                   !stageManager.isSwitching,
-                   stageManager.activeStageID == activeStageID,
-                   !preferencesStore.followActivatedWindowStage,
-                   !hasRecentSystemChromeActivationClick() {
+                if stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+                    scheduleDeferredInactivePIDReisolation(for: pid)
+                } else {
                     _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                    let excludedWID = windowTracker.focusedWindowID.flatMap { wid in
+                        stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: activeStageID) ? nil : wid
+                    }
+                    await stageManager.restoreActiveStageFocusAfterBackgroundInterruption(excludingWindowID: excludedWID)
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if !Task.isCancelled,
+                       isStarted,
+                       !stageManager.isSwitching,
+                       stageManager.activeStageID == activeStageID,
+                       !preferencesStore.followActivatedWindowStage,
+                       !hasRecentSystemChromeActivationClick() {
+                        if stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+                            scheduleDeferredInactivePIDReisolation(for: pid)
+                        } else {
+                            _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                        }
+                    }
                 }
             }
             return
@@ -3774,6 +3996,61 @@ extension AppContainer {
         activateTabbedPaneForWindowIfNeeded(windowID: targetMatch.windowID, stageID: targetMatch.stage.id)
         await stageManager.ensureWindowVisible(targetMatch.windowID)
         await activateAndFocusWindow(targetMatch.windowID)
+    }
+
+    func scheduleDeferredInactivePIDReisolation(
+        for pid: pid_t,
+        pollInterval: Duration = .milliseconds(250),
+        maxAttempts: Int = 480
+    ) {
+        guard pid > 0, !isShutDown else { return }
+        deferredReisolationTasksByPID[pid]?.cancel()
+        deferredReisolationTasksByPID[pid] = Task { @MainActor [weak self] in
+            defer {
+                self?.deferredReisolationTasksByPID.removeValue(forKey: pid)
+            }
+            var consecutiveClearChecks = 0
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: pollInterval)
+                guard let self,
+                      !Task.isCancelled,
+                      !self.isShutDown,
+                      self.isStarted else {
+                    return
+                }
+                if self.stageManager.isSwitching {
+                    consecutiveClearChecks = 0
+                    continue
+                }
+                if self.hasRecentSystemChromeActivationClick() {
+                    return
+                }
+                let pidOwnsVisibleWindow = self.stageManager.stages.contains { stage in
+                    guard self.stageManager.isStageVisibleOnAnyDisplay(stage.id) else { return false }
+                    return stage.windows.contains { wid in
+                        guard self.stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: stage.id) else {
+                            return false
+                        }
+                        if self.windowTracker.window(for: wid)?.pid == pid {
+                            return true
+                        }
+                        return stage.windowRecords[wid]?.pid == pid
+                    }
+                }
+                if pidOwnsVisibleWindow {
+                    return
+                }
+                if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+                    consecutiveClearChecks = 0
+                    continue
+                }
+                consecutiveClearChecks += 1
+                if consecutiveClearChecks >= 2 {
+                    _ = self.stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                    return
+                }
+            }
+        }
     }
 
     private static func bestMatchingWindowID(
@@ -4635,9 +4912,7 @@ extension AppContainer {
         if zoomedPaneIDByStageDisplay[sdKey] != nil {
             zoomedPaneIDByStageDisplay.removeValue(forKey: sdKey)
         }
-        if tabStackHiddenWindowIDs.remove(windowID) != nil {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-        }
+        restoreTabStackAlphaAndUnhide(windowID)
         guard (try? bentoSolver.mergeTab(
             windowID,
             fromPane: sourcePaneID,
@@ -4739,9 +5014,7 @@ extension AppContainer {
         } ?? preferencesStore.defaultWindowMode
 
         pushUndoSnapshot(reason: "moveDisplay", for: sourceStage ?? targetStage)
-        if tabStackHiddenWindowIDs.remove(windowID) != nil {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-        }
+        restoreTabStackAlphaAndUnhide(windowID)
         let moveGroupPartners = removeWindowFromNativeTabGroup(
             windowID,
             asClosed: false,
@@ -5014,15 +5287,16 @@ extension AppContainer {
             lastRetileStructureSignature = nil
             await retileActiveStage(forceInNativeMode: false, recordUndo: false)
         } else {
-            if tabStackHiddenWindowIDs.contains(windowID),
+            if (tabStackHiddenWindowIDs.contains(windowID) || retainedAlphaZeroTabWindowIDs.contains(windowID)),
                !collectActiveMonitorTabStackVisibilitySets().inactive.contains(windowID) {
-                tabStackHiddenWindowIDs.remove(windowID)
                 let stashedWithAlphaZero = ((try? stashJournal.pendingRescueEntries()) ?? []).contains {
                     $0.windowID == windowID && $0.stashMethod == .alphaOffscreenHide
                 }
                 if !stashedWithAlphaZero {
                     _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
+                    retainedAlphaZeroTabWindowIDs.remove(windowID)
                 }
+                tabStackHiddenWindowIDs.remove(windowID)
             }
             refreshNativeTabGroupStrips()
         }
@@ -5047,13 +5321,15 @@ extension AppContainer {
     ) {
         let didChangeStage = fromStageID != toStageID
         if didChangeStage {
-            if tabStackHiddenWindowIDs.remove(windowID) != nil {
+            if tabStackHiddenWindowIDs.contains(windowID) || retainedAlphaZeroTabWindowIDs.contains(windowID) {
                 let stashedWithAlphaZero = ((try? stashJournal.pendingRescueEntries()) ?? []).contains {
                     $0.windowID == windowID && $0.stashMethod == .alphaOffscreenHide
                 }
                 if !stashedWithAlphaZero {
                     _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
+                    retainedAlphaZeroTabWindowIDs.remove(windowID)
                 }
+                tabStackHiddenWindowIDs.remove(windowID)
             }
             if !isSuppressingNativeTabGroupMoveCleanup && nativeTabGroupController.group(containing: windowID) != nil {
                 _ = removeWindowFromNativeTabGroup(windowID, asClosed: false, applyPartnerFramesImmediately: true)

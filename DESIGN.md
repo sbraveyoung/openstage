@@ -1,6 +1,6 @@
 # OpenStage 设计规范（`DESIGN.md`）
 
-> 本文档从现有代码反推沉淀，保留并规范 OpenStage 现有双端视觉语言：**macOS 原生端「Obsidian Pro HUD（Style B）」** 与 **静态官网端「Studio Glass」**。
+> 本文档沉淀 OpenStage 双端统一视觉语言：**macOS 原生端「Obsidian Pro HUD（精密黑曜石）」** 与 **静态官网端「Obsidian Precision（石纸微砂 / 黑曜石翠绿）」**。
 
 ---
 
@@ -9,7 +9,7 @@
 | 端侧 | 视觉风格名 | 核心源文件 | 主题适配机制 |
 |---|---|---|---|
 | **macOS 原生 App** | Obsidian Pro HUD（精密黑曜石 HUD） | `Sources/OpenStage/UI/Shared/ObsidianTheme.swift`<br>`Sources/OpenStage/UI/Shared/GlassSurface.swift`<br>`Sources/OpenStage/UI/Shared/SystemGlassView.swift`<br>`Sources/OpenStage/UI/Shared/LiquidGlassPanel.swift` | SwiftUI `@Environment(\.colorScheme)` + AppKit `NSAppearance` 动态解析 |
-| **静态展示官网 (`site/`)** | Studio Glass（工作室冷玻璃） | `site/styles.css` | `prefers-color-scheme` + `html[data-theme="auto"|"light"|"dark"]` |
+| **静态展示官网 (`site/`)** | Obsidian Precision（黑曜石与石纸） | `site/styles.css` | `prefers-color-scheme` + `html[data-theme="auto"|"light"|"dark"]` |
 
 ---
 
@@ -56,14 +56,14 @@
 
 | 变量名 | Light Mode | Dark Mode | 用途 |
 |---|---|---|---|
-| `--bg-canvas` | `#f2f4f8` | `#0b0e14` | 页面主画布底色 |
-| `--glass-bg` / `--glass-elevated` / `--glass-subtle` | 白色 72% / 88% / 64% (`#f8fafc`) | `#161b26` 72% / `#1e2534` 88% / `#111620` 64% | 玻璃卡片三级层次 |
-| `--glass-border` / `--glass-border-strong` | `#0f172a` 11% / 18% | `#ffffff` 11% / 20% | 玻璃轮廓描边 |
-| `--text-primary` / `--text-secondary` / `--text-tertiary` | `#0f172a` / `#475569` / `#64748b` | `#f1f5f9` / `#94a3b8` / `#64748b` | 三级排版文本 |
-| `--accent` / `--accent-hover` | `#0071e3` / `#0060c2` | `#38bdf8` / `#7dd3fc` | 官网主交互强调色 |
-| `--btn-primary-fg` | `#ffffff` | `#06121e` | 主按钮与活跃 Stage 徽章前景色 |
+| `--bg-canvas` | `#f4f3ef` | `#07090e` | 页面主画布底色 |
+| `--glass-bg` / `--glass-elevated` / `--glass-subtle` | 白色 88% / `#ffffff` / `#eceae3` | `#0d121a` 86% / `#111824` / `#0b1018` | 面板、卡片与凹槽三级层次 |
+| `--glass-border` / `--glass-border-strong` | `#0f171c` 11% / 21% | `#e2ecf4` 10% / 20% | 精密轮廓描边 |
+| `--text-primary` / `--text-secondary` / `--text-tertiary` | `#0c1116` / `#414c56` / `#55616d` | `#f2f5f3` / `#9aa7b2` / `#7d8b97` | 三级高对比文本（均 >= 4.5:1） |
+| `--accent` / `--accent-hover` | `#15803d` / `#166534` | `#22c55e` / `#4ade80` | 与原生端同步的翡翠绿交互强调色 |
+| `--btn-primary-fg` | `#ffffff` | `#04210f` | 主按钮与活跃 Stage 徽章前景色 |
 | `--tl-red` / `--tl-yellow` / `--tl-green` | `#ff5f57` / `#febc2e` / `#28c840` | `#ff5f57` / `#febc2e` / `#28c840` | 沙盒窗口三色控制点 |
-| `--ok` / `--warn` / `--danger` | `#15803d` / `#b45309` / `#dc2626` | `#34d399` / `#fbbf24` / `#f87171` | 状态语义色 |
+| `--ok` / `--warn` / `--danger` | `#15803d` / `#b45309` / `#dc2626` | `#4ade80` / `#fbbf24` / `#f87171` | 状态语义色 |
 
 ---
 
@@ -116,5 +116,5 @@
    - 全 UI 目录 `.system(size:)` 硬编码自 `87` 处降至 `40` 处，`<= 9.5pt` 与半像素字号已清零（`0` 处）；`accessibilityLabel` 覆盖达 `43` 处；Settings 内嵌 `KeyRecorderView` 全部启用 `useGlassBackground: false`；`MenuBarManager` 与 `KeyRecorderView` 已使用矢量 SF Symbols 替换纯文本 `"✓"` / `"✕"`。
    - 静态官网 `site/index.html` 与 `site/docs.html` 已补齐 `.skip-link`（跳至 `#main-content`）、移除全部 16 处静态内联 `style` 属性、收敛 `:root` 交通灯/主按钮前景 Tokens、锁定 `.badge` 单行不折行（`white-space: nowrap`），并通过 `minmax(0, 1fr)` 与 `min-width: 0` 修复窄屏横向溢出与 `>= 24×24px` 交互热区。
 2. **保留特征与低优先级跟踪项**：
-   - **双端品牌色调定位**：原生 App 维持 Obsidian 翡翠绿（`#22C55E` / `#15803D`），官网 `site/` 按既定品牌保留 Studio Glass 的 Apple Blue/Sky（`#0071E3` / `#38BDF8`）搭配翡翠绿语义徽章，未强行改色。
-   - **常规文本/边框微调**：`Sources/OpenStage/UI/` 中仅余 3 个轻量文本/包装文件（`AIInstructionsWizardView.swift`、`WindowStagesPickerController.swift`、`CompactHoverTooltip.swift`）直接使用系统 `.primary`/`.secondary` 与默认面板容器，以及少量语义圆角字面量（如 `10pt` `18` 处）；`site/styles.css` 非 `:root` 区域尚存少量渐变叠加用 `rgba(...)`（`25` 处）。上述均不影响语义一致性，后续仅按需局部渐进收敛。
+   - **双端色彩与材质协同**：原生 App 与静态官网 `site/` 均已统一采用 **Obsidian + 翡翠绿**（Dark `#22C55E` / Light `#15803D`）主交互色与无蓝紫渐变的高对比中性底色；`site/docs.html` 已消除内联 `<style>`，全部规则统一收敛至 `site/styles.css`。
+   - **常规文本/边框微调**：`Sources/OpenStage/UI/` 中仅余 3 个轻量文本/包装文件（`AIInstructionsWizardView.swift`、`WindowStagesPickerController.swift`、`CompactHoverTooltip.swift`）直接使用系统 `.primary`/`.secondary` 与默认面板容器，以及少量语义圆角字面量（如 `10pt` `18` 处）。上述均不影响语义一致性，后续仅按需局部渐进收敛。

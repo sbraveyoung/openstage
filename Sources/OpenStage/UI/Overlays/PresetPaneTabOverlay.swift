@@ -548,7 +548,6 @@ public struct PresetPaneTabOverlayView: View {
     @State private var liveReorderTargetIndex: Int?
     @State private var isHoveringTrafficLights: Bool = false
     @State private var optionMonitor = OptionModifierMonitor()
-    @State private var containerDragStartAppKit: CGPoint?
 
     public init(
         model: PresetPaneTabOverlayModel,
@@ -729,38 +728,18 @@ public struct PresetPaneTabOverlayView: View {
     }
 
     private var trailingContainerDragSpace: some View {
-        Color.clear
-            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
+        ContainerDragRegionRepresentable(
+            onDragChanged: { translation in
+                onContainerDragChanged?(model.paneID, translation)
+            },
+            onDragEnded: { translation in
+                onContainerDragEnded?(model.paneID, translation)
+            },
+            onDoubleClick: {
                 onContainerDoubleClick?(model.paneID)
             }
-            .gesture(
-                DragGesture(minimumDistance: 5, coordinateSpace: .global)
-                    .onChanged { _ in
-                        let current = NSEvent.mouseLocation
-                        let start: CGPoint
-                        if let latched = containerDragStartAppKit {
-                            start = latched
-                        } else {
-                            containerDragStartAppKit = current
-                            start = current
-                        }
-                        let delta = CGSize(width: current.x - start.x, height: start.y - current.y)
-                        onContainerDragChanged?(model.paneID, delta)
-                    }
-                    .onEnded { value in
-                        let current = NSEvent.mouseLocation
-                        let finalDelta: CGSize
-                        if let start = containerDragStartAppKit {
-                            finalDelta = CGSize(width: current.x - start.x, height: start.y - current.y)
-                        } else {
-                            finalDelta = value.translation
-                        }
-                        containerDragStartAppKit = nil
-                        onContainerDragEnded?(model.paneID, finalDelta)
-                    }
-            )
+        )
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var horizontalBarBody: some View {
@@ -788,8 +767,7 @@ public struct PresetPaneTabOverlayView: View {
                         for: model,
                         availableWidth: proxy.size.width
                     )
-                    ZStack(alignment: .leading) {
-                        trailingContainerDragSpace
+                    HStack(spacing: 0) {
                         HStack(spacing: metrics.spacing) {
                             ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
                                 let width = metrics.chipWidths.indices.contains(index)
@@ -819,6 +797,7 @@ public struct PresetPaneTabOverlayView: View {
                                 )
                             }
                         )
+                        trailingContainerDragSpace
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
                 }
@@ -919,17 +898,22 @@ public struct PresetPaneTabOverlayView: View {
                     emptyPaneLauncherStrip
                 }
             } else {
-                ScrollView(.vertical, showsIndicators: !iconsOnly) {
-                    VStack(alignment: iconsOnly ? .center : .leading, spacing: 4) {
-                        ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
-                            if iconsOnly {
-                                iconOnlyTabChip(tab, index: index)
-                            } else {
-                                tabChip(tab, index: index)
-                            }
+                let verticalTabList = VStack(alignment: iconsOnly ? .center : .leading, spacing: 4) {
+                    ForEach(Array(model.tabs.enumerated()), id: \.element.id) { index, tab in
+                        if iconsOnly {
+                            iconOnlyTabChip(tab, index: index)
+                        } else {
+                            tabChip(tab, index: index)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: iconsOnly ? .center : .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: iconsOnly ? .center : .leading)
+
+                ViewThatFits(in: .vertical) {
+                    verticalTabList
+                    ScrollView(.vertical, showsIndicators: !iconsOnly) {
+                        verticalTabList
+                    }
                 }
                 .background(
                     GeometryReader { proxy in
@@ -945,7 +929,7 @@ public struct PresetPaneTabOverlayView: View {
             }
 
             trailingContainerDragSpace
-                .frame(minHeight: 16)
+                .frame(minHeight: 16, maxHeight: .infinity)
         }
         .padding(.horizontal, (iconsOnly ? 3 : 7) + (iconsOnly ? 0 : min(model.visualStyle.tabBarPadding * 0.5, 12)))
         .padding(.vertical, 6 + min(model.visualStyle.tabBarPadding, 24))
@@ -2154,6 +2138,93 @@ private struct AutoHideEdgeHandleView: View {
             )
             .padding(placement == .top || placement == .bottom ? .vertical : .horizontal, 1)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@MainActor
+internal final class ContainerDragRegionNSView: NSView {
+    var onDragChanged: (@MainActor (CGSize) -> Void)?
+    var onDragEnded: (@MainActor (CGSize) -> Void)?
+    var onDoubleClick: (@MainActor () -> Void)?
+
+    private var dragStartScreenAppKit: CGPoint?
+    private var didStartDrag: Bool = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityIdentifier("OpenStage.PresetPaneTabBar.ContainerDragRegion")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    private func screenAppKitPoint(for event: NSEvent) -> CGPoint {
+        window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            dragStartScreenAppKit = nil
+            didStartDrag = false
+            onDoubleClick?()
+            return
+        }
+        dragStartScreenAppKit = screenAppKitPoint(for: event)
+        didStartDrag = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let current = screenAppKitPoint(for: event)
+        guard let start = dragStartScreenAppKit else {
+            dragStartScreenAppKit = current
+            didStartDrag = false
+            return
+        }
+        let dx = current.x - start.x
+        let dyCG = start.y - current.y
+        if !didStartDrag {
+            guard hypot(dx, dyCG) >= 5.0 else { return }
+            didStartDrag = true
+        }
+        onDragChanged?(CGSize(width: dx, height: dyCG))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            dragStartScreenAppKit = nil
+            didStartDrag = false
+        }
+        guard didStartDrag, let start = dragStartScreenAppKit else { return }
+        let current = screenAppKitPoint(for: event)
+        let dx = current.x - start.x
+        let dyCG = start.y - current.y
+        onDragEnded?(CGSize(width: dx, height: dyCG))
+    }
+}
+
+private struct ContainerDragRegionRepresentable: NSViewRepresentable {
+    let onDragChanged: (@MainActor (CGSize) -> Void)?
+    let onDragEnded: (@MainActor (CGSize) -> Void)?
+    let onDoubleClick: (@MainActor () -> Void)?
+
+    func makeNSView(context: Context) -> ContainerDragRegionNSView {
+        let view = ContainerDragRegionNSView()
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+        view.onDoubleClick = onDoubleClick
+        return view
+    }
+
+    func updateNSView(_ nsView: ContainerDragRegionNSView, context: Context) {
+        nsView.onDragChanged = onDragChanged
+        nsView.onDragEnded = onDragEnded
+        nsView.onDoubleClick = onDoubleClick
     }
 }
 
@@ -3844,7 +3915,33 @@ public final class PresetPaneTabOverlayController {
         )
     }
 
+    private static func isOriginOnlyUpdate(
+        from previous: PresetPaneTabOverlayModel?,
+        to next: PresetPaneTabOverlayModel
+    ) -> Bool {
+        guard let previous else { return false }
+        return previous.paneID == next.paneID
+            && previous.paneTitle == next.paneTitle
+            && previous.cgTabBarFrame.size == next.cgTabBarFrame.size
+            && previous.appKitTabBarFrame.size == next.appKitTabBarFrame.size
+            && previous.tabs == next.tabs
+            && previous.launcherState == next.launcherState
+            && previous.isLockedStructure == next.isLockedStructure
+            && previous.isZoomed == next.isZoomed
+            && previous.canRemovePane == next.canRemovePane
+            && previous.placement == next.placement
+            && previous.displayMode == next.displayMode
+            && previous.showEmptyPaneCloseButton == next.showEmptyPaneCloseButton
+            && previous.isAutoHideRevealed == next.isAutoHideRevealed
+            && previous.visualStyle == next.visualStyle
+            && previous.language == next.language
+            && previous.dropHighlight == next.dropHighlight
+            && previous.availablePresets == next.availablePresets
+            && previous.isSinglePane == next.isSinglePane
+    }
+
     private func upsertPanel(for model: PresetPaneTabOverlayModel) {
+        let previousModel = activeModels[model.paneID]
         activeModels[model.paneID] = model
         if model.tabs.isEmpty {
             liveTabChipSnapshotsByPaneID.removeValue(forKey: model.paneID)
@@ -3858,7 +3955,7 @@ public final class PresetPaneTabOverlayController {
             liveTabChipSnapshotsByPaneID.removeValue(forKey: model.paneID)
         }
 
-        let tabView = makeTabOverlayView(for: model)
+        let originOnlyUpdate = Self.isOriginOnlyUpdate(from: previousModel, to: model)
         let targetLevel: NSWindow.Level = model.tabs.isEmpty
             ? NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
             : .normal
@@ -3867,30 +3964,37 @@ public final class PresetPaneTabOverlayController {
         let panel: LiquidGlassPanel
         if let existing = activePanels[model.paneID] {
             panel = existing
-            if let tabPanel = existing as? PresetPaneTabPanel {
-                tabPanel.allowsKeyFocus = allowKeyFocus
-            }
-            panel.becomesKeyOnlyIfNeeded = true
-            if !allowKeyFocus {
-                panel.styleMask.insert(.nonactivatingPanel)
-            }
-            panel.isFloatingPanel = false
-            panel.level = targetLevel
-            panel.collectionBehavior = [.ignoresCycle, .transient]
-            panel.glassView.cornerRadius = 8
-            panel.glassView.maskedCorners = targetCorners
-            panel.setFrame(model.appKitTabBarFrame, display: true)
-            if let existingHostingView = activeHostingViews[model.paneID] {
-                existingHostingView.rootView = tabView
-                configureFileDragCallbacks(on: existingHostingView)
+            if originOnlyUpdate, let existingHostingView = activeHostingViews[model.paneID] {
+                panel.setFrame(model.appKitTabBarFrame, display: true)
+                _ = existingHostingView
             } else {
-                let hostingView = FirstMouseHostingView(rootView: tabView)
-                hostingView.sizingOptions = []
-                configureFileDragCallbacks(on: hostingView)
-                panel.setGlassContent(hostingView)
-                activeHostingViews[model.paneID] = hostingView
+                let tabView = makeTabOverlayView(for: model)
+                if let tabPanel = existing as? PresetPaneTabPanel {
+                    tabPanel.allowsKeyFocus = allowKeyFocus
+                }
+                panel.becomesKeyOnlyIfNeeded = true
+                if !allowKeyFocus {
+                    panel.styleMask.insert(.nonactivatingPanel)
+                }
+                panel.isFloatingPanel = false
+                panel.level = targetLevel
+                panel.collectionBehavior = [.ignoresCycle, .transient]
+                panel.glassView.cornerRadius = 8
+                panel.glassView.maskedCorners = targetCorners
+                panel.setFrame(model.appKitTabBarFrame, display: true)
+                if let existingHostingView = activeHostingViews[model.paneID] {
+                    existingHostingView.rootView = tabView
+                    configureFileDragCallbacks(on: existingHostingView)
+                } else {
+                    let hostingView = FirstMouseHostingView(rootView: tabView)
+                    hostingView.sizingOptions = []
+                    configureFileDragCallbacks(on: hostingView)
+                    panel.setGlassContent(hostingView)
+                    activeHostingViews[model.paneID] = hostingView
+                }
             }
         } else {
+            let tabView = makeTabOverlayView(for: model)
             let created = PresetPaneTabPanel(
                 contentRect: model.appKitTabBarFrame,
                 cornerRadius: ObsidianTheme.cardCornerRadius,

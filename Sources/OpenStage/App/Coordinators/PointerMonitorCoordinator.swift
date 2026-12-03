@@ -285,13 +285,25 @@ extension AppContainer {
         from list: [[String: Any]],
         liveAXWindowIDsByPID: [pid_t: Set<WindowID>] = [:]
     ) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
-        let stashedIDs = stashJournal.cachedStashedWindowIDs()
+        let protectedIDs = protectedAlphaHiddenWindowIDs()
+            .union(collectActiveMonitorTabStackVisibilitySets().inactive)
         let live = Self.liveWindowIDs(
             from: list,
-            stashedWindowIDs: stashedIDs,
+            stashedWindowIDs: protectedIDs,
             liveAXWindowIDsByPID: liveAXWindowIDsByPID
         )
         guard !live.isEmpty else { return (0, []) }
+        let allCGIDs = Set(list.compactMap { info -> WindowID? in
+            guard let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num > 0 else {
+                return nil
+            }
+            return WindowID(num)
+        })
+        if !allCGIDs.isEmpty {
+            tabStackHiddenWindowIDs.formIntersection(allCGIDs)
+            retainedAlphaZeroTabWindowIDs.formIntersection(allCGIDs)
+        }
         let unmanageable = (try? stageManager.pruneUnmanageablePersistedWindows())
             ?? (removedFromStages: 0, removedFromStash: [])
         let removedFromStages = unmanageable.removedFromStages + ((try? stageManager.pruneWindows(notIn: live)) ?? 0)

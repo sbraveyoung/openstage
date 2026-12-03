@@ -491,10 +491,16 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             return spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
 
         case .miniaturizeHide:
+            let restored: Bool
             if let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
-                return liveVisibility.unminiaturize(windowID: entry.windowID, fallbackOriginalFrame: entry.originalFrame)
+                restored = liveVisibility.unminiaturize(windowID: entry.windowID, fallbackOriginalFrame: entry.originalFrame)
+            } else {
+                restored = miniaturizer?.unminiaturize(windowID: entry.windowID) ?? false
             }
-            return miniaturizer?.unminiaturize(windowID: entry.windowID) ?? false
+            if spaceBridge.capabilities.windowAlpha {
+                _ = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+            }
+            return restored
         }
     }
 

@@ -485,9 +485,7 @@ extension AppContainer {
                 .filter { $0 != targetStage.id }
             isSuppressingAssignmentLayoutSync = true
             defer { isSuppressingAssignmentLayoutSync = false }
-            if tabStackHiddenWindowIDs.remove(windowID) != nil {
-                _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-            }
+            restoreTabStackAlphaAndUnhide(windowID)
             let dragGroupPartners = removeWindowFromNativeTabGroup(
                 windowID,
                 asClosed: false,
@@ -1154,20 +1152,32 @@ extension AppContainer {
         let allStashedIDs = stashJournal.cachedStashedWindowIDs()
         let stageSets = activeStageVisibleAndInactiveOnlyWindowSets()
         // Restore any windows that are now active or no longer in the inactive set,
-        // except windows currently stashed or belonging solely to an inactive Stage.
+        // preserving `tabStackHiddenWindowIDs` clearing semantics while retaining inactive-stage
+        // alpha-0 windows in `retainedAlphaZeroTabWindowIDs` so AX/WindowServer checks keep protecting them.
         let toShow = tabStackHiddenWindowIDs.subtracting(inactiveWindows).union(activeWindows.intersection(tabStackHiddenWindowIDs))
         for wid in toShow {
             if !allStashedIDs.contains(wid),
                !stageSets.inactiveOnly.contains(wid) || stageSets.visible.contains(wid) || activeWindows.contains(wid) {
                 _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+                retainedAlphaZeroTabWindowIDs.remove(wid)
+            } else {
+                retainedAlphaZeroTabWindowIDs.insert(wid)
             }
             tabStackHiddenWindowIDs.remove(wid)
         }
+        for wid in activeWindows where retainedAlphaZeroTabWindowIDs.contains(wid) && !allStashedIDs.contains(wid) {
+            _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+            retainedAlphaZeroTabWindowIDs.remove(wid)
+        }
         // Hide inactive sibling tabs in TabStack panes so they never bleed through behind the active tab.
+        // Record `tabStackHiddenWindowIDs` before lowering alpha so concurrent AX/WindowServer checks never treat the window as closed.
         let toHide = inactiveWindows.subtracting(activeWindows)
         for wid in toHide {
-            if windowSpaceBridge.setWindowAlpha(0.0, for: wid) {
-                tabStackHiddenWindowIDs.insert(wid)
+            retainedAlphaZeroTabWindowIDs.remove(wid)
+            let wasAlreadyHidden = tabStackHiddenWindowIDs.contains(wid)
+            tabStackHiddenWindowIDs.insert(wid)
+            if !windowSpaceBridge.setWindowAlpha(0.0, for: wid), !wasAlreadyHidden {
+                tabStackHiddenWindowIDs.remove(wid)
             }
         }
         refreshHitTesterAndTitleBarMirrors()
@@ -1177,9 +1187,13 @@ extension AppContainer {
         guard !tabStackHiddenWindowIDs.isEmpty else { return }
         let allStashedIDs = stashJournal.cachedStashedWindowIDs()
         let stageSets = activeStageVisibleAndInactiveOnlyWindowSets()
-        for wid in tabStackHiddenWindowIDs
-        where !allStashedIDs.contains(wid) && !stageSets.inactiveOnly.contains(wid) {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+        for wid in tabStackHiddenWindowIDs {
+            if !allStashedIDs.contains(wid) && !stageSets.inactiveOnly.contains(wid) {
+                _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+                retainedAlphaZeroTabWindowIDs.remove(wid)
+            } else {
+                retainedAlphaZeroTabWindowIDs.insert(wid)
+            }
         }
         tabStackHiddenWindowIDs.removeAll()
         refreshHitTesterAndTitleBarMirrors()
@@ -1299,9 +1313,7 @@ extension AppContainer {
         bentoPaneStatesByStageDisplay[resolved.sdKey] = paneStates
         let visibility = collectActiveMonitorTabStackVisibilitySets()
         syncTabStackInactiveVisibility(activeWindows: visibility.active, inactiveWindows: visibility.inactive)
-        if tabStackHiddenWindowIDs.remove(windowID) != nil {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-        }
+        restoreTabStackAlphaAndUnhide(windowID)
         refreshActiveOverlaysFromStoredState()
         lastRequestedFrameByWindowID.removeValue(forKey: windowID)
         _ = try? await windowAccessibility.applyFrame(floatMutation.frame, to: floatMutation.windowID, animated: false)
@@ -2449,15 +2461,9 @@ extension AppContainer {
             ?? tracked.bundleIdentifier.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
 
         // Restore alpha & unhide first across all windows of this PID so unsaved-document confirmation sheets remain visible and interactive.
-        if tabStackHiddenWindowIDs.remove(windowID) != nil,
-           !isWindowAlphaOffscreenStashed(windowID) {
-            _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-        }
+        restoreTabStackAlphaAndUnhide(windowID, respectAlphaStash: true)
         for win in windowTracker.windows where win.pid == pid && win.windowID != windowID {
-            if tabStackHiddenWindowIDs.remove(win.windowID) != nil,
-               !isWindowAlphaOffscreenStashed(win.windowID) {
-                _ = windowSpaceBridge.setWindowAlpha(1.0, for: win.windowID)
-            }
+            restoreTabStackAlphaAndUnhide(win.windowID, respectAlphaStash: true)
         }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         if app.isHidden {

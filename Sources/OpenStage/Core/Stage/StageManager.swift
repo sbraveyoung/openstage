@@ -165,6 +165,13 @@ public final class StageManager {
     /// Optional callback invoked synchronously when a Stage switch is requested, allowing active animations/timers to cancel immediately.
     @ObservationIgnored
     public var onWillBeginSwitch: (@MainActor () -> Void)?
+    /// Optional provider returning whether `pid` currently owns an elevated transient UI overlay
+    /// (such as a screenshot crosshair/toolbar) so background re-isolation pauses until it closes.
+    @ObservationIgnored
+    public var pidHasActiveOverlayWindowProvider: (@Sendable (pid_t) -> Bool)?
+    /// Short grace interval preserving overlay protection across multi-phase transitions (crosshair -> annotation toolbar).
+    @ObservationIgnored
+    public var overlayTransitionGraceSeconds: TimeInterval = 0.45
 
     private struct PendingSwitchFrameRestoration {
         let stageID: StageID
@@ -181,6 +188,10 @@ public final class StageManager {
 
     @ObservationIgnored
     private var lastOpenStageUnhideUptimeByPID: [pid_t: TimeInterval] = [:]
+    @ObservationIgnored
+    private var lastObservedOverlayUptimeByPID: [pid_t: TimeInterval] = [:]
+    @ObservationIgnored
+    private var recentUserInitiatedOpenExpiryByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
     private var lastSwitchCompletedUptimeByStageID: [StageID: TimeInterval] = [:]
     @ObservationIgnored
@@ -808,6 +819,13 @@ public final class StageManager {
 
     public func waitForPendingTrackerEvents() async {
         await resources.currentTrackerEventTask()?.value
+    }
+
+    public func reconcileTrackedWindowsNow() {
+        try? reconcileTrackedWindows(
+            windowTracker.windows,
+            focusedWindowID: windowTracker.focusedWindowID
+        )
     }
 
     internal func hasPendingSwitch(for scope: StageSwitchScope = .global) async -> Bool {
@@ -2670,13 +2688,40 @@ public final class StageManager {
               !isSwitching,
               !isReStashingLeakedWindows,
               !desktopExposure.isExposureActive,
-              !wasPIDRecentlyUnhiddenByOpenStage(pid, within: 1.5) else {
+              !wasPIDRecentlyUnhiddenByOpenStage(pid, within: 1.5),
+              !hasActiveOrRecentOverlayWindow(forPID: pid) else {
             return false
         }
         let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true))
             ? Self.captureWindowServerSnapshot()
             : [:]
         return stashLeakedInactiveWindows(matchingPID: pid, wsSnapshot: wsSnapshot)
+    }
+
+    public func hasActiveOrRecentOverlayWindow(
+        forPID pid: pid_t,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        let isActiveOverlay: Bool
+        if let provider = pidHasActiveOverlayWindowProvider {
+            isActiveOverlay = provider(pid)
+        } else if NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true) {
+            isActiveOverlay = Self.pidHasElevatedTransientOverlayWindow(pid, monitors: topologyProvider.connectedMonitors())
+        } else {
+            isActiveOverlay = false
+        }
+        if isActiveOverlay {
+            lastObservedOverlayUptimeByPID[pid] = nowUptime
+            return true
+        }
+        if let lastObserved = lastObservedOverlayUptimeByPID[pid] {
+            if (nowUptime - lastObserved) <= overlayTransitionGraceSeconds {
+                return true
+            }
+            lastObservedOverlayUptimeByPID.removeValue(forKey: pid)
+        }
+        return false
     }
 
     public func recordApplicationSelfHidden(
@@ -2697,6 +2742,33 @@ public final class StageManager {
         selfHidingSuppressedPIDs.remove(pid)
         consecutiveSelfHideCountByPID.removeValue(forKey: pid)
         lastOpenStageUnhideUptimeByPID.removeValue(forKey: pid)
+    }
+
+    /// Marks `pid` as the target of a user-initiated open/handoff (e.g. Finder opening a document/image)
+    /// so a brand-new focused window created on the active Stage stays there instead of being routed to
+    /// an inactive Stage owning older windows of the same app.
+    public func recordRecentUserInitiatedOpen(
+        pid: pid_t,
+        duration: TimeInterval = 2.0,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard pid > 0 else { return }
+        recentUserInitiatedOpenExpiryByPID[pid] = max(
+            recentUserInitiatedOpenExpiryByPID[pid] ?? 0,
+            nowUptime + max(0.2, duration)
+        )
+    }
+
+    public func hasRecentUserInitiatedOpen(
+        forPID pid: pid_t,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard pid > 0, let expiry = recentUserInitiatedOpenExpiryByPID[pid] else { return false }
+        if nowUptime <= expiry {
+            return true
+        }
+        recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
+        return false
     }
 
     // MARK: - WindowTracker & Exposure Reconciliation
@@ -3323,10 +3395,28 @@ public final class StageManager {
         isolateInactiveAppFocusSteals && !(hasRecentUserSystemChromeClickProvider?() ?? false)
     }
 
+    private func isUserOpenedNewDocumentWindow(_ tracked: TrackedWindow, focusedWindowID: WindowID?) -> Bool {
+        guard tracked.isFocused || focusedWindowID == tracked.windowID else {
+            return false
+        }
+        if hasRecentUserInitiatedOpen(forPID: tracked.pid) {
+            return true
+        }
+        if let docURL = tracked.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !docURL.isEmpty {
+            let subrole = tracked.fingerprint.subrole
+            return subrole == nil || subrole == kAXStandardWindowSubrole
+        }
+        return false
+    }
+
     /// Routes a secondary/background window (e.g. background modal, auxiliary sheet, or isolated inactive-app focus steal)
     /// back to an inactive Stage already owning its PID so it cannot pollute the active Stage.
     private func inactiveSiblingOwnerStageID(for tracked: TrackedWindow, focusedWindowID: WindowID?) -> StageID? {
         guard tracked.pid > 0 else {
+            return nil
+        }
+        if isUserOpenedNewDocumentWindow(tracked, focusedWindowID: focusedWindowID) {
             return nil
         }
         let allowFocusedInactiveRoute = isInactiveFocusStealIsolationActive
@@ -3428,7 +3518,7 @@ public final class StageManager {
             return nil
         }
         let isFocusedWindow = tracked.isFocused || focusedWindowID == tracked.windowID
-        if isFocusedWindow && !(isInactiveFocusStealIsolationActive && elapsed <= 60.0) {
+        if isFocusedWindow && (isUserOpenedNewDocumentWindow(tracked, focusedWindowID: focusedWindowID) || !(isInactiveFocusStealIsolationActive && elapsed <= 60.0)) {
             return nil
         }
         recentClosedStageByBundleID.removeValue(forKey: normalized)
@@ -4284,13 +4374,14 @@ public final class StageManager {
             guard let targetPID else { return false }
             return activeVisible.contains { wid in
                 windowTracker.window(for: wid)?.pid == targetPID
-                    || activeStage?.windowRecords[wid]?.pid == targetPID
+                    || stages.contains { $0.windowRecords[wid]?.pid == targetPID }
             }
         }()
 
         var requests: [StashWindowRequest] = []
         var seenWIDs = Set<WindowID>()
         var focusedLeakWID: WindowID?
+        var overlayPauseByPID: [pid_t: Bool] = [:]
 
         for stage in stages {
             for wid in stage.windows where !activeVisible.contains(wid) && seenWIDs.insert(wid).inserted {
@@ -4298,6 +4389,17 @@ public final class StageManager {
                 let record = stage.windowRecords[wid]
                 let identity = buildIdentityRecord(windowID: wid, tracked: tracked, cached: record, stage: stage)
                 if let targetPID, identity.pid != targetPID {
+                    continue
+                }
+                let isPausedForOverlay: Bool
+                if let cached = overlayPauseByPID[identity.pid] {
+                    isPausedForOverlay = cached
+                } else {
+                    let active = hasActiveOrRecentOverlayWindow(forPID: identity.pid)
+                    overlayPauseByPID[identity.pid] = active
+                    isPausedForOverlay = active
+                }
+                if isPausedForOverlay {
                     continue
                 }
                 if isWindowOnPinnedDisplay(tracked: tracked, record: record, monitors: monitors) {
@@ -4386,6 +4488,7 @@ public final class StageManager {
         if let focusedLeakWID {
             refocusActiveStagePrimaryWindowAfterLeakStash(excludingWindowID: focusedLeakWID)
         } else if let targetPID,
+                  !pidOwnsActiveVisibleWindow,
                   let focusWID = activeStage?.focusedWindowID,
                   let focusPID = windowTracker.window(for: focusWID)?.pid ?? activeStage?.windowRecords[focusWID]?.pid,
                   focusPID != targetPID,
@@ -4596,6 +4699,72 @@ public final class StageManager {
                 continue
             }
             return entry.isOnscreen && entry.alpha >= 0.05 && entry.frame.width >= 80 && entry.frame.height >= 60
+        }
+        return false
+    }
+
+    public static func isElevatedTransientOverlayWindow(
+        layer: Int,
+        bounds: CGRect,
+        alpha: Double,
+        isOnscreen: Bool,
+        monitors: [(frame: CGRect, safeArea: CGRect)]
+    ) -> Bool {
+        guard isOnscreen,
+              layer > 0,
+              alpha > 0.01,
+              bounds.width >= 16,
+              bounds.height >= 16 else {
+            return false
+        }
+        // Exclude top-edge menu bar NSStatusItem icons (layer 25) while keeping in-desktop screenshot toolbars (layer 25/101/1000).
+        if layer == 25 {
+            let inTopMenuStrip: Bool
+            if monitors.isEmpty {
+                inTopMenuStrip = bounds.minY <= 4 && bounds.height <= 44 && bounds.width <= 180
+            } else {
+                inTopMenuStrip = monitors.contains { mon in
+                    let horizontalMatch = bounds.minX >= mon.frame.minX - 4 && bounds.maxX <= mon.frame.maxX + 4
+                    guard horizontalMatch else { return false }
+                    if mon.safeArea.minY > mon.frame.minY {
+                        return bounds.maxY <= mon.safeArea.minY + 2
+                    }
+                    return bounds.minY <= mon.frame.minY + 4 && bounds.height <= 40 && bounds.width <= 180
+                }
+            }
+            if inTopMenuStrip {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func pidHasElevatedTransientOverlayWindow(_ pid: pid_t, monitors: [MonitorSnapshot]) -> Bool {
+        guard pid > 0,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let monitorBounds = monitors.map { (frame: $0.frame, safeArea: $0.safeAreaFrame) }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int else {
+                continue
+            }
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            var rect = CGRect.zero
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+                _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+            }
+            if isElevatedTransientOverlayWindow(
+                layer: layer,
+                bounds: rect,
+                alpha: alpha,
+                isOnscreen: isOnscreen,
+                monitors: monitorBounds
+            ) {
+                return true
+            }
         }
         return false
     }

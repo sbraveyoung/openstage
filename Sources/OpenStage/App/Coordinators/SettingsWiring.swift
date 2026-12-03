@@ -986,6 +986,7 @@ extension AppContainer {
     func handleTrackerEventForAutoRetile(_ event: WindowInventoryEvent) {
         switch event {
         case let .windowAdded(window):
+            lastRetileStructureSignature = nil
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1001,6 +1002,7 @@ extension AppContainer {
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
             _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
+            _ = retainedAlphaZeroTabWindowIDs.remove(window.windowID)
             _ = removeWindowFromNativeTabGroup(
                 window.windowID,
                 asClosed: true,
@@ -1275,9 +1277,7 @@ extension AppContainer {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 CompactHoverTooltipController.shared.dismiss()
-                if self.tabStackHiddenWindowIDs.remove(windowID) != nil {
-                    _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-                }
+                self.restoreTabStackAlphaAndUnhide(windowID)
                 try? await self.windowAccessibility.closeWindow(windowID)
             }
         }
@@ -1291,9 +1291,7 @@ extension AppContainer {
                     self.resolveOverlayPaneContext(overlayPaneID: paneID, active: $0)
                 }
                 for wid in windowIDs {
-                    if self.tabStackHiddenWindowIDs.remove(wid) != nil {
-                        _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: wid)
-                    }
+                    self.restoreTabStackAlphaAndUnhide(wid)
                     try? await self.windowAccessibility.closeWindow(wid)
                 }
                 await self.windowTracker.refreshNow()
@@ -1339,9 +1337,7 @@ extension AppContainer {
                 guard let self else { return }
                 CompactHoverTooltipController.shared.dismiss()
                 for wid in windowIDs {
-                    if self.tabStackHiddenWindowIDs.remove(wid) != nil {
-                        _ = self.windowSpaceBridge.setWindowAlpha(1.0, for: wid)
-                    }
+                    self.restoreTabStackAlphaAndUnhide(wid)
                     await self.minimizeWindowViaAXThread(wid)
                 }
                 await self.windowTracker.refreshNow()
@@ -1606,10 +1602,7 @@ extension AppContainer {
         for tracked in windowTracker.windows {
             let decision = windowBehaviorDecision(for: tracked.windowID)
             if decision?.isTileEligible == false {
-                if tabStackHiddenWindowIDs.remove(tracked.windowID) != nil,
-                   !isWindowAlphaOffscreenStashed(tracked.windowID) {
-                    _ = windowSpaceBridge.setWindowAlpha(1.0, for: tracked.windowID)
-                }
+                restoreTabStackAlphaAndUnhide(tracked.windowID, respectAlphaStash: true)
                 let ruleGroupPartners = removeWindowFromNativeTabGroup(
                     tracked.windowID,
                     asClosed: false,

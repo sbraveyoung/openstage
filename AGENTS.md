@@ -5,7 +5,7 @@
 ## 1. 仓库结构与硬性架构红线
 - **六层无环 SwiftPM 目标**：`OpenStagePersistence` → `OpenStageSystem` → `OpenStageLayout` → `OpenStageCore` → `OpenStageUI` → `OpenStage`（`Package.swift`），**严禁引入第三方 SwiftPM 依赖**（仅使用 Apple 系统框架，私有 SPI 隔离在 `Sources/OpenStage/System/`）。
 - **双语词条对齐**：新增 `Resources/Localizations/en.lproj/Localizable.strings` 键值，必须同步在 `Resources/Localizations/zh-Hans.lproj/Localizable.strings` 补全对应中文键。
-- **规范单源说明**：`ui-ux-pro-max` 为本项目唯一主力 UI/UX Skill（忽略 `.agents/skills/` 下 `ui-styling`、`design`、`design-system`、`banner-design` 等重复设计 Skill）；`.rulesync/rules/overview.md` 中的 TypeScript 样板对本 Swift 6 仓库不生效。
+- **规范单源说明**：`ui-ux-pro-max` 为本项目 macOS 原生端 UI/UX 主力 Skill，静态官网 `site/` 采用 `impeccable`（忽略 `.agents/skills/` 下 `ui-styling`、`design`、`design-system`、`banner-design` 等重复设计 Skill）；`.rulesync/rules/overview.md` 中的 TypeScript 样板对本 Swift 6 仓库不生效。
 
 ## 2. 命令速查（Commands Cheat Sheet）
 > 本机未安装 `swiftlint` / `swiftformat`；以 Swift 6 严格警告即错误作为静态编译门禁。
@@ -26,7 +26,7 @@
 - 调用 macOS 14–26（AppKit / SwiftUI / ScreenCaptureKit / Accessibility / Carbon）或 Playwright 等 API 前，优先通过 `context7` 查询最新官方签名与行为差异，禁止凭记忆使用已废弃修饰符（如 `.foregroundColor`、`.cornerRadius`）。
 - 若引入或升级任何外部脚本/工具依赖，必须先评估安全性与零 SwiftPM 第三方依赖原则。
 
-## 5. UI 审美与人体工学交互（`ui-ux-pro-max` 单一主力管辖）
+## 5. UI 审美与人体工学交互（`ui-ux-pro-max` / 官网 `impeccable` 管辖）
 - **严格遵循 `DESIGN.md`**：所有 SwiftUI/AppKit 视图统一复用 `ObsidianTheme`（`Sources/OpenStage/UI/Shared/ObsidianTheme.swift`）与 `GlassSurface` 基础组件；`site/` 必须复用 `:root` CSS Token。严禁新增硬编码 RGB 色值、通用紫蓝渐变模板或假大空占位文案。
 - **材质与对比度**：禁用双层玻璃嵌套（`LiquidGlassPanel` / `SystemGlassBackground` 内不得再包第二层 `NSGlassEffectView`，内层卡片统一使用 `.glassCard(...)`）；常规文本对比度 >= 4.5:1，大文本与非文本控件边框 >= 3:1，且同时验证深色/浅色双模式。
 - **全状态与人体工学底线**：所有视图必须显式处理空态、加载态、报错态、极值文本截断（`lineLimit` / `.truncationMode` / `fixedSize`）、舒适点击热区（触控等价视图 >= 44pt）、`accessibilityReduceMotion` 降级，以及中文/CJK 输入法合成期保护（不得拦截 `NSTextView.hasMarkedText()`）。

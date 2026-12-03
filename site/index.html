@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenStage v0.0.1 — 原生 macOS 多屏工作台与平铺窗口管理器</title>
   <meta name="description" content="OpenStage (v0.0.1) 是一款免费、开源（GNU GPL-3.0）的原生 macOS 多屏工作台与平铺窗口管理器，支持 TabStack、NativeStack、矩形快捷面板（SnapDeck）、⌘Tab 切换器、Saved Workspaces 与 BYO-Key AI 编排。">
-  <meta name="theme-color" content="#0b1020" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#f5f7fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#07090e" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
   <meta property="og:type" content="website">
   <meta property="og:title" content="OpenStage v0.0.1 — Native macOS Multi-Display Stage & Window Manager">
   <meta property="og:description" content="Free, open-source (GPL-3.0) native Swift macOS Stage, TabStack, NativeStack, SnapDeck, and ⌘Tab Switcher workspace manager.">
@@ -25,7 +25,7 @@
   <header class="site-header">
     <div class="header-inner">
       <a class="brand-link" href="#overview">
-        <img src="assets/openstage-logo.svg" alt="OpenStage Logo" width="28" height="28">
+        <img src="assets/openstage-logo.svg" alt="OpenStage Logo" width="26" height="26">
         <span>OpenStage</span>
         <span class="version-tag">v0.0.1</span>
       </a>
@@ -71,13 +71,8 @@
   <main id="main-content" class="container" tabindex="-1">
     <!-- Section 1: Overview (⌥1) -->
     <section id="overview" class="page-section hero-section" data-section-index="1">
-      <div class="glass-panel hero-panel">
+      <div class="hero-panel">
         <div>
-          <div class="hero-meta">
-            <span class="badge badge-ok" data-i18n="hero.badge_gpl">GNU GPL-3.0 开源协议</span>
-            <span class="badge badge-accent" data-i18n="hero.badge_native">Swift 6 · AppKit + SwiftUI · 零第三方依赖</span>
-            <span class="badge" data-i18n="hero.badge_sip">全程保持 SIP 开启</span>
-          </div>
           <h1 class="hero-title" data-i18n="hero.title">为多屏 macOS 打造的精密工作台与光学玻璃窗口空间</h1>
           <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置 TabStack 多应用分屏标签、NativeStack 浮动叠组、矩形快捷面板（SnapDeck）、Stage 感知 ⌘Tab 切换器与 BYO-Key / 本地 AI 编排。</p>
           <div class="hero-actions">
@@ -86,36 +81,81 @@
             <a class="btn" href="#stages" data-i18n="hero.cta_try">体验互动沙盒</a>
           </div>
           <p class="hero-shortcut-bar" data-i18n-html="hero.shortcut_hint">在页面任意位置按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可瞬间跳转对应章节（在搜索框内输入时自动避让）。</p>
+          <div class="hero-meta">
+            <span class="badge badge-ok" data-i18n="hero.badge_gpl">GNU GPL-3.0 开源协议</span>
+            <span class="badge badge-accent" data-i18n="hero.badge_native">Swift 6 · AppKit + SwiftUI · 零第三方依赖</span>
+            <span class="badge" data-i18n="hero.badge_sip">全程保持 SIP 开启</span>
+          </div>
         </div>
 
-        <aside class="hero-spec-card" aria-label="Technical specifications">
-          <ul class="spec-list">
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_version_k">当前版本</span>
-              <span class="spec-val" data-i18n="hero.spec_version_v">v0.0.1 (GPL-3.0)</span>
-            </li>
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_platform_k">系统平台</span>
-              <span class="spec-val" data-i18n="hero.spec_platform_v">macOS 14.0+ (Sonoma – Tahoe 26)</span>
-            </li>
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_modes_k">窗口模式</span>
-              <span class="spec-val" data-i18n="hero.spec_modes_v">Enhanced Native · TabStack · TileGrid</span>
-            </li>
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_browsers_k">工作区标签恢复</span>
-              <span class="spec-val" data-i18n="hero.spec_browsers_v">7 款浏览器 (含 Arc / Zen)</span>
-            </li>
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_ai_k">AI 编排接入</span>
-              <span class="spec-val" data-i18n="hero.spec_ai_v">28 家预设 · BYO-Key / 本地 Ollama</span>
-            </li>
-            <li class="spec-item">
-              <span class="spec-label" data-i18n="hero.spec_telemetry_k">账号 / 遥测 / 收费</span>
-              <span class="spec-val" data-i18n="hero.spec_telemetry_v">零账号 · 零遥测 · 100% 免费开源</span>
-            </li>
-          </ul>
-        </aside>
+        <div class="hero-specimen-stack">
+          <div class="hero-stage-hud" aria-hidden="true">
+            <div class="hero-hud-strip">
+              <div class="hero-hud-pills">
+                <span class="hero-hud-pill is-live">⌥1 Work · Active</span>
+                <span class="hero-hud-pill">⌥2 Research</span>
+                <span class="hero-hud-pill">⌥3 Social</span>
+              </div>
+              <span class="traffic-lights">
+                <span class="tl-dot tl-red"></span>
+                <span class="tl-dot tl-yellow"></span>
+                <span class="tl-dot tl-green"></span>
+              </span>
+            </div>
+            <div class="hero-hud-displays">
+              <div class="hero-hud-pane">
+                <div class="hero-hud-pane-top">
+                  <span>Studio Display</span>
+                  <span>TabStack</span>
+                </div>
+                <div class="hero-hud-tabs">
+                  <span class="hero-hud-tab is-active">Xcode</span>
+                  <span class="hero-hud-tab">Ghostty</span>
+                  <span class="hero-hud-tab">Safari</span>
+                </div>
+              </div>
+              <div class="hero-hud-pane">
+                <div class="hero-hud-pane-top">
+                  <span>MacBook Pro</span>
+                  <span>NativeStack</span>
+                </div>
+                <div class="hero-hud-tabs">
+                  <span class="hero-hud-tab is-active">Notes</span>
+                  <span class="hero-hud-tab">WeChat</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="hero-spec-card" aria-label="Technical specifications">
+            <ul class="spec-list">
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_version_k">当前版本</span>
+                <span class="spec-val" data-i18n="hero.spec_version_v">v0.0.1 (GPL-3.0)</span>
+              </li>
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_platform_k">系统平台</span>
+                <span class="spec-val" data-i18n="hero.spec_platform_v">macOS 14.0+ (Sonoma – Tahoe 26)</span>
+              </li>
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_modes_k">窗口模式</span>
+                <span class="spec-val" data-i18n="hero.spec_modes_v">Enhanced Native · TabStack · TileGrid</span>
+              </li>
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_browsers_k">工作区标签恢复</span>
+                <span class="spec-val" data-i18n="hero.spec_browsers_v">7 款浏览器 (含 Arc / Zen)</span>
+              </li>
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_ai_k">AI 编排接入</span>
+                <span class="spec-val" data-i18n="hero.spec_ai_v">28 家预设 · BYO-Key / 本地 Ollama</span>
+              </li>
+              <li class="spec-item">
+                <span class="spec-label" data-i18n="hero.spec_telemetry_k">账号 / 遥测 / 收费</span>
+                <span class="spec-val" data-i18n="hero.spec_telemetry_v">零账号 · 零遥测 · 100% 免费开源</span>
+              </li>
+            </ul>
+          </aside>
+        </div>
       </div>
 
       <div class="feature-grid">

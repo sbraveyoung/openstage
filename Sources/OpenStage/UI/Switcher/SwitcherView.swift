@@ -604,15 +604,12 @@ private struct SwitcherSelectableChromeModifier: ViewModifier {
             : ObsidianTheme.border(for: colorScheme)
         let shadowColor: Color = isSelected
             ? accent.opacity(selectedShadowOpacity)
-            : Color.black.opacity(isHovered ? 0.18 : idleShadowOpacity)
+            : Color.black.opacity(idleShadowOpacity)
         let shadowRadius: CGFloat = isSelected
             ? min(selectedShadowRadius, 5)
-            : (isHovered ? min(hoverShadowRadius, 3) : idleShadowRadius)
-        let shadowY: CGFloat = (isSelected || isHovered) ? 1 : (idleShadowRadius > 0 ? 1 : 0)
-        let scaleValue: CGFloat = (applyHoverScale && !reduceMotion)
-            ? (isSelected ? 1.01 : (isHovered ? 1.005 : 1.0))
-            : 1.0
-        let transition = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
+            : idleShadowRadius
+        let shadowY: CGFloat = isSelected ? 1 : (idleShadowRadius > 0 ? 1 : 0)
+        let scaleValue: CGFloat = (applyHoverScale && !reduceMotion && isSelected) ? 1.01 : 1.0
 
         return content
             .background(shape.fill(baseFill))
@@ -622,8 +619,6 @@ private struct SwitcherSelectableChromeModifier: ViewModifier {
             .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)
             .scaleEffect(scaleValue)
             .contentShape(shape)
-            .animation(transition, value: isHovered)
-            .animation(transition, value: isSelected)
     }
 
     @ViewBuilder
@@ -631,7 +626,6 @@ private struct SwitcherSelectableChromeModifier: ViewModifier {
         if isSelected {
             shape
                 .fill(accent.opacity(colorScheme == .dark ? 0.18 : 0.12))
-                .matchedGeometryEffect(id: "switcherSelectionFill", in: selectionNamespace)
         }
     }
 
@@ -640,7 +634,6 @@ private struct SwitcherSelectableChromeModifier: ViewModifier {
         if isSelected {
             shape
                 .strokeBorder(accent, lineWidth: selectedBorderWidth)
-                .matchedGeometryEffect(id: "switcherSelectionBorder", in: selectionNamespace)
         }
     }
 }

@@ -252,10 +252,36 @@ extension AppContainer {
 
     private func pruneExpiredPendingRebootBlueprintsIfNeeded() {
         if let expiresAt = pendingRebootBlueprintExpiresAt, Date() > expiresAt {
-            pendingPaneTabBlueprintsBySDKey.removeAll()
-            pendingStageWindowBlueprintsByStageID.removeAll()
+            var retainedPaneBlueprints: [StageDisplayKey: [UUID: [PersistedPaneTabSlot]]] = [:]
+            for (sdKey, byPane) in pendingPaneTabBlueprintsBySDKey {
+                guard let stage = stageManager.stage(for: sdKey.stageID) else { continue }
+                let stageWindows = Set(stage.windows)
+                var retainedByPane: [UUID: [PersistedPaneTabSlot]] = [:]
+                for (paneID, slots) in byPane {
+                    let kept = slots.filter { stageWindows.contains($0.windowID) }
+                    if !kept.isEmpty {
+                        retainedByPane[paneID] = kept
+                    }
+                }
+                if !retainedByPane.isEmpty {
+                    retainedPaneBlueprints[sdKey] = retainedByPane
+                }
+            }
+            var retainedStageBlueprints: [StageID: [WindowIdentityRecord]] = [:]
+            for (stageID, records) in pendingStageWindowBlueprintsByStageID {
+                guard let stage = stageManager.stage(for: stageID) else { continue }
+                let stageWindows = Set(stage.windows)
+                let kept = records.filter { stageWindows.contains($0.windowID) }
+                if !kept.isEmpty {
+                    retainedStageBlueprints[stageID] = kept
+                }
+            }
+            pendingPaneTabBlueprintsBySDKey = retainedPaneBlueprints
+            pendingStageWindowBlueprintsByStageID = retainedStageBlueprints
             claimedRebootLiveWindowIDs.removeAll()
-            pendingRebootBlueprintExpiresAt = nil
+            pendingRebootBlueprintExpiresAt = (retainedPaneBlueprints.isEmpty && retainedStageBlueprints.isEmpty)
+                ? nil
+                : Date().addingTimeInterval(30 * 60)
         }
     }
 
@@ -734,10 +760,44 @@ extension AppContainer {
                 }
             }
 
+            let runningApps = runningAppProvider.runningApplications()
+            let runningPIDs = Set(runningApps.map(\.pid))
+            let runningBundleIDs = Set(
+                runningApps.compactMap {
+                    $0.bundleIdentifier?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                }
+                .filter { !$0.isEmpty }
+            )
+
             // Restore Bento / Tabbed pane states and AutoBSP tile trees (applying any remapped WindowIDs).
             for entry in savedLayout.bentoPaneEntries {
                 guard let stage = stageManager.stage(for: entry.stageID) else { continue }
                 let stageWindows = Set(stage.windows)
+                let isStageVisible = stageManager.isStageVisibleOnAnyDisplay(entry.stageID)
+                func shouldPreserveInactiveHiddenWindow(
+                    mappedID: WindowID,
+                    originalID: WindowID,
+                    bundleID: String?
+                ) -> Bool {
+                    guard !isStageVisible, stageWindows.contains(mappedID) else {
+                        return false
+                    }
+                    if stageManager.isWindowStashedOrHidden(mappedID) {
+                        return true
+                    }
+                    let rec = stage.windowRecords[mappedID]
+                        ?? perStageSavedRecordByOldID[entry.stageID]?[originalID]
+                    if let rec, rec.pid > 0, runningPIDs.contains(rec.pid) {
+                        return true
+                    }
+                    let normalizedBundle = (bundleID ?? rec?.bundleIdentifier ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    return !normalizedBundle.isEmpty && runningBundleIDs.contains(normalizedBundle)
+                }
+
                 let sdKey = StageDisplayKey(stageID: entry.stageID, displayKey: entry.displayKey)
                 let blueprintByPaneID = Dictionary(
                     uniqueKeysWithValues: (entry.tabBlueprints ?? []).map { ($0.paneID, $0) }
@@ -757,12 +817,21 @@ extension AppContainer {
                             if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
                                 continue
                             }
-                            if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
+                                mappedID: mapped,
+                                originalID: slot.windowID,
+                                bundleID: slot.bundleIdentifier
+                            )
+                            if isLiveInStage || preserveHidden {
                                 if !restoredIDs.contains(mapped) {
                                     restoredIDs.append(mapped)
                                 }
                                 if slot.isActiveTab {
                                     restoredActiveWID = mapped
+                                }
+                                if preserveHidden {
+                                    unmatchedSlots.append(slot)
                                 }
                             } else {
                                 unmatchedSlots.append(slot)
@@ -770,7 +839,13 @@ extension AppContainer {
                         }
                         for wid in originalIDs {
                             let mapped = remappedWindowIDs[wid] ?? wid
-                            if liveByID[mapped] != nil && stageWindows.contains(mapped) && !restoredIDs.contains(mapped) {
+                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
+                                mappedID: mapped,
+                                originalID: wid,
+                                bundleID: nil
+                            )
+                            if (isLiveInStage || preserveHidden) && !restoredIDs.contains(mapped) {
                                 restoredIDs.append(mapped)
                             }
                         }
@@ -790,11 +865,18 @@ extension AppContainer {
                         var restoredIDs: [WindowID] = []
                         for (oldIdx, wid) in originalIDs.enumerated() {
                             let mapped = remappedWindowIDs[wid] ?? wid
-                            if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
+                                mappedID: mapped,
+                                originalID: wid,
+                                bundleID: nil
+                            )
+                            if isLiveInStage || preserveHidden {
                                 if !restoredIDs.contains(mapped) {
                                     restoredIDs.append(mapped)
                                 }
-                            } else if let rec = perStageSavedRecordByOldID[entry.stageID]?[wid] {
+                            }
+                            if !isLiveInStage, let rec = perStageSavedRecordByOldID[entry.stageID]?[wid] {
                                 unmatchedSlots.append(
                                     PersistedPaneTabSlot(
                                         windowID: wid,
@@ -832,12 +914,21 @@ extension AppContainer {
                         if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
                             continue
                         }
-                        if liveByID[mapped] != nil && stageWindows.contains(mapped) {
+                        let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                        let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
+                            mappedID: mapped,
+                            originalID: slot.windowID,
+                            bundleID: slot.bundleIdentifier
+                        )
+                        if isLiveInStage || preserveHidden {
                             if !restoredIDs.contains(mapped) {
                                 restoredIDs.append(mapped)
                             }
                             if slot.isActiveTab {
                                 restoredActiveWID = mapped
+                            }
+                            if preserveHidden {
+                                unmatchedSlots.append(slot)
                             }
                         } else {
                             unmatchedSlots.append(slot)

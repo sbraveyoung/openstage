@@ -717,10 +717,11 @@ struct M2Phase3SnapWheelBehaviorTests {
     }
 
     @Test("R2 #5: Empty stages still inject Send to… display targets, Window Behavior…, and Window Modes…")
-    func emptyStagesStillInjectDisplayTargetsAndWindowBehavior() {
+    func emptyStagesStillInjectDisplayTargetsAndWindowBehavior() async {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        _ = await container.monitorManager.refresh()
 
         #expect(container.stageManager.stages.isEmpty)
         let monitors = container.activeNonMirroredMonitors()
