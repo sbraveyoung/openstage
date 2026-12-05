@@ -185,6 +185,7 @@ public final class AppNotificationBadgeMonitor {
     private final class TaskBox: @unchecked Sendable {
         private struct State: Sendable {
             var task: Task<Void, Never>?
+            var fastRefreshTask: Task<Void, Never>?
             var sleepObservers: [ObserverBox] = []
         }
 
@@ -194,6 +195,15 @@ public final class AppNotificationBadgeMonitor {
             let previous = lock.withLock { state -> Task<Void, Never>? in
                 let old = state.task
                 state.task = task
+                return old
+            }
+            previous?.cancel()
+        }
+
+        func setFastRefresh(_ task: Task<Void, Never>?) {
+            let previous = lock.withLock { state -> Task<Void, Never>? in
+                let old = state.fastRefreshTask
+                state.fastRefreshTask = task
                 return old
             }
             previous?.cancel()
@@ -212,23 +222,45 @@ public final class AppNotificationBadgeMonitor {
         }
 
         func cleanup() {
-            let (task, observers) = lock.withLock { state -> (Task<Void, Never>?, [ObserverBox]) in
+            let (task, fastTask, observers) = lock.withLock { state -> (Task<Void, Never>?, Task<Void, Never>?, [ObserverBox]) in
                 let t = state.task
                 state.task = nil
+                let f = state.fastRefreshTask
+                state.fastRefreshTask = nil
                 let obs = state.sleepObservers
                 state.sleepObservers = []
-                return (t, obs)
+                return (t, f, obs)
             }
             task?.cancel()
+            fastTask?.cancel()
             for item in observers {
                 NSWorkspace.shared.notificationCenter.removeObserver(item.token)
             }
         }
     }
 
+    private struct ParsedBadgeCount: Sendable, Equatable {
+        let value: Int
+        let isOverflow: Bool
+    }
+
     public private(set) var badgesByBundleID: [String: String] = [:]
+    public private(set) var acknowledgedBadgesByBundleID: [String: String] = [:]
     public private(set) var isPausedForSleep: Bool = false
     public var onBadgesChanged: (@MainActor ([String: String]) -> Void)?
+
+    public var visibleBadgesByBundleID: [String: String] {
+        var visible: [String: String] = [:]
+        visible.reserveCapacity(badgesByBundleID.count)
+        for (key, value) in badgesByBundleID where acknowledgedBadgesByBundleID[key] != value {
+            visible[key] = value
+        }
+        return visible
+    }
+
+    public var hasVisibleBadges: Bool {
+        badgesByBundleID.contains { acknowledgedBadgesByBundleID[$0.key] != $0.value }
+    }
 
     private let provider: any AppNotificationBadgeProviding
     private let pollInterval: Duration
@@ -240,6 +272,7 @@ public final class AppNotificationBadgeMonitor {
     private let taskBox = TaskBox()
     private var isMonitoring: Bool = false
     private var isFetchInFlight: Bool = false
+    private var pendingRefreshRequested: Bool = false
 
     public init(
         provider: any AppNotificationBadgeProviding = LiveDockNotificationBadgeProvider(),
@@ -257,7 +290,49 @@ public final class AppNotificationBadgeMonitor {
 
     public func badgeLabel(forBundleIdentifier bundleIdentifier: String?) -> String? {
         guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
-        return badgesByBundleID[bundleIdentifier.lowercased()]
+        let key = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty, let value = badgesByBundleID[key] else { return nil }
+        if acknowledgedBadgesByBundleID[key] == value {
+            return nil
+        }
+        return value
+    }
+
+    public func rawBadgeLabel(forBundleIdentifier bundleIdentifier: String?) -> String? {
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
+        let key = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        return badgesByBundleID[key]
+    }
+
+    @discardableResult
+    public func acknowledgeBadge(forBundleIdentifier bundleIdentifier: String?) -> Bool {
+        let key = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard !key.isEmpty,
+              let current = badgesByBundleID[key],
+              !current.isEmpty else {
+            return false
+        }
+        guard acknowledgedBadgesByBundleID[key] != current else {
+            return false
+        }
+        acknowledgedBadgesByBundleID[key] = current
+        onBadgesChanged?(visibleBadgesByBundleID)
+        return true
+    }
+
+    public func scheduleFastRefreshBurst(followUpDelays: [Duration] = [.milliseconds(250), .milliseconds(900)]) {
+        guard isMonitoring, !isPausedForSleep else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self, self.isMonitoring, !self.isPausedForSleep else { return }
+            _ = await self.refreshNowAsync()
+            for delay in followUpDelays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, self.isMonitoring, !self.isPausedForSleep else { return }
+                _ = await self.refreshNowAsync()
+            }
+        }
+        taskBox.setFastRefresh(task)
     }
 
     public func pauseForSleep() {
@@ -315,10 +390,16 @@ public final class AppNotificationBadgeMonitor {
     public func stop() {
         isMonitoring = false
         isPausedForSleep = false
+        pendingRefreshRequested = false
+        acknowledgedBadgesByBundleID.removeAll()
         taskBox.cleanup()
     }
 
     public func refreshNow() {
+        if isFetchInFlight {
+            pendingRefreshRequested = true
+            return
+        }
         Task { @MainActor [weak self] in
             _ = await self?.refreshNowAsync()
         }
@@ -326,35 +407,90 @@ public final class AppNotificationBadgeMonitor {
 
     @discardableResult
     public func refreshNowAsync() async -> [String: String] {
-        guard !isFetchInFlight else { return badgesByBundleID }
+        if isFetchInFlight {
+            pendingRefreshRequested = true
+            return badgesByBundleID
+        }
         isFetchInFlight = true
         defer { isFetchInFlight = false }
 
         let provider = self.provider
         let queue = self.fetchQueue
-        let snapshot: DockBadgeRuntimeSnapshot? = (provider is LiveDockNotificationBadgeProvider)
-            ? DockBadgeRuntimeSnapshot.captureFromWorkspace()
-            : nil
-        let nextRaw = await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: provider.fetchBadgesByBundleID(snapshot: snapshot))
+        repeat {
+            pendingRefreshRequested = false
+            let snapshot: DockBadgeRuntimeSnapshot? = (provider is LiveDockNotificationBadgeProvider)
+                ? DockBadgeRuntimeSnapshot.captureFromWorkspace()
+                : nil
+            let nextRaw = await withCheckedContinuation { continuation in
+                queue.async {
+                    continuation.resume(returning: provider.fetchBadgesByBundleID(snapshot: snapshot))
+                }
             }
-        }
 
-        var normalized: [String: String] = [:]
-        normalized.reserveCapacity(nextRaw.count)
-        for (bundleID, label) in nextRaw {
-            let trimmedKey = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedKey.isEmpty, !trimmedLabel.isEmpty, trimmedLabel != "0" {
-                normalized[trimmedKey] = trimmedLabel
+            var normalized: [String: String] = [:]
+            normalized.reserveCapacity(nextRaw.count)
+            for (bundleID, label) in nextRaw {
+                let trimmedKey = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedKey.isEmpty, !trimmedLabel.isEmpty, trimmedLabel != "0" {
+                    normalized[trimmedKey] = trimmedLabel
+                }
             }
-        }
 
-        if normalized != badgesByBundleID {
+            let oldRaw = badgesByBundleID
+            let oldVisible = visibleBadgesByBundleID
             badgesByBundleID = normalized
-            onBadgesChanged?(normalized)
-        }
+            reconcileAcknowledgements(with: normalized)
+            let newVisible = visibleBadgesByBundleID
+
+            if normalized != oldRaw || newVisible != oldVisible {
+                onBadgesChanged?(newVisible)
+            }
+        } while pendingRefreshRequested
+
         return badgesByBundleID
+    }
+
+    private func reconcileAcknowledgements(with nextBadges: [String: String]) {
+        for key in Array(acknowledgedBadgesByBundleID.keys) {
+            guard let nextLabel = nextBadges[key] else {
+                acknowledgedBadgesByBundleID.removeValue(forKey: key)
+                continue
+            }
+            guard let ackedLabel = acknowledgedBadgesByBundleID[key] else {
+                continue
+            }
+            if nextLabel == ackedLabel {
+                continue
+            }
+            if let nextCount = Self.parseBadgeCount(nextLabel),
+               let ackedCount = Self.parseBadgeCount(ackedLabel) {
+                if nextCount.value < ackedCount.value
+                    || (nextCount.value == ackedCount.value && !nextCount.isOverflow && ackedCount.isOverflow) {
+                    acknowledgedBadgesByBundleID[key] = nextLabel
+                } else {
+                    acknowledgedBadgesByBundleID.removeValue(forKey: key)
+                }
+            } else {
+                acknowledgedBadgesByBundleID.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private static func parseBadgeCount(_ label: String) -> ParsedBadgeCount? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let isOverflow = trimmed.hasSuffix("+")
+        let numericBody = isOverflow ? String(trimmed.dropLast()) : trimmed
+        let stripped = numericBody
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\u{00A0}", with: "")
+        guard !stripped.isEmpty,
+              stripped.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(stripped) else {
+            return nil
+        }
+        return ParsedBadgeCount(value: value, isOverflow: isOverflow)
     }
 }

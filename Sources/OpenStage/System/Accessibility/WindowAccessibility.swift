@@ -259,6 +259,23 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         }
     }
 
+    @discardableResult
+    public func minimizeWindow(_ windowID: WindowID, pid explicitPID: pid_t? = nil) async -> Bool {
+        guard let pid = explicitPID ?? lookupPID(for: windowID),
+              pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        registerWindow(windowID, pid: pid)
+        let client = self.axClient
+        do {
+            try await scheduler.schedule(for: pid) {
+                try client.setMinimized(true, pid: pid, windowID: windowID)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func setApplicationHidden(_ hidden: Bool, pid: pid_t) async {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
         let client = self.axClient

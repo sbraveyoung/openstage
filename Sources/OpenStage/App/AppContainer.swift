@@ -879,9 +879,82 @@ public final class AppContainer: URLRouteHandling {
             syncAlphaHiddenTabWindowIDsLock()
         }
     }
+    var tabStackAppHiddenWindowIDs: Set<WindowID> = [] {
+        didSet {
+            syncAlphaHiddenTabWindowIDsLock()
+        }
+    }
+    var tabStackAppHiddenPIDs: Set<pid_t> = []
+    var tabStackMinimizedWindowIDs: Set<WindowID> = [] {
+        didSet {
+            syncAlphaHiddenTabWindowIDsLock()
+        }
+    }
+    var retainedMinimizedTabWindowIDs: Set<WindowID> = [] {
+        didSet {
+            syncAlphaHiddenTabWindowIDsLock()
+        }
+    }
+    var lastTabStackHideUptimeByPID: [pid_t: TimeInterval] = [:]
+    var lastTabStackMinimizeUptimeByWindowID: [WindowID: TimeInterval] = [:]
+    var tabStackVisibilityEpochByWindowID: [WindowID: UInt64] = [:]
+    var tabStackDeferredResyncTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var tabStackSelectionInFlightCount: Int = 0
+    var isCommittingTabStackSelection: Bool {
+        tabStackSelectionInFlightCount > 0
+    }
+    var tabStackAppVisibilityDriver: (any AppVisibilityControlling)?
+    var enableTabStackSIPFallbackOverride: Bool?
+
+    var isTabStackSIPFallbackEnabled: Bool {
+        enableTabStackSIPFallbackOverride ?? (runtimeConfiguration.orderPanelsOnScreen && NSApp != nil)
+    }
+
+    func resolvedTabStackVisibilityDriver() -> any AppVisibilityControlling {
+        tabStackAppVisibilityDriver ?? LiveAppVisibilityDriver()
+    }
+
+    @discardableResult
+    func nextTabStackVisibilityEpoch(for windowID: WindowID) -> UInt64 {
+        let next = (tabStackVisibilityEpochByWindowID[windowID] ?? 0) &+ 1
+        tabStackVisibilityEpochByWindowID[windowID] = next
+        return next
+    }
+
+    func isWindowAppHiddenByTabStack(windowID: WindowID, pid: pid_t) -> Bool {
+        tabStackAppHiddenWindowIDs.contains(windowID)
+            || (pid > 0 && tabStackAppHiddenPIDs.contains(pid))
+    }
+
+    func isWindowMinimizedByTabStack(_ windowID: WindowID) -> Bool {
+        tabStackMinimizedWindowIDs.contains(windowID)
+            || retainedMinimizedTabWindowIDs.contains(windowID)
+    }
+
+    func isPIDRecentlyHiddenByTabStack(
+        _ pid: pid_t,
+        within seconds: TimeInterval = 2.0,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        if tabStackAppHiddenPIDs.contains(pid) {
+            return true
+        }
+        if let last = lastTabStackHideUptimeByPID[pid] {
+            if (nowUptime - last) <= seconds {
+                return true
+            }
+            lastTabStackHideUptimeByPID.removeValue(forKey: pid)
+        }
+        return false
+    }
 
     private func syncAlphaHiddenTabWindowIDsLock() {
-        let snapshot = tabStackHiddenWindowIDs.union(retainedAlphaZeroTabWindowIDs)
+        let snapshot = tabStackHiddenWindowIDs
+            .union(retainedAlphaZeroTabWindowIDs)
+            .union(tabStackAppHiddenWindowIDs)
+            .union(tabStackMinimizedWindowIDs)
+            .union(retainedMinimizedTabWindowIDs)
         alphaHiddenTabWindowIDsLock.withLock { $0 = snapshot }
     }
     var lastKnownBentoPresetIDByStage: [StageID: UUID] = [:]
@@ -941,15 +1014,135 @@ public final class AppContainer: URLRouteHandling {
         return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
     }
 
+    func resolvePIDForTabWindow(_ wid: WindowID) -> pid_t? {
+        if let pid = windowTracker.window(for: wid)?.pid, pid > 0 {
+            return pid
+        }
+        for stage in stageManager.stages {
+            if let pid = stage.windowRecords[wid]?.pid, pid > 0 {
+                return pid
+            }
+        }
+        if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
+            return WindowAccessibility.liveWindowServerPIDLookup(wid)
+        }
+        return nil
+    }
+
+    func isWindowStashedOrInactiveOnly(_ wid: WindowID) -> Bool {
+        let stashed = stashJournal.cachedStashedWindowIDs()
+        if stashed.contains(wid) {
+            return true
+        }
+        let stageSets = activeStageVisibleAndInactiveOnlyWindowSets()
+        return stageSets.inactiveOnly.contains(wid) && !stageSets.visible.contains(wid)
+    }
+
+    func pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: Bool) {
+        var stillNeeded = Set<pid_t>()
+        for wid in tabStackAppHiddenWindowIDs {
+            if let pid = resolvePIDForTabWindow(wid), pid > 0 {
+                stillNeeded.insert(pid)
+            }
+        }
+        let orphaned = tabStackAppHiddenPIDs.subtracting(stillNeeded)
+        guard !orphaned.isEmpty else { return }
+        tabStackAppHiddenPIDs.subtract(orphaned)
+
+        guard unhideEligible && isTabStackSIPFallbackEnabled else { return }
+        let stashedIDs = stashJournal.cachedStashedWindowIDs()
+        let stageSets = activeStageVisibleAndInactiveOnlyWindowSets()
+        let driver = resolvedTabStackVisibilityDriver()
+        var unhiddenPIDs: [pid_t] = []
+        for pid in orphaned where pid > 0 {
+            guard !liveWindowVisibilityController.isPIDHiddenByOpenStage(pid) else { continue }
+            let pidOwnedInInactiveOnly = stageManager.stages.contains { stage in
+                stage.windows.contains { wid in
+                    guard stashedIDs.contains(wid) || (stageSets.inactiveOnly.contains(wid) && !stageSets.visible.contains(wid)) else {
+                        return false
+                    }
+                    return resolvePIDForTabWindow(wid) == pid
+                }
+            }
+            guard !pidOwnedInInactiveOnly else { continue }
+            if driver.unhideApplication(pid: pid) {
+                unhiddenPIDs.append(pid)
+            }
+        }
+        if !unhiddenPIDs.isEmpty {
+            windowTracker.markApplicationsUnhidden(pids: Set(unhiddenPIDs))
+        }
+    }
+
     func restoreTabStackAlphaAndUnhide(_ windowID: WindowID, respectAlphaStash: Bool = false) {
         let wasTracked = tabStackHiddenWindowIDs.contains(windowID)
             || retainedAlphaZeroTabWindowIDs.contains(windowID)
+            || tabStackAppHiddenWindowIDs.contains(windowID)
+            || tabStackMinimizedWindowIDs.contains(windowID)
+            || retainedMinimizedTabWindowIDs.contains(windowID)
         guard wasTracked else { return }
+
+        _ = nextTabStackVisibilityEpoch(for: windowID)
+        let stashedOrInactiveOnly = isWindowStashedOrInactiveOnly(windowID)
+
         if !respectAlphaStash || !isWindowAlphaOffscreenStashed(windowID) {
             _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
             retainedAlphaZeroTabWindowIDs.remove(windowID)
         }
+
+        let resolvedPID = resolvePIDForTabWindow(windowID)
+        let wasAppHidden = tabStackAppHiddenWindowIDs.remove(windowID) != nil
+        let wasMinimized = (tabStackMinimizedWindowIDs.remove(windowID) != nil)
+            || (retainedMinimizedTabWindowIDs.remove(windowID) != nil)
+        lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
         tabStackHiddenWindowIDs.remove(windowID)
+
+        if let pid = resolvedPID, pid > 0 {
+            let stillHasAppHiddenSibling = tabStackAppHiddenWindowIDs.contains { otherWID in
+                otherWID != windowID && resolvePIDForTabWindow(otherWID) == pid
+            }
+            if !stillHasAppHiddenSibling {
+                let pidWasTrackedHidden = tabStackAppHiddenPIDs.remove(pid) != nil
+                if (wasAppHidden || pidWasTrackedHidden),
+                   isTabStackSIPFallbackEnabled,
+                   !stashedOrInactiveOnly,
+                   !liveWindowVisibilityController.isPIDHiddenByOpenStage(pid) {
+                    _ = resolvedTabStackVisibilityDriver().unhideApplication(pid: pid)
+                    windowTracker.markApplicationsUnhidden(pids: [pid])
+                }
+            }
+            if wasMinimized && isTabStackSIPFallbackEnabled && !stashedOrInactiveOnly {
+                Task { @MainActor [weak self] in
+                    await self?.windowAccessibility.unminimizeWindow(windowID, pid: pid)
+                }
+            }
+        }
+    }
+
+    func clearTabStackTrackingForUserMinimize(_ windowID: WindowID) {
+        _ = nextTabStackVisibilityEpoch(for: windowID)
+        tabStackHiddenWindowIDs.remove(windowID)
+        tabStackAppHiddenWindowIDs.remove(windowID)
+        tabStackMinimizedWindowIDs.remove(windowID)
+        retainedMinimizedTabWindowIDs.remove(windowID)
+        lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
+        pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
+    }
+
+    func unminimizeTabStackWindowSynchronouslyIfNeeded(_ windowID: WindowID, pid: pid_t) -> Bool {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        guard axClient.isProcessTrusted() else { return false }
+        let semaphore = DispatchSemaphore(value: 0)
+        let registry = axThreadRegistry
+        let client = axClient
+        Task.detached(priority: .userInitiated) {
+            _ = try? await registry.schedule(for: pid) {
+                try? client.setMinimized(false, pid: pid, windowID: windowID)
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + .milliseconds(450))
+        return true
     }
     var appTerminationCancellable: AnyCancellable?
     var permissionHooksInstalled = false
@@ -1007,7 +1200,8 @@ public final class AppContainer: URLRouteHandling {
         multitouchFrameProvider: (any MultitouchFrameProviding)? = nil,
         multitouchWatcher: (any MultitouchDeviceWatching)? = nil,
         runningAppProvider: (any RunningApplicationProviding)? = nil,
-        notificationBadgeProvider: (any AppNotificationBadgeProviding)? = nil
+        notificationBadgeProvider: (any AppNotificationBadgeProviding)? = nil,
+        desktopExposureMonitor: DesktopExposureMonitor? = nil
     ) {
         self.paths = paths
         self.durableFile = durableFile
@@ -1175,7 +1369,7 @@ public final class AppContainer: URLRouteHandling {
             provider: notificationBadgeProvider ?? LiveDockNotificationBadgeProvider()
         )
 
-        let resolvedExposureMonitor = DesktopExposureMonitor()
+        let resolvedExposureMonitor = desktopExposureMonitor ?? DesktopExposureMonitor()
         self.desktopExposureMonitor = resolvedExposureMonitor
 
         let resolvedMultitouchProvider = multitouchFrameProvider ?? LiveMultitouchSupportBridge()
@@ -2060,6 +2254,7 @@ public final class AppContainer: URLRouteHandling {
                     _ = app.activate()
                 }
             }
+            self.acknowledgeNotificationBadgeIfViewed(forWindowID: windowID, ignoreOverlayGuard: true)
             self.refreshNativeTabGroupStrips()
         }
         self.nativeTabGroupStripOverlayController.language = preferencesStore.languageOverride
@@ -2307,6 +2502,10 @@ public final class AppContainer: URLRouteHandling {
         }
         self.stageManager.tabStackPreferredFocusWindowIDProvider = { [weak self] stageID, displayKey in
             self?.preferredActiveTabWindowID(forStageID: stageID, displayKey: displayKey)
+        }
+        self.stageManager.isPIDHiddenByOpenStageOverride = { [weak self] pid in
+            guard let self else { return false }
+            return self.isPIDRecentlyHiddenByTabStack(pid)
         }
         self.stageManager.onWillBeginSwitch = { [weak self] in
             guard let self else { return }
@@ -2609,6 +2808,10 @@ public final class AppContainer: URLRouteHandling {
         continuityCoordinator.stop()
         tileAnimator.cancelAll()
         animationMailbox.close()
+        for task in tabStackDeferredResyncTasksByPID.values {
+            task.cancel()
+        }
+        tabStackDeferredResyncTasksByPID.removeAll()
         Task { [writer = animationWindowWriter] in
             await writer.stop()
         }
@@ -2617,13 +2820,13 @@ public final class AppContainer: URLRouteHandling {
             if preferencesStore.quitBehavior == .restoreAllWindows {
                 liveWindowVisibilityController.setSynchronousRestoreMode(true)
                 liveWindowFrameParker.setSynchronousRestoreMode(true)
-                restoreAllTabStackHiddenWindows()
+                restoreAllTabStackHiddenWindows(synchronous: true, includeRetainedMinimized: true)
                 stageManager.shutdownCleanly()
                 if runtimeConfiguration.orderPanelsOnScreen {
                     restoreSavedNativeFramesSynchronouslyOnQuit()
                 }
             } else {
-                restoreAllTabStackHiddenWindows()
+                restoreAllTabStackHiddenWindows(synchronous: true, includeRetainedMinimized: false)
                 stageManager.suspendWithoutRestoring()
             }
         }
@@ -2700,12 +2903,41 @@ public final class AppContainer: URLRouteHandling {
         let hiddenTabIDs = Array(tabStackHiddenWindowIDs.union(retainedAlphaZeroTabWindowIDs))
         var restoredTabStackCount = 0
         for wid in hiddenTabIDs {
+            _ = nextTabStackVisibilityEpoch(for: wid)
             if windowSpaceBridge.setWindowAlpha(1.0, for: wid) {
                 restoredTabStackCount += 1
             }
         }
+
+        var unhiddenPIDs: Set<pid_t> = []
+        if isTabStackSIPFallbackEnabled {
+            let driver = resolvedTabStackVisibilityDriver()
+            for pid in tabStackAppHiddenPIDs where pid > 0 {
+                if driver.unhideApplication(pid: pid) {
+                    unhiddenPIDs.insert(pid)
+                    restoredTabStackCount += 1
+                }
+            }
+            if !unhiddenPIDs.isEmpty {
+                windowTracker.markApplicationsUnhidden(pids: unhiddenPIDs)
+            }
+            let minimizedIDs = Array(tabStackMinimizedWindowIDs.union(retainedMinimizedTabWindowIDs))
+            for wid in minimizedIDs {
+                _ = nextTabStackVisibilityEpoch(for: wid)
+                guard let pid = resolvePIDForTabWindow(wid), pid > 0 else { continue }
+                if unminimizeTabStackWindowSynchronouslyIfNeeded(wid, pid: pid) {
+                    restoredTabStackCount += 1
+                }
+            }
+        }
+
         tabStackHiddenWindowIDs.removeAll()
         retainedAlphaZeroTabWindowIDs.removeAll()
+        tabStackAppHiddenWindowIDs.removeAll()
+        tabStackAppHiddenPIDs.removeAll()
+        tabStackMinimizedWindowIDs.removeAll()
+        retainedMinimizedTabWindowIDs.removeAll()
+        lastTabStackMinimizeUptimeByWindowID.removeAll()
         restoreSavedNativeFramesSynchronouslyOnQuit()
 
         let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())
@@ -2718,7 +2950,6 @@ public final class AppContainer: URLRouteHandling {
             ?? CGRect(x: 80, y: 80, width: 1000, height: 700)
 
         var unparkedFrameCount = 0
-        var unhiddenPIDs: Set<pid_t> = []
         for tracked in windowTracker.windows {
             if let bid = tracked.bundleIdentifier?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2838,12 +3069,54 @@ public final class AppContainer: URLRouteHandling {
                 monitors: cachedMonitors
             )
         }
+        if isDown && !hitSystemChrome && isStarted && !isShutDown
+            && !desktopExposureMonitor.isExposureActive
+            && !switcherController.isShowing
+            && !snapWheelController.isShowing
+            && notificationBadgeMonitor.hasVisibleBadges {
+            acknowledgeFrontmostWindowBadgeIfClicked(atCGPoint: cgPoint)
+        }
         return systemChromeClickTracker.recordResolvedClick(
             atCGPoint: cgPoint,
             isDown: isDown,
             isWindowServerSystemChrome: hitSystemChrome,
             uptime: uptime
         )
+    }
+
+    private func acknowledgeFrontmostWindowBadgeIfClicked(atCGPoint cgPoint: CGPoint) {
+        if presetPaneTabOverlayController.activeModels.values.contains(where: { $0.cgTabBarFrame.contains(cgPoint) }) {
+            return
+        }
+        let frontmostPID: pid_t? = lastObservedFrontmostPID > 0
+            ? lastObservedFrontmostPID
+            : (NSApp != nil ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil)
+        guard let frontmostPID,
+              frontmostPID > 0,
+              !stageManager.hasActiveOrRecentOverlayWindow(forPID: frontmostPID) else {
+            return
+        }
+        let inactiveTabIDs = collectActiveMonitorTabStackVisibilitySets().inactive
+        for win in windowTracker.windows
+        where win.pid == frontmostPID
+            && !win.isMinimized
+            && !win.isHiddenByApp
+            && !inactiveTabIDs.contains(win.windowID)
+            && !tabStackHiddenWindowIDs.contains(win.windowID)
+            && win.frame.contains(cgPoint) {
+            let isInVisibleStage = stageManager.stages.contains { stage in
+                stageManager.isStageVisibleOnAnyDisplay(stage.id)
+                    && stage.windows.contains(win.windowID)
+                    && stageManager.isWindowCurrentlyVisibleInStage(win.windowID, stageID: stage.id)
+            }
+            guard isInVisibleStage else { continue }
+            guard let bundleID = win.bundleIdentifier ?? resolveBundleIdentifierForTabWindow(win.windowID),
+                  notificationBadgeMonitor.badgeLabel(forBundleIdentifier: bundleID) != nil else {
+                continue
+            }
+            acknowledgeNotificationBadgeIfViewed(forBundleIdentifier: bundleID)
+            break
+        }
     }
 
     internal nonisolated static func captureOnScreenSystemChromeEntries() -> [SystemChromeClickTracker.WindowServerEntry] {

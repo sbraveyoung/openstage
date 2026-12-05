@@ -1757,8 +1757,14 @@ extension AppContainer {
                     continue
                 }
                 let effMode = windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: stageForMon.mode)
+                let hiddenOverride: Bool? = isWindowAppHiddenByTabStack(windowID: wid, pid: tracked.pid) ? false : nil
+                let minimizedOverride: Bool? = isWindowMinimizedByTabStack(wid) ? false : nil
                 let decision = windowBehaviorRules.evaluate(
-                    WindowLayoutCandidate(trackedWindow: tracked),
+                    WindowLayoutCandidate(
+                        trackedWindow: tracked,
+                        isHiddenByAppOverride: hiddenOverride,
+                        isMinimizedOverride: minimizedOverride
+                    ),
                     stageMode: effMode,
                     displayStableKey: mon.stableKey
                 )
@@ -1766,9 +1772,9 @@ extension AppContainer {
                     StageLayoutSignature.WindowState(
                         windowID: wid,
                         displayKey: mon.stableKey,
-                        isMinimized: tracked.isMinimized,
+                        isMinimized: minimizedOverride ?? tracked.isMinimized,
                         isFullscreen: tracked.isFullscreen,
-                        isHiddenByApp: tracked.isHiddenByApp,
+                        isHiddenByApp: hiddenOverride ?? tracked.isHiddenByApp,
                         disposition: decision.disposition
                     )
                 )
@@ -1897,11 +1903,16 @@ extension AppContainer {
     }
 
     private func layoutCandidateForRetile(for tracked: TrackedWindow) -> WindowLayoutCandidate {
-        let hiddenOverride: Bool? = (runtimeConfiguration.orderPanelsOnScreen && tracked.isHiddenByApp && NSApp != nil)
-            ? (NSRunningApplication(processIdentifier: tracked.pid)?.isHidden == false ? false : nil)
-            : nil
-        let minimizedOverride: Bool? = (tracked.isMinimized
-            && liveWindowVisibilityController.wasWindowRecentlyUnminimized(tracked.windowID, within: 1.5))
+        let isTabStackAppHidden = isWindowAppHiddenByTabStack(windowID: tracked.windowID, pid: tracked.pid)
+        let hiddenOverride: Bool? = isTabStackAppHidden
+            ? false
+            : ((runtimeConfiguration.orderPanelsOnScreen && tracked.isHiddenByApp && NSApp != nil)
+                ? (NSRunningApplication(processIdentifier: tracked.pid)?.isHidden == false ? false : nil)
+                : nil)
+        let isTabStackMinimized = isWindowMinimizedByTabStack(tracked.windowID)
+        let minimizedOverride: Bool? = (isTabStackMinimized
+            || (tracked.isMinimized
+                && liveWindowVisibilityController.wasWindowRecentlyUnminimized(tracked.windowID, within: 1.5)))
             ? false
             : nil
         return WindowLayoutCandidate(
@@ -2494,7 +2505,10 @@ extension AppContainer {
                     }
                 }
                 let eligibleSet = Set(eligiblePairs.map(\.windowID))
-                for mutation in solved.windowMutations where eligibleSet.contains(mutation.windowID) {
+                for mutation in solved.windowMutations
+                where eligibleSet.contains(mutation.windowID)
+                    && !tabStackAppHiddenWindowIDs.contains(mutation.windowID)
+                    && !isWindowMinimizedByTabStack(mutation.windowID) {
                     allTargets[mutation.windowID] = mutation.frame
                 }
                 let activeWindows = solved.panes.compactMap(\.activeWindowID)
@@ -2734,6 +2748,53 @@ extension AppContainer {
         let badges = currentWindowNotificationBadges(for: trackedIDs, bundleIDs: bundleIDs)
         presetPaneTabOverlayController.updateNotificationBadges(badges)
         refreshNativeTabGroupStrips()
+    }
+
+    func resolveBundleIdentifierForTabWindow(_ windowID: WindowID) -> String? {
+        if let trackedBundle = windowTracker.window(for: windowID)?.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !trackedBundle.isEmpty {
+            return trackedBundle
+        }
+        for stage in stageManager.stages {
+            if let recorded = stage.windowRecords[windowID]?.bundleIdentifier
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !recorded.isEmpty {
+                return recorded
+            }
+        }
+        if let pid = resolvePIDForTabWindow(windowID),
+           let appBundle = runningAppProvider.application(for: pid)?.bundleIdentifier?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !appBundle.isEmpty {
+            return appBundle
+        }
+        return nil
+    }
+
+    func acknowledgeNotificationBadgeIfViewed(
+        forWindowID windowID: WindowID,
+        ignoreOverlayGuard: Bool = false
+    ) {
+        if !ignoreOverlayGuard,
+           let pid = resolvePIDForTabWindow(windowID),
+           pid > 0,
+           stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+            return
+        }
+        acknowledgeNotificationBadgeIfViewed(
+            forBundleIdentifier: resolveBundleIdentifierForTabWindow(windowID)
+        )
+    }
+
+    func acknowledgeNotificationBadgeIfViewed(forBundleIdentifier bundleIdentifier: String?) {
+        guard let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty,
+              notificationBadgeMonitor.rawBadgeLabel(forBundleIdentifier: bundleID) != nil else {
+            return
+        }
+        _ = notificationBadgeMonitor.acknowledgeBadge(forBundleIdentifier: bundleID)
+        notificationBadgeMonitor.scheduleFastRefreshBurst()
     }
 
     public func refreshNativeTabGroupStrips() {
@@ -3481,6 +3542,69 @@ extension AppContainer {
                           unhiddenPID != ProcessInfo.processInfo.processIdentifier else {
                         return
                     }
+                    let unhiddenBundleID = notificationBundleID
+                        ?? self.windowTracker.windows.first(where: { $0.pid == unhiddenPID })?.bundleIdentifier?.lowercased()
+                    if self.isLikelyFinderInitiatedHandoff(toPID: unhiddenPID, bundleID: unhiddenBundleID) {
+                        self.stageManager.recordRecentUserInitiatedOpen(pid: unhiddenPID, duration: 2.0)
+                    }
+                    if self.tabStackAppHiddenPIDs.contains(unhiddenPID) {
+                        if isExplicitSystemChromeClick
+                            || self.hasRecentSystemChromeActivationClick()
+                            || NSWorkspace.shared.frontmostApplication?.processIdentifier == unhiddenPID {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            self.windowTracker.markApplicationsUnhidden(pids: [unhiddenPID])
+                            if isExplicitSystemChromeClick || self.hasRecentSystemChromeActivationClick() {
+                                try? await Task.sleep(for: .milliseconds(40))
+                                guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                            }
+                            await self.handleApplicationActivated(pid: unhiddenPID)
+                            return
+                        }
+                        if self.stageManager.hasRecentUserInitiatedOpen(forPID: unhiddenPID) {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            self.windowTracker.markApplicationsUnhidden(pids: [unhiddenPID])
+                            try? await Task.sleep(for: .milliseconds(180))
+                            guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                            await self.windowTracker.refresh(pid: unhiddenPID)
+                            self.stageManager.reconcileTrackedWindowsNow()
+                            await self.stageManager.waitForPendingTrackerEvents()
+                            return
+                        }
+                        if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            self.scheduleDeferredTabStackOverlayResync(for: unhiddenPID)
+                            return
+                        }
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled,
+                              self.isStarted,
+                              !self.stageManager.isSwitching,
+                              !self.desktopExposureMonitor.isExposureActive else {
+                            return
+                        }
+                        if self.hasRecentSystemChromeActivationClick()
+                            || NSWorkspace.shared.frontmostApplication?.processIdentifier == unhiddenPID {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            await self.handleApplicationActivated(pid: unhiddenPID)
+                            return
+                        }
+                        if self.stageManager.hasRecentUserInitiatedOpen(forPID: unhiddenPID) {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            return
+                        }
+                        if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
+                            self.tabStackAppHiddenPIDs.remove(unhiddenPID)
+                            self.scheduleDeferredTabStackOverlayResync(for: unhiddenPID)
+                            return
+                        }
+                        let vis = self.collectActiveMonitorTabStackVisibilitySets()
+                        if vis.inactive.contains(where: { self.resolvePIDForTabWindow($0) == unhiddenPID }) {
+                            self.syncTabStackInactiveVisibility(activeWindows: vis.active, inactiveWindows: vis.inactive)
+                        } else {
+                            self.pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
+                        }
+                        return
+                    }
                     if isExplicitSystemChromeClick || self.hasRecentSystemChromeActivationClick() {
                         try? await Task.sleep(for: .milliseconds(40))
                         guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
@@ -3496,11 +3620,6 @@ extension AppContainer {
                             await self.handleApplicationActivated(pid: unhiddenPID)
                         }
                         return
-                    }
-                    let unhiddenBundleID = notificationBundleID
-                        ?? self.windowTracker.windows.first(where: { $0.pid == unhiddenPID })?.bundleIdentifier?.lowercased()
-                    if self.isLikelyFinderInitiatedHandoff(toPID: unhiddenPID, bundleID: unhiddenBundleID) {
-                        self.stageManager.recordRecentUserInitiatedOpen(pid: unhiddenPID, duration: 2.0)
                     }
                     if self.stageManager.hasRecentUserInitiatedOpen(forPID: unhiddenPID) {
                         try? await Task.sleep(for: .milliseconds(180))
@@ -3542,7 +3661,12 @@ extension AppContainer {
                 }
                 let hiddenPID = app.processIdentifier
                 Task { @MainActor [weak self] in
-                    guard let self, self.isStarted, !self.stageManager.isSwitching else { return }
+                    guard let self,
+                          self.isStarted,
+                          !self.stageManager.isSwitching,
+                          !self.isPIDRecentlyHiddenByTabStack(hiddenPID) else {
+                        return
+                    }
                     self.stageManager.recordApplicationSelfHidden(pid: hiddenPID)
                 }
             }
@@ -4047,6 +4171,55 @@ extension AppContainer {
                 consecutiveClearChecks += 1
                 if consecutiveClearChecks >= 2 {
                     _ = self.stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                    return
+                }
+            }
+        }
+    }
+
+    func scheduleDeferredTabStackOverlayResync(
+        for pid: pid_t,
+        pollInterval: Duration = .milliseconds(250),
+        maxAttempts: Int = 480
+    ) {
+        guard pid > 0, !isShutDown else { return }
+        tabStackDeferredResyncTasksByPID[pid]?.cancel()
+        tabStackDeferredResyncTasksByPID[pid] = Task { @MainActor [weak self] in
+            defer {
+                self?.tabStackDeferredResyncTasksByPID.removeValue(forKey: pid)
+            }
+            var consecutiveClearChecks = 0
+            for _ in 0..<maxAttempts {
+                try? await Task.sleep(for: pollInterval)
+                guard let self,
+                      !Task.isCancelled,
+                      !self.isShutDown,
+                      self.isStarted else {
+                    return
+                }
+                if self.stageManager.isSwitching || self.desktopExposureMonitor.isExposureActive {
+                    consecutiveClearChecks = 0
+                    continue
+                }
+                if self.hasRecentSystemChromeActivationClick()
+                    || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    return
+                }
+                let vis = self.collectActiveMonitorTabStackVisibilitySets()
+                if vis.active.contains(where: { self.resolvePIDForTabWindow($0) == pid }) {
+                    return
+                }
+                guard vis.inactive.contains(where: { self.resolvePIDForTabWindow($0) == pid }) else {
+                    return
+                }
+                if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: pid)
+                    || self.stageManager.hasRecentUserInitiatedOpen(forPID: pid) {
+                    consecutiveClearChecks = 0
+                    continue
+                }
+                consecutiveClearChecks += 1
+                if consecutiveClearChecks >= 2 {
+                    self.syncTabStackInactiveVisibility(activeWindows: vis.active, inactiveWindows: vis.inactive)
                     return
                 }
             }
@@ -5287,16 +5460,13 @@ extension AppContainer {
             lastRetileStructureSignature = nil
             await retileActiveStage(forceInNativeMode: false, recordUndo: false)
         } else {
-            if (tabStackHiddenWindowIDs.contains(windowID) || retainedAlphaZeroTabWindowIDs.contains(windowID)),
+            if (tabStackHiddenWindowIDs.contains(windowID)
+                || retainedAlphaZeroTabWindowIDs.contains(windowID)
+                || tabStackAppHiddenWindowIDs.contains(windowID)
+                || tabStackMinimizedWindowIDs.contains(windowID)
+                || retainedMinimizedTabWindowIDs.contains(windowID)),
                !collectActiveMonitorTabStackVisibilitySets().inactive.contains(windowID) {
-                let stashedWithAlphaZero = ((try? stashJournal.pendingRescueEntries()) ?? []).contains {
-                    $0.windowID == windowID && $0.stashMethod == .alphaOffscreenHide
-                }
-                if !stashedWithAlphaZero {
-                    _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-                    retainedAlphaZeroTabWindowIDs.remove(windowID)
-                }
-                tabStackHiddenWindowIDs.remove(windowID)
+                restoreTabStackAlphaAndUnhide(windowID, respectAlphaStash: true)
             }
             refreshNativeTabGroupStrips()
         }
@@ -5321,15 +5491,12 @@ extension AppContainer {
     ) {
         let didChangeStage = fromStageID != toStageID
         if didChangeStage {
-            if tabStackHiddenWindowIDs.contains(windowID) || retainedAlphaZeroTabWindowIDs.contains(windowID) {
-                let stashedWithAlphaZero = ((try? stashJournal.pendingRescueEntries()) ?? []).contains {
-                    $0.windowID == windowID && $0.stashMethod == .alphaOffscreenHide
-                }
-                if !stashedWithAlphaZero {
-                    _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-                    retainedAlphaZeroTabWindowIDs.remove(windowID)
-                }
-                tabStackHiddenWindowIDs.remove(windowID)
+            if tabStackHiddenWindowIDs.contains(windowID)
+                || retainedAlphaZeroTabWindowIDs.contains(windowID)
+                || tabStackAppHiddenWindowIDs.contains(windowID)
+                || tabStackMinimizedWindowIDs.contains(windowID)
+                || retainedMinimizedTabWindowIDs.contains(windowID) {
+                restoreTabStackAlphaAndUnhide(windowID, respectAlphaStash: true)
             }
             if !isSuppressingNativeTabGroupMoveCleanup && nativeTabGroupController.group(containing: windowID) != nil {
                 _ = removeWindowFromNativeTabGroup(windowID, asClosed: false, applyPartnerFramesImmediately: true)

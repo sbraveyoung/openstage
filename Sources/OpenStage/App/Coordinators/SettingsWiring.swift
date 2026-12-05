@@ -1003,6 +1003,12 @@ extension AppContainer {
             _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
             _ = retainedAlphaZeroTabWindowIDs.remove(window.windowID)
+            _ = tabStackAppHiddenWindowIDs.remove(window.windowID)
+            _ = tabStackMinimizedWindowIDs.remove(window.windowID)
+            _ = retainedMinimizedTabWindowIDs.remove(window.windowID)
+            _ = lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: window.windowID)
+            _ = tabStackVisibilityEpochByWindowID.removeValue(forKey: window.windowID)
+            pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: true)
             _ = removeWindowFromNativeTabGroup(
                 window.windowID,
                 asClosed: true,
@@ -1038,6 +1044,7 @@ extension AppContainer {
                 lastObservedWindowFrameByID[window.windowID] = window.frame
             }
             refreshTabOverlaysIfTitlesChanged(for: [window])
+            handleTabStackDockUnminimizeIfNeeded(for: [window])
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1054,6 +1061,7 @@ extension AppContainer {
             }
         case let .snapshotUpdated(windows):
             refreshTabOverlaysIfTitlesChanged(for: windows)
+            handleTabStackDockUnminimizeIfNeeded(for: windows)
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1071,7 +1079,8 @@ extension AppContainer {
         case let .focusedWindowChanged(windowID):
             if let windowID,
                !stageManager.isSwitching,
-               !desktopExposureMonitor.isExposureActive {
+               !desktopExposureMonitor.isExposureActive,
+               !isCommittingTabStackSelection {
                 if hasRecentSystemChromeActivationClick(),
                    let tracked = windowTracker.window(for: windowID),
                    let owningStage = stageManager.stageContaining(windowID: windowID),
@@ -1083,6 +1092,37 @@ extension AppContainer {
                     activateTabbedPaneForWindowIfNeeded(windowID: windowID, stageID: nil)
                 }
             }
+        }
+    }
+
+    private func handleTabStackDockUnminimizeIfNeeded(for windows: [TrackedWindow]) {
+        guard isTabStackSIPFallbackEnabled, !windows.isEmpty else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        var activatedWindowIDs: [WindowID] = []
+        for win in windows where !win.isMinimized {
+            let wid = win.windowID
+            guard tabStackMinimizedWindowIDs.contains(wid)
+                    || retainedMinimizedTabWindowIDs.contains(wid) else {
+                continue
+            }
+            if let lastMin = lastTabStackMinimizeUptimeByWindowID[wid],
+               (nowUptime - lastMin) < 0.8 {
+                continue
+            }
+            tabStackMinimizedWindowIDs.remove(wid)
+            retainedMinimizedTabWindowIDs.remove(wid)
+            tabStackHiddenWindowIDs.remove(wid)
+            lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: wid)
+            _ = nextTabStackVisibilityEpoch(for: wid)
+            activatedWindowIDs.append(wid)
+        }
+        guard !activatedWindowIDs.isEmpty,
+              !stageManager.isSwitching,
+              !desktopExposureMonitor.isExposureActive else {
+            return
+        }
+        for wid in activatedWindowIDs {
+            activateTabbedPaneForWindowIfNeeded(windowID: wid, stageID: nil)
         }
     }
 
@@ -1106,6 +1146,26 @@ extension AppContainer {
                 }
             }
         }
+
+        let handleSwipeExposurePoll: @Sendable (TrackpadGesture) -> Void = { [weak self] gesture in
+            switch gesture {
+            case .threeFingerSwipeUp, .threeFingerSwipeDown, .fourFingerSwipeUp, .fourFingerSwipeDown:
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShutDown, self.isStarted else { return }
+                    self.desktopExposureMonitor.requestOnDemandPoll()
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                    self.desktopExposureMonitor.requestOnDemandPoll()
+                    try? await Task.sleep(for: .milliseconds(200))
+                    guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                    self.desktopExposureMonitor.requestOnDemandPoll()
+                }
+            default:
+                break
+            }
+        }
+        rawTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
+        systemTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
 
         let exposureToken = desktopExposureMonitor.addObserver { [weak self] isExposureActive in
             Task { @MainActor [weak self] in
@@ -1327,6 +1387,7 @@ extension AppContainer {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 CompactHoverTooltipController.shared.dismiss()
+                self?.clearTabStackTrackingForUserMinimize(windowID)
                 await self?.minimizeWindowViaAXThread(windowID)
             }
         }

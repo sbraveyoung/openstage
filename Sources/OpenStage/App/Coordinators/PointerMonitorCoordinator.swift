@@ -303,6 +303,16 @@ extension AppContainer {
         if !allCGIDs.isEmpty {
             tabStackHiddenWindowIDs.formIntersection(allCGIDs)
             retainedAlphaZeroTabWindowIDs.formIntersection(allCGIDs)
+            tabStackAppHiddenWindowIDs.formIntersection(allCGIDs)
+            tabStackMinimizedWindowIDs.formIntersection(allCGIDs)
+            retainedMinimizedTabWindowIDs.formIntersection(allCGIDs)
+            lastTabStackMinimizeUptimeByWindowID = lastTabStackMinimizeUptimeByWindowID.filter {
+                allCGIDs.contains($0.key)
+            }
+            tabStackVisibilityEpochByWindowID = tabStackVisibilityEpochByWindowID.filter {
+                allCGIDs.contains($0.key)
+            }
+            pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
         }
         let unmanageable = (try? stageManager.pruneUnmanageablePersistedWindows())
             ?? (removedFromStages: 0, removedFromStash: [])
