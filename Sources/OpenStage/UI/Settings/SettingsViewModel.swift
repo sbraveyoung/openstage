@@ -358,6 +358,38 @@ public final class SettingsViewModel {
         storeRevision &+= 1
     }
 
+    public func setTabStackOverviewAutoShowOnMissionControl(_ enabled: Bool) {
+        preferencesStore.tabStackOverviewAutoShowOnMissionControl = enabled
+        callbacks.onTabStackOverviewPreferencesChanged?()
+        storeRevision &+= 1
+    }
+
+    public func setTabStackOverviewPreferThumbnails(_ enabled: Bool) {
+        preferencesStore.tabStackOverviewPreferThumbnails = enabled
+        callbacks.onTabStackOverviewPreferencesChanged?()
+        storeRevision &+= 1
+    }
+
+    public func updateTabStackOverviewHotkey(_ combo: ShortcutKeyCombo?) {
+        preferencesStore.tabStackOverviewHotkey = combo?.normalizedForMatching
+        callbacks.onTabStackOverviewHotkeyChanged?(preferencesStore.tabStackOverviewHotkey)
+        storeRevision &+= 1
+    }
+
+    public func openTabStackOverview() {
+        callbacks.onOpenTabStackOverview?()
+    }
+
+    public func conflictDescriptionForTabStackOverview(_ combo: ShortcutKeyCombo) -> String? {
+        hotkeyRouter.conflictDescription(
+            for: combo,
+            excluding: nil,
+            excludingPresetID: nil,
+            excludingWorkspaceID: nil,
+            excludingTabStackOverview: true
+        )
+    }
+
     public func setStagesBarFlashOnSwitch(_ enabled: Bool) {
         preferencesStore.stagesBarFlashOnSwitch = enabled
         callbacks.onStagesBarFlashOnSwitchChanged?(enabled)
@@ -832,6 +864,16 @@ public final class SettingsViewModel {
 
     public func assignBentoPresetToActiveStage(_ presetID: UUID) {
         guard let activeStageID = stageManager.activeStageID else { return }
+        if let onAssignBentoPresetRequested = callbacks.onAssignBentoPresetRequested {
+            guard tabbedPresetStore.preset(id: presetID) != nil else {
+                errorMessage = TabbedLayoutPresetStoreError.presetNotFound(presetID).localizedDescription
+                return
+            }
+            onAssignBentoPresetRequested(presetID)
+            errorMessage = nil
+            storeRevision &+= 1
+            return
+        }
         do {
             try tabbedPresetStore.assignPreset(presetID, to: activeStageID, persist: true)
             try stageManager.setStageMode(id: activeStageID, mode: .tabbedLayout)
@@ -853,15 +895,46 @@ public final class SettingsViewModel {
         }
     }
 
+    public func resetBuiltInBentoPreset(id: UUID) {
+        do {
+            try tabbedPresetStore.resetBuiltInPreset(id: id, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            callbacks.onBentoCanvasBoundsChanged?(id)
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func resetAllBuiltInBentoPresets() {
+        do {
+            try tabbedPresetStore.resetAllBuiltInPresets(persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+            for builtIn in TabbedLayoutPresetStore.builtInPresets {
+                callbacks.onBentoCanvasBoundsChanged?(builtIn.id)
+            }
+            notifyTilingSettingsChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     @discardableResult
     public func duplicateBentoPreset(id: UUID, newName: String? = nil) -> BentoPreset? {
         guard let source = tabbedPresetStore.preset(id: id) else { return nil }
         let trimmed = newName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localizedSourceName = L10n.localizedPresetName(
+            id: source.id,
+            fallbackName: source.name,
+            language: preferencesStore.languageOverride
+        )
         let copyName = (trimmed?.isEmpty == false
             ? trimmed!
             : String(
                 format: L10n.string("settings.bento_box.copy_name_format", language: preferencesStore.languageOverride),
-                source.name
+                localizedSourceName
             ))
         let clonedRoot = Self.cloneBentoNodeWithFreshIDs(source.rootNode)
         let duplicate = BentoPreset(

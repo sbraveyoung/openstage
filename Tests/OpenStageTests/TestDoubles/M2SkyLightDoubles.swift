@@ -21,6 +21,8 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
         public var disableUpdateCount: Int = 0
         public var reenableUpdateCount: Int = 0
         public var freezeHistory: [String] = []
+        public var getWindowAlphaCallCount: Int = 0
+        public var copyManagedDisplaySpacesCallCount: Int = 0
 
         public var nextPrivateSpaceID: CGSSpaceID = 9000
         public var privateSpaces: Set<CGSSpaceID> = []
@@ -136,6 +138,7 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
 
     public func getWindowAlpha(connectionID: CGSConnectionID, windowID: WindowID) -> Float? {
         lock.withLock { state in
+            state.getWindowAlphaCallCount += 1
             guard state.capabilities.windowAlpha else { return nil }
             return state.windowAlphas[windowID] ?? 1.0
         }
@@ -143,6 +146,7 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
 
     public func copyManagedDisplaySpaces(connectionID: CGSConnectionID) -> [ManagedDisplaySpacesSnapshot] {
         lock.withLock { state in
+            state.copyManagedDisplaySpacesCallCount += 1
             guard state.capabilities.managedDisplaySpaces else { return [] }
             return state.managedDisplays
         }

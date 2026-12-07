@@ -527,4 +527,253 @@ struct StagesBarControllerTests {
         await controller.refreshThumbnails()
         #expect(controller.thumbnails.isEmpty)
     }
+
+    @Test("StagesBarStageReorderLogic prevents ping-pong oscillation across variable card sizes and handles non-adjacent jumps")
+    func stageReorderLogicPreventsOscillationAcrossVariableCardHeights() {
+        let s1 = StageID()
+        let s2 = StageID()
+        let s3 = StageID()
+        let pairs: [(source: CGFloat, target: CGFloat, spacing: CGFloat)] = [
+            (60, 300, 10),
+            (300, 60, 10),
+            (120, 120, 10),
+            (20, 400, 10),
+            (80, 260, 10),
+            (248, 248, 10)
+        ]
+
+        for pair in pairs {
+            let threshold = StagesBarStageReorderLogic.swapThreshold(
+                sourceExtent: pair.source,
+                targetExtent: pair.target,
+                spacing: pair.spacing
+            )
+            // Forward drag: [s1(0..source), s2(source+spacing .. source+spacing+target)]
+            let preTrigger = StagesBarStageReorderLogic.evaluateHover(
+                currentOrder: [s1, s2],
+                draggedID: s1,
+                targetID: s2,
+                axisPosition: max(0, threshold - 2),
+                targetExtent: pair.target,
+                sourceExtent: pair.source,
+                spacing: pair.spacing
+            )
+            #expect(preTrigger.updatedOrder == nil)
+            #expect(preTrigger.edgeHint == .leading)
+
+            let triggerLocalY = threshold + 0.5
+            let forward = StagesBarStageReorderLogic.evaluateHover(
+                currentOrder: [s1, s2],
+                draggedID: s1,
+                targetID: s2,
+                axisPosition: triggerLocalY,
+                targetExtent: pair.target,
+                sourceExtent: pair.source,
+                spacing: pair.spacing
+            )
+            #expect(forward.updatedOrder == [s2, s1])
+            #expect(forward.edgeHint == nil)
+
+            // Same physical pointer coordinate after swap: s2 moved backward by (source + spacing)
+            let postSwapLocalInS2 = triggerLocalY + pair.source + pair.spacing
+            if postSwapLocalInS2 <= pair.target {
+                let recheck = StagesBarStageReorderLogic.evaluateHover(
+                    currentOrder: [s2, s1],
+                    draggedID: s1,
+                    targetID: s2,
+                    axisPosition: postSwapLocalInS2,
+                    targetExtent: pair.target,
+                    sourceExtent: pair.source,
+                    spacing: pair.spacing
+                )
+                #expect(recheck.updatedOrder == nil, "Oscillated forward->back for \(pair)")
+            }
+
+            // Backward drag: [s2(0..target), s1(target+spacing .. target+spacing+source)]
+            let backTriggerLocalY = pair.target - threshold - 0.5
+            let backward = StagesBarStageReorderLogic.evaluateHover(
+                currentOrder: [s2, s1],
+                draggedID: s1,
+                targetID: s2,
+                axisPosition: backTriggerLocalY,
+                targetExtent: pair.target,
+                sourceExtent: pair.source,
+                spacing: pair.spacing
+            )
+            #expect(backward.updatedOrder == [s1, s2])
+            #expect(backward.edgeHint == nil)
+
+            let postBackLocalInS2 = backTriggerLocalY - (pair.source + pair.spacing)
+            if postBackLocalInS2 >= 0 {
+                let recheckBack = StagesBarStageReorderLogic.evaluateHover(
+                    currentOrder: [s1, s2],
+                    draggedID: s1,
+                    targetID: s2,
+                    axisPosition: postBackLocalInS2,
+                    targetExtent: pair.target,
+                    sourceExtent: pair.source,
+                    spacing: pair.spacing
+                )
+                #expect(recheckBack.updatedOrder == nil, "Oscillated back->forward for \(pair)")
+            }
+        }
+
+        // Non-adjacent fast jump: dragging s1 into upper zone of s3 inserts before s3 ([s2, s1, s3]).
+        let jumpBefore = StagesBarStageReorderLogic.evaluateHover(
+            currentOrder: [s1, s2, s3],
+            draggedID: s1,
+            targetID: s3,
+            axisPosition: 10,
+            targetExtent: 120,
+            sourceExtent: 120,
+            spacing: 10
+        )
+        #expect(jumpBefore.updatedOrder == [s2, s1, s3])
+
+        // Non-adjacent fast jump past threshold of s3 moves to end ([s2, s3, s1]).
+        let jumpAfter = StagesBarStageReorderLogic.evaluateHover(
+            currentOrder: [s1, s2, s3],
+            draggedID: s1,
+            targetID: s3,
+            axisPosition: 80,
+            targetExtent: 120,
+            sourceExtent: 120,
+            spacing: 10
+        )
+        #expect(jumpAfter.updatedOrder == [s2, s3, s1])
+
+        // Symmetric backward non-adjacent jump: dragging s3 into lower zone of s1 inserts after s1 ([s1, s3, s2]).
+        let backJumpAfter = StagesBarStageReorderLogic.evaluateHover(
+            currentOrder: [s1, s2, s3],
+            draggedID: s3,
+            targetID: s1,
+            axisPosition: 110,
+            targetExtent: 120,
+            sourceExtent: 120,
+            spacing: 10
+        )
+        #expect(backJumpAfter.updatedOrder == [s1, s3, s2])
+
+        // moveToEnd moves non-last stage and returns nil when already trailing.
+        #expect(StagesBarStageReorderLogic.moveToEnd(currentOrder: [s1, s2, s3], draggedID: s1) == [s2, s3, s1])
+        #expect(StagesBarStageReorderLogic.moveToEnd(currentOrder: [s1, s2, s3], draggedID: s3) == nil)
+
+        // orderedCards preserves preview order across concurrent stage additions/deletions.
+        let s4 = StageID()
+        let cards = [s1, s3, s4].enumerated().map { idx, id in
+            StageCardViewModel(id: id, name: "S\(idx)", mode: .native, orderIndex: idx, isActive: idx == 0, isPinned: false, windows: [])
+        }
+        let projected = StagesBarStageReorderLogic.orderedCards(cards, previewOrder: [s3, s2, s1])
+        #expect(projected.map(\.id) == [s3, s1, s4])
+    }
+
+    @Test("Live stage drag preview survives rebuildCards, commits on placeholder/gap drop, and reverts cleanly on cancel")
+    @MainActor
+    func liveStageDragPreviewSurvivesRebuildCommitsOnPlaceholderAndRevertsOnCancel() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = M2StageTestFixtures.makeMonitor()
+        let harness = M2StageTestFixtures.makeStageHarness(tempDir: dir, monitors: [monitor])
+        try await harness.manager.bootstrap()
+        let s1 = harness.manager.stages[0].id
+        let s2 = try await harness.manager.createStage(name: "Work", mode: .bentoBox, switchToNewStage: false).id
+        let s3 = try await harness.manager.createStage(name: "Docs", mode: .tabbedLayout, switchToNewStage: false).id
+
+        let controller = StagesBarController(
+            stageManager: harness.manager,
+            windowTracker: harness.windowTracker,
+            topologyProvider: harness.topologyProvider,
+            desktopExposure: harness.desktopExposure,
+            orderPanelsOnScreen: false,
+            forceVisualEffectFallback: true
+        )
+        defer { controller.teardown() }
+
+        #expect(ObsidianTheme.reorderAnimation(reduceMotion: true) == nil)
+        #expect(ObsidianTheme.reorderAnimation(reduceMotion: false) != nil)
+
+        // 1. Live preview hover, rebuild survival, and cancel reversion.
+        let token1 = controller.viewModel.beginStageDrag(stageID: s1)
+        #expect(controller.viewModel.isDraggingStage == true)
+        #expect(controller.viewModel.draggingStageID == s1)
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s1, s2, s3])
+
+        let shiftedBeforeThreshold = controller.viewModel.updateStageReorderHover(
+            targetStageID: s2,
+            axisPosition: 8,
+            targetExtent: 120,
+            sourceExtent: 120
+        )
+        #expect(shiftedBeforeThreshold == false)
+        #expect(controller.viewModel.reorderEdgeHint == StagesBarReorderEdgeHint(stageID: s2, edge: .leading))
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s1, s2, s3])
+
+        let shiftedPastThreshold = controller.viewModel.updateStageReorderHover(
+            targetStageID: s2,
+            axisPosition: 48,
+            targetExtent: 120,
+            sourceExtent: 120
+        )
+        #expect(shiftedPastThreshold == true)
+        #expect(controller.viewModel.reorderEdgeHint == nil)
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s2, s1, s3])
+        // Persistence stays untouched until drop commits.
+        #expect(harness.manager.stages.map(\.id) == [s1, s2, s3])
+
+        // Concurrent rebuildCards must keep the live preview order intact.
+        controller.rebuildCards()
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s2, s1, s3])
+
+        // Cancelling reverts cleanly back to canonical order.
+        controller.viewModel.endStageDrag(token: token1)
+        #expect(controller.viewModel.isDraggingStage == false)
+        #expect(controller.viewModel.draggingStageID == nil)
+        #expect(controller.viewModel.previewStageOrder == nil)
+        #expect(controller.viewModel.reorderEdgeHint == nil)
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s1, s2, s3])
+        #expect(harness.manager.stages.map(\.id) == [s1, s2, s3])
+
+        // 2. Dropping directly onto the dragged card's own placeholder slot commits the preview order.
+        _ = controller.viewModel.beginStageDrag(stageID: s1)
+        _ = controller.viewModel.updateStageReorderHover(
+            targetStageID: s2,
+            axisPosition: 48,
+            targetExtent: 120,
+            sourceExtent: 120
+        )
+        let committedPlaceholder = controller.viewModel.commitStageReorderPreview(
+            draggedStageID: s1,
+            fallbackTargetID: s1
+        )
+        #expect(committedPlaceholder == true)
+        #expect(harness.manager.stages.map(\.id) == [s2, s1, s3])
+        #expect(controller.cards.map(\.id) == [s2, s1, s3])
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s2, s1, s3])
+        #expect(controller.viewModel.isDraggingStage == false)
+        #expect(controller.viewModel.draggingStageID == nil)
+
+        // 3. Hovering + New Stage moves dragged stage to end and dropping in a gap (nil target) commits it.
+        _ = controller.viewModel.beginStageDrag(stageID: s2)
+        #expect(controller.viewModel.previewMoveDraggedStageToEnd() == true)
+        #expect(controller.viewModel.displayedCards.map(\.id) == [s1, s3, s2])
+        #expect(controller.viewModel.commitStageReorderPreview(fallbackTargetID: nil) == true)
+        #expect(harness.manager.stages.map(\.id) == [s1, s3, s2])
+
+        // 4. WYSIWYG: releasing before crossing threshold keeps original order without surprise jump.
+        _ = controller.viewModel.beginStageDrag(stageID: s1)
+        _ = controller.viewModel.updateStageReorderHover(
+            targetStageID: s3,
+            axisPosition: 8,
+            targetExtent: 120,
+            sourceExtent: 120
+        )
+        #expect(controller.viewModel.commitStageReorderPreview(draggedStageID: s1, fallbackTargetID: s3) == false)
+        #expect(harness.manager.stages.map(\.id) == [s1, s3, s2])
+
+        // 5. Fallback direct drop with zero prior hover evaluations still reorders cleanly.
+        _ = controller.viewModel.beginStageDrag(stageID: s2)
+        #expect(controller.viewModel.commitStageReorderPreview(draggedStageID: s2, fallbackTargetID: s1) == true)
+        #expect(harness.manager.stages.map(\.id) == [s2, s1, s3])
+    }
 }

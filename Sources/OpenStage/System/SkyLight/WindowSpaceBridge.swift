@@ -118,8 +118,10 @@ public final class WindowSpaceBridge: @unchecked Sendable {
         return bridge.copyManagedDisplaySpaces(connectionID: cid)
     }
 
-    public func activeUserSpaceID(forDisplayUUID displayUUID: String? = nil) -> CGSSpaceID? {
-        let displays = managedDisplaySpaces()
+    public static func resolveActiveUserSpaceID(
+        forDisplayUUID displayUUID: String? = nil,
+        in displays: [ManagedDisplaySpacesSnapshot]
+    ) -> CGSSpaceID? {
         if let displayUUID,
            let matched = displays.first(where: { $0.displayIdentifier == displayUUID }) {
             if let current = matched.currentSpaceID,
@@ -140,6 +142,10 @@ public final class WindowSpaceBridge: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    public func activeUserSpaceID(forDisplayUUID displayUUID: String? = nil) -> CGSSpaceID? {
+        Self.resolveActiveUserSpaceID(forDisplayUUID: displayUUID, in: managedDisplaySpaces())
     }
 
     public func isValidManagedUserSpace(_ spaceID: CGSSpaceID) -> Bool {

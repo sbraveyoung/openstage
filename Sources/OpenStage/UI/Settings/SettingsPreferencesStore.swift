@@ -56,6 +56,10 @@ public final class SettingsPreferencesStore {
         public var pinnedDisplayKeys: [String] = []
         public var menuBarConfiguration: MenuBarDisplayConfiguration = .default
         public var aiEndpointRegionRaw: String = AIEndpointRegionPreset.international.rawValue
+        public var tabStackOverviewAutoShowOnMissionControl: Bool = true
+        public var tabStackOverviewPreferThumbnails: Bool = true
+        public var tabStackOverviewHotkey: ShortcutKeyCombo? = TabStackOverviewDefaults.defaultHotkey
+        public var tabStackOverviewHotkeyConfigured: Bool = false
 
         private enum CodingKeys: String, CodingKey {
             case menuBarIndicatorStyleRaw, stagesBarPreviewStyleRaw
@@ -66,6 +70,12 @@ public final class SettingsPreferencesStore {
             case bentoSinglePaneVerticalTabs
             case excludedDisplayKeys, pinnedDisplayKeys
             case menuBarConfiguration, aiEndpointRegionRaw
+            case tabStackOverviewAutoShowOnMissionControl, tabStackOverviewPreferThumbnails
+            case tabStackOverviewHotkey, tabStackOverviewHotkeyConfigured
+        }
+
+        private enum LegacyCodingKeys: String, CodingKey {
+            case tabStackOverviewModeRaw
         }
 
         public init(from decoder: Decoder) throws {
@@ -88,6 +98,18 @@ public final class SettingsPreferencesStore {
             self.pinnedDisplayKeys = try c.decodeIfPresent([String].self, forKey: .pinnedDisplayKeys) ?? []
             self.menuBarConfiguration = try c.decodeIfPresent(MenuBarDisplayConfiguration.self, forKey: .menuBarConfiguration) ?? .default
             self.aiEndpointRegionRaw = try c.decodeIfPresent(String.self, forKey: .aiEndpointRegionRaw) ?? AIEndpointRegionPreset.international.rawValue
+            let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            let legacyModeRaw = try legacyContainer.decodeIfPresent(String.self, forKey: .tabStackOverviewModeRaw)
+            let decodedAutoShow = try c.decodeIfPresent(Bool.self, forKey: .tabStackOverviewAutoShowOnMissionControl) ?? true
+            self.tabStackOverviewAutoShowOnMissionControl = (legacyModeRaw == "off") ? false : decodedAutoShow
+            self.tabStackOverviewPreferThumbnails = try c.decodeIfPresent(Bool.self, forKey: .tabStackOverviewPreferThumbnails) ?? true
+            let hotkeyConfigured = try c.decodeIfPresent(Bool.self, forKey: .tabStackOverviewHotkeyConfigured) ?? false
+            self.tabStackOverviewHotkeyConfigured = hotkeyConfigured
+            if hotkeyConfigured {
+                self.tabStackOverviewHotkey = try c.decodeIfPresent(ShortcutKeyCombo.self, forKey: .tabStackOverviewHotkey)
+            } else {
+                self.tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
+            }
         }
 
         public init() {}
@@ -423,6 +445,15 @@ public final class SettingsPreferencesStore {
     public var aiEndpointRegion: AIEndpointRegionPreset {
         didSet { persist() }
     }
+    public var tabStackOverviewAutoShowOnMissionControl: Bool {
+        didSet { persist() }
+    }
+    public var tabStackOverviewPreferThumbnails: Bool {
+        didSet { persist() }
+    }
+    public var tabStackOverviewHotkey: ShortcutKeyCombo? {
+        didSet { persist() }
+    }
 
     // MARK: - M1 TabStack & NativeStack Preferences (#1–#14)
     public var ghostFramePreviewEnabled: Bool {
@@ -690,6 +721,9 @@ public final class SettingsPreferencesStore {
         self.pinnedDisplayKeys = Set(ext.pinnedDisplayKeys)
         self.menuBarConfiguration = ext.menuBarConfiguration
         self.aiEndpointRegion = AIEndpointRegionPreset(rawValue: ext.aiEndpointRegionRaw) ?? .international
+        self.tabStackOverviewAutoShowOnMissionControl = ext.tabStackOverviewAutoShowOnMissionControl
+        self.tabStackOverviewPreferThumbnails = ext.tabStackOverviewPreferThumbnails
+        self.tabStackOverviewHotkey = ext.tabStackOverviewHotkey
 
         let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
         if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
@@ -1003,6 +1037,9 @@ public final class SettingsPreferencesStore {
         pinnedDisplayKeys = []
         menuBarConfiguration = .default
         aiEndpointRegion = .international
+        tabStackOverviewAutoShowOnMissionControl = true
+        tabStackOverviewPreferThumbnails = true
+        tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
         isApplyingBulkUpdate = false
         apply(GeneralPreferencesRecord())
     }
@@ -1035,6 +1072,10 @@ public final class SettingsPreferencesStore {
         ext.pinnedDisplayKeys = pinnedDisplayKeys.sorted()
         ext.menuBarConfiguration = menuBarConfiguration
         ext.aiEndpointRegionRaw = aiEndpointRegion.rawValue
+        ext.tabStackOverviewAutoShowOnMissionControl = tabStackOverviewAutoShowOnMissionControl
+        ext.tabStackOverviewPreferThumbnails = tabStackOverviewPreferThumbnails
+        ext.tabStackOverviewHotkey = tabStackOverviewHotkey
+        ext.tabStackOverviewHotkeyConfigured = true
         if let extData = try? JSONEncoder().encode(ext) {
             userDefaults.set(extData, forKey: Keys.extendedPreferencesData)
         }

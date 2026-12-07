@@ -12,6 +12,7 @@ public struct RunningApplicationDescriptor: Sendable, Equatable {
     public let isRegularActivationPolicy: Bool
     public let isHidden: Bool
     public let isActive: Bool
+    public let launchDate: Date?
 
     public init(
         pid: pid_t,
@@ -19,7 +20,8 @@ public struct RunningApplicationDescriptor: Sendable, Equatable {
         localizedName: String?,
         isRegularActivationPolicy: Bool = true,
         isHidden: Bool = false,
-        isActive: Bool = false
+        isActive: Bool = false,
+        launchDate: Date? = nil
     ) {
         self.pid = pid
         self.bundleIdentifier = bundleIdentifier
@@ -27,6 +29,7 @@ public struct RunningApplicationDescriptor: Sendable, Equatable {
         self.isRegularActivationPolicy = isRegularActivationPolicy
         self.isHidden = isHidden
         self.isActive = isActive
+        self.launchDate = launchDate
     }
 }
 
@@ -69,7 +72,8 @@ public struct LiveRunningApplicationProvider: RunningApplicationProviding, Senda
             localizedName: app.localizedName,
             isRegularActivationPolicy: app.activationPolicy == .regular,
             isHidden: app.isHidden,
-            isActive: app.isActive
+            isActive: app.isActive,
+            launchDate: app.launchDate
         )
     }
 }
@@ -88,17 +92,39 @@ public struct LiveWindowCloseVerifier: WindowCloseVerifying, Sendable {
     }
 
     public func isWindowPresentInWindowServer(windowID: WindowID, pid: pid_t) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo(
+        let list = CGWindowListCopyWindowInfo(
             [.optionAll],
             kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return false
-        }
+        ) as? [[String: Any]]
         let stashed = stashedWindowIDsProvider()
-        return Self.isWindowPresent(windowID: windowID, pid: pid, in: list, stashedWindowIDs: stashed)
+        return Self.isWindowPresent(
+            windowID: windowID,
+            pid: pid,
+            inOptionalWindowInfoList: list,
+            stashedWindowIDs: stashed
+        )
     }
 
-    internal static func isWindowPresent(
+    /// Fails open (`true`) when `CGWindowListCopyWindowInfo` transiently returns `nil` so missing
+    /// WindowServer telemetry never causes a false `.windowClosed` on a live window.
+    public static func isWindowPresent(
+        windowID: WindowID,
+        pid: pid_t,
+        inOptionalWindowInfoList windowInfoList: [[String: Any]]?,
+        stashedWindowIDs: Set<WindowID> = []
+    ) -> Bool {
+        guard let windowInfoList else {
+            return true
+        }
+        return isWindowPresent(
+            windowID: windowID,
+            pid: pid,
+            in: windowInfoList,
+            stashedWindowIDs: stashedWindowIDs
+        )
+    }
+
+    public static func isWindowPresent(
         windowID: WindowID,
         pid: pid_t,
         in windowInfoList: [[String: Any]],
@@ -154,6 +180,7 @@ public struct TrackedWindow: Identifiable, Sendable, Equatable {
     public let fingerprint: WindowFingerprint
     public let lastSeenAt: Date
     public let documentURL: String?
+    public let processLaunchDate: Date?
 
     public init(
         windowID: WindowID,
@@ -171,7 +198,8 @@ public struct TrackedWindow: Identifiable, Sendable, Equatable {
         isHiddenByApp: Bool,
         fingerprint: WindowFingerprint,
         lastSeenAt: Date,
-        documentURL: String? = nil
+        documentURL: String? = nil,
+        processLaunchDate: Date? = nil
     ) {
         self.windowID = windowID
         self.pid = pid
@@ -189,6 +217,7 @@ public struct TrackedWindow: Identifiable, Sendable, Equatable {
         self.fingerprint = fingerprint
         self.lastSeenAt = lastSeenAt
         self.documentURL = documentURL
+        self.processLaunchDate = processLaunchDate
     }
 }
 
@@ -317,6 +346,9 @@ public actor WindowInventoryCoordinator {
         for window in terminatedWindows {
             pendingCloses.removeValue(forKey: window.windowID)
             windowsByID.removeValue(forKey: window.windowID)
+            OpenStageLog.accessibility.info(
+                "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=refreshAllNotRegularOrExited."
+            )
             emit(.windowClosed(window))
         }
 
@@ -337,6 +369,9 @@ public actor WindowInventoryCoordinator {
             for window in stale {
                 pendingCloses.removeValue(forKey: window.windowID)
                 windowsByID.removeValue(forKey: window.windowID)
+                OpenStageLog.accessibility.info(
+                    "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=refreshPIDNotRegularOrExited."
+                )
                 emit(.windowClosed(window))
             }
             recomputeFocusedWindow()
@@ -370,7 +405,8 @@ public actor WindowInventoryCoordinator {
                     isHiddenByApp: window.isHiddenByApp,
                     fingerprint: window.fingerprint,
                     lastSeenAt: window.lastSeenAt,
-                    documentURL: window.documentURL
+                    documentURL: window.documentURL,
+                    processLaunchDate: window.processLaunchDate
                 )
                 didChange = true
             }
@@ -430,6 +466,9 @@ public actor WindowInventoryCoordinator {
                 for window in stale {
                     pendingCloses.removeValue(forKey: window.windowID)
                     windowsByID.removeValue(forKey: window.windowID)
+                    OpenStageLog.accessibility.info(
+                        "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=flushNotRegularOrExited."
+                    )
                     emit(.windowClosed(window))
                     anyUpdated = true
                 }
@@ -503,6 +542,9 @@ public actor WindowInventoryCoordinator {
             pendingCloses.removeValue(forKey: window.windowID)
             windowsByID.removeValue(forKey: window.windowID)
             recomputeFocusedWindow()
+            OpenStageLog.accessibility.info(
+                "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=scheduleProcessMissing."
+            )
             emit(.windowClosed(window))
             emit(.snapshotUpdated(currentWindows()))
             return
@@ -551,15 +593,30 @@ public actor WindowInventoryCoordinator {
             guard let app = appProvider.application(for: candidate.pid),
                   app.isRegularActivationPolicy else {
                 windowsByID.removeValue(forKey: windowID)
+                OpenStageLog.accessibility.info(
+                    "Emitting windowClosed for wid=\(windowID.rawValue) pid=\(candidate.pid) bundle=\(candidate.bundleIdentifier ?? "") reason=confirmNotRegularOrExited."
+                )
                 emit(.windowClosed(candidate))
                 didModifyInventory = true
                 continue
             }
 
             // Step 1: Re-check via AX on the PID's dedicated thread.
+            // Never treat transient AX IPC errors (cooldown/timeout/budget) as evidence the window closed.
             let client = self.axClient
-            let axSnapshot: AXWindowSnapshot? = try? await scheduler.schedule(for: candidate.pid) {
-                try client.readWindowSnapshot(pid: candidate.pid, windowID: windowID)
+            let axSnapshot: AXWindowSnapshot?
+            do {
+                axSnapshot = try await scheduler.schedule(for: candidate.pid) {
+                    try client.readWindowSnapshot(pid: candidate.pid, windowID: windowID)
+                }
+            } catch {
+                if Self.isTransientAXCloseCheckError(error) {
+                    OpenStageLog.accessibility.debug(
+                        "Deferring close confirmation for window \(windowID.rawValue) (pid=\(candidate.pid)) after transient AX error: \(error.localizedDescription)"
+                    )
+                    continue
+                }
+                axSnapshot = nil
             }
 
             if let axSnapshot {
@@ -575,6 +632,14 @@ public actor WindowInventoryCoordinator {
 
             // Step 2: Double-check WindowServer before confirming close.
             if closeVerifier.isWindowPresentInWindowServer(windowID: windowID, pid: candidate.pid) {
+                if !app.isHidden,
+                   let existing = windowsByID[windowID],
+                   existing.isHiddenByApp {
+                    let updated = Self.copyWindow(existing, isHiddenByApp: false)
+                    windowsByID[windowID] = updated
+                    emit(.windowUpdated(updated))
+                    didModifyInventory = true
+                }
                 OpenStageLog.accessibility.debug(
                     "Window \(windowID.rawValue) absent in AX but still present in WindowServer; suppressing close."
                 )
@@ -582,6 +647,9 @@ public actor WindowInventoryCoordinator {
             }
 
             windowsByID.removeValue(forKey: windowID)
+            OpenStageLog.accessibility.info(
+                "Emitting windowClosed for wid=\(windowID.rawValue) pid=\(candidate.pid) bundle=\(candidate.bundleIdentifier ?? "") reason=confirmedAbsentAXAndWindowServer."
+            )
             emit(.windowClosed(candidate))
             didModifyInventory = true
         }
@@ -640,9 +708,10 @@ public actor WindowInventoryCoordinator {
         }
 
         // Hidden macOS apps (Electron/Chrome/WeChat) frequently return [] from kAXWindowsAttribute while hidden,
-        // or expose only a transient permission bubble; preserve their existing tracked windows and mark them hidden.
-        if app.isHidden && manageableSnapshots.isEmpty {
-            for (wid, existing) in windowsByID where existing.pid == app.pid {
+        // or expose only a partial window subset (e.g., an active voice/video call window or transient permission
+        // bubble); preserve all unseen tracked windows for this PID and mark them hidden.
+        if app.isHidden {
+            for (wid, existing) in windowsByID where existing.pid == app.pid && !seenIDs.contains(wid) {
                 pendingCloses.removeValue(forKey: wid)
                 if !existing.isHiddenByApp {
                     let updated = Self.copyWindow(existing, isHiddenByApp: true)
@@ -654,9 +723,17 @@ public actor WindowInventoryCoordinator {
         }
 
         // Any previously tracked window for this PID not in `snapshots` enters close confirmation.
+        // Clear any stale `isHiddenByApp` flag first because the owning process is no longer hidden.
         let disappeared = windowsByID.values.filter { $0.pid == app.pid && !seenIDs.contains($0.windowID) }
         for window in disappeared {
-            scheduleCloseConfirmation(for: window)
+            if window.isHiddenByApp {
+                let updated = Self.copyWindow(window, isHiddenByApp: false)
+                windowsByID[window.windowID] = updated
+                emit(.windowUpdated(updated))
+                scheduleCloseConfirmation(for: updated)
+            } else {
+                scheduleCloseConfirmation(for: window)
+            }
         }
     }
 
@@ -708,7 +785,8 @@ public actor WindowInventoryCoordinator {
             isHiddenByApp: app.isHidden,
             fingerprint: fingerprint,
             lastSeenAt: now(),
-            documentURL: snapshot.documentURL
+            documentURL: snapshot.documentURL,
+            processLaunchDate: app.launchDate
         )
     }
 
@@ -785,7 +863,8 @@ public actor WindowInventoryCoordinator {
             isHiddenByApp: isHiddenByApp ?? win.isHiddenByApp,
             fingerprint: win.fingerprint,
             lastSeenAt: win.lastSeenAt,
-            documentURL: win.documentURL
+            documentURL: win.documentURL,
+            processLaunchDate: win.processLaunchDate
         )
     }
 
@@ -806,6 +885,20 @@ public actor WindowInventoryCoordinator {
 
     private func removeSequencedContinuation(id: UUID) {
         sequencedContinuations.removeValue(forKey: id)
+    }
+
+    private static func isTransientAXCloseCheckError(_ error: Error) -> Bool {
+        guard let axError = error as? AXClientError else {
+            return true
+        }
+        switch axError {
+        case .invalidWindowID, .invalidElement, .processNotFound:
+            return false
+        case .cannotComplete, .processInCooldown, .readBudgetExhausted,
+             .accessibilityNotTrusted, .apiDisabled, .threadStopped,
+             .axError, .symbolUnavailable, .attributeUnsupported, .actionUnsupported:
+            return true
+        }
     }
 
     private static func sortedWindows(_ windows: [TrackedWindow]) -> [TrackedWindow] {

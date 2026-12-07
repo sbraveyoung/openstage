@@ -156,6 +156,16 @@ public final class StageManager {
     /// Optional stage-scoped provider returning inactive sibling tab window IDs for a target stage before TabStack sync runs.
     @ObservationIgnored
     public var tabStackInactiveWindowIDsForStageProvider: (@MainActor (StageID) -> Set<WindowID>)?
+    /// Optional callback invoked synchronously when already app-hidden inactive TabStack windows are handed off
+    /// directly from stage stash into TabStack hidden tracking without waking their process during a Stage switch.
+    @ObservationIgnored
+    public var onHandOffHiddenInactiveTabs: (@MainActor (Set<WindowID>, Set<pid_t>) -> Void)?
+    /// Optional test seam overriding `WindowServer` on-screen lookup inside `ensureWindowVisible`.
+    @ObservationIgnored
+    public var isWindowOnScreenInWindowServerOverride: (@MainActor (WindowID) -> Bool)?
+    /// Optional test seam overriding `NSWorkspace.shared.openApplication` reopen rescue inside `ensureWindowVisible`.
+    @ObservationIgnored
+    public var openApplicationReopenOverride: (@MainActor (WindowID, pid_t) async -> Void)?
     /// Optional provider returning the preferred active-tab window ID for a `.tabbedLayout` stage + display.
     @ObservationIgnored
     public var tabStackPreferredFocusWindowIDProvider: (@MainActor (StageID, String?) -> WindowID?)?
@@ -165,6 +175,19 @@ public final class StageManager {
     /// Optional callback invoked synchronously when a Stage switch is requested, allowing active animations/timers to cancel immediately.
     @ObservationIgnored
     public var onWillBeginSwitch: (@MainActor () -> Void)?
+    /// Optional callback invoked synchronously inside the compositor freeze immediately before
+    /// `stashWindows`/`restoreWindows` execute for an actual Stage transition (skipped for no-op
+    /// `.alreadyActive` and `.deferred` switches), so outgoing tab overlays disappear in the same frame.
+    @ObservationIgnored
+    public var onWillCommitSwitchVisibility: (@MainActor () -> Void)?
+    /// Optional callback invoked synchronously after a failed Stage switch finishes rolling back
+    /// window visibility so previously hidden outgoing overlays can be restored.
+    @ObservationIgnored
+    public var onDidAbortSwitchVisibility: (@MainActor () -> Void)?
+    /// Optional callback invoked synchronously right after `activeStageID` commits (before post-thaw
+    /// async AX unhide/raise/focus settling) so cached incoming tab overlays swap in immediately.
+    @ObservationIgnored
+    public var onDidCommitSwitchState: (@MainActor (StageID) -> Void)?
     /// Optional provider returning whether `pid` currently owns an elevated transient UI overlay
     /// (such as a screenshot crosshair/toolbar) so background re-isolation pauses until it closes.
     @ObservationIgnored
@@ -183,7 +206,97 @@ public final class StageManager {
 
     private struct RecentClosedAppOrigin {
         let stageID: StageID
-        let closedAtUptime: TimeInterval
+        let closedAtDate: Date
+        var isBatchClose: Bool
+    }
+
+    private static let recentClosedRelaunchWindowSeconds: TimeInterval = 300.0
+    private static let recentClosedFocusedRelaunchWindowSeconds: TimeInterval = 180.0
+    private static let recentClosedBatchFocusedRelaunchWindowSeconds: TimeInterval = 60.0
+    private static let recentClosedDiscoveryRetentionSeconds: TimeInterval = 86_400.0
+    private static let recentClosedBatchClusterWindowSeconds: TimeInterval = 5.0
+    private static let recentClosedPreCloseLaunchSlackSeconds: TimeInterval = 10.0
+    private static let recentClosedMaxOriginCount = 256
+
+    public func currentTime() -> Date {
+        now()
+    }
+
+    public func snapshotRecentClosedOrigins() -> [PersistedRecentClosedStageOrigin] {
+        let currentDate = now()
+        pruneExpiredRecentClosedOrigins(relativeTo: currentDate)
+        return recentClosedStageByBundleID
+            .compactMap { bundleID, origin in
+                guard stages.isEmpty || stages.contains(where: { $0.id == origin.stageID }) else {
+                    return nil
+                }
+                return PersistedRecentClosedStageOrigin(
+                    bundleIdentifier: bundleID,
+                    stageID: origin.stageID,
+                    closedAt: origin.closedAtDate,
+                    isBatchClose: origin.isBatchClose
+                )
+            }
+            .sorted {
+                if $0.bundleIdentifier != $1.bundleIdentifier {
+                    return $0.bundleIdentifier < $1.bundleIdentifier
+                }
+                return $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString
+            }
+    }
+
+    public func restorePersistedRecentClosedOrigins(
+        _ origins: [PersistedRecentClosedStageOrigin],
+        replaceExisting: Bool = false
+    ) {
+        if replaceExisting {
+            recentClosedStageByBundleID.removeAll()
+        }
+        let currentDate = now()
+        for entry in origins {
+            guard let normalized = normalizedOriginBundleID(entry.bundleIdentifier) else { continue }
+            let elapsed = max(0, currentDate.timeIntervalSince(entry.closedAt))
+            guard elapsed <= Self.recentClosedDiscoveryRetentionSeconds else { continue }
+            if !stages.isEmpty {
+                guard stages.contains(where: { $0.id == entry.stageID }) else { continue }
+                let stillOwnedAnywhere = stages.contains { stage in
+                    stage.windows.contains { wid in
+                        normalizedOriginBundleID(stage.windowRecords[wid]?.bundleIdentifier) == normalized
+                    }
+                }
+                guard !stillOwnedAnywhere else { continue }
+            }
+            if let existing = recentClosedStageByBundleID[normalized], existing.closedAtDate > entry.closedAt {
+                continue
+            }
+            recentClosedStageByBundleID[normalized] = RecentClosedAppOrigin(
+                stageID: entry.stageID,
+                closedAtDate: entry.closedAt,
+                isBatchClose: entry.isBatchClose
+            )
+        }
+        pruneExpiredRecentClosedOrigins(relativeTo: currentDate)
+    }
+
+    private func pruneExpiredRecentClosedOrigins(relativeTo currentDate: Date) {
+        recentClosedStageByBundleID = recentClosedStageByBundleID.filter { _, origin in
+            let elapsed = max(0, currentDate.timeIntervalSince(origin.closedAtDate))
+            guard elapsed <= Self.recentClosedDiscoveryRetentionSeconds else { return false }
+            if !stages.isEmpty {
+                return stages.contains(where: { $0.id == origin.stageID })
+            }
+            return true
+        }
+        if recentClosedStageByBundleID.count > Self.recentClosedMaxOriginCount {
+            let overflow = recentClosedStageByBundleID.count - Self.recentClosedMaxOriginCount
+            let oldestKeys = recentClosedStageByBundleID
+                .sorted { $0.value.closedAtDate < $1.value.closedAtDate }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                recentClosedStageByBundleID.removeValue(forKey: key)
+            }
+        }
     }
 
     @ObservationIgnored
@@ -252,8 +365,17 @@ public final class StageManager {
     private var stagesNeedingDeferredRestore: Set<StageID> = []
     @ObservationIgnored
     private var deferredRestoreDisplaysByStage: [StageID: Set<String>] = [:]
+    private struct DetachedWindowOrigin {
+        let stageIDs: [StageID]
+        let showInAllStages: Bool
+        let pid: pid_t
+        let detachedAtUptime: TimeInterval
+    }
+
     @ObservationIgnored
     private var fullscreenDetachedOriginStageByWindowID: [WindowID: (stageIDs: [StageID], showInAllStages: Bool)] = [:]
+    @ObservationIgnored
+    private var detachedWindowOriginByID: [WindowID: DetachedWindowOrigin] = [:]
     @ObservationIgnored
     private var appRoutingBypassByBundleID: [String: (stageID: StageID, expiresAt: Date)] = [:]
     @ObservationIgnored
@@ -459,6 +581,15 @@ public final class StageManager {
 
         installSubscriptions()
         _ = try? pruneUnmanageablePersistedWindows()
+        let bootstrapNow = now()
+        pruneExpiredRecentClosedOrigins(relativeTo: bootstrapNow)
+        recentClosedStageByBundleID = recentClosedStageByBundleID.filter { bundleID, _ in
+            !stages.contains { stage in
+                stage.windows.contains { wid in
+                    normalizedOriginBundleID(stage.windowRecords[wid]?.bundleIdentifier) == bundleID
+                }
+            }
+        }
         seedInactiveStashedVisibilityEntries()
         try recoverPendingStashedWindowsForActiveStage()
         try reconcileTrackedWindows(windowTracker.windows, focusedWindowID: windowTracker.focusedWindowID)
@@ -505,6 +636,7 @@ public final class StageManager {
             }
         }
         stages[targetIdx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
+        detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
         if let bid = normalizedOriginBundleID(record.bundleIdentifier) {
             recentClosedStageByBundleID.removeValue(forKey: bid)
         }
@@ -1046,6 +1178,7 @@ public final class StageManager {
         stagesNeedingDeferredRestore.remove(id)
         deferredRestoreDisplaysByStage.removeValue(forKey: id)
         recentClosedStageByBundleID = recentClosedStageByBundleID.filter { $0.value.stageID != id }
+        pruneDeletedStageFromDetachedOrigins(id)
 
         eventsSubject.send(.stagesUpdated(stages))
         for wid in removedSharedWindowIDs {
@@ -1243,6 +1376,7 @@ public final class StageManager {
         }
 
         try stageStore.setWindowStages(baseRecord, stageIDs: resolvedTargetIDs, showInAllStages: showInAllStages)
+        detachedWindowOriginByID.removeValue(forKey: windowID)
         if let pending = pendingSwitchFrameRestorationByWindowID[windowID],
            !targetSet.contains(pending.stageID) {
             pendingSwitchFrameRestorationByWindowID.removeValue(forKey: windowID)
@@ -1422,6 +1556,7 @@ public final class StageManager {
         }
 
         stages[targetIdx].upsertWindow(windowID, record: record, atZIndex: zIndex, timestamp: timestamp)
+        detachedWindowOriginByID.removeValue(forKey: windowID)
         if let bid = normalizedOriginBundleID(record.bundleIdentifier) {
             recentClosedStageByBundleID.removeValue(forKey: bid)
         }
@@ -1468,7 +1603,7 @@ public final class StageManager {
                     windowID: windowID,
                     pid: record.pid,
                     bundleIdentifier: record.bundleIdentifier,
-                    stageID: sourceStageID,
+                    stageID: targetStageID,
                     displayUUID: displayUUID,
                     originalFrame: safeStashOriginalFrame(tracked: tracked, fallback: record.lastKnownFrame)
                 )
@@ -1483,6 +1618,12 @@ public final class StageManager {
                 let result = try windowStash.stashWindows([stashReq])
                 lastDegradationMode = result.methodUsed
                 lastDegradationReason = result.degradationReason
+                if record.pid > 0 {
+                    let stashUptime = ProcessInfo.processInfo.systemUptime
+                    recentlyHiddenUptimeByPID[record.pid] = stashUptime
+                    lastOpenStageUnhideUptimeByPID.removeValue(forKey: record.pid)
+                    recentlyHiddenUptimeByPID = recentlyHiddenUptimeByPID.filter { (stashUptime - $0.value) <= 5.0 }
+                }
             } else if !sourceIsVisible && targetIsVisible {
                 let displayUUID = resolveDisplayUUID(
                     for: tracked,
@@ -1951,9 +2092,38 @@ public final class StageManager {
         var openStageHiddenPIDs = Set<pid_t>()
         let liveVisibilityController = (windowStash as? WindowSpaceStash)?.visibilityContextUpdater as? LiveWindowVisibilityController
 
+        // Resolve inactive TabStack sibling windows on the incoming Stage upfront so multi-tab Stages
+        // avoid unhiding, AX-polling, and frame-restoring purely-inactive background tab processes only
+        // for `syncTabStackInactiveVisibility` to immediately re-hide them.
+        let rawIncomingInactiveTabIDs = (tabStackInactiveWindowIDsForStageProvider?(targetID) ?? [])
+            .intersection(eligibleVisibleSet)
+        let incomingVisibleActiveOrFloatIDs = eligibleVisibleSet.subtracting(rawIncomingInactiveTabIDs)
+        let targetInactiveTabIDs: Set<WindowID> = incomingVisibleActiveOrFloatIDs.isEmpty ? [] : rawIncomingInactiveTabIDs
+        var visibleIncomingPIDs = Set<pid_t>()
+        for wid in eligibleVisibleSet where !targetInactiveTabIDs.contains(wid) {
+            if let pid = windowTracker.window(for: wid)?.pid
+                ?? incomingStage.windowRecords[wid]?.pid
+                ?? wsSnapshot[wid]?.pid,
+               pid > 0 {
+                visibleIncomingPIDs.insert(pid)
+            }
+        }
+        var purelyInactiveTabWIDs = Set<WindowID>()
+        if !targetInactiveTabIDs.isEmpty {
+            for wid in targetInactiveTabIDs {
+                let pid = windowTracker.window(for: wid)?.pid
+                    ?? incomingStage.windowRecords[wid]?.pid
+                    ?? wsSnapshot[wid]?.pid
+                if let pid, pid > 0, !visibleIncomingPIDs.contains(pid) {
+                    purelyInactiveTabWIDs.insert(wid)
+                }
+            }
+        }
+        let unhideCandidateWIDs = eligibleVisibleSet.subtracting(purelyInactiveTabWIDs)
+
         var incomingPIDs = Set<pid_t>()
         var wasHiddenIncomingPIDs = Set<pid_t>()
-        for wid in eligibleVisibleSet {
+        for wid in unhideCandidateWIDs {
             let pid = windowTracker.window(for: wid)?.pid
                 ?? incomingStage.windowRecords[wid]?.pid
                 ?? wsSnapshot[wid]?.pid
@@ -1986,7 +2156,7 @@ public final class StageManager {
             let (_, preOrderedEligible, preFocused) = resolvedRestorationOrderAndFocus(
                 for: incomingStage,
                 scopedDisplayKey: scopedDisplayKey,
-                eligibleVisibleSet: eligibleVisibleSet
+                eligibleVisibleSet: unhideCandidateWIDs.isEmpty ? eligibleVisibleSet : unhideCandidateWIDs
             )
             if let preCandidateWID = preFocused ?? preOrderedEligible.last,
                let prePID = resolvedWindowPID(for: preCandidateWID, in: incomingStage, wsSnapshot: wsSnapshot),
@@ -2012,14 +2182,20 @@ public final class StageManager {
         var restoredCount = 0
         let shouldUpdateGlobalActive = (scopedDisplayKey == nil || scopedDisplayKey == primaryDisplayStableKey() || activeStageID == nil)
 
+        var didNotifyWillCommitVisibility = false
         do {
-            // Red Line 3: Guarded compositor freeze spanning stash -> restore -> store commit.
+            // Red Line 3: Guarded compositor freeze spanning overlay hide -> stash -> restore -> store commit.
             // Thawed before async AX unhide/reopen/raise settling so WindowServer updates never stall.
             let freezeAcquired = spaceBridge.freezeCompositor()
             defer {
                 if freezeAcquired {
                     _ = spaceBridge.thawCompositor()
                 }
+            }
+
+            if !isSameStageDeferredRestore {
+                didNotifyWillCommitVisibility = true
+                onWillCommitSwitchVisibility?()
             }
 
             if !outgoingStashRequests.isEmpty {
@@ -2033,17 +2209,33 @@ public final class StageManager {
                 let stashUptime = ProcessInfo.processInfo.systemUptime
                 for req in outgoingStashRequests where req.pid > 0 {
                     recentlyHiddenUptimeByPID[req.pid] = stashUptime
+                    lastOpenStageUnhideUptimeByPID.removeValue(forKey: req.pid)
                 }
                 recentlyHiddenUptimeByPID = recentlyHiddenUptimeByPID.filter { (stashUptime - $0.value) <= 5.0 }
             }
 
             if !incomingRestoreIDs.isEmpty {
-                let restoreResult = try windowStash.restoreWindows(
-                    incomingRestoreIDs,
-                    fallbackTargetSpaceID: targetUserSpaceID
-                )
-                newlyRestoredWindowIDs = restoreResult.restoredWindowIDs
-                restoredCount = restoreResult.restoredWindowIDs.count
+                if let spaceStash = windowStash as? WindowSpaceStash,
+                   !purelyInactiveTabWIDs.isEmpty,
+                   onHandOffHiddenInactiveTabs != nil {
+                    let handoff = try spaceStash.restoreWindows(
+                        incomingRestoreIDs,
+                        fallbackTargetSpaceID: targetUserSpaceID,
+                        keepHiddenInactiveTabWindowIDs: purelyInactiveTabWIDs
+                    )
+                    newlyRestoredWindowIDs = handoff.result.restoredWindowIDs
+                    restoredCount = handoff.result.restoredWindowIDs.count
+                    if !handoff.handedOffHiddenWindowIDs.isEmpty {
+                        onHandOffHiddenInactiveTabs?(handoff.handedOffHiddenWindowIDs, handoff.handedOffHiddenPIDs)
+                    }
+                } else {
+                    let restoreResult = try windowStash.restoreWindows(
+                        incomingRestoreIDs,
+                        fallbackTargetSpaceID: targetUserSpaceID
+                    )
+                    newlyRestoredWindowIDs = restoreResult.restoredWindowIDs
+                    restoredCount = restoreResult.restoredWindowIDs.count
+                }
             }
 
             // Persist outgoing frame updates, Z-order/focus & active Stage BEFORE mutating in-memory state.
@@ -2119,6 +2311,9 @@ public final class StageManager {
 
             lastDegradationMode = originalLastDegradationMode
             lastDegradationReason = originalLastDegradationReason
+            if didNotifyWillCommitVisibility {
+                onDidAbortSwitchVisibility?()
+            }
             throw error
         }
 
@@ -2158,6 +2353,10 @@ public final class StageManager {
             }
         }
 
+        if !isSameStageDeferredRestore {
+            onDidCommitSwitchState?(targetID)
+        }
+
         // Restore Z-order strictly back-to-front, ending with focusWindow(focusedTarget).
         let (focusDisplayKey, orderedEligible, resolvedFocused) = resolvedRestorationOrderAndFocus(
             for: stages[targetIdx],
@@ -2182,10 +2381,11 @@ public final class StageManager {
             )
         }
 
-        // Unhide only incoming-stage application processes that OpenStage itself hid/stashed and that are not
-        // self-hiding tray/background apps (#7), then sync `WindowTracker` so retile sees `isHiddenByApp == false`.
+        // Unhide only incoming-stage application processes that OpenStage itself hid/stashed, that are not
+        // purely-inactive TabStack sibling tabs, and that are not self-hiding tray/background apps (#7),
+        // then sync `WindowTracker` so retile sees `isHiddenByApp == false`.
         let liveAccessibility = windowAccessibility as? WindowAccessibility
-        for wid in eligibleVisibleSet {
+        for wid in unhideCandidateWIDs {
             let pid = windowTracker.window(for: wid)?.pid
                 ?? incomingStage.windowRecords[wid]?.pid
                 ?? wsSnapshot[wid]?.pid
@@ -2209,11 +2409,11 @@ public final class StageManager {
                 }
             }
         }
-        if NSApp != nil, let liveAccessibility, !incomingPIDs.isEmpty {
-            let targetIncomingPIDs = incomingPIDs
+        if NSApp != nil, let liveAccessibility, !wasHiddenIncomingPIDs.isEmpty {
+            let targetHiddenIncomingPIDs = wasHiddenIncomingPIDs
             let liveVisController = liveVisibilityController
             await withTaskGroup(of: Void.self) { group in
-                for pid in targetIncomingPIDs {
+                for pid in targetHiddenIncomingPIDs {
                     group.addTask { [weak self] in
                         guard !Task.isCancelled,
                               liveVisController?.isPIDHiddenByOpenStage(pid) != true else {
@@ -2237,65 +2437,89 @@ public final class StageManager {
 
         if NSApp != nil && !wasHiddenIncomingPIDs.isEmpty {
             var expectedWIDsByPID: [pid_t: Set<WindowID>] = [:]
-            for wid in eligibleVisibleSet {
+            for wid in unhideCandidateWIDs {
                 if let pid = windowTracker.window(for: wid)?.pid ?? incomingStage.windowRecords[wid]?.pid,
                    pid > 0 {
                     expectedWIDsByPID[pid, default: []].insert(wid)
                 }
             }
-            for _ in 0..<10 {
+            var readyPIDs = Set<pid_t>()
+            let useLiveWSReadiness = liveAccessibility?.usesLiveAXClient == true
+            for _ in 0..<6 {
                 if switchRequestSequence != expectedSwitchSequence {
                     break
                 }
                 var anyStillHidden = false
-                var pidsNeedingEnum: [pid_t] = []
-                for pid in wasHiddenIncomingPIDs where !selfHidingSuppressedPIDs.contains(pid) {
+                var candidatePIDs: [pid_t] = []
+                var unhiddenCandidatePIDs: [pid_t] = []
+                for pid in wasHiddenIncomingPIDs
+                where !readyPIDs.contains(pid) && !selfHidingSuppressedPIDs.contains(pid) {
                     if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
                         if app.isHidden {
                             _ = app.unhide()
                             anyStillHidden = true
+                        } else {
+                            unhiddenCandidatePIDs.append(pid)
                         }
-                        pidsNeedingEnum.append(pid)
+                        candidatePIDs.append(pid)
+                    } else {
+                        readyPIDs.insert(pid)
                     }
                 }
-                if pidsNeedingEnum.isEmpty && !anyStillHidden {
+                if candidatePIDs.isEmpty && !anyStillHidden {
                     break
                 }
-                var allEnumReady = true
+                var pidsNeedingEnum = candidatePIDs
+                if useLiveWSReadiness && !unhiddenCandidatePIDs.isEmpty {
+                    let onscreenSnapshot = Self.captureWindowServerSnapshot()
+                    let wsReady = Self.readyPIDsFromOnscreenWindowIDs(
+                        candidatePIDs: unhiddenCandidatePIDs,
+                        expectedWIDsByPID: expectedWIDsByPID,
+                        onscreenWindowIDs: Set(onscreenSnapshot.keys)
+                    )
+                    if !wsReady.isEmpty {
+                        readyPIDs.formUnion(wsReady)
+                        pidsNeedingEnum = candidatePIDs.filter { !readyPIDs.contains($0) }
+                    }
+                }
                 if let liveAccessibility, !pidsNeedingEnum.isEmpty {
                     let expectedByPIDSnapshot = expectedWIDsByPID
-                    allEnumReady = await withTaskGroup(of: Bool.self) { group in
+                    let newlyReady = await withTaskGroup(of: (pid_t, Bool).self) { group in
                         for pid in pidsNeedingEnum {
                             let expectedForPID = expectedByPIDSnapshot[pid] ?? []
                             group.addTask {
                                 do {
                                     let wins = try await liveAccessibility.enumerateWindows(pid: pid)
                                     if wins.isEmpty {
-                                        return false
+                                        return (pid, false)
                                     }
                                     if !expectedForPID.isEmpty {
                                         let enumeratedIDs = Set(wins.map(\.windowID))
-                                        return !expectedForPID.isDisjoint(with: enumeratedIDs)
+                                        return (pid, !expectedForPID.isDisjoint(with: enumeratedIDs))
                                     }
-                                    return true
+                                    return (pid, true)
                                 } catch AXClientError.processInCooldown, AXClientError.threadStopped, AXClientError.accessibilityNotTrusted {
-                                    return true
+                                    return (pid, true)
                                 } catch {
-                                    return false
+                                    return (pid, false)
                                 }
                             }
                         }
-                        var combined = true
-                        for await ready in group {
-                            if !ready { combined = false }
+                        var readySet = Set<pid_t>()
+                        for await (pid, ready) in group where ready {
+                            readySet.insert(pid)
                         }
-                        return combined
+                        return readySet
                     }
+                    readyPIDs.formUnion(newlyReady)
                 }
-                if (!anyStillHidden && allEnumReady) || switchRequestSequence != expectedSwitchSequence {
+                let remainingUnready = wasHiddenIncomingPIDs.contains {
+                    !readyPIDs.contains($0) && !selfHidingSuppressedPIDs.contains($0)
+                }
+                if (!anyStillHidden && !remainingUnready) || switchRequestSequence != expectedSwitchSequence {
                     break
                 }
-                try? await Task.sleep(for: .milliseconds(30))
+                try? await Task.sleep(for: .milliseconds(20))
             }
         }
 
@@ -2307,8 +2531,13 @@ public final class StageManager {
             let outgoingWindowSet: Set<WindowID> = !isSameStageDeferredRestore
                 ? Set(outgoingIndices.flatMap { stages[$0].windows })
                 : []
+            let postUnhideWSSnapshot: [WindowID: WindowServerSnapshotEntry] = (
+                NSApp != nil
+                    && liveAccessibility?.usesLiveAXClient == true
+                    && (!newlyRestoredWindowIDs.isEmpty || !wasHiddenIncomingPIDs.isEmpty)
+            ) ? Self.captureWindowServerSnapshot() : [:]
 
-            for wid in eligibleVisibleSet {
+            for wid in eligibleVisibleSet where !targetInactiveTabIDs.contains(wid) {
                 if switchRequestSequence != expectedSwitchSequence {
                     break
                 }
@@ -2323,7 +2552,8 @@ public final class StageManager {
                     pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
                     continue
                 }
-                let liveServerFrame: CGRect? = (wsSnapshot[wid]?.isOnscreen == true ? wsSnapshot[wid]?.frame : nil)
+                let liveServerFrame: CGRect? = (postUnhideWSSnapshot[wid]?.isOnscreen == true ? postUnhideWSSnapshot[wid]?.frame : nil)
+                    ?? (wsSnapshot[wid]?.isOnscreen == true ? wsSnapshot[wid]?.frame : nil)
                     ?? ((liveAccessibility?.usesLiveAXClient == true) ? LiveWindowFrameParker.liveWindowServerFrameLookup(wid) : nil)
                 let liveFrame: CGRect? = liveServerFrame ?? windowTracker.window(for: wid)?.frame
                 let isCornerParked = (parker != nil && liveFrame != nil)
@@ -2462,8 +2692,28 @@ public final class StageManager {
             }
         }
 
-        // Only reopen stashed/OpenStage-hidden apps that failed initial AX focus; never rescue self-hiding
-        // or user-hidden background tray apps (#7).
+        // Only reopen stashed/OpenStage-hidden apps that failed initial AX focus or remained off-screen
+        // after unhide (e.g., WeChat/Qt main windows); never rescue self-hiding or user-hidden background tray apps (#7).
+        var shouldReopenOffscreenPrimary = false
+        if switchRequestSequence == expectedSwitchSequence,
+           NSApp != nil,
+           let resolvedFocused,
+           let focusPID, focusPID > 0,
+           openStageHiddenPIDs.contains(focusPID),
+           !selfHidingSuppressedPIDs.contains(focusPID),
+           didFocusPrimary,
+           liveAccessibility?.usesLiveAXClient == true,
+           windowTracker.window(for: resolvedFocused)?.isMinimized != true,
+           let focusApp = NSRunningApplication(processIdentifier: focusPID),
+           !focusApp.isTerminated,
+           !focusApp.isHidden,
+           !Self.isWindowVisibleOnScreenInWindowServer(resolvedFocused) {
+            try? await Task.sleep(for: .milliseconds(45))
+            if switchRequestSequence == expectedSwitchSequence,
+               !Self.isWindowVisibleOnScreenInWindowServer(resolvedFocused) {
+                shouldReopenOffscreenPrimary = true
+            }
+        }
         if switchRequestSequence == expectedSwitchSequence,
            NSApp != nil,
            let resolvedFocused,
@@ -2472,7 +2722,7 @@ public final class StageManager {
            !selfHidingSuppressedPIDs.contains(focusPID),
            let focusApp = NSRunningApplication(processIdentifier: focusPID),
            !focusApp.isTerminated,
-           (!didFocusPrimary || focusApp.isHidden) {
+           (!didFocusPrimary || focusApp.isHidden || shouldReopenOffscreenPrimary) {
             if let bundleURL = focusApp.bundleURL {
                 let openConfig = NSWorkspace.OpenConfiguration()
                 openConfig.activates = true
@@ -2567,9 +2817,14 @@ public final class StageManager {
 
     /// Ensures a specific window (e.g., chosen via Switcher) is un-stashed, un-hidden, activated,
     /// and rescued from offscreen corner parking or Dock minimization if needed.
-    public func ensureWindowVisible(_ windowID: WindowID) async {
+    public func ensureWindowVisible(
+        _ windowID: WindowID,
+        wasRecentlyUnhidden: Bool = false
+    ) async {
         let pendingEntries = (try? stashJournal?.pendingRescueEntries()) ?? []
+        var wasHidden = wasRecentlyUnhidden
         if let pendingEntry = pendingEntries.first(where: { $0.windowID == windowID }) {
+            wasHidden = true
             let ownerStage = pendingEntry.stageID.flatMap { stage(for: $0) } ?? stageContaining(windowID: windowID)
             var activeIDs = activeVisibleWindowIDsAcrossDisplays()
             activeIDs.insert(windowID)
@@ -2587,13 +2842,19 @@ public final class StageManager {
             ?? owningStage?.windowRecords[windowID]?.pid
             ?? WindowAccessibility.liveWindowServerPIDLookup(windowID)
         let liveAccessibility = windowAccessibility as? WindowAccessibility
-        var wasHidden = false
+        let hasLiveWindowServerCheck = (isWindowOnScreenInWindowServerOverride != nil)
+            || (liveAccessibility?.usesLiveAXClient == true && NSApp != nil)
+        let isOnScreenNow: () -> Bool = {
+            if let override = self.isWindowOnScreenInWindowServerOverride {
+                return override(windowID)
+            }
+            return Self.isWindowVisibleOnScreenInWindowServer(windowID)
+        }
 
         if let pid, pid > 0 {
             clearSelfHidingSuppression(pid: pid)
-            if NSApp != nil,
-               let app = NSRunningApplication(processIdentifier: pid),
-               !app.isTerminated {
+            let liveApp: NSRunningApplication? = (NSApp != nil) ? NSRunningApplication(processIdentifier: pid) : nil
+            if let app = liveApp, !app.isTerminated {
                 if app.isHidden {
                     wasHidden = true
                     _ = app.unhide()
@@ -2606,23 +2867,62 @@ public final class StageManager {
             (windowTracker as? WindowTracker)?.markApplicationsUnhidden(pids: [pid])
             if let liveAccessibility {
                 await liveAccessibility.unminimizeWindow(windowID, pid: pid)
-                if wasHidden {
+                let needsVisibilityWait = wasHidden || (hasLiveWindowServerCheck && !isOnScreenNow())
+                if needsVisibilityWait && (liveAccessibility.usesLiveAXClient || isWindowOnScreenInWindowServerOverride != nil) {
                     for _ in 0..<8 {
-                        if let app = NSRunningApplication(processIdentifier: pid),
-                           !app.isHidden,
-                           let wins = try? await liveAccessibility.enumerateWindows(pid: pid),
-                           !wins.isEmpty {
+                        let appStillHidden = liveApp?.isHidden ?? false
+                        let wins = (try? await liveAccessibility.enumerateWindows(pid: pid)) ?? []
+                        let hasTargetAXWindow = wins.contains(where: { $0.windowID == windowID })
+                        let onScreen = !hasLiveWindowServerCheck || isOnScreenNow()
+                        if !appStillHidden && hasTargetAXWindow && onScreen {
                             break
                         }
-                        try? await Task.sleep(for: .milliseconds(30))
+                        if appStillHidden {
+                            _ = liveApp?.unhide()
+                        }
+                        try? await Task.sleep(for: .milliseconds(25))
                     }
                 }
-                if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated, app.isHidden,
-                   let bundleURL = app.bundleURL {
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = true
-                    _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
-                    try? await Task.sleep(for: .milliseconds(80))
+            }
+
+            if hasLiveWindowServerCheck,
+               !selfHidingSuppressedPIDs.contains(pid),
+               windowTracker.window(for: windowID)?.isMinimized != true {
+                var didFocus = false
+                try? await windowAccessibility.raiseWindow(windowID)
+                do {
+                    try await windowAccessibility.focusWindow(windowID)
+                    didFocus = true
+                } catch {
+                    didFocus = false
+                }
+                let appStillHidden = liveApp?.isHidden ?? false
+                var stillOffscreen = !isOnScreenNow()
+                if !appStillHidden && stillOffscreen {
+                    try? await Task.sleep(for: .milliseconds(45))
+                    stillOffscreen = !isOnScreenNow()
+                }
+                let needsReopen = appStillHidden || stillOffscreen || (wasHidden && !didFocus)
+                if needsReopen {
+                    if let reopenOverride = openApplicationReopenOverride {
+                        await reopenOverride(windowID, pid)
+                    } else if let app = liveApp, !app.isTerminated, let bundleURL = app.bundleURL {
+                        OpenStageLog.stage.info(
+                            "Reopening offscreen/hidden window \(windowID.rawValue) (pid=\(pid), hidden=\(appStillHidden), offscreen=\(stillOffscreen)) via NSWorkspace.openApplication."
+                        )
+                        let config = NSWorkspace.OpenConfiguration()
+                        config.activates = true
+                        _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+                        try? await Task.sleep(for: .milliseconds(90))
+                        if app.isHidden {
+                            _ = app.unhide()
+                        }
+                        NSApp?.yieldActivation(to: app)
+                        _ = app.activate()
+                        await liveAccessibility?.setApplicationFrontmost(pid: pid)
+                    }
+                    try? await windowAccessibility.raiseWindow(windowID)
+                    try? await windowAccessibility.focusWindow(windowID)
                 }
             }
         }
@@ -2729,6 +3029,11 @@ public final class StageManager {
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         guard pid > 0 else { return }
+        if let hiddenAt = recentlyHiddenUptimeByPID[pid],
+           uptime >= hiddenAt,
+           (uptime - hiddenAt) <= 2.5 {
+            return
+        }
         if let lastUnhide = lastOpenStageUnhideUptimeByPID[pid], (uptime - lastUnhide) <= 2.5 {
             let nextCount = (consecutiveSelfHideCountByPID[pid] ?? 0) + 1
             consecutiveSelfHideCountByPID[pid] = nextCount
@@ -2736,6 +3041,27 @@ public final class StageManager {
                 selfHidingSuppressedPIDs.insert(pid)
             }
         }
+    }
+
+    private static func isWindowVisibleOnScreenInWindowServer(_ windowID: WindowID) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return true
+        }
+        for info in list {
+            guard let number = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  number == windowID.rawValue else {
+                continue
+            }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? true
+            if isOnscreen && alpha >= 0.05 {
+                return true
+            }
+        }
+        return false
     }
 
     public func clearSelfHidingSuppression(pid: pid_t) {
@@ -3016,15 +3342,16 @@ public final class StageManager {
             uniquingKeysWith: { first, _ in first }
         )
         let stashedIDs = Set(pendingEntriesByID.keys)
-        var leakedInactivePairs: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?)] = []
+        var leakedInactivePairs: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool)] = []
         var didMutate = false
 
         for tracked in trackedWindows where policy.shouldManageWindow(tracked) {
-            if tracked.isFullscreen || nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID) {
+            if shouldDetachAsNativeFullscreen(tracked) {
                 let containingIDs = stagesContaining(windowID: tracked.windowID).map(\.id)
                 if !containingIDs.isEmpty {
                     let wasAllStages = showInAllStagesWindowIDs.contains(tracked.windowID)
                     fullscreenDetachedOriginStageByWindowID[tracked.windowID] = (containingIDs, wasAllStages)
+                    detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                     showInAllStagesWindowIDs.remove(tracked.windowID)
                     for idx in stages.indices where stages[idx].windows.contains(tracked.windowID) {
                         let ownerID = stages[idx].id
@@ -3038,12 +3365,16 @@ public final class StageManager {
                             didMutate = true
                         }
                     }
+                    OpenStageLog.stage.info(
+                        "Detached window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) from \(containingIDs.count) stage(s) as native fullscreen during reconcile (axFS=\(tracked.isFullscreen))."
+                    )
                 }
                 continue
             }
             var record = Stage.identityRecord(from: tracked)
             if let ownerIdx = activeOwnerStageIndex(for: tracked) {
                 fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
+                detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                 let ownerIsVisible = isStageVisibleForWindow(stages[ownerIdx], tracked: tracked)
                 let oldOwnerRecord = stages[ownerIdx].windowRecords[tracked.windowID]
                 record = preservedSafeRecordFrame(
@@ -3095,16 +3426,23 @@ public final class StageManager {
                     stashedEntry: pendingEntriesByID[tracked.windowID]
                 )
                 if !ownerIsVisible && ((!tracked.isFocused && focusedWindowID != tracked.windowID) || canForceFocusedLeakRecapture) {
-                    leakedInactivePairs.append((tracked, stages[ownerIdx], pendingEntriesByID[tracked.windowID]))
+                    leakedInactivePairs.append((tracked, stages[ownerIdx], pendingEntriesByID[tracked.windowID], false))
                 }
             } else {
                 let remembered = fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
-                if let remembered,
-                   (remembered.showInAllStages || remembered.stageIDs.count > 1) {
-                    let validRemembered = remembered.stageIDs.filter { sid in stages.contains { $0.id == sid } }
-                    let targetIDs = remembered.showInAllStages ? stages.map(\.id) : validRemembered
+                let bypassTarget = consumeAppRoutingBypassStageID(for: tracked, at: timestamp)
+                let routedTarget = (bypassTarget == nil) ? policy.preferredStageTarget(for: tracked, stages: stages) : nil
+                let detachedOrigin = consumeDetachedWindowOrigin(
+                    for: tracked,
+                    allowRestore: bypassTarget == nil && routedTarget == nil && remembered == nil
+                )
+                let multiStageOrigin = remembered ?? detachedOrigin
+                if let multiStageOrigin,
+                   (multiStageOrigin.showInAllStages || multiStageOrigin.stageIDs.count > 1) {
+                    let validRemembered = multiStageOrigin.stageIDs.filter { sid in stages.contains { $0.id == sid } }
+                    let targetIDs = multiStageOrigin.showInAllStages ? stages.map(\.id) : validRemembered
                     if !targetIDs.isEmpty {
-                        if remembered.showInAllStages {
+                        if multiStageOrigin.showInAllStages {
                             showInAllStagesWindowIDs.insert(tracked.windowID)
                         }
                         for tid in targetIDs {
@@ -3112,7 +3450,7 @@ public final class StageManager {
                                 stages[idx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
                             }
                         }
-                        try stageStore.setWindowStages(record, stageIDs: targetIDs, showInAllStages: remembered.showInAllStages)
+                        try stageStore.setWindowStages(record, stageIDs: targetIDs, showInAllStages: multiStageOrigin.showInAllStages)
                         for tid in targetIDs {
                             if let idx = stages.firstIndex(where: { $0.id == tid }) {
                                 try stageStore.updateFocusAndZOrder(
@@ -3127,24 +3465,31 @@ public final class StageManager {
                     }
                 }
                 let displayActiveID = resolvedDisplayKey(for: tracked).flatMap { activeStageID(forDisplayKey: $0) } ?? activeStageID
-                let rememberedTarget = remembered?.stageIDs.first
-                let fallbackTarget: StageID? = (rememberedTarget != nil && displayActiveID != nil)
-                    ? displayActiveID
-                    : (rememberedTarget ?? displayActiveID)
-                let bypassTarget = consumeAppRoutingBypassStageID(for: tracked, at: timestamp)
-                let routedTarget = (bypassTarget == nil) ? policy.preferredStageTarget(for: tracked, stages: stages) : nil
-                let siblingTargetID = (bypassTarget == nil && routedTarget == nil && rememberedTarget == nil)
+                let validRememberedTarget = remembered?.stageIDs.first.flatMap { sid in
+                    stages.contains(where: { $0.id == sid }) ? sid : nil
+                }
+                let validDetachedTarget = (validRememberedTarget == nil)
+                    ? detachedOrigin?.stageIDs.first
+                    : nil
+                let siblingTargetID = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil)
                     ? inactiveSiblingOwnerStageID(for: tracked, focusedWindowID: focusedWindowID)
                     : nil
-                let recentClosedTargetID = (bypassTarget == nil && routedTarget == nil && rememberedTarget == nil && siblingTargetID == nil)
+                let recentClosedTargetID = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil && siblingTargetID == nil)
                     ? recentClosedOriginStageID(for: tracked, focusedWindowID: focusedWindowID)
                     : nil
-                if let targetID = bypassTarget ?? routedTarget ?? siblingTargetID ?? recentClosedTargetID ?? fallbackTarget,
+                if let targetID = bypassTarget
+                    ?? routedTarget
+                    ?? validRememberedTarget
+                    ?? validDetachedTarget
+                    ?? siblingTargetID
+                    ?? recentClosedTargetID
+                    ?? displayActiveID,
                    let targetIdx = stages.firstIndex(where: { $0.id == targetID }) {
                     stages[targetIdx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
                     try stageStore.assignWindow(record, toStageID: targetID, zIndex: nil)
                     let targetIsVisible = isStageVisibleForWindow(stages[targetIdx], tracked: tracked)
-                    if targetIsVisible && (tracked.isFocused || focusedWindowID == tracked.windowID) {
+                    let isFocusedWindow = tracked.isFocused || focusedWindowID == tracked.windowID
+                    if targetIsVisible && isFocusedWindow {
                         stages[targetIdx].recordFocus(
                             tracked.windowID,
                             displayKey: tracked.displayStableKey,
@@ -3157,8 +3502,16 @@ public final class StageManager {
                         zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
                     )
                     didMutate = true
-                    if !targetIsVisible && (siblingTargetID == targetID || recentClosedTargetID == targetID) {
-                        leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID]))
+                    if targetID == validRememberedTarget || targetID == validDetachedTarget {
+                        let source = (targetID == validRememberedTarget) ? "fullscreenOrigin" : "detachedWindowOrigin"
+                        OpenStageLog.stage.info(
+                            "Restored window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) to stage \(targetID.rawValue.uuidString.prefix(8)) via \(source) during reconcile."
+                        )
+                        if !targetIsVisible && (!isFocusedWindow || isInactiveFocusStealIsolationActive) {
+                            leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], false))
+                        }
+                    } else if !targetIsVisible && (siblingTargetID == targetID || recentClosedTargetID == targetID) {
+                        leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], recentClosedTargetID == targetID))
                     }
                 }
             }
@@ -3189,7 +3542,8 @@ public final class StageManager {
             stashLeakedInactiveWindowIfNeeded(
                 leaked.tracked,
                 owningStage: leaked.stage,
-                stashedEntry: leaked.stashedEntry
+                stashedEntry: leaked.stashedEntry,
+                forceAllowFocused: leaked.forceAllowFocused
             )
         }
     }
@@ -3197,13 +3551,14 @@ public final class StageManager {
     private func handleWindowAddedOrUpdated(_ tracked: TrackedWindow) throws {
         guard policy.shouldManageWindow(tracked) else { return }
         let timestamp = now()
-        if tracked.isFullscreen || nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID) {
+        if shouldDetachAsNativeFullscreen(tracked) {
             // Native fullscreen apps occupy their own macOS Space and must stay Stage-independent
             // (never belonging exclusively to one Stage or pulling focus back to an inactive Stage).
             let containingIDs = stagesContaining(windowID: tracked.windowID).map(\.id)
             if !containingIDs.isEmpty {
                 let wasAllStages = showInAllStagesWindowIDs.contains(tracked.windowID)
                 fullscreenDetachedOriginStageByWindowID[tracked.windowID] = (containingIDs, wasAllStages)
+                detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                 showInAllStagesWindowIDs.remove(tracked.windowID)
                 var didDetach = false
                 for idx in stages.indices where stages[idx].windows.contains(tracked.windowID) {
@@ -3219,6 +3574,9 @@ public final class StageManager {
                     }
                 }
                 if didDetach {
+                    OpenStageLog.stage.info(
+                        "Detached window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) from \(containingIDs.count) stage(s) as native fullscreen (axFS=\(tracked.isFullscreen))."
+                    )
                     eventsSubject.send(.stagesUpdated(stages))
                 }
             }
@@ -3234,6 +3592,7 @@ public final class StageManager {
         var record = Stage.identityRecord(from: tracked)
 
         if let ownerIdx = activeOwnerStageIndex(for: tracked) {
+            detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
             let ownerID = stages[ownerIdx].id
             let oldRecord = stages[ownerIdx].windowRecords[tracked.windowID]
             let isCurrentlyStashed = stashedIDs.contains(tracked.windowID)
@@ -3293,11 +3652,20 @@ public final class StageManager {
             return
         }
 
-        if let remembered, (remembered.showInAllStages || remembered.stageIDs.count > 1) {
-            let validRemembered = remembered.stageIDs.filter { sid in stages.contains { $0.id == sid } }
-            let targetIDs = remembered.showInAllStages ? stages.map(\.id) : validRemembered
+        let bypassTargetID = consumeAppRoutingBypassStageID(for: tracked, at: timestamp)
+        let routedTargetID = (bypassTargetID == nil)
+            ? policy.preferredStageTarget(for: tracked, stages: stages)
+            : nil
+        let detachedOrigin = consumeDetachedWindowOrigin(
+            for: tracked,
+            allowRestore: bypassTargetID == nil && routedTargetID == nil && remembered == nil
+        )
+        let multiStageOrigin = remembered ?? detachedOrigin
+        if let multiStageOrigin, (multiStageOrigin.showInAllStages || multiStageOrigin.stageIDs.count > 1) {
+            let validRemembered = multiStageOrigin.stageIDs.filter { sid in stages.contains { $0.id == sid } }
+            let targetIDs = multiStageOrigin.showInAllStages ? stages.map(\.id) : validRemembered
             if !targetIDs.isEmpty {
-                if remembered.showInAllStages {
+                if multiStageOrigin.showInAllStages {
                     showInAllStagesWindowIDs.insert(tracked.windowID)
                 }
                 for tid in targetIDs {
@@ -3305,7 +3673,7 @@ public final class StageManager {
                         stages[idx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
                     }
                 }
-                try stageStore.setWindowStages(record, stageIDs: targetIDs, showInAllStages: remembered.showInAllStages)
+                try stageStore.setWindowStages(record, stageIDs: targetIDs, showInAllStages: multiStageOrigin.showInAllStages)
                 for tid in targetIDs {
                     if let idx = stages.firstIndex(where: { $0.id == tid }) {
                         try stageStore.updateFocusAndZOrder(
@@ -3320,18 +3688,26 @@ public final class StageManager {
             }
         }
 
-        let bypassTargetID = consumeAppRoutingBypassStageID(for: tracked, at: timestamp)
-        let routedTargetID = (bypassTargetID == nil)
-            ? policy.preferredStageTarget(for: tracked, stages: stages)
+        let validRememberedTargetID = remembered?.stageIDs.first.flatMap { sid in
+            stages.contains(where: { $0.id == sid }) ? sid : nil
+        }
+        let validDetachedTargetID = (validRememberedTargetID == nil)
+            ? detachedOrigin?.stageIDs.first
             : nil
-        let siblingTargetID = (bypassTargetID == nil && routedTargetID == nil && remembered?.stageIDs.first == nil)
+        let siblingTargetID = (bypassTargetID == nil && routedTargetID == nil && validRememberedTargetID == nil && validDetachedTargetID == nil)
             ? inactiveSiblingOwnerStageID(for: tracked, focusedWindowID: windowTracker.focusedWindowID)
             : nil
-        let recentClosedTargetID = (bypassTargetID == nil && routedTargetID == nil && remembered?.stageIDs.first == nil && siblingTargetID == nil)
+        let recentClosedTargetID = (bypassTargetID == nil && routedTargetID == nil && validRememberedTargetID == nil && validDetachedTargetID == nil && siblingTargetID == nil)
             ? recentClosedOriginStageID(for: tracked, focusedWindowID: windowTracker.focusedWindowID)
             : nil
         let displayActiveID = resolvedDisplayKey(for: tracked).flatMap { activeStageID(forDisplayKey: $0) } ?? activeStageID
-        guard let targetID = bypassTargetID ?? routedTargetID ?? remembered?.stageIDs.first ?? siblingTargetID ?? recentClosedTargetID ?? displayActiveID,
+        guard let targetID = bypassTargetID
+                ?? routedTargetID
+                ?? validRememberedTargetID
+                ?? validDetachedTargetID
+                ?? siblingTargetID
+                ?? recentClosedTargetID
+                ?? displayActiveID,
               let targetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
             return
         }
@@ -3382,11 +3758,25 @@ public final class StageManager {
                 )
                 _ = try? windowStash.stashWindows([req])
             }
+        } else if (targetID == validRememberedTargetID || targetID == validDetachedTargetID) {
+            let source = (targetID == validRememberedTargetID) ? "fullscreenOrigin" : "detachedWindowOrigin"
+            OpenStageLog.stage.info(
+                "Restored window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) to stage \(targetID.rawValue.uuidString.prefix(8)) via \(source)."
+            )
+            let isFocusedWindow = tracked.isFocused || windowTracker.focusedWindowID == tracked.windowID
+            if !isTargetVisibleOnWindowDisplay && (!isFocusedWindow || isInactiveFocusStealIsolationActive) {
+                stashLeakedInactiveWindowIfNeeded(
+                    tracked,
+                    owningStage: stages[targetIdx],
+                    stashedEntry: pendingEntriesByID[tracked.windowID]
+                )
+            }
         } else if (siblingTargetID != nil || recentClosedTargetID != nil) && !isTargetVisibleOnWindowDisplay {
             stashLeakedInactiveWindowIfNeeded(
                 tracked,
                 owningStage: stages[targetIdx],
-                stashedEntry: pendingEntriesByID[tracked.windowID]
+                stashedEntry: pendingEntriesByID[tracked.windowID],
+                forceAllowFocused: recentClosedTargetID == targetID
             )
         }
     }
@@ -3479,26 +3869,73 @@ public final class StageManager {
             }
         }
         guard !stillOwnedAnywhere else { return }
+        let closedAt = now()
+        var isBatchClose = false
+        for (otherBundle, var otherOrigin) in recentClosedStageByBundleID
+        where otherBundle != normalized && otherOrigin.stageID == stageID {
+            if abs(closedAt.timeIntervalSince(otherOrigin.closedAtDate)) <= Self.recentClosedBatchClusterWindowSeconds {
+                isBatchClose = true
+                if !otherOrigin.isBatchClose {
+                    otherOrigin.isBatchClose = true
+                    recentClosedStageByBundleID[otherBundle] = otherOrigin
+                }
+            }
+        }
         recentClosedStageByBundleID[normalized] = RecentClosedAppOrigin(
             stageID: stageID,
-            closedAtUptime: ProcessInfo.processInfo.systemUptime
+            closedAtDate: closedAt,
+            isBatchClose: isBatchClose
         )
+        pruneExpiredRecentClosedOrigins(relativeTo: closedAt)
     }
 
     /// Remembers an app's home Stage across auto-update restarts or temporary window recreation
     /// so relaunched apps return to their original Stage instead of falling into whichever Stage is active.
+    /// When `processLaunchDate` is available, measures relaunch gap against the real process launch time
+    /// so apps relaunched promptly while the user was in a native fullscreen Space still return home
+    /// even if Accessibility discovers them more than 5 minutes later.
     private func recentClosedOriginStageID(for tracked: TrackedWindow, focusedWindowID: WindowID?) -> StageID? {
         guard let normalized = normalizedOriginBundleID(tracked.bundleIdentifier),
               !policy.isWindowSharedAcrossStages(tracked),
               let origin = recentClosedStageByBundleID[normalized] else {
             return nil
         }
-        let elapsed = ProcessInfo.processInfo.systemUptime - origin.closedAtUptime
-        guard elapsed <= 300.0,
+        let currentDate = now()
+        let discoveryElapsed = max(0, currentDate.timeIntervalSince(origin.closedAtDate))
+        guard discoveryElapsed <= Self.recentClosedDiscoveryRetentionSeconds,
               stages.contains(where: { $0.id == origin.stageID }) else {
             recentClosedStageByBundleID.removeValue(forKey: normalized)
             return nil
         }
+
+        let effectiveElapsed: TimeInterval
+        let isDelayedDiscoveryAutoRelaunch: Bool
+        if let launchDate = tracked.processLaunchDate {
+            let relaunchGap = launchDate.timeIntervalSince(origin.closedAtDate)
+            if relaunchGap >= -Self.recentClosedPreCloseLaunchSlackSeconds
+                && relaunchGap <= Self.recentClosedRelaunchWindowSeconds {
+                effectiveElapsed = max(0, relaunchGap)
+                let processAge = max(0, currentDate.timeIntervalSince(launchDate))
+                isDelayedDiscoveryAutoRelaunch = discoveryElapsed > 3.0
+                    && processAge >= 3.0
+                    && effectiveElapsed <= Self.recentClosedFocusedRelaunchWindowSeconds
+            } else if relaunchGap > Self.recentClosedRelaunchWindowSeconds {
+                recentClosedStageByBundleID.removeValue(forKey: normalized)
+                return nil
+            } else {
+                effectiveElapsed = discoveryElapsed
+                isDelayedDiscoveryAutoRelaunch = false
+            }
+        } else {
+            effectiveElapsed = discoveryElapsed
+            isDelayedDiscoveryAutoRelaunch = false
+        }
+
+        guard effectiveElapsed <= Self.recentClosedRelaunchWindowSeconds else {
+            recentClosedStageByBundleID.removeValue(forKey: normalized)
+            return nil
+        }
+
         var activeIDs = Set(activeStageIDByDisplay.values)
         if let activeStageID {
             activeIDs.insert(activeStageID)
@@ -3518,17 +3955,32 @@ public final class StageManager {
             return nil
         }
         let isFocusedWindow = tracked.isFocused || focusedWindowID == tracked.windowID
-        if isFocusedWindow && (isUserOpenedNewDocumentWindow(tracked, focusedWindowID: focusedWindowID) || !(isInactiveFocusStealIsolationActive && elapsed <= 60.0)) {
-            return nil
+        if isFocusedWindow {
+            if isUserOpenedNewDocumentWindow(tracked, focusedWindowID: focusedWindowID) {
+                return nil
+            }
+            let hasRecentChromeClick = hasRecentUserSystemChromeClickProvider?() ?? false
+            let allowFocusedByIsolation = isInactiveFocusStealIsolationActive
+                && effectiveElapsed <= Self.recentClosedFocusedRelaunchWindowSeconds
+            let allowFocusedDelayedAutoRelaunch = isDelayedDiscoveryAutoRelaunch && !hasRecentChromeClick
+            let allowFocusedBatchRelaunch = isolateInactiveAppFocusSteals
+                && origin.isBatchClose
+                && effectiveElapsed <= Self.recentClosedBatchFocusedRelaunchWindowSeconds
+            guard allowFocusedByIsolation || allowFocusedDelayedAutoRelaunch || allowFocusedBatchRelaunch else {
+                return nil
+            }
         }
         recentClosedStageByBundleID.removeValue(forKey: normalized)
+        OpenStageLog.stage.info(
+            "Restored window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) to stage \(origin.stageID.rawValue.uuidString.prefix(8)) via recentClosedOrigin (discoveryElapsed=\(Int(discoveryElapsed.rounded()))s, effectiveElapsed=\(Int(effectiveElapsed.rounded()))s, batch=\(origin.isBatchClose))."
+        )
         return origin.stageID
     }
 
     public func recentClosedOriginStageID(forBundleIdentifier bundleIdentifier: String) -> StageID? {
         guard let normalized = normalizedOriginBundleID(bundleIdentifier),
               let origin = recentClosedStageByBundleID[normalized],
-              ProcessInfo.processInfo.systemUptime - origin.closedAtUptime <= 300.0,
+              max(0, now().timeIntervalSince(origin.closedAtDate)) <= Self.recentClosedDiscoveryRetentionSeconds,
               stages.contains(where: { $0.id == origin.stageID }) else {
             return nil
         }
@@ -3543,6 +3995,7 @@ public final class StageManager {
         let timestamp = now()
         var removed = 0
         var originCandidates: [(stageID: StageID, bundleID: String?, wasShared: Bool)] = []
+        var detachedByWID: [WindowID: (stageIDs: [StageID], wasShared: Bool, pid: pid_t)] = [:]
         let sharedCountByWID: [WindowID: Int] = {
             var counts: [WindowID: Int] = [:]
             for stage in stages {
@@ -3557,14 +4010,24 @@ public final class StageManager {
             guard !stale.isEmpty else { continue }
             let sid = stages[idx].id
             for wid in stale {
-                let recordBundleID = stages[idx].windowRecords[wid]?.bundleIdentifier
-                let wasShared = (sharedCountByWID[wid] ?? 0) > 1 || showInAllStagesWindowIDs.contains(wid)
+                let record = stages[idx].windowRecords[wid]
+                let recordBundleID = record?.bundleIdentifier
+                let recordPID = record?.pid ?? 0
+                let wasAllStages = showInAllStagesWindowIDs.contains(wid)
+                let wasShared = (sharedCountByWID[wid] ?? 0) > 1 || wasAllStages
                 if stages[idx].removeWindow(wid, timestamp: timestamp) {
                     showInAllStagesWindowIDs.remove(wid)
                     fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
                     pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
                     try stageStore.removeWindow(windowID: wid, fromStageID: sid)
                     originCandidates.append((sid, recordBundleID, wasShared))
+                    var entry = detachedByWID[wid] ?? (stageIDs: [], wasShared: wasAllStages, pid: 0)
+                    entry.stageIDs.append(sid)
+                    entry.wasShared = entry.wasShared || wasAllStages
+                    if entry.pid == 0 && recordPID > 0 {
+                        entry.pid = recordPID
+                    }
+                    detachedByWID[wid] = entry
                     removed += 1
                 }
             }
@@ -3572,6 +4035,14 @@ public final class StageManager {
                 stageID: sid,
                 focusedWindowID: stages[idx].focusedWindowID,
                 zOrderWindowIDs: stages[idx].zOrderWindowIDs
+            )
+        }
+        for (wid, entry) in detachedByWID where entry.pid > 0 {
+            recordDetachedWindowOrigin(
+                windowID: wid,
+                stageIDs: entry.stageIDs,
+                showInAllStages: entry.wasShared,
+                pid: entry.pid
             )
         }
         for candidate in originCandidates {
@@ -3633,6 +4104,7 @@ public final class StageManager {
             for wid in stale where stages[idx].removeWindow(wid, timestamp: timestamp) {
                 showInAllStagesWindowIDs.remove(wid)
                 fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
+                detachedWindowOriginByID.removeValue(forKey: wid)
                 try stageStore.removeWindow(windowID: wid, fromStageID: sid)
                 prunedWindowIDs.insert(wid)
                 removedFromStages += 1
@@ -3693,6 +4165,7 @@ public final class StageManager {
             guard !selfOwned.isEmpty else { continue }
             let sid = stages[idx].id
             for wid in selfOwned where stages[idx].removeWindow(wid, timestamp: timestamp) {
+                detachedWindowOriginByID.removeValue(forKey: wid)
                 try stageStore.removeWindow(windowID: wid, fromStageID: sid)
                 removed += 1
             }
@@ -3715,10 +4188,12 @@ public final class StageManager {
         fullscreenDetachedOriginStageByWindowID.removeValue(forKey: windowID)
         pendingSwitchFrameRestorationByWindowID.removeValue(forKey: windowID)
         var removedAny = false
-        var removedFrom: [(stageID: StageID, bundleID: String?)] = []
+        var removedFrom: [(stageID: StageID, bundleID: String?, pid: pid_t)] = []
 
         for idx in stages.indices {
-            let recordBundleID = stages[idx].windowRecords[windowID]?.bundleIdentifier
+            let record = stages[idx].windowRecords[windowID]
+            let recordBundleID = record?.bundleIdentifier
+            let recordPID = record?.pid ?? 0
             if stages[idx].removeWindow(windowID, timestamp: timestamp) {
                 let sid = stages[idx].id
                 try stageStore.removeWindow(windowID: windowID, fromStageID: sid)
@@ -3727,9 +4202,25 @@ public final class StageManager {
                     focusedWindowID: stages[idx].focusedWindowID,
                     zOrderWindowIDs: stages[idx].zOrderWindowIDs
                 )
-                removedFrom.append((sid, recordBundleID))
+                removedFrom.append((sid, recordBundleID, recordPID))
                 removedAny = true
             }
+        }
+
+        if let recordedPID = removedFrom.first(where: { $0.pid > 0 })?.pid {
+            recordDetachedWindowOrigin(
+                windowID: windowID,
+                stageIDs: removedFrom.map(\.stageID),
+                showInAllStages: wasShared,
+                pid: recordedPID
+            )
+        }
+        if removedAny {
+            let logPID = removedFrom.first(where: { $0.pid > 0 })?.pid ?? 0
+            let logBundle = removedFrom.compactMap(\.bundleID).first(where: { !$0.isEmpty }) ?? ""
+            OpenStageLog.stage.info(
+                "Removed window \(windowID.rawValue) (pid=\(logPID), bundle=\(logBundle)) from \(removedFrom.count) stage(s) on windowClosed."
+            )
         }
 
         if !wasShared && removedFrom.count == 1 {
@@ -3742,6 +4233,90 @@ public final class StageManager {
 
         if removedAny {
             eventsSubject.send(.stagesUpdated(stages))
+        }
+    }
+
+    private func shouldDetachAsNativeFullscreen(_ tracked: TrackedWindow) -> Bool {
+        if tracked.isFullscreen {
+            return true
+        }
+        if nativeSpaceCoordinator.isSpaceTransitionActive {
+            return false
+        }
+        return nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID)
+    }
+
+    private func recordDetachedWindowOrigin(
+        windowID: WindowID,
+        stageIDs: [StageID],
+        showInAllStages: Bool,
+        pid: pid_t
+    ) {
+        guard pid > 0, (showInAllStages || !stageIDs.isEmpty) else { return }
+        detachedWindowOriginByID[windowID] = DetachedWindowOrigin(
+            stageIDs: stageIDs,
+            showInAllStages: showInAllStages,
+            pid: pid,
+            detachedAtUptime: ProcessInfo.processInfo.systemUptime
+        )
+        if detachedWindowOriginByID.count > 512 {
+            let overflow = detachedWindowOriginByID.count - 512
+            let oldestKeys = detachedWindowOriginByID
+                .sorted { $0.value.detachedAtUptime < $1.value.detachedAtUptime }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                detachedWindowOriginByID.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func consumeDetachedWindowOrigin(
+        for tracked: TrackedWindow,
+        allowRestore: Bool
+    ) -> (stageIDs: [StageID], showInAllStages: Bool)? {
+        guard let origin = detachedWindowOriginByID.removeValue(forKey: tracked.windowID) else {
+            return nil
+        }
+        guard allowRestore,
+              tracked.pid > 0,
+              origin.pid == tracked.pid,
+              !policy.isWindowSharedAcrossStages(tracked) else {
+            return nil
+        }
+        let validStageIDs = origin.stageIDs.filter { sid in stages.contains { $0.id == sid } }
+        guard origin.showInAllStages || !validStageIDs.isEmpty else {
+            return nil
+        }
+        if let normalized = normalizedOriginBundleID(tracked.bundleIdentifier) {
+            recentClosedStageByBundleID.removeValue(forKey: normalized)
+        }
+        return (validStageIDs, origin.showInAllStages)
+    }
+
+    private func pruneDeletedStageFromDetachedOrigins(_ deletedStageID: StageID) {
+        for wid in Array(detachedWindowOriginByID.keys) {
+            guard let origin = detachedWindowOriginByID[wid] else { continue }
+            let remaining = origin.stageIDs.filter { $0 != deletedStageID }
+            if !origin.showInAllStages && remaining.isEmpty {
+                detachedWindowOriginByID.removeValue(forKey: wid)
+            } else if remaining.count != origin.stageIDs.count {
+                detachedWindowOriginByID[wid] = DetachedWindowOrigin(
+                    stageIDs: remaining,
+                    showInAllStages: origin.showInAllStages,
+                    pid: origin.pid,
+                    detachedAtUptime: origin.detachedAtUptime
+                )
+            }
+        }
+        for wid in Array(fullscreenDetachedOriginStageByWindowID.keys) {
+            guard let origin = fullscreenDetachedOriginStageByWindowID[wid] else { continue }
+            let remaining = origin.stageIDs.filter { $0 != deletedStageID }
+            if !origin.showInAllStages && remaining.isEmpty {
+                fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
+            } else if remaining.count != origin.stageIDs.count {
+                fullscreenDetachedOriginStageByWindowID[wid] = (remaining, origin.showInAllStages)
+            }
         }
     }
 
@@ -4111,7 +4686,8 @@ public final class StageManager {
     private func stashLeakedInactiveWindowIfNeeded(
         _ tracked: TrackedWindow,
         owningStage: Stage,
-        stashedEntry: StashedWindowRecord?
+        stashedEntry: StashedWindowRecord?,
+        forceAllowFocused: Bool = false
     ) {
         let uptime = ProcessInfo.processInfo.systemUptime
         if lastSwitchCompletedUptime > 0,
@@ -4121,7 +4697,7 @@ public final class StageManager {
             schedulePostSwitchVerificationSweep(delay: .milliseconds(delayMs))
             return
         }
-        let forceRecaptureFocusedLeak = shouldForceRecaptureFocusedLeak(
+        let forceRecaptureFocusedLeak = forceAllowFocused || shouldForceRecaptureFocusedLeak(
             tracked: tracked,
             stashedEntry: stashedEntry
         )
@@ -4483,6 +5059,11 @@ public final class StageManager {
             incomingVisible.remove(req.windowID)
         }
         syncVisibilityContext(incomingWindowIDs: incomingVisible)
+        let leakStashUptime = ProcessInfo.processInfo.systemUptime
+        for req in requests where req.pid > 0 {
+            recentlyHiddenUptimeByPID[req.pid] = leakStashUptime
+            lastOpenStageUnhideUptimeByPID.removeValue(forKey: req.pid)
+        }
         _ = try? windowStash.stashWindows(requests)
 
         if let focusedLeakWID {
@@ -4769,6 +5350,26 @@ public final class StageManager {
         return false
     }
 
+    /// Returns the subset of `candidatePIDs` whose expected incoming window is already reported
+    /// onscreen by WindowServer, letting Stage-switch readiness skip redundant AX enumeration.
+    public nonisolated static func readyPIDsFromOnscreenWindowIDs(
+        candidatePIDs: [pid_t],
+        expectedWIDsByPID: [pid_t: Set<WindowID>],
+        onscreenWindowIDs: Set<WindowID>
+    ) -> Set<pid_t> {
+        guard !candidatePIDs.isEmpty, !onscreenWindowIDs.isEmpty else { return [] }
+        var ready = Set<pid_t>()
+        for pid in candidatePIDs {
+            guard let expected = expectedWIDsByPID[pid], !expected.isEmpty else {
+                continue
+            }
+            if !expected.isDisjoint(with: onscreenWindowIDs) {
+                ready.insert(pid)
+            }
+        }
+        return ready
+    }
+
     private static func captureWindowServerSnapshot() -> [WindowID: WindowServerSnapshotEntry] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return [:]
@@ -4780,5 +5381,24 @@ public final class StageManager {
             result[entry.windowID] = entry
         }
         return result
+    }
+}
+
+public struct PersistedRecentClosedStageOrigin: Codable, Sendable, Equatable {
+    public var bundleIdentifier: String
+    public var stageID: StageID
+    public var closedAt: Date
+    public var isBatchClose: Bool
+
+    public init(
+        bundleIdentifier: String,
+        stageID: StageID,
+        closedAt: Date,
+        isBatchClose: Bool = false
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.stageID = stageID
+        self.closedAt = closedAt
+        self.isBatchClose = isBatchClose
     }
 }

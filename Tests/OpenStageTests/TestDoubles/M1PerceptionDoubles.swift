@@ -164,6 +164,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         var unsupportedEnhancedUIPIDs: Set<pid_t> = []
         var injectedEnumerateErrorByPID: [pid_t: AXClientError] = [:]
         var injectedSetFrameErrorByWindow: [WindowID: AXClientError] = [:]
+        var maxSizeByWindow: [WindowID: CGSize] = [:]
         var injectedEnhancedUIReadErrorByPID: [pid_t: AXClientError] = [:]
         var observerHandlers: [pid_t: @Sendable (AXObserverNotificationEvent) -> Void] = [:]
         var remoteTokenMap: [Data: WindowID] = [:]
@@ -176,6 +177,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         var closedWindows: [WindowID] = []
         var fullscreenTransitions: [(windowID: WindowID, fullscreen: Bool)] = []
         var setMinimizedHistory: [(windowID: WindowID, minimized: Bool)] = []
+        var operationLog: [String] = []
         var attachCountByPID: [pid_t: Int] = [:]
         var detachCountByPID: [pid_t: Int] = [:]
         var mainThreadCallCount: Int = 0
@@ -218,6 +220,14 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         lock.withLock { $0.injectedSetFrameErrorByWindow[windowID] = error }
     }
 
+    public func setMaxSize(_ size: CGSize?, for windowID: WindowID) {
+        lock.withLock { $0.maxSizeByWindow[windowID] = size }
+    }
+
+    public func resetOperationLog() {
+        lock.withLock { $0.operationLog.removeAll() }
+    }
+
     public func setEnhancedUIReadError(_ error: AXClientError?, for pid: pid_t) {
         lock.withLock { $0.injectedEnhancedUIReadErrorByPID[pid] = error }
     }
@@ -247,6 +257,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
     public var closedWindows: [WindowID] { lock.withLock { $0.closedWindows } }
     public var fullscreenTransitions: [(windowID: WindowID, fullscreen: Bool)] { lock.withLock { $0.fullscreenTransitions } }
     public var setMinimizedHistory: [(windowID: WindowID, minimized: Bool)] { lock.withLock { $0.setMinimizedHistory } }
+    public var operationLog: [String] { lock.withLock { $0.operationLog } }
 
     public func enumerateCount(for pid: pid_t) -> Int {
         lock.withLock { $0.enumerateCallCounts[pid, default: 0] }
@@ -330,6 +341,17 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
                 throw AXClientError.invalidWindowID(windowID)
             }
             let old = windows[idx]
+            let appliedFrame: CGRect
+            if let maxSize = state.maxSizeByWindow[windowID] {
+                appliedFrame = CGRect(
+                    x: frame.origin.x,
+                    y: frame.origin.y,
+                    width: min(frame.width, maxSize.width),
+                    height: min(frame.height, maxSize.height)
+                )
+            } else {
+                appliedFrame = frame
+            }
             let updated = AXWindowSnapshot(
                 windowID: old.windowID,
                 pid: old.pid,
@@ -337,7 +359,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
                 role: old.role,
                 subrole: old.subrole,
                 identifier: old.identifier,
-                frame: frame,
+                frame: appliedFrame,
                 isMinimized: old.isMinimized,
                 isMain: old.isMain,
                 isFocused: old.isFocused,
@@ -348,7 +370,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
             windows[idx] = updated
             state.windowsByPID[pid] = windows
             state.setFrameHistory.append((pid: pid, windowID: windowID, frame: frame))
-            return frame
+            return appliedFrame
         }
     }
 
@@ -357,6 +379,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         try lock.withLock { state in
             guard state.trusted else { throw AXClientError.accessibilityNotTrusted }
             state.raisedWindows.append(windowID)
+            state.operationLog.append("raise:\(windowID.rawValue)")
         }
     }
 
@@ -366,6 +389,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
             guard state.trusted else { throw AXClientError.accessibilityNotTrusted }
             state.focusedWindowByPID[pid] = windowID
             state.focusedWindows.append(windowID)
+            state.operationLog.append("focus:\(windowID.rawValue)")
         }
     }
 
@@ -410,6 +434,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         try lock.withLock { state in
             guard state.trusted else { throw AXClientError.accessibilityNotTrusted }
             state.setMinimizedHistory.append((windowID: windowID, minimized: minimized))
+            state.operationLog.append("\(minimized ? "minimize" : "unminimize"):\(windowID.rawValue)")
             if var windows = state.windowsByPID[pid],
                let idx = windows.firstIndex(where: { $0.windowID == windowID }) {
                 let old = windows[idx]

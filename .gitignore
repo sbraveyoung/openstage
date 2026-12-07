@@ -33,6 +33,7 @@ DerivedData/
 
 # Local AI Tool Caches & Temp Artifacts
 .agents/
+.claude/
 .playwright-mcp/
 .rulesync/
 .specify/

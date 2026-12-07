@@ -865,6 +865,46 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         unminiaturize(windowID: windowID, fallbackOriginalFrame: nil)
     }
 
+    /// Releases stash-ownership tracking for a window that is strictly hidden via process-level `app.hide()`
+    /// (not corner-parked and not individually minimized) WITHOUT waking or unhiding the application process.
+    /// Used when handing an already-hidden inactive TabStack sibling directly back to `TabStack` visibility
+    /// tracking during a Stage switch so multi-tab Stages avoid waking 10+ background processes only to re-hide them.
+    public func releaseAppHiddenWindowWithoutUnhiding(windowID: WindowID) -> pid_t? {
+        guard let pid = resolvePID(for: windowID), pid > 0 else {
+            return nil
+        }
+        let driver = self.appVisibilityDriver
+        let isCurrentlyHidden = Self.performOnMainSync {
+            driver.visibilityStatus(for: pid) == .hidden
+        }
+        guard isCurrentlyHidden else {
+            return nil
+        }
+        let (released, priorRestoreTask, priorHideRetryTask) = lock.withLock { state -> (Bool, Task<Void, Never>?, Task<Void, Never>?) in
+            guard state.parkedFramesByWindowID[windowID] == nil,
+                  !state.minimizedWindows.contains(windowID),
+                  state.hiddenWindowsByPID[pid]?.contains(windowID) == true else {
+                return (false, nil, nil)
+            }
+            state.actionEpochByWindowID[windowID] = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            let prevRestore = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
+            let prevRetry = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+            state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+            state.hiddenWindowsByPID[pid]?.remove(windowID)
+            if state.hiddenWindowsByPID[pid]?.isEmpty == true {
+                state.hiddenWindowsByPID.removeValue(forKey: pid)
+                state.hiddenPIDs.remove(pid)
+            }
+            return (true, prevRestore, prevRetry)
+        }
+        guard released else {
+            return nil
+        }
+        priorRestoreTask?.cancel()
+        priorHideRetryTask?.cancel()
+        return pid
+    }
+
     public func unminiaturize(windowID: WindowID, fallbackOriginalFrame: PersistedRect?) -> Bool {
         guard let pid = resolvePID(for: windowID), pid > 0 else {
             return true

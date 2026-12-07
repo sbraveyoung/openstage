@@ -120,6 +120,43 @@ public struct PersistedStageLayoutSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct PersistedRecentClosedTabSlot: Codable, Sendable, Equatable {
+    public var closedWindowID: WindowID
+    public var closedPID: pid_t
+    public var stageID: StageID
+    public var displayKey: String
+    public var paneID: UUID
+    public var tabIndex: Int
+    public var wasActiveTab: Bool
+    public var bundleIdentifier: String
+    public var normalizedTitle: String
+    public var closedAt: Date
+
+    public init(
+        closedWindowID: WindowID,
+        closedPID: pid_t,
+        stageID: StageID,
+        displayKey: String,
+        paneID: UUID,
+        tabIndex: Int,
+        wasActiveTab: Bool,
+        bundleIdentifier: String,
+        normalizedTitle: String,
+        closedAt: Date
+    ) {
+        self.closedWindowID = closedWindowID
+        self.closedPID = closedPID
+        self.stageID = stageID
+        self.displayKey = displayKey
+        self.paneID = paneID
+        self.tabIndex = tabIndex
+        self.wasActiveTab = wasActiveTab
+        self.bundleIdentifier = bundleIdentifier
+        self.normalizedTitle = normalizedTitle
+        self.closedAt = closedAt
+    }
+}
+
 public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 
@@ -132,6 +169,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
     public var tileTreeEntries: [PersistedTileTreeEntry]
     public var savedNativeFrameEntries: [PersistedSavedNativeFramesEntry]
     public var showInAllStagesWindowIDs: [WindowID]
+    public var recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]?
+    public var recentClosedTabSlots: [PersistedRecentClosedTabSlot]?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -142,7 +181,9 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         bentoPaneEntries: [PersistedBentoPaneEntry] = [],
         tileTreeEntries: [PersistedTileTreeEntry] = [],
         savedNativeFrameEntries: [PersistedSavedNativeFramesEntry] = [],
-        showInAllStagesWindowIDs: [WindowID] = []
+        showInAllStagesWindowIDs: [WindowID] = [],
+        recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]? = nil,
+        recentClosedTabSlots: [PersistedRecentClosedTabSlot]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -153,6 +194,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         self.tileTreeEntries = tileTreeEntries
         self.savedNativeFrameEntries = savedNativeFrameEntries
         self.showInAllStagesWindowIDs = showInAllStagesWindowIDs
+        self.recentClosedStageOrigins = recentClosedStageOrigins
+        self.recentClosedTabSlots = recentClosedTabSlots
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -165,6 +208,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         case tileTreeEntries
         case savedNativeFrameEntries
         case showInAllStagesWindowIDs
+        case recentClosedStageOrigins
+        case recentClosedTabSlots
     }
 
     public init(from decoder: Decoder) throws {
@@ -178,6 +223,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         tileTreeEntries = try container.decodeIfPresent([PersistedTileTreeEntry].self, forKey: .tileTreeEntries) ?? []
         savedNativeFrameEntries = try container.decodeIfPresent([PersistedSavedNativeFramesEntry].self, forKey: .savedNativeFrameEntries) ?? []
         showInAllStagesWindowIDs = try container.decodeIfPresent([WindowID].self, forKey: .showInAllStagesWindowIDs) ?? []
+        recentClosedStageOrigins = try container.decodeIfPresent([PersistedRecentClosedStageOrigin].self, forKey: .recentClosedStageOrigins)
+        recentClosedTabSlots = try container.decodeIfPresent([PersistedRecentClosedTabSlot].self, forKey: .recentClosedTabSlots)
     }
 }
 
@@ -423,6 +470,9 @@ extension AppContainer {
             }
             .sorted { $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString }
 
+        let persistedOrigins = stageManager.snapshotRecentClosedOrigins()
+        let persistedTabSlots = snapshotRecentClosedTabSlots()
+
         return RuntimeWorkspaceLayoutRecord(
             savedAt: Date(),
             activeStageID: stageManager.activeStageID,
@@ -431,7 +481,9 @@ extension AppContainer {
             bentoPaneEntries: bentoPaneEntries,
             tileTreeEntries: tileTreeEntries,
             savedNativeFrameEntries: savedNativeEntries,
-            showInAllStagesWindowIDs: Array(stageManager.showInAllStagesWindowIDs).sorted { $0.rawValue < $1.rawValue }
+            showInAllStagesWindowIDs: Array(stageManager.showInAllStagesWindowIDs).sorted { $0.rawValue < $1.rawValue },
+            recentClosedStageOrigins: persistedOrigins.isEmpty ? nil : persistedOrigins,
+            recentClosedTabSlots: persistedTabSlots.isEmpty ? nil : persistedTabSlots
         )
     }
 
@@ -699,8 +751,18 @@ extension AppContainer {
                     guard !Self.isUnmanageablePersistedBubble(rec) else { continue }
                     guard matchedLiveByOldID[rec.windowID] == nil else { continue }
                     let targetBundle = rec.bundleIdentifier.lowercased()
-                    let candidateIndices = remainingLive.indices.filter {
-                        (remainingLive[$0].bundleIdentifier?.lowercased() ?? "") == targetBundle
+                    let stageStillTracksOldID = stageManager.stage(for: snapshot.stageID)?.windows.contains(rec.windowID) == true
+                    let candidateIndices = remainingLive.indices.filter { idx in
+                        let liveCandidate = remainingLive[idx]
+                        guard (liveCandidate.bundleIdentifier?.lowercased() ?? "") == targetBundle else {
+                            return false
+                        }
+                        // Never remap a missing window to a sibling window belonging to the SAME running PID
+                        // while the original WindowID is still registered in the stage (e.g., WeChat call window).
+                        if stageStillTracksOldID, rec.pid > 0, liveCandidate.pid == rec.pid {
+                            return false
+                        }
+                        return true
                     }
                     guard !candidateIndices.isEmpty else { continue }
                     let bestIdx: Int?
@@ -771,6 +833,9 @@ extension AppContainer {
                 .filter { !$0.isEmpty }
             )
 
+            var cachedRestoreWindowServerList: [[String: Any]]?
+            let stashedForRestore = stashJournal.cachedStashedWindowIDs()
+
             // Restore Bento / Tabbed pane states and AutoBSP tile trees (applying any remapped WindowIDs).
             for entry in savedLayout.bentoPaneEntries {
                 guard let stage = stageManager.stage(for: entry.stageID) else { continue }
@@ -781,14 +846,33 @@ extension AppContainer {
                     originalID: WindowID,
                     bundleID: String?
                 ) -> Bool {
-                    guard !isStageVisible, stageWindows.contains(mappedID) else {
+                    guard stageWindows.contains(mappedID) else {
                         return false
+                    }
+                    let rec = stage.windowRecords[mappedID]
+                        ?? perStageSavedRecordByOldID[entry.stageID]?[originalID]
+                    if isStageVisible {
+                        guard let rec, rec.pid > 0, runningPIDs.contains(rec.pid) else {
+                            return false
+                        }
+                        if runtimeConfiguration.orderPanelsOnScreen {
+                            let list = cachedRestoreWindowServerList ?? {
+                                let fetched = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
+                                cachedRestoreWindowServerList = fetched
+                                return fetched
+                            }()
+                            return LiveWindowCloseVerifier.isWindowPresent(
+                                windowID: mappedID,
+                                pid: rec.pid,
+                                in: list,
+                                stashedWindowIDs: stashedForRestore
+                            )
+                        }
+                        return liveWindows.contains { $0.pid == rec.pid && $0.windowID != mappedID }
                     }
                     if stageManager.isWindowStashedOrHidden(mappedID) {
                         return true
                     }
-                    let rec = stage.windowRecords[mappedID]
-                        ?? perStageSavedRecordByOldID[entry.stageID]?[originalID]
                     if let rec, rec.pid > 0, runningPIDs.contains(rec.pid) {
                         return true
                     }
@@ -988,6 +1072,8 @@ extension AppContainer {
             }
         }
 
+        _ = claimRecentClosedTabSlotsIfNeeded(for: liveWindows)
+
         // Isolate inactive Stages' windows off the desktop right after relaunch!
         let isolatedCount = stageManager.enforceInactiveStageIsolationAfterLaunch()
         if isolatedCount > 0 {
@@ -1029,8 +1115,14 @@ extension AppContainer {
 
             // 1. Find best matching unclaimed stage window record across all pending stages.
             var bestStageMatch: (stageID: StageID, record: WindowIdentityRecord, score: Double)?
-            for (stageID, records) in pendingStageWindowBlueprintsByStageID where stageManager.stage(for: stageID) != nil {
+            for (stageID, records) in pendingStageWindowBlueprintsByStageID {
+                guard let ownerStage = stageManager.stage(for: stageID) else { continue }
                 for rec in records where rec.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == liveBundle {
+                    if rec.windowID != liveWin.windowID,
+                       ownerStage.windows.contains(rec.windowID),
+                       (ownerStage.windowRecords[rec.windowID]?.pid ?? rec.pid) == liveWin.pid {
+                        continue
+                    }
                     let score = scoreLaunchWindowMatch(rec, against: liveWin)
                     if bestStageMatch == nil || score > bestStageMatch!.score {
                         bestStageMatch = (stageID, rec, score)
@@ -1064,21 +1156,27 @@ extension AppContainer {
             // 3. Find matching pane tab slots across pendingPaneTabBlueprintsBySDKey.
             var claimedPaneSlots: [(sdKey: StageDisplayKey, paneID: UUID, slot: PersistedPaneTabSlot)] = []
             for sdKey in Array(pendingPaneTabBlueprintsBySDKey.keys) {
-                guard stageManager.stage(for: sdKey.stageID) != nil else { continue }
+                guard let ownerStage = stageManager.stage(for: sdKey.stageID) else { continue }
                 guard var byPane = pendingPaneTabBlueprintsBySDKey[sdKey] else { continue }
                 for paneID in Array(byPane.keys) {
                     guard var slots = byPane[paneID] else { continue }
+                    let isEligiblePendingSlot: (PersistedPaneTabSlot) -> Bool = { slot in
+                        guard slot.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == liveBundle else {
+                            return false
+                        }
+                        if slot.windowID != liveWin.windowID,
+                           ownerStage.windows.contains(slot.windowID),
+                           ownerStage.windowRecords[slot.windowID]?.pid == liveWin.pid {
+                            return false
+                        }
+                        return true
+                    }
                     let matchIdx: Int?
                     if let matchedOldID {
                         matchIdx = slots.firstIndex(where: { $0.windowID == matchedOldID })
                     } else {
-                        matchIdx = slots.indices.max { lhs, rhs in
-                            let lhsBundle = slots[lhs].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let rhsBundle = slots[rhs].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let lhsMatches = lhsBundle == liveBundle
-                            let rhsMatches = rhsBundle == liveBundle
-                            if lhsMatches != rhsMatches { return !lhsMatches && rhsMatches }
-                            guard lhsMatches else { return false }
+                        let eligibleIndices = slots.indices.filter { isEligiblePendingSlot(slots[$0]) }
+                        matchIdx = eligibleIndices.max { lhs, rhs in
                             let lRec = WindowIdentityRecord(
                                 windowID: slots[lhs].windowID,
                                 pid: 0,
@@ -1098,8 +1196,6 @@ extension AppContainer {
                                 lastKnownFrame: slots[rhs].lastKnownFrame
                             )
                             return scoreLaunchWindowMatch(lRec, against: liveWin) < scoreLaunchWindowMatch(rRec, against: liveWin)
-                        }.flatMap { idx in
-                            slots[idx].bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == liveBundle ? idx : nil
                         }
                     }
                     if let matchIdx {

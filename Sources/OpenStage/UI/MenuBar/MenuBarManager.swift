@@ -444,6 +444,8 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     @ObservationIgnored
     public var onToggleStagesBar: (@MainActor () -> Void)?
     @ObservationIgnored
+    public var onOpenTabStackOverview: (@MainActor () -> Void)?
+    @ObservationIgnored
     public var onOpenSwitcher: (@MainActor () -> Void)?
     @ObservationIgnored
     public var onOpenSnapWheel: (@MainActor () -> Void)?
@@ -932,6 +934,15 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         toggleBarItem.tag = MenuItemTag.toggleStagesBar.rawValue
         menu.addItem(toggleBarItem)
 
+        let openOverviewItem = NSMenuItem(
+            title: L10n.string("menubar.open_tabstack_overview", fallback: "TabStack Overview"),
+            action: #selector(handleOpenTabStackOverviewMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        openOverviewItem.target = self
+        openOverviewItem.tag = MenuItemTag.openTabStackOverview.rawValue
+        menu.addItem(openOverviewItem)
+
         let openSwitcherItem = NSMenuItem(
             title: L10n.string("menubar.open_switcher", fallback: "Open Switcher"),
             action: #selector(handleOpenSwitcherMenuItem(_:)),
@@ -1317,6 +1328,10 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         onSelectBentoPreset?(presetID)
     }
 
+    @objc private func handleOpenTabStackOverviewMenuItem(_ sender: NSMenuItem) {
+        onOpenTabStackOverview?()
+    }
+
     @objc private func handleNewStageMenuItem(_ sender: NSMenuItem) {
         enqueueAction { [weak self] in
             _ = await self?.triggerCreateStage()
@@ -1572,6 +1587,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         case openAIStaging = 402
         case openSwitcher = 403
         case openSnapWheel = 404
+        case openTabStackOverview = 405
         case settings = 500
         case rescueWindows = 501
         case revealDiagnosticLog = 502

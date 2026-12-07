@@ -238,8 +238,12 @@ public final class SettingsCallbacks {
     public var onStagesBarConfigurationChanged: ((StagesBarConfiguration) -> Void)?
     public var onStagesBarPreviewStyleChanged: ((StagesBarPreviewStyle) -> Void)?
     public var onStagesBarFlashOnSwitchChanged: ((Bool) -> Void)?
+    public var onTabStackOverviewPreferencesChanged: (() -> Void)?
+    public var onTabStackOverviewHotkeyChanged: ((ShortcutKeyCombo?) -> Void)?
+    public var onOpenTabStackOverview: (() -> Void)?
     public var onSwitcherPreferencesChanged: (() -> Void)?
     public var onTilingPreferencesChanged: (() -> Void)?
+    public var onAssignBentoPresetRequested: ((UUID) -> Void)?
     public var onBentoCanvasBoundsChanged: ((UUID) -> Void)?
     public var onBentoPresetHotkeysChanged: (() -> Void)?
     public var onSavedWorkspaceHotkeysChanged: (() -> Void)?

@@ -2,16 +2,18 @@ import AppKit
 import OpenStageCore
 import OpenStagePersistence
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct StagesBarView: View {
     @Bindable public var viewModel: StagesBarViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var renamingStageID: StageID?
     @State private var renameDraft: String = ""
     @State private var targetedStageID: StageID?
-    @State private var reorderTargetedStageID: StageID?
     @State private var isNewStageDropTargeted: Bool = false
+    @State private var cardSizesByID: [StageID: CGSize] = [:]
     @State private var languageRevision: UInt64 = 0
     @FocusState private var focusedRenameStageID: StageID?
 
@@ -45,7 +47,10 @@ public struct StagesBarView: View {
         }
         .onChange(of: viewModel.isDraggingStage) { _, isDragging in
             if !isDragging {
-                reorderTargetedStageID = nil
+                viewModel.clearStageReorderEdgeHint()
+            } else {
+                targetedStageID = nil
+                isNewStageDropTargeted = false
             }
         }
         .onChange(of: viewModel.isInlineRenameActive) { _, isActive in
@@ -177,35 +182,75 @@ public struct StagesBarView: View {
 
     @ViewBuilder
     private var cardContainer: some View {
+        let displayed = viewModel.displayedCards
+        let displayedIDs = displayed.map(\.id)
+        let reorderAnim = ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)
+        let hintAnim = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
+        let gapDelegate = StageStackGapDropDelegate(
+            viewModel: viewModel,
+            reduceMotion: reduceMotion
+        )
         if viewModel.isHorizontal {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    stageCards
+                HStack(spacing: StagesBarStageReorderLogic.defaultCardSpacing) {
+                    stageCards(displayed: displayed)
                 }
+                .padding(.horizontal, 4)
                 .padding(.vertical, 2)
+                .animation(reorderAnim, value: displayedIDs)
+                .animation(reorderAnim, value: viewModel.draggingStageID)
+                .animation(hintAnim, value: viewModel.reorderEdgeHint)
+                .onDrop(of: [.utf8PlainText, .plainText], delegate: gapDelegate)
+            }
+            .onPreferenceChange(StageCardSizePreferenceKey.self) { sizes in
+                if cardSizesByID != sizes {
+                    cardSizesByID = sizes
+                }
             }
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 10) {
-                    stageCards
+                VStack(spacing: StagesBarStageReorderLogic.defaultCardSpacing) {
+                    stageCards(displayed: displayed)
                 }
                 .padding(.horizontal, 2)
+                .padding(.vertical, 4)
+                .animation(reorderAnim, value: displayedIDs)
+                .animation(reorderAnim, value: viewModel.draggingStageID)
+                .animation(hintAnim, value: viewModel.reorderEdgeHint)
+                .onDrop(of: [.utf8PlainText, .plainText], delegate: gapDelegate)
+            }
+            .onPreferenceChange(StageCardSizePreferenceKey.self) { sizes in
+                if cardSizesByID != sizes {
+                    cardSizesByID = sizes
+                }
             }
         }
     }
 
     @ViewBuilder
-    private var stageCards: some View {
-        ForEach(viewModel.cards) { card in
+    private func stageCards(displayed: [StageCardViewModel]) -> some View {
+        let canReorder = viewModel.cards.count > 1
+        ForEach(Array(displayed.enumerated()), id: \.element.id) { index, card in
+            let edgeHint: StagesBarInsertionEdge? = (viewModel.reorderEdgeHint?.stageID == card.id)
+                ? viewModel.reorderEdgeHint?.edge
+                : nil
+            let cardSize = cardSizesByID[card.id] ?? .zero
+            let draggedSize = viewModel.draggingStageID.flatMap { cardSizesByID[$0] }
+            let targetExtent = viewModel.isHorizontal ? cardSize.width : cardSize.height
+            let sourceExtent = draggedSize.map { viewModel.isHorizontal ? $0.width : $0.height }
             StageCardView(
                 card: card,
+                displayIndex: index,
                 isHorizontal: viewModel.isHorizontal,
                 previewStyle: viewModel.previewStyle,
                 thumbnails: viewModel.thumbnails,
                 canDelete: viewModel.cards.count > 1,
-                isDropTargeted: targetedStageID == card.id || viewModel.externalDropTargetedStageID == card.id,
+                canReorder: canReorder,
+                isDropTargeted: !viewModel.isDraggingStage && (targetedStageID == card.id || viewModel.externalDropTargetedStageID == card.id),
                 isOptionShareActive: viewModel.isOptionDragModifierActive,
-                isStageReorderTargeted: reorderTargetedStageID == card.id,
+                isBeingDragged: viewModel.draggingStageID == card.id,
+                isAnyStageDragging: viewModel.isDraggingStage,
+                insertionEdge: edgeHint,
                 isRenaming: renamingStageID == card.id,
                 renameDraft: $renameDraft,
                 focusedRenameStageID: $focusedRenameStageID,
@@ -287,46 +332,39 @@ public struct StagesBarView: View {
                     viewModel.endWindowDrag(token: token)
                 },
                 onBeginStageDrag: {
-                    viewModel.beginStageDrag()
+                    viewModel.beginStageDrag(stageID: card.id)
                 },
                 onEndStageDrag: { token in
                     viewModel.endStageDrag(token: token)
-                },
-                onDropStrings: { rawItems in
-                    let optionShare = NSEvent.modifierFlags.contains(.option)
-                    for raw in rawItems {
-                        if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
-                            targetedStageID = nil
-                            reorderTargetedStageID = nil
-                            Task { @MainActor in
-                                _ = await viewModel.handleDrop(windowPayload, ontoStage: card.id, optionShare: optionShare)
-                            }
-                            return true
-                        }
-                        if let stagePayload = try? StagesBarStageReorderPayload.fromWireString(raw) {
-                            targetedStageID = nil
-                            reorderTargetedStageID = nil
-                            return viewModel.moveStage(stagePayload.stageID, ontoTarget: card.id)
-                        }
-                    }
-                    viewModel.endWindowDrag(token: nil)
-                    viewModel.endStageDrag(token: nil)
-                    return false
-                },
-                onTargetChanged: { targeted in
-                    if viewModel.isDraggingStage {
-                        reorderTargetedStageID = targeted ? card.id : (reorderTargetedStageID == card.id ? nil : reorderTargetedStageID)
-                    } else {
-                        targetedStageID = targeted ? card.id : (targetedStageID == card.id ? nil : targetedStageID)
-                    }
                 }
+            )
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: StageCardSizePreferenceKey.self,
+                        value: [card.id: proxy.size]
+                    )
+                }
+            )
+            .onDrop(
+                of: [.utf8PlainText, .plainText],
+                delegate: StageCardDropDelegate(
+                    targetStageID: card.id,
+                    isHorizontal: viewModel.isHorizontal,
+                    targetExtent: targetExtent,
+                    sourceExtent: sourceExtent,
+                    viewModel: viewModel,
+                    reduceMotion: reduceMotion,
+                    targetedStageID: $targetedStageID
+                )
             )
             .frame(width: viewModel.isHorizontal ? 248 : nil)
             .frame(maxHeight: viewModel.isHorizontal ? .infinity : nil, alignment: .top)
+            .zIndex(viewModel.draggingStageID == card.id ? 0 : 1)
         }
 
         NewStageCardView(
-            isDropTargeted: isNewStageDropTargeted,
+            isDropTargeted: !viewModel.isDraggingStage && isNewStageDropTargeted,
             onCreateStage: {
                 Task { @MainActor in
                     await viewModel.createStage()
@@ -334,39 +372,30 @@ public struct StagesBarView: View {
             }
         )
         .frame(width: viewModel.isHorizontal ? 160 : nil)
-        .dropDestination(for: String.self, action: { items, _ in
-            isNewStageDropTargeted = false
-            let optionShare = NSEvent.modifierFlags.contains(.option)
-            for raw in items {
-                if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
-                    Task { @MainActor in
-                        if let created = await viewModel.createStage(switchToNewStage: false) {
-                            _ = await viewModel.handleDrop(windowPayload, ontoStage: created.id, optionShare: optionShare)
-                            await viewModel.switchToStage(created.id)
-                        } else {
-                            viewModel.endWindowDrag(token: nil)
-                        }
-                    }
-                    return true
-                }
-            }
-            viewModel.endWindowDrag(token: nil)
-            return false
-        }, isTargeted: { targeted in
-            isNewStageDropTargeted = targeted
-        })
+        .onDrop(
+            of: [.utf8PlainText, .plainText],
+            delegate: NewStageCardDropDelegate(
+                viewModel: viewModel,
+                reduceMotion: reduceMotion,
+                isNewStageDropTargeted: $isNewStageDropTargeted
+            )
+        )
     }
 }
 
 private struct StageCardView: View {
     let card: StageCardViewModel
+    let displayIndex: Int
     let isHorizontal: Bool
     let previewStyle: StagesBarPreviewStyle
     let thumbnails: [WindowID: CGImage]
     let canDelete: Bool
+    let canReorder: Bool
     let isDropTargeted: Bool
     let isOptionShareActive: Bool
-    let isStageReorderTargeted: Bool
+    let isBeingDragged: Bool
+    let isAnyStageDragging: Bool
+    let insertionEdge: StagesBarInsertionEdge?
     let isRenaming: Bool
     @Binding var renameDraft: String
     var focusedRenameStageID: FocusState<StageID?>.Binding
@@ -390,22 +419,33 @@ private struct StageCardView: View {
     let onEndWindowDrag: (UUID) -> Void
     let onBeginStageDrag: () -> UUID
     let onEndStageDrag: (UUID) -> Void
-    let onDropStrings: ([String]) -> Bool
-    let onTargetChanged: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCardHovered = false
 
     var body: some View {
-        let showOptionShareBadge = isDropTargeted && isOptionShareActive && !isStageReorderTargeted
-        let isHighlighted = card.isActive || isDropTargeted || isStageReorderTargeted
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let showOptionShareBadge = isDropTargeted && isOptionShareActive && !isAnyStageDragging
+        let isHighlighted = !isBeingDragged && (card.isActive || isDropTargeted)
         let transition = ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)
+        let reorderAnim = ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)
         let activeBeaconColor = card.isActive
-            ? ObsidianTheme.primaryAccent(for: colorScheme)
+            ? accent
             : ObsidianTheme.strongBorder(for: colorScheme)
+        let slotBadgeText = "#\(displayIndex + 1)"
+        let dragReorderTooltip = L10n.string("stagesbar.tooltip.drag_to_reorder", fallback: "Drag to reorder stage")
         VStack(alignment: .leading, spacing: isHorizontal ? 5 : 7) {
             HStack(spacing: 6) {
+                if canReorder {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
+                        .foregroundStyle(isBeingDragged ? accent : ObsidianTheme.secondaryText(for: colorScheme))
+                        .opacity(isBeingDragged ? 1.0 : (isCardHovered ? 0.80 : 0.28))
+                        .accessibilityLabel(dragReorderTooltip)
+                        .compactHoverTooltip(dragReorderTooltip, placement: .top)
+                }
+
                 Circle()
                     .fill(card.isActive ? activeBeaconColor : Color.clear)
                     .overlay(
@@ -453,8 +493,8 @@ private struct StageCardView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .opacity(isCardHovered ? 1 : 0)
-                    .allowsHitTesting(isCardHovered)
+                    .opacity(isCardHovered && !isAnyStageDragging ? 1 : 0)
+                    .allowsHitTesting(isCardHovered && !isAnyStageDragging)
                     .compactHoverTooltip(
                         L10n.string("stagesbar.tooltip.delete_stage", fallback: "Delete Stage"),
                         placement: .top
@@ -481,17 +521,43 @@ private struct StageCardView: View {
                 }
             }
         }
+        .opacity(isBeingDragged ? 0.28 : 1.0)
         .glassCard(
             cornerRadius: ObsidianTheme.cardCornerRadius,
             padding: isHorizontal ? 8 : 10,
             tint: (showOptionShareBadge || isHighlighted)
-                ? ObsidianTheme.primaryAccent(for: colorScheme)
+                ? accent
                 : nil,
             isSelected: isHighlighted,
-            isInteractive: true
+            isInteractive: !isBeingDragged
         )
+        .overlay {
+            if isBeingDragged {
+                let slotShape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                ZStack {
+                    slotShape
+                        .fill(accent.opacity(colorScheme == .dark ? 0.11 : 0.08))
+                    slotShape
+                        .strokeBorder(
+                            accent.opacity(0.88),
+                            style: StrokeStyle(lineWidth: ObsidianTheme.activeBorderWidth, dash: [6, 4])
+                        )
+                }
+                .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .topTrailing) {
-            if showOptionShareBadge {
+            if isBeingDragged {
+                Text(slotBadgeText)
+                    .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(accent, in: Capsule())
+                    .padding(6)
+                    .allowsHitTesting(false)
+            } else if showOptionShareBadge {
                 HStack(spacing: 4) {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 12, weight: .bold))
@@ -502,15 +568,28 @@ private struct StageCardView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(
-                    ObsidianTheme.primaryAccent(for: colorScheme),
+                    accent,
                     in: RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
                 )
                 .padding(6)
                 .allowsHitTesting(false)
             }
         }
+        .overlay(alignment: insertionAlignment) {
+            if let insertionEdge, !isBeingDragged {
+                StageInsertionIndicatorBar(
+                    isHorizontal: isHorizontal,
+                    edge: insertionEdge,
+                    accent: accent
+                )
+            }
+        }
+        .scaleEffect(isBeingDragged && !reduceMotion ? 0.975 : 1.0)
+        .contentShape(RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous))
         .animation(transition, value: card.isActive)
         .animation(transition, value: isCardHovered)
+        .animation(reorderAnim, value: isBeingDragged)
+        .animation(transition, value: insertionEdge)
         .onHover { isCardHovered = $0 }
         .onTapGesture(perform: onActivate)
         .contextMenu {
@@ -537,13 +616,22 @@ private struct StageCardView: View {
         .draggable(StagesBarStageReorderPayload(stageID: card.id)) {
             StageCardDragPreview(
                 name: card.name,
+                isActive: card.isActive,
+                modeSymbol: modeSymbol(card.mode),
+                appCount: card.appGroups.count,
+                colorScheme: colorScheme,
                 onBegin: onBeginStageDrag,
                 onEnd: onEndStageDrag
             )
         }
-        .dropDestination(for: String.self, action: { items, _ in
-            onDropStrings(items)
-        }, isTargeted: onTargetChanged)
+    }
+
+    private var insertionAlignment: Alignment {
+        guard let insertionEdge else { return .top }
+        if isHorizontal {
+            return insertionEdge == .leading ? .leading : .trailing
+        }
+        return insertionEdge == .leading ? .top : .bottom
     }
 
     private var modeMenu: some View {
@@ -1128,23 +1216,376 @@ private struct StageAppIconView: View {
 
 private struct StageCardDragPreview: View {
     let name: String
+    let isActive: Bool
+    let modeSymbol: String
+    let appCount: Int
+    let colorScheme: ColorScheme
     let onBegin: () -> UUID
     let onEnd: (UUID) -> Void
 
     @State private var dragToken: UUID?
 
     var body: some View {
-        Label(name, systemImage: "square.stack.3d.up")
-            .padding(6)
-            .onAppear {
-                dragToken = onBegin()
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+        let countText = "\(appCount)"
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold))
+                .foregroundStyle(accent)
+
+            Circle()
+                .fill(isActive ? accent : Color.clear)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isActive ? accent : ObsidianTheme.strongBorder(for: colorScheme),
+                            lineWidth: isActive ? 0 : 1.0
+                        )
+                )
+                .frame(width: 6, height: 6)
+
+            Text(name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Image(systemName: modeSymbol)
+                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .medium))
+                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+
+            Text(countText)
+                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(isActive ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.secondaryText(for: colorScheme))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    (isActive ? accent.opacity(0.18) : ObsidianTheme.wellBackground(for: colorScheme)),
+                    in: Capsule()
+                )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(width: 196)
+        .background(
+            ZStack {
+                shape.fill(ObsidianTheme.elevatedBackground(for: colorScheme).opacity(0.96))
+                shape.strokeBorder(accent.opacity(0.88), lineWidth: ObsidianTheme.activeBorderWidth)
             }
-            .onDisappear {
-                if let token = dragToken {
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.18),
+            radius: 10,
+            x: 0,
+            y: 4
+        )
+        .padding(4)
+        .onAppear {
+            dragToken = onBegin()
+        }
+        .onDisappear {
+            if let token = dragToken {
+                dragToken = nil
+                // Avoid ending stage drag when macOS tears down the offscreen drag-image snapshot view mid-drag.
+                if (NSEvent.pressedMouseButtons & 1) == 0 {
                     onEnd(token)
-                    dragToken = nil
                 }
             }
+        }
+    }
+}
+
+private struct StageInsertionIndicatorBar: View {
+    let isHorizontal: Bool
+    let edge: StagesBarInsertionEdge
+    let accent: Color
+
+    var body: some View {
+        let seamOffset = StagesBarStageReorderLogic.defaultCardSpacing * 0.5
+        if isHorizontal {
+            VStack(spacing: 0) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Capsule()
+                    .fill(accent)
+                    .frame(width: 2.5)
+                    .frame(maxHeight: .infinity)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+            }
+            .padding(.vertical, 4)
+            .shadow(color: accent.opacity(0.55), radius: 4, x: 0, y: 0)
+            .offset(x: edge == .leading ? -seamOffset : seamOffset)
+            .allowsHitTesting(false)
+        } else {
+            HStack(spacing: 0) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+                Capsule()
+                    .fill(accent)
+                    .frame(height: 2.5)
+                    .frame(maxWidth: .infinity)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6, height: 6)
+            }
+            .padding(.horizontal, 4)
+            .shadow(color: accent.opacity(0.55), radius: 4, x: 0, y: 0)
+            .offset(y: edge == .leading ? -seamOffset : seamOffset)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct StageCardSizePreferenceKey: PreferenceKey {
+    static let defaultValue: [StageID: CGSize] = [:]
+
+    static func reduce(value: inout [StageID: CGSize], nextValue: () -> [StageID: CGSize]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private func loadStagesBarWireString(
+    from info: DropInfo,
+    onResolved: @escaping @MainActor (String) -> Void
+) -> Bool {
+    let providers = info.itemProviders(for: [.utf8PlainText, .plainText])
+    guard let provider = providers.first(where: {
+        $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+            || $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+    }) else {
+        return false
+    }
+    let typeID = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+        ? UTType.utf8PlainText.identifier
+        : UTType.plainText.identifier
+    provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+        guard let data, let text = String(data: data, encoding: .utf8) else { return }
+        Task { @MainActor in
+            onResolved(text)
+        }
+    }
+    return true
+}
+
+@MainActor
+private struct StageCardDropDelegate: DropDelegate {
+    let targetStageID: StageID
+    let isHorizontal: Bool
+    let targetExtent: CGFloat
+    let sourceExtent: CGFloat?
+    let viewModel: StagesBarViewModel
+    let reduceMotion: Bool
+    @Binding var targetedStageID: StageID?
+
+    func validateDrop(info: DropInfo) -> Bool {
+        viewModel.isDraggingStage
+            || viewModel.isDraggingWindow
+            || info.hasItemsConforming(to: [.utf8PlainText, .plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        handleHover(info: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        handleHover(info: info)
+        if viewModel.isDraggingStage {
+            return DropProposal(operation: .move)
+        }
+        let optionShare = NSEvent.modifierFlags.contains(.option)
+        return DropProposal(operation: optionShare ? .copy : .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if viewModel.isDraggingStage {
+            withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
+                viewModel.clearStageReorderEdgeHint(for: targetStageID)
+            }
+        } else if targetedStageID == targetStageID {
+            targetedStageID = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        targetedStageID = nil
+        if viewModel.isDraggingStage {
+            withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)) {
+                _ = viewModel.commitStageReorderPreview(fallbackTargetID: targetStageID)
+            }
+            return true
+        }
+        let optionShare = NSEvent.modifierFlags.contains(.option)
+        if let windowPayload = viewModel.draggingWindowPayload {
+            Task { @MainActor in
+                _ = await viewModel.handleDrop(windowPayload, ontoStage: targetStageID, optionShare: optionShare)
+            }
+            return true
+        }
+        let vm = viewModel
+        let target = targetStageID
+        let reduced = reduceMotion
+        let accepted = loadStagesBarWireString(from: info) { raw in
+            if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
+                Task { @MainActor in
+                    _ = await vm.handleDrop(windowPayload, ontoStage: target, optionShare: optionShare)
+                }
+                return
+            }
+            if let stagePayload = try? StagesBarStageReorderPayload.fromWireString(raw) {
+                withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduced)) {
+                    _ = vm.commitStageReorderPreview(
+                        draggedStageID: stagePayload.stageID,
+                        fallbackTargetID: target
+                    )
+                }
+                return
+            }
+            vm.endWindowDrag(token: nil)
+            vm.endStageDrag(token: nil)
+        }
+        if !accepted {
+            viewModel.endWindowDrag(token: nil)
+            viewModel.endStageDrag(token: nil)
+        }
+        return accepted
+    }
+
+    private func handleHover(info: DropInfo) {
+        if viewModel.isDraggingStage {
+            if targetedStageID != nil {
+                targetedStageID = nil
+            }
+            let axisPos = isHorizontal ? info.location.x : info.location.y
+            withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)) {
+                _ = viewModel.updateStageReorderHover(
+                    targetStageID: targetStageID,
+                    axisPosition: axisPos,
+                    targetExtent: targetExtent,
+                    sourceExtent: sourceExtent
+                )
+            }
+        } else if targetedStageID != targetStageID {
+            targetedStageID = targetStageID
+        }
+    }
+}
+
+@MainActor
+private struct StageStackGapDropDelegate: DropDelegate {
+    let viewModel: StagesBarViewModel
+    let reduceMotion: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        viewModel.isDraggingStage
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        viewModel.isDraggingStage ? DropProposal(operation: .move) : nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard viewModel.isDraggingStage else { return false }
+        withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)) {
+            _ = viewModel.commitStageReorderPreview(fallbackTargetID: nil)
+        }
+        return true
+    }
+}
+
+@MainActor
+private struct NewStageCardDropDelegate: DropDelegate {
+    let viewModel: StagesBarViewModel
+    let reduceMotion: Bool
+    @Binding var isNewStageDropTargeted: Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        viewModel.isDraggingStage
+            || viewModel.isDraggingWindow
+            || info.hasItemsConforming(to: [.utf8PlainText, .plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        handleHover()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        handleHover()
+        if viewModel.isDraggingStage {
+            return DropProposal(operation: .move)
+        }
+        let optionShare = NSEvent.modifierFlags.contains(.option)
+        return DropProposal(operation: optionShare ? .copy : .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if isNewStageDropTargeted {
+            isNewStageDropTargeted = false
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isNewStageDropTargeted = false
+        if viewModel.isDraggingStage {
+            withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)) {
+                _ = viewModel.previewMoveDraggedStageToEnd()
+                _ = viewModel.commitStageReorderPreview(fallbackTargetID: nil)
+            }
+            return true
+        }
+        let optionShare = NSEvent.modifierFlags.contains(.option)
+        if let windowPayload = viewModel.draggingWindowPayload {
+            let vm = viewModel
+            Task { @MainActor in
+                if let created = await vm.createStage(switchToNewStage: false) {
+                    _ = await vm.handleDrop(windowPayload, ontoStage: created.id, optionShare: optionShare)
+                    await vm.switchToStage(created.id)
+                } else {
+                    vm.endWindowDrag(token: nil)
+                }
+            }
+            return true
+        }
+        let vm = viewModel
+        let accepted = loadStagesBarWireString(from: info) { raw in
+            if let windowPayload = try? StagesBarDragPayload.fromWireString(raw) {
+                Task { @MainActor in
+                    if let created = await vm.createStage(switchToNewStage: false) {
+                        _ = await vm.handleDrop(windowPayload, ontoStage: created.id, optionShare: optionShare)
+                        await vm.switchToStage(created.id)
+                    } else {
+                        vm.endWindowDrag(token: nil)
+                    }
+                }
+                return
+            }
+            vm.endWindowDrag(token: nil)
+            vm.endStageDrag(token: nil)
+        }
+        if !accepted {
+            viewModel.endWindowDrag(token: nil)
+        }
+        return accepted
+    }
+
+    private func handleHover() {
+        if viewModel.isDraggingStage {
+            if isNewStageDropTargeted {
+                isNewStageDropTargeted = false
+            }
+            withAnimation(ObsidianTheme.reorderAnimation(reduceMotion: reduceMotion)) {
+                _ = viewModel.previewMoveDraggedStageToEnd()
+            }
+        } else if !isNewStageDropTargeted {
+            isNewStageDropTargeted = true
+        }
     }
 }
 
@@ -1163,8 +1604,10 @@ private struct WindowChipDragPreview: View {
             }
             .onDisappear {
                 if let token = dragToken {
-                    onEnd(token)
                     dragToken = nil
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        onEnd(token)
+                    }
                 }
             }
     }

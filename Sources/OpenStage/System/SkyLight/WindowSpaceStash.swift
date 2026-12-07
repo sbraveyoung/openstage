@@ -162,10 +162,40 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             let timestamp = now()
             let initialPlan = StashDegradationPolicy.plan(for: spaceBridge.capabilities)
 
+            let shouldQueryAlpha = initialPlan.method != .miniaturizeHide && spaceBridge.capabilities.windowAlpha
+            var cachedDisplays: [ManagedDisplaySpacesSnapshot]?
+            var fallbackSpaceByDisplayUUID: [String: CGSSpaceID] = [:]
+            var fallbackSpaceNilChecked = Set<String>()
+
             let snapshotRecords: [StashedWindowRecord] = requests.map { req in
-                let originalSpaceID = spaceBridge.spacesForWindows([req.windowID], mask: .userAndManaged).first
-                    ?? spaceBridge.activeUserSpaceID(forDisplayUUID: req.displayUUID)
-                let rawAlpha = spaceBridge.getWindowAlpha(for: req.windowID) ?? 1.0
+                let originalSpaceID: CGSSpaceID?
+                if let directSpace = spaceBridge.spacesForWindows([req.windowID], mask: .userAndManaged).first {
+                    originalSpaceID = directSpace
+                } else {
+                    let cacheKey = req.displayUUID ?? ""
+                    if let cached = fallbackSpaceByDisplayUUID[cacheKey] {
+                        originalSpaceID = cached
+                    } else if fallbackSpaceNilChecked.contains(cacheKey) {
+                        originalSpaceID = nil
+                    } else {
+                        let displays = cachedDisplays ?? {
+                            let fetched = spaceBridge.managedDisplaySpaces()
+                            cachedDisplays = fetched
+                            return fetched
+                        }()
+                        let resolved = WindowSpaceBridge.resolveActiveUserSpaceID(
+                            forDisplayUUID: req.displayUUID,
+                            in: displays
+                        )
+                        if let resolved {
+                            fallbackSpaceByDisplayUUID[cacheKey] = resolved
+                        } else {
+                            fallbackSpaceNilChecked.insert(cacheKey)
+                        }
+                        originalSpaceID = resolved
+                    }
+                }
+                let rawAlpha = shouldQueryAlpha ? (spaceBridge.getWindowAlpha(for: req.windowID) ?? 1.0) : 1.0
                 let safeAlpha: Float = rawAlpha > 0.01 ? rawAlpha : 1.0
                 let frame = req.originalFrame ?? frameParker?.readFrame(of: req.windowID)
 
@@ -223,8 +253,22 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
         _ windowIDs: [WindowID],
         fallbackTargetSpaceID: CGSSpaceID? = nil
     ) throws -> RestoreExecutionResult {
+        try restoreWindows(
+            windowIDs,
+            fallbackTargetSpaceID: fallbackTargetSpaceID,
+            keepHiddenInactiveTabWindowIDs: []
+        ).result
+    }
+
+    /// Restores stashed windows, optionally handing already process-hidden inactive TabStack windows
+    /// (`keepHiddenInactiveTabWindowIDs`) directly back to TabStack tracking without waking their process.
+    public func restoreWindows(
+        _ windowIDs: [WindowID],
+        fallbackTargetSpaceID: CGSSpaceID? = nil,
+        keepHiddenInactiveTabWindowIDs: Set<WindowID>
+    ) throws -> (result: RestoreExecutionResult, handedOffHiddenWindowIDs: Set<WindowID>, handedOffHiddenPIDs: Set<pid_t>) {
         guard !windowIDs.isEmpty else {
-            return RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: [])
+            return (RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: []), [], [])
         }
 
         return try Signpost.measure(.stageSwitch, name: "RestoreWindows") {
@@ -235,15 +279,26 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
 
             let targetEntries = windowIDs.compactMap { entriesByID[$0] }
             guard !targetEntries.isEmpty else {
-                return RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: [])
+                return (RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: []), [], [])
             }
 
             var restored: [WindowID] = []
             var failed: [WindowID] = []
+            var handedOffHiddenWindowIDs = Set<WindowID>()
+            var handedOffHiddenPIDs = Set<pid_t>()
 
             spaceBridge.withCompositorFrozen {
                 let displays = spaceBridge.managedDisplaySpaces()
                 for entry in targetEntries {
+                    if keepHiddenInactiveTabWindowIDs.contains(entry.windowID),
+                       entry.stashMethod == .miniaturizeHide,
+                       let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
+                       let releasedPID = liveVisibility.releaseAppHiddenWindowWithoutUnhiding(windowID: entry.windowID) {
+                        restored.append(entry.windowID)
+                        handedOffHiddenWindowIDs.insert(entry.windowID)
+                        handedOffHiddenPIDs.insert(releasedPID)
+                        continue
+                    }
                     let targetSpace = Self.resolveTargetUserSpace(
                         for: entry,
                         displays: displays,
@@ -266,7 +321,11 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 }
             }
 
-            return RestoreExecutionResult(restoredWindowIDs: restored, failedWindowIDs: failed)
+            return (
+                RestoreExecutionResult(restoredWindowIDs: restored, failedWindowIDs: failed),
+                handedOffHiddenWindowIDs,
+                handedOffHiddenPIDs
+            )
         }
     }
 

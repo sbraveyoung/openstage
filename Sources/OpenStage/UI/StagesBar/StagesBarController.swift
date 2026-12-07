@@ -286,10 +286,23 @@ public final class StagesBarViewModel {
     public internal(set) var isHorizontal: Bool = false
     public internal(set) var isDraggingWindow: Bool = false
     public internal(set) var isDraggingStage: Bool = false
+    public internal(set) var draggingStageID: StageID?
+    public internal(set) var previewStageOrder: [StageID]?
+    public internal(set) var reorderEdgeHint: StagesBarReorderEdgeHint?
     public internal(set) var isOptionDragModifierActive: Bool = false
     public internal(set) var externalDropTargetedStageID: StageID?
     public internal(set) var isInlineRenameActive: Bool = false
     public internal(set) var previewStyle: StagesBarPreviewStyle = .list
+
+    /// Live-ordered cards rendered by `StagesBarView`, reflecting in-flight stage drag preview order.
+    public var displayedCards: [StageCardViewModel] {
+        StagesBarStageReorderLogic.orderedCards(cards, previewOrder: previewStageOrder)
+    }
+
+    /// Synchronously exposes the active in-app window drag payload so `DropDelegate.performDrop` avoids async lag.
+    public var draggingWindowPayload: StagesBarDragPayload? {
+        controller?.draggingPayload
+    }
 
     public var hasActiveMarkedText: Bool {
         controller?.hasActiveMarkedText ?? false
@@ -409,12 +422,49 @@ public final class StagesBarViewModel {
     }
 
     @discardableResult
-    public func beginStageDrag() -> UUID {
-        controller?.beginStageDrag() ?? UUID()
+    public func beginStageDrag(stageID: StageID? = nil) -> UUID {
+        controller?.beginStageDrag(stageID: stageID) ?? UUID()
     }
 
     public func endStageDrag(token: UUID? = nil) {
         controller?.endStageDrag(token: token)
+    }
+
+    @discardableResult
+    public func updateStageReorderHover(
+        targetStageID: StageID,
+        axisPosition: CGFloat,
+        targetExtent: CGFloat,
+        sourceExtent: CGFloat? = nil,
+        spacing: CGFloat = StagesBarStageReorderLogic.defaultCardSpacing
+    ) -> Bool {
+        controller?.updateStageReorderHover(
+            targetStageID: targetStageID,
+            axisPosition: axisPosition,
+            targetExtent: targetExtent,
+            sourceExtent: sourceExtent,
+            spacing: spacing
+        ) ?? false
+    }
+
+    public func clearStageReorderEdgeHint(for targetStageID: StageID? = nil) {
+        controller?.clearStageReorderEdgeHint(for: targetStageID)
+    }
+
+    @discardableResult
+    public func previewMoveDraggedStageToEnd() -> Bool {
+        controller?.previewMoveDraggedStageToEnd() ?? false
+    }
+
+    @discardableResult
+    public func commitStageReorderPreview(
+        draggedStageID: StageID? = nil,
+        fallbackTargetID: StageID? = nil
+    ) -> Bool {
+        controller?.commitStageReorderPreview(
+            draggedStageID: draggedStageID,
+            fallbackTargetID: fallbackTargetID
+        ) ?? false
     }
 
     @discardableResult
@@ -454,6 +504,23 @@ public final class StagesBarController {
             viewModel.isDraggingStage = isDraggingStage
         }
     }
+    public private(set) var draggingStageID: StageID? {
+        didSet {
+            viewModel.draggingStageID = draggingStageID
+        }
+    }
+    public private(set) var previewStageOrder: [StageID]? {
+        didSet {
+            viewModel.previewStageOrder = previewStageOrder
+        }
+    }
+    public private(set) var reorderEdgeHint: StagesBarReorderEdgeHint? {
+        didSet {
+            viewModel.reorderEdgeHint = reorderEdgeHint
+        }
+    }
+    @ObservationIgnored
+    private var didEvaluateHoverDuringStageDrag: Bool = false
     public private(set) var isOptionDragModifierActive: Bool = false {
         didSet {
             viewModel.isOptionDragModifierActive = isOptionDragModifierActive
@@ -968,10 +1035,14 @@ public final class StagesBarController {
     }
 
     @discardableResult
-    public func beginStageDrag() -> UUID {
+    public func beginStageDrag(stageID: StageID? = nil) -> UUID {
         let token = UUID()
         activeStageDragID = token
         isDraggingStage = true
+        draggingStageID = stageID
+        previewStageOrder = stageID != nil ? cards.map(\.id) : nil
+        reorderEdgeHint = nil
+        didEvaluateHoverDuringStageDrag = false
         sawMouseButtonDownDuringStageDrag = isPrimaryMouseButtonDown?() ?? false
         resources.setHideTask(nil)
         if case let .hideScheduled(displayID) = visibilityState {
@@ -987,9 +1058,110 @@ public final class StagesBarController {
         }
         activeStageDragID = nil
         isDraggingStage = false
+        draggingStageID = nil
+        previewStageOrder = nil
+        reorderEdgeHint = nil
+        didEvaluateHoverDuringStageDrag = false
         sawMouseButtonDownDuringStageDrag = false
         let removed = resources.clearStageDragMonitors()
         Self.removeDragMonitors(removed)
+    }
+
+    @discardableResult
+    public func updateStageReorderHover(
+        targetStageID: StageID,
+        axisPosition: CGFloat,
+        targetExtent: CGFloat,
+        sourceExtent: CGFloat? = nil,
+        spacing: CGFloat = StagesBarStageReorderLogic.defaultCardSpacing
+    ) -> Bool {
+        guard isDraggingStage, let draggedID = draggingStageID else { return false }
+        didEvaluateHoverDuringStageDrag = true
+        if draggedID == targetStageID {
+            if reorderEdgeHint != nil {
+                reorderEdgeHint = nil
+            }
+            return false
+        }
+        let currentOrder = previewStageOrder ?? cards.map(\.id)
+        let evaluation = StagesBarStageReorderLogic.evaluateHover(
+            currentOrder: currentOrder,
+            draggedID: draggedID,
+            targetID: targetStageID,
+            axisPosition: axisPosition,
+            targetExtent: targetExtent,
+            sourceExtent: sourceExtent,
+            spacing: spacing
+        )
+        if let updatedOrder = evaluation.updatedOrder {
+            previewStageOrder = updatedOrder
+            reorderEdgeHint = nil
+            if orderPanelsOnScreen {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+            return true
+        }
+        let nextHint = evaluation.edgeHint.map { StagesBarReorderEdgeHint(stageID: targetStageID, edge: $0) }
+        if reorderEdgeHint != nextHint {
+            reorderEdgeHint = nextHint
+        }
+        return false
+    }
+
+    public func clearStageReorderEdgeHint(for targetStageID: StageID? = nil) {
+        guard let current = reorderEdgeHint else { return }
+        if targetStageID == nil || current.stageID == targetStageID {
+            reorderEdgeHint = nil
+        }
+    }
+
+    @discardableResult
+    public func previewMoveDraggedStageToEnd() -> Bool {
+        guard isDraggingStage, let draggedID = draggingStageID else { return false }
+        didEvaluateHoverDuringStageDrag = true
+        let currentOrder = previewStageOrder ?? cards.map(\.id)
+        guard let updatedOrder = StagesBarStageReorderLogic.moveToEnd(
+            currentOrder: currentOrder,
+            draggedID: draggedID
+        ) else {
+            reorderEdgeHint = nil
+            return false
+        }
+        previewStageOrder = updatedOrder
+        reorderEdgeHint = nil
+        if orderPanelsOnScreen {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        return true
+    }
+
+    @discardableResult
+    public func commitStageReorderPreview(
+        draggedStageID: StageID? = nil,
+        fallbackTargetID: StageID? = nil
+    ) -> Bool {
+        defer { endStageDrag() }
+        guard let sourceID = draggedStageID ?? draggingStageID else { return false }
+        let canonicalOrder = stageManager.stages.map(\.id)
+        guard let targetOrder = StagesBarStageReorderLogic.resolvedCommitOrder(
+            canonicalOrder: canonicalOrder,
+            previewOrder: previewStageOrder,
+            draggedID: sourceID,
+            fallbackTargetID: fallbackTargetID,
+            allowFallback: !didEvaluateHoverDuringStageDrag
+        ) else {
+            return false
+        }
+        do {
+            try stageManager.reorderStages(targetOrder)
+            rebuildCards()
+            return true
+        } catch {
+            OpenStageLog.ui.warning(
+                "StagesBar commitStageReorderPreview(\(sourceID.rawValue.uuidString)) failed: \(error.localizedDescription)"
+            )
+            return false
+        }
     }
 
     @discardableResult
@@ -1663,9 +1835,20 @@ public final class StagesBarController {
         guard orderPanelsOnScreen else { return }
 
         var newMonitors: [Any] = []
-        if let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown], handler: { [weak self] event in
-            if event.type == .leftMouseUp || (event.type == .keyDown && event.keyCode == 53) {
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .mouseMoved, .keyDown], handler: { [weak self] event in
+            if event.type == .keyDown && event.keyCode == 53 {
                 Task { @MainActor [weak self] in
+                    self?.endStageDrag(token: token)
+                }
+            } else if event.type == .leftMouseUp {
+                // Allow DropDelegate.performDrop to commit previewStageOrder synchronously before cleanup.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    self?.endStageDrag(token: token)
+                }
+            } else if event.type == .mouseMoved && (NSEvent.pressedMouseButtons & 1) == 0 {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(80))
                     self?.endStageDrag(token: token)
                 }
             }
@@ -1674,9 +1857,17 @@ public final class StagesBarController {
             newMonitors.append(local)
         }
 
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp], handler: { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.endStageDrag(token: token)
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .mouseMoved], handler: { [weak self] event in
+            if event.type == .leftMouseUp {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    self?.endStageDrag(token: token)
+                }
+            } else if event.type == .mouseMoved && (NSEvent.pressedMouseButtons & 1) == 0 {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(80))
+                    self?.endStageDrag(token: token)
+                }
             }
         }) {
             newMonitors.append(global)

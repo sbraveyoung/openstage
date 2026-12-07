@@ -34,6 +34,10 @@ public enum ObsidianTheme: Sendable {
         reduceMotion ? nil : .easeOut(duration: fastDuration)
     }
 
+    public static func reorderAnimation(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.14)
+    }
+
     // MARK: - Surface Palette Tokens
 
     public static func panelBackground(for scheme: ColorScheme, opacity: Double? = nil) -> Color {

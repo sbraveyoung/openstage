@@ -270,8 +270,9 @@ public enum L10n: Sendable {
         language: AppLanguage? = nil
     ) -> String {
         let isLegacyBentoTrio = (id == TabbedLayoutPresetStore.bentoTrioPresetID && fallbackName == "Bento Trio (1+2)")
+        let isLegacyFocusSidebar = (id == TabbedLayoutPresetStore.focusSidebarPresetID && fallbackName == "Main + Sidebar (65/35)")
         if let spec = builtInPresetLocalizationSpecs[id],
-           fallbackName.isEmpty || fallbackName == spec.defaultName || isLegacyBentoTrio {
+           fallbackName.isEmpty || fallbackName == spec.defaultName || isLegacyBentoTrio || isLegacyFocusSidebar {
             return string(spec.key, language: language, fallback: spec.defaultName)
         }
         return fallbackName

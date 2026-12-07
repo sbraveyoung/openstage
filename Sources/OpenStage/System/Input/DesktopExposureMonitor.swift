@@ -26,17 +26,35 @@ public protocol DesktopExposureSampling: Sendable {
     func sampleExposureState() -> DesktopExposureState
 }
 
-/// Live `CGWindowListCopyWindowInfo` sampler detecting Dock Mission Control, App Exposé, and Show Desktop overlays
-/// without requiring AX calls on the main thread (Red Line 1) or Screen Recording TCC.
+/// Live `CGWindowListCopyWindowInfo` sampler detecting Dock (macOS 14–26) and WindowManager (macOS 27+)
+/// Mission Control, App Exposé, and Show Desktop overlays without requiring AX calls on the main thread
+/// (Red Line 1) or Screen Recording TCC.
 public final class LiveDesktopExposureSampler: DesktopExposureSampling, @unchecked Sendable {
-    private let baselineLock: OSAllocatedUnfairLock<Set<CGWindowID>>
+    private static let dockBundleIdentifier = "com.apple.dock"
+    private static let windowManagerBundleIdentifier = "com.apple.WindowManager"
 
-    public init(persistentDockSurfaceIDs: Set<CGWindowID>? = nil) {
+    private let baselineLock: OSAllocatedUnfairLock<Set<CGWindowID>>
+    private let dockPIDsProvider: @Sendable () -> Set<pid_t>
+    private let windowManagerPIDsProvider: @Sendable () -> Set<pid_t>
+
+    public init(
+        persistentDockSurfaceIDs: Set<CGWindowID>? = nil,
+        dockPIDsProvider: (@Sendable () -> Set<pid_t>)? = nil,
+        windowManagerPIDsProvider: (@Sendable () -> Set<pid_t>)? = nil
+    ) {
+        let resolvedDockPIDsProvider: @Sendable () -> Set<pid_t> = dockPIDsProvider ?? {
+            LiveDesktopExposureSampler.liveProcessIDs(bundleIdentifier: LiveDesktopExposureSampler.dockBundleIdentifier)
+        }
+        let resolvedWMPIDsProvider: @Sendable () -> Set<pid_t> = windowManagerPIDsProvider ?? {
+            LiveDesktopExposureSampler.liveProcessIDs(bundleIdentifier: LiveDesktopExposureSampler.windowManagerBundleIdentifier)
+        }
+        self.dockPIDsProvider = resolvedDockPIDsProvider
+        self.windowManagerPIDsProvider = resolvedWMPIDsProvider
         let initialBaseline: Set<CGWindowID>
         if let persistentDockSurfaceIDs {
             initialBaseline = persistentDockSurfaceIDs
-        } else if let windowInfo = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-            initialBaseline = Self.extractPersistentDockSurfaceIDs(from: windowInfo)
+        } else if let windowInfo = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
+            initialBaseline = Self.extractPersistentDockSurfaceIDs(from: windowInfo, dockPIDs: resolvedDockPIDsProvider())
         } else {
             initialBaseline = []
         }
@@ -48,26 +66,35 @@ public final class LiveDesktopExposureSampler: DesktopExposureSampling, @uncheck
     }
 
     public func refreshPersistentDockBaseline() {
-        guard let windowInfo = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        guard let windowInfo = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return
         }
-        let ids = Self.extractPersistentDockSurfaceIDs(from: windowInfo)
+        let ids = Self.extractPersistentDockSurfaceIDs(from: windowInfo, dockPIDs: dockPIDsProvider())
         baselineLock.withLock { $0.formUnion(ids) }
     }
 
-    public static func extractPersistentDockSurfaceIDs(from windowList: [[String: Any]]) -> Set<CGWindowID> {
+    public static func extractPersistentDockSurfaceIDs(
+        from windowList: [[String: Any]],
+        dockPIDs: Set<pid_t> = []
+    ) -> Set<CGWindowID> {
         var ids: Set<CGWindowID> = []
         for entry in windowList {
-            guard let owner = entry[kCGWindowOwnerName as String] as? String,
-                  owner == "Dock",
+            guard isDockWindowEntry(entry, dockPIDs: dockPIDs),
                   let rawID = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
                 continue
             }
             let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue
                 ?? (entry[kCGWindowLayer as String] as? Int)
                 ?? 0
-            let name = (entry[kCGWindowName as String] as? String ?? "").lowercased()
-            if layer <= 0 || name.contains("wallpaper") || name.contains("desktop picture") || name == "dock" {
+            let name = (entry[kCGWindowName as String] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if layer <= 0
+                || name.contains("wallpaper")
+                || name.contains("desktop picture")
+                || name.contains("壁纸")
+                || name == "dock"
+                || name == "程序坞" {
                 ids.insert(rawID)
             }
         }
@@ -83,21 +110,29 @@ public final class LiveDesktopExposureSampler: DesktopExposureSampling, @uncheck
         return Self.classifyWindowList(
             windowInfo,
             screenBounds: screens,
-            persistentDockSurfaceIDs: baseline
+            persistentDockSurfaceIDs: baseline,
+            dockPIDs: dockPIDsProvider(),
+            windowManagerPIDs: windowManagerPIDsProvider()
         )
     }
 
     public static func classifyWindowList(
         _ windowList: [[String: Any]],
         screenBounds: [CGRect],
-        persistentDockSurfaceIDs: Set<CGWindowID> = []
+        persistentDockSurfaceIDs: Set<CGWindowID> = [],
+        dockPIDs: Set<pid_t> = [],
+        windowManagerPIDs: Set<pid_t> = []
     ) -> DesktopExposureState {
         let fallbackBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let activeScreens = screenBounds.isEmpty ? [fallbackBounds] : screenBounds
 
+        var matchedMissionControl = false
+        var sawWindowManagerExposeShield = false
+
         for entry in windowList {
-            guard let owner = entry[kCGWindowOwnerName as String] as? String,
-                  owner == "Dock" else {
+            let isDock = isDockWindowEntry(entry, dockPIDs: dockPIDs)
+            let isWindowManager = !isDock && isWindowManagerWindowEntry(entry, windowManagerPIDs: windowManagerPIDs)
+            guard isDock || isWindowManager else {
                 continue
             }
 
@@ -116,14 +151,19 @@ public final class LiveDesktopExposureSampler: DesktopExposureSampling, @uncheck
             let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue
                 ?? (entry[kCGWindowLayer as String] as? Int)
                 ?? 0
-            // macOS Dock owns full-screen wallpaper/desktop picture surfaces on layer <= 0.
-            // Mission Control, App Exposé, and Show Desktop always reside on elevated exposure layers (> 0).
+            // Wallpaper, desktop picture, and fullscreen backdrop surfaces reside on layer <= 0.
+            // Mission Control, App Exposé, and Show Desktop reside on elevated layers (> 0).
             guard layer > 0 else {
                 continue
             }
 
-            let name = (entry[kCGWindowName as String] as? String ?? "").lowercased()
-            if name.contains("wallpaper") || name.contains("desktop picture") {
+            let name = (entry[kCGWindowName as String] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if name.contains("wallpaper")
+                || name.contains("desktop picture")
+                || name.contains("fullscreen backdrop")
+                || name.contains("壁纸") {
                 continue
             }
 
@@ -137,28 +177,91 @@ public final class LiveDesktopExposureSampler: DesktopExposureSampling, @uncheck
                 windowRect.width >= screen.width * 0.80 && windowRect.height >= screen.height * 0.80
             }
 
-            let isExposureLayer = [17, 18, 19, 20, 21, 101].contains(layer)
-            guard isExposureLayer else {
-                continue
-            }
+            if isDock {
+                // Unconditionally exclude the standard Dock bar window (which spans full screen at layer 20 when autohide=1).
+                if layer <= 20 && (name == "dock" || name == "程序坞") {
+                    continue
+                }
 
-            // Exclude the standard Dock bar window when it sits on normal/dock layer without full-screen coverage.
-            if !coversMajorScreenArea && (name == "dock" || name.isEmpty) && layer <= 20 {
-                continue
-            }
+                let isExposureLayer = [17, 18, 19, 20, 21, 101].contains(layer)
+                guard isExposureLayer else {
+                    continue
+                }
 
-            if name.contains("show desktop") || layer == 21 {
-                return .showDesktop
-            }
-            if name.contains("application windows") || name.contains("expose") {
-                return .applicationWindows
-            }
-            if coversMajorScreenArea || layer == 18 || layer == 101 || name.contains("mission control") {
-                return .missionControl
+                if !coversMajorScreenArea && name.isEmpty && layer <= 20 {
+                    continue
+                }
+
+                if name.contains("show desktop") || name.contains("显示桌面") || layer == 21 {
+                    return .showDesktop
+                }
+                if name.contains("application windows") || name.contains("应用程序窗口") || name.contains("expose") {
+                    return .applicationWindows
+                }
+                if coversMajorScreenArea
+                    || layer == 18
+                    || layer == 101
+                    || name.contains("mission control")
+                    || name.contains("调度中心") {
+                    matchedMissionControl = true
+                }
+            } else {
+                // macOS 27+ moves Mission Control / Exposé overlay windows into com.apple.WindowManager
+                // (observed live: ExposeShieldWindow at layer 19 full-screen, Spaces Bar at layer 14).
+                if name.contains("show desktop") || name.contains("显示桌面") {
+                    return .showDesktop
+                }
+                if name.contains("application windows")
+                    || name.contains("应用程序窗口")
+                    || name.contains("app expose") {
+                    return .applicationWindows
+                }
+                if layer >= 10 && (
+                    name == "spaces bar"
+                        || name == "空间栏"
+                        || name.contains("mission control")
+                        || name.contains("调度中心")
+                ) {
+                    matchedMissionControl = true
+                } else if layer >= 17 && coversMajorScreenArea && name.contains("exposeshield") {
+                    sawWindowManagerExposeShield = true
+                }
             }
         }
 
+        if matchedMissionControl || sawWindowManagerExposeShield {
+            return .missionControl
+        }
         return .none
+    }
+
+    private static func isDockWindowEntry(_ entry: [String: Any], dockPIDs: Set<pid_t>) -> Bool {
+        if !dockPIDs.isEmpty,
+           let rawPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+           rawPID > 0 {
+            return dockPIDs.contains(rawPID)
+        }
+        guard let owner = entry[kCGWindowOwnerName as String] as? String else {
+            return false
+        }
+        return owner == "Dock" || owner == "程序坞"
+    }
+
+    private static func isWindowManagerWindowEntry(_ entry: [String: Any], windowManagerPIDs: Set<pid_t>) -> Bool {
+        if !windowManagerPIDs.isEmpty,
+           let rawPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+           rawPID > 0 {
+            return windowManagerPIDs.contains(rawPID)
+        }
+        guard let owner = entry[kCGWindowOwnerName as String] as? String else {
+            return false
+        }
+        return owner == "WindowManager" || owner == "窗口管理器"
+    }
+
+    private static func liveProcessIDs(bundleIdentifier: String) -> Set<pid_t> {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+        return Set(apps.map(\.processIdentifier).filter { $0 > 0 })
     }
 
     private static func activeDisplayBounds() -> [CGRect] {
@@ -184,7 +287,9 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         var dockState: DesktopExposureState = .none
         var spaceTransitionUntil: Date = .distantPast
         var lastPublishedActive: Bool = false
+        var lastPublishedState: DesktopExposureState = .none
         var observers: [UUID: @Sendable (Bool) -> Void] = [:]
+        var stateObservers: [UUID: @Sendable (DesktopExposureState) -> Void] = [:]
         var isMonitoring: Bool = false
         var isPausedForSleep: Bool = false
         var activePollIntervalMs: Int = 200
@@ -250,9 +355,19 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         return token
     }
 
+    @discardableResult
+    public func addStateObserver(_ observer: @escaping @Sendable (DesktopExposureState) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { state in
+            state.stateObservers[token] = observer
+        }
+        return token
+    }
+
     public func removeObserver(_ token: UUID) {
         lock.withLock { state in
             _ = state.observers.removeValue(forKey: token)
+            _ = state.stateObservers.removeValue(forKey: token)
         }
     }
 
@@ -362,6 +477,20 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         }
     }
 
+    private static func resolvedExposureState(
+        dockState: DesktopExposureState,
+        spaceTransitionUntil: Date,
+        currentDate: Date
+    ) -> DesktopExposureState {
+        if dockState != .none {
+            return dockState
+        }
+        if currentDate < spaceTransitionUntil {
+            return .nativeFullscreenTransition
+        }
+        return .none
+    }
+
     /// Evaluates current Dock overlay & Space settle state synchronously and notifies observers on transitions.
     @discardableResult
     public func evaluateNow() -> Bool {
@@ -371,9 +500,20 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         let sampled = sampler.sampleExposureState()
         let currentDate = now()
 
-        let (isActive, observersToNotify, reschedule): (Bool, [@Sendable (Bool) -> Void], (DispatchSourceTimer, Int)?) = lock.withLock { state in
+        let (isActive, resolvedState, observersToNotify, stateObserversToNotify, reschedule): (
+            Bool,
+            DesktopExposureState,
+            [@Sendable (Bool) -> Void],
+            [@Sendable (DesktopExposureState) -> Void],
+            (DispatchSourceTimer, Int)?
+        ) = lock.withLock { state in
             state.dockState = sampled
-            let active = state.dockState != .none || currentDate < state.spaceTransitionUntil
+            let resolved = Self.resolvedExposureState(
+                dockState: state.dockState,
+                spaceTransitionUntil: state.spaceTransitionUntil,
+                currentDate: currentDate
+            )
+            let active = (resolved != .none)
             var timerReschedule: (DispatchSourceTimer, Int)?
             if !state.isPausedForSleep, let timer = state.timer {
                 let desiredMs = active ? state.activePollIntervalMs : state.idlePollIntervalMs
@@ -382,11 +522,17 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
                     timerReschedule = (timer, desiredMs)
                 }
             }
+            var boolCallbacks: [@Sendable (Bool) -> Void] = []
             if active != state.lastPublishedActive {
                 state.lastPublishedActive = active
-                return (active, Array(state.observers.values), timerReschedule)
+                boolCallbacks = Array(state.observers.values)
             }
-            return (active, [], timerReschedule)
+            var stateCallbacks: [@Sendable (DesktopExposureState) -> Void] = []
+            if resolved != state.lastPublishedState {
+                state.lastPublishedState = resolved
+                stateCallbacks = Array(state.stateObservers.values)
+            }
+            return (active, resolved, boolCallbacks, stateCallbacks, timerReschedule)
         }
 
         if let (timer, intervalMs) = reschedule {
@@ -400,25 +546,45 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
         for observer in observersToNotify {
             observer(isActive)
         }
+        for observer in stateObserversToNotify {
+            observer(resolvedState)
+        }
         return isActive
     }
 
     /// Marks the start of a Space / native fullscreen transition settle window.
     public func notifyActiveSpaceDidChange() {
         let currentDate = now()
-        let (observersToNotify, reschedule): ([@Sendable (Bool) -> Void], (DispatchSourceTimer, Int)?) = lock.withLock { state in
+        let (isActive, resolvedState, observersToNotify, stateObserversToNotify, reschedule): (
+            Bool,
+            DesktopExposureState,
+            [@Sendable (Bool) -> Void],
+            [@Sendable (DesktopExposureState) -> Void],
+            (DispatchSourceTimer, Int)?
+        ) = lock.withLock { state in
             state.spaceTransitionUntil = currentDate.addingTimeInterval(spaceTransitionSettleDuration)
-            let active = state.dockState != .none || currentDate < state.spaceTransitionUntil
+            let resolved = Self.resolvedExposureState(
+                dockState: state.dockState,
+                spaceTransitionUntil: state.spaceTransitionUntil,
+                currentDate: currentDate
+            )
+            let active = (resolved != .none)
             var timerReschedule: (DispatchSourceTimer, Int)?
             if active, let timer = state.timer, state.currentTimerIntervalMs != state.activePollIntervalMs {
                 state.currentTimerIntervalMs = state.activePollIntervalMs
                 timerReschedule = (timer, state.activePollIntervalMs)
             }
+            var boolCallbacks: [@Sendable (Bool) -> Void] = []
             if active != state.lastPublishedActive {
                 state.lastPublishedActive = active
-                return (Array(state.observers.values), timerReschedule)
+                boolCallbacks = Array(state.observers.values)
             }
-            return ([], timerReschedule)
+            var stateCallbacks: [@Sendable (DesktopExposureState) -> Void] = []
+            if resolved != state.lastPublishedState {
+                state.lastPublishedState = resolved
+                stateCallbacks = Array(state.stateObservers.values)
+            }
+            return (active, resolved, boolCallbacks, stateCallbacks, timerReschedule)
         }
 
         if let (timer, intervalMs) = reschedule {
@@ -429,10 +595,11 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
             )
         }
 
-        if !observersToNotify.isEmpty {
-            for observer in observersToNotify {
-                observer(true)
-            }
+        for observer in observersToNotify {
+            observer(isActive)
+        }
+        for observer in stateObserversToNotify {
+            observer(resolvedState)
         }
     }
 }

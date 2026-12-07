@@ -127,7 +127,7 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
                 isLockedStructure: false,
                 rootNode: .split(
                     axis: .horizontal,
-                    ratio: 0.33,
+                    ratio: 1.0 / 3.0,
                     first: .pane(
                         id: UUID(uuidString: "21111111-1111-4111-8111-111111111108")!,
                         title: "Left",
@@ -310,14 +310,19 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
         switch outcome {
         case let .loaded(record):
             let loadedPresets = record.presets.map(BentoPreset.init(record:))
-            let merged = ensureBuiltInsPresent
-                ? Self.mergeMissingBuiltIns(into: loadedPresets)
-                : loadedPresets
+            let reconciled: (presets: [BentoPreset], didChange: Bool) = ensureBuiltInsPresent
+                ? Self.reconcileAndMergeBuiltIns(into: loadedPresets)
+                : (loadedPresets, false)
+            let merged = reconciled.presets
             let validIDs = Set(merged.map(\.id))
             let validAssignments = record.stagePresetAssignments.filter { validIDs.contains($0.value) }
+            let assignmentsChanged = validAssignments.count != record.stagePresetAssignments.count
             lock.withLock { state in
                 state.presets = merged
                 state.stagePresetAssignments = validAssignments
+            }
+            if reconciled.didChange || assignmentsChanged {
+                try? save()
             }
         case .missing:
             lock.withLock { state in
@@ -444,12 +449,200 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
         lock.withLock { $0.stagePresetAssignments }
     }
 
-    private static func mergeMissingBuiltIns(into presets: [BentoPreset]) -> [BentoPreset] {
-        let existingIDs = Set(presets.map(\.id))
-        var result = presets
+    public static func builtInPreset(id: UUID) -> BentoPreset? {
+        builtInPresets.first(where: { $0.id == id })
+    }
+
+    public static func hasCanonicalBuiltInTopology(_ preset: BentoPreset) -> Bool {
+        guard let canonical = builtInPreset(id: preset.id) else {
+            return false
+        }
+        return splitAxisTopologyMatches(preset.rootNode, canonical.rootNode)
+    }
+
+    public static func matchesCanonicalBuiltInGeometry(
+        _ preset: BentoPreset,
+        tolerance: Double = 0.002
+    ) -> Bool {
+        guard let canonical = builtInPreset(id: preset.id) else {
+            return false
+        }
+        return canvasBoundsMatches(preset.canvasBounds, canonical.canvasBounds, tolerance: tolerance)
+            && nodeGeometryMatches(preset.rootNode, canonical.rootNode, tolerance: tolerance)
+    }
+
+    public func resetBuiltInPreset(id: UUID, persist: Bool = true) throws {
+        guard let canonical = Self.builtInPreset(id: id) else {
+            throw TabbedLayoutPresetStoreError.presetNotFound(id)
+        }
+        lock.withLock { state in
+            if let index = state.presets.firstIndex(where: { $0.id == id }) {
+                let existing = state.presets[index]
+                var restored = canonical
+                restored.hotkey = existing.hotkey
+                restored.isLockedStructure = existing.isLockedStructure
+                restored.rootNode = Self.applyingPinnedBundleIDs(from: existing.rootNode, to: canonical.rootNode)
+                state.presets[index] = restored
+            } else {
+                state.presets.append(canonical)
+            }
+        }
+        if persist {
+            try save()
+        }
+    }
+
+    public func resetAllBuiltInPresets(persist: Bool = true) throws {
+        lock.withLock { state in
+            for canonical in Self.builtInPresets {
+                if let index = state.presets.firstIndex(where: { $0.id == canonical.id }) {
+                    let existing = state.presets[index]
+                    var restored = canonical
+                    restored.hotkey = existing.hotkey
+                    restored.isLockedStructure = existing.isLockedStructure
+                    restored.rootNode = Self.applyingPinnedBundleIDs(from: existing.rootNode, to: canonical.rootNode)
+                    state.presets[index] = restored
+                } else {
+                    state.presets.append(canonical)
+                }
+            }
+        }
+        if persist {
+            try save()
+        }
+    }
+
+    private static let legacyBuiltInNameRenames: [UUID: [String: String]] = [
+        bentoTrioPresetID: ["Bento Trio (1+2)": "Grid Trio (1+2)"],
+        focusSidebarPresetID: ["Main + Sidebar (65/35)": "Focus + Sidebar (65/35)"]
+    ]
+
+    private static func reconcileAndMergeBuiltIns(into presets: [BentoPreset]) -> (presets: [BentoPreset], didChange: Bool) {
+        var didChange = false
+        var result: [BentoPreset] = presets.map { preset in
+            guard preset.isBuiltIn || builtInPresetIDs.contains(preset.id) else {
+                return preset
+            }
+            var updated = preset
+            if builtInPresetIDs.contains(preset.id) && !updated.isBuiltIn {
+                updated.isBuiltIn = true
+                didChange = true
+            }
+            if let renames = legacyBuiltInNameRenames[preset.id],
+               let canonicalName = renames[preset.name] {
+                updated.name = canonicalName
+                didChange = true
+            }
+            if let canonical = builtInPreset(id: preset.id) {
+                if !splitAxisTopologyMatches(updated.rootNode, canonical.rootNode) {
+                    updated.rootNode = applyingPinnedBundleIDs(from: updated.rootNode, to: canonical.rootNode)
+                    updated.canvasBounds = canonical.canvasBounds
+                    didChange = true
+                } else if preset.id == threeColumnsPresetID,
+                          case let .split(rootID, .horizontal, rootRatio, first, .split(childID, .horizontal, childRatio, second, third)) = updated.rootNode,
+                          case .pane = first,
+                          case .pane = second,
+                          case .pane = third,
+                          abs(rootRatio - 0.33) < 0.002,
+                          abs(childRatio - 0.5) < 0.002 {
+                    updated.rootNode = .split(
+                        id: rootID,
+                        axis: .horizontal,
+                        ratio: 1.0 / 3.0,
+                        first: first,
+                        second: .split(id: childID, axis: .horizontal, ratio: childRatio, first: second, second: third)
+                    )
+                    didChange = true
+                }
+            }
+            return updated
+        }
+        let existingIDs = Set(result.map(\.id))
         for builtIn in builtInPresets where !existingIDs.contains(builtIn.id) {
             result.append(builtIn)
+            didChange = true
         }
-        return result
+        return (result, didChange)
+    }
+
+    private static func splitAxisTopologyMatches(_ lhs: BentoPresetNode, _ rhs: BentoPresetNode) -> Bool {
+        switch (lhs, rhs) {
+        case (.pane, .pane):
+            return true
+        case let (.split(_, axisL, _, firstL, secondL), .split(_, axisR, _, firstR, secondR)):
+            return axisL == axisR
+                && splitAxisTopologyMatches(firstL, firstR)
+                && splitAxisTopologyMatches(secondL, secondR)
+        default:
+            return false
+        }
+    }
+
+    private static func nodeGeometryMatches(
+        _ lhs: BentoPresetNode,
+        _ rhs: BentoPresetNode,
+        tolerance: Double
+    ) -> Bool {
+        switch (lhs, rhs) {
+        case (.pane, .pane):
+            return true
+        case let (.split(_, axisL, ratioL, firstL, secondL), .split(_, axisR, ratioR, firstR, secondR)):
+            return axisL == axisR
+                && abs(ratioL - ratioR) <= tolerance
+                && nodeGeometryMatches(firstL, firstR, tolerance: tolerance)
+                && nodeGeometryMatches(secondL, secondR, tolerance: tolerance)
+        default:
+            return false
+        }
+    }
+
+    private static func canvasBoundsMatches(
+        _ lhs: PersistedRect,
+        _ rhs: PersistedRect,
+        tolerance: Double
+    ) -> Bool {
+        abs(lhs.x - rhs.x) <= tolerance
+            && abs(lhs.y - rhs.y) <= tolerance
+            && abs(lhs.width - rhs.width) <= tolerance
+            && abs(lhs.height - rhs.height) <= tolerance
+    }
+
+    private static func applyingPinnedBundleIDs(
+        from source: BentoPresetNode,
+        to target: BentoPresetNode
+    ) -> BentoPresetNode {
+        let pinnedByID = Dictionary(
+            source.allPaneDescriptors().compactMap { desc -> (UUID, [String])? in
+                desc.pinnedBundleIDs.isEmpty ? nil : (desc.id, desc.pinnedBundleIDs)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard !pinnedByID.isEmpty else { return target }
+        return mapPanes(in: target) { id, title, existingPinned, activeTabIndex in
+            .pane(
+                id: id,
+                title: title,
+                pinnedBundleIDs: pinnedByID[id] ?? existingPinned,
+                activeTabIndex: activeTabIndex
+            )
+        }
+    }
+
+    private static func mapPanes(
+        in node: BentoPresetNode,
+        transform: (UUID, String?, [String], Int) -> BentoPresetNode
+    ) -> BentoPresetNode {
+        switch node {
+        case let .pane(id, title, pinnedBundleIDs, activeTabIndex):
+            return transform(id, title, pinnedBundleIDs, activeTabIndex)
+        case let .split(id, axis, ratio, first, second):
+            return .split(
+                id: id,
+                axis: axis,
+                ratio: ratio,
+                first: mapPanes(in: first, transform: transform),
+                second: mapPanes(in: second, transform: transform)
+            )
+        }
     }
 }

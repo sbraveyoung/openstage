@@ -83,6 +83,7 @@ extension AppContainer {
             self.autoRetileTask = nil
             self.lastRetileStructureSignature = nil
             self.presetPaneTabOverlayController.dismiss()
+            self.tabStackOverviewController.dismiss()
             self.bspResizeOverlayController.dismiss()
             self.bspResizeGhostOverlayController.dismiss()
             self.nativeTabGroupStripOverlayController.dismiss()
@@ -135,6 +136,12 @@ extension AppContainer {
         menuBarManager.onToggleStagesBar = { [weak self] in
             self?.pruneDeadStageWindows()
             self?.stagesBarController.toggle()
+        }
+        menuBarManager.onOpenTabStackOverview = { [weak self] in
+            self?.pruneDeadStageWindows()
+            self?.presentTabStackOverview(
+                openedByMissionControl: self?.desktopExposureMonitor.activeState == .missionControl
+            )
         }
         menuBarManager.onOpenSwitcher = { [weak self] in
             self?.pruneDeadStageWindows()
@@ -218,6 +225,7 @@ extension AppContainer {
             previousSettingsOnLanguageChanged?(language)
             guard let self else { return }
             self.syncPresetTabOverlayAppearance()
+            self.tabStackOverviewController.viewModel.language = language
             self.nativeTabGroupStripOverlayController.language = language
             self.refreshNativeTabGroupStrips()
             self.stagesBarController.rebuildCards()
@@ -228,6 +236,7 @@ extension AppContainer {
             previousOnboardingOnLanguageChanged?(language)
             guard let self else { return }
             self.syncPresetTabOverlayAppearance()
+            self.tabStackOverviewController.viewModel.language = language
             self.nativeTabGroupStripOverlayController.language = language
             self.refreshNativeTabGroupStrips()
             self.stagesBarController.rebuildCards()
@@ -315,6 +324,71 @@ extension AppContainer {
                 self?.resources.setStagesBarFlashTask(nil)
             }
         }
+        settingsCallbacks.onTabStackOverviewPreferencesChanged = { [weak self] in
+            guard let self else { return }
+            self.tabStackOverviewController.setPreferThumbnails(
+                self.preferencesStore.tabStackOverviewPreferThumbnails
+            )
+            if self.tabStackOverviewController.isShowing {
+                let snapshots = self.buildTabStackOverviewSnapshots()
+                self.tabStackOverviewController.show(
+                    snapshots: snapshots,
+                    preferredDisplayKey: self.tabStackOverviewController.viewModel.selectedDisplayKey,
+                    preferThumbnails: self.preferencesStore.tabStackOverviewPreferThumbnails,
+                    openedByMissionControl: self.tabStackOverviewController.openedByMissionControl
+                )
+            }
+        }
+        settingsCallbacks.onTabStackOverviewHotkeyChanged = { [weak self] combo in
+            self?.hotkeyRouter.syncTabStackOverviewHotkey(combo)
+        }
+        settingsCallbacks.onOpenTabStackOverview = { [weak self] in
+            self?.pruneDeadStageWindows()
+            self?.presentTabStackOverview(
+                openedByMissionControl: self?.desktopExposureMonitor.activeState == .missionControl
+            )
+        }
+
+        hotkeyRouter.setTabStackOverviewHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleTabStackOverview()
+            }
+        }
+        hotkeyRouter.syncTabStackOverviewHotkey(preferencesStore.tabStackOverviewHotkey)
+
+        tabStackOverviewController.onSelectWindow = { [weak self] windowID, paneID, stageID, displayKey, wasMissionControl in
+            Task { @MainActor [weak self] in
+                await self?.selectWindowFromTabStackOverview(
+                    windowID: windowID,
+                    paneID: paneID,
+                    stageID: stageID,
+                    displayKey: displayKey,
+                    wasMissionControlActive: wasMissionControl
+                )
+            }
+        }
+        tabStackOverviewController.onTogglePreferThumbnails = { [weak self] prefer in
+            self?.preferencesStore.tabStackOverviewPreferThumbnails = prefer
+            self?.settingsViewModel.syncFromLiveStores()
+        }
+        tabStackOverviewController.onRequestScreenRecordingPermission = { [weak self] in
+            guard let self else { return }
+            self.dismissTabStackOverview(exitMissionControlIfNeeded: false)
+            _ = self.permissionsManager.requestScreenRecording()
+            self.permissionsManager.openSystemSettings(for: .screenRecording)
+        }
+        tabStackOverviewController.onSwitchCurrentStageToTabStack = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.applyActiveStageMode(.tabbedLayout)
+                self.presentTabStackOverview(
+                    openedByMissionControl: self.desktopExposureMonitor.activeState == .missionControl
+                )
+            }
+        }
+        tabStackOverviewController.onDismissRequested = { [weak self] exitMissionControl in
+            self?.dismissTabStackOverview(exitMissionControlIfNeeded: exitMissionControl)
+        }
         settingsCallbacks.onSwitcherPreferencesChanged = { [weak self] in
             guard let self else { return }
             self.switcherController.preferActiveAppDefaultScope = (self.preferencesStore.switcherDefaultScope == .activeApp)
@@ -360,6 +434,70 @@ extension AppContainer {
                         self.canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
                     }
                 }
+            }
+        }
+        settingsCallbacks.onAssignBentoPresetRequested = { [weak self] presetID in
+            guard let self,
+                  let targetStage = self.stageManager.activeStage,
+                  let preset = self.tabbedPresetStore.preset(id: presetID) else {
+                return
+            }
+            self.pushUndoSnapshot(reason: "selectPreset", for: targetStage)
+            let oldMode = targetStage.mode
+            let previousPresetID = self.lastKnownBentoPresetIDByStage[targetStage.id]
+                ?? self.tabbedPresetStore.assignedPresetID(for: targetStage.id)
+            self.dismissedEmptyTabStageDisplays = self.dismissedEmptyTabStageDisplays.filter { $0.stageID != targetStage.id }
+            for key in Array(self.canvasBoundsOverrideByStageDisplay.keys) where key.stageID == targetStage.id {
+                self.canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
+            }
+            for key in Array(self.zoomedPaneIDByStageDisplay.keys) where key.stageID == targetStage.id {
+                self.zoomedPaneIDByStageDisplay.removeValue(forKey: key)
+            }
+            for key in Array(self.pendingSplitResizeUndoBySDKey.keys) where key.stageID == targetStage.id {
+                self.pendingSplitResizeUndoBySDKey.removeValue(forKey: key)
+            }
+            if previousPresetID != presetID {
+                let previousPreset = self.lastKnownBentoPresetByStage[targetStage.id]
+                    ?? previousPresetID.flatMap { self.tabbedPresetStore.preset(id: $0) }
+                for key in Array(self.bentoPaneStatesByStageDisplay.keys) where key.stageID == targetStage.id {
+                    if let oldStates = self.bentoPaneStatesByStageDisplay[key] {
+                        self.bentoPaneStatesByStageDisplay[key] = self.bentoSolver.migratePaneStates(
+                            from: oldStates,
+                            oldPreset: previousPreset,
+                            to: preset
+                        )
+                    }
+                }
+            }
+            try? self.tabbedPresetStore.assignPreset(presetID, to: targetStage.id, persist: true)
+            self.lastKnownBentoPresetIDByStage[targetStage.id] = presetID
+            self.lastKnownBentoPresetByStage[targetStage.id] = preset
+            if oldMode != .tabbedLayout {
+                self.suppressStageModeEventRetile = true
+                _ = try? self.stageManager.setStageMode(id: targetStage.id, mode: .tabbedLayout)
+                self.suppressStageModeEventRetile = false
+                self.lastKnownStageModes[targetStage.id] = .tabbedLayout
+                if oldMode == .native {
+                    self.captureNativeFramesIfNeeded(for: targetStage)
+                    if self.preferencesStore.nativeStackEnabled {
+                        self.convertNativeGroupsToTabStackPanes(for: targetStage)
+                    }
+                } else if oldMode == .bentoBox {
+                    for key in Array(self.tileTreesByStageDisplay.keys) where key.stageID == targetStage.id {
+                        self.tileTreesByStageDisplay.removeValue(forKey: key)
+                    }
+                    self.dissolveNativeGroupsForBentoMode(for: targetStage)
+                }
+            }
+            self.stageModeTransitionTask?.cancel()
+            self.stageModeTransitionTask = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, !self.isShutDown else { return }
+                if oldMode != .tabbedLayout {
+                    await self.ensureLiveDesktopWindowsTracked()
+                }
+                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+                self.menuBarManager.refresh()
+                self.scheduleWorkspaceLayoutSave(reason: .manual)
             }
         }
         settingsCallbacks.onBentoPresetHotkeysChanged = { [weak self] in
@@ -987,19 +1125,23 @@ extension AppContainer {
         switch event {
         case let .windowAdded(window):
             lastRetileStructureSignature = nil
+            let claimedRecentSlot = claimRecentClosedTabSlotsIfNeeded(for: [window])
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
-                    if (claimed || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
+                    if (claimed || claimedRecentSlot || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
                         self.scheduleAutoRetile(delayMilliseconds: 100)
                     }
                 }
-            } else if shouldAutoRetileAnyActiveMonitor() {
+            } else if claimedRecentSlot || shouldAutoRetileAnyActiveMonitor() {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowClosed(window):
+            recordRecentClosedTabSlotIfNeeded(for: window)
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
+            _ = observedConstrainedFrameByWindowID.removeValue(forKey: window.windowID)
+            _ = unclampedTabContentFrameByWindowID.removeValue(forKey: window.windowID)
             _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
             _ = retainedAlphaZeroTabWindowIDs.remove(window.windowID)
@@ -1007,6 +1149,7 @@ extension AppContainer {
             _ = tabStackMinimizedWindowIDs.remove(window.windowID)
             _ = retainedMinimizedTabWindowIDs.remove(window.windowID)
             _ = lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: window.windowID)
+            _ = lastTabStackUnminimizeUptimeByWindowID.removeValue(forKey: window.windowID)
             _ = tabStackVisibilityEpochByWindowID.removeValue(forKey: window.windowID)
             pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: true)
             _ = removeWindowFromNativeTabGroup(
@@ -1044,6 +1187,7 @@ extension AppContainer {
                 lastObservedWindowFrameByID[window.windowID] = window.frame
             }
             refreshTabOverlaysIfTitlesChanged(for: [window])
+            reconcileObservedConstrainedFramesIfNeeded(for: [window])
             handleTabStackDockUnminimizeIfNeeded(for: [window])
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
@@ -1061,6 +1205,7 @@ extension AppContainer {
             }
         case let .snapshotUpdated(windows):
             refreshTabOverlaysIfTitlesChanged(for: windows)
+            reconcileObservedConstrainedFramesIfNeeded(for: windows)
             handleTabStackDockUnminimizeIfNeeded(for: windows)
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
@@ -1081,32 +1226,37 @@ extension AppContainer {
                !stageManager.isSwitching,
                !desktopExposureMonitor.isExposureActive,
                !isCommittingTabStackSelection {
-                if hasRecentSystemChromeActivationClick(),
+                let isExplicitChrome = hasRecentSystemChromeActivationClick()
+                if isExplicitChrome,
                    let tracked = windowTracker.window(for: windowID),
                    let owningStage = stageManager.stageContaining(windowID: windowID),
                    !stageManager.isWindowCurrentlyVisibleInStage(windowID, stageID: owningStage.id) {
                     Task { @MainActor [weak self] in
                         await self?.handleApplicationActivated(pid: tracked.pid)
                     }
-                } else {
-                    activateTabbedPaneForWindowIfNeeded(windowID: windowID, stageID: nil)
+                } else if !shouldSuppressTabStackFocusedWindowBounce(windowID, isExplicitSystemChromeClick: isExplicitChrome) {
+                    activateTabbedPaneForWindowIfNeeded(
+                        windowID: windowID,
+                        stageID: nil,
+                        isExplicitSelection: isExplicitChrome
+                    )
                 }
             }
         }
     }
 
     private func handleTabStackDockUnminimizeIfNeeded(for windows: [TrackedWindow]) {
-        guard isTabStackSIPFallbackEnabled, !windows.isEmpty else { return }
+        guard isTabStackSIPFallbackEnabled, !isCommittingTabStackSelection, !windows.isEmpty else { return }
         let nowUptime = ProcessInfo.processInfo.systemUptime
         var activatedWindowIDs: [WindowID] = []
-        for win in windows where !win.isMinimized {
+        for win in windows where !win.isMinimized && !win.isHiddenByApp {
             let wid = win.windowID
             guard tabStackMinimizedWindowIDs.contains(wid)
                     || retainedMinimizedTabWindowIDs.contains(wid) else {
                 continue
             }
             if let lastMin = lastTabStackMinimizeUptimeByWindowID[wid],
-               (nowUptime - lastMin) < 0.8 {
+               (nowUptime - lastMin) < tabStackDockUnminimizeCooldownSeconds {
                 continue
             }
             tabStackMinimizedWindowIDs.remove(wid)
@@ -1122,7 +1272,7 @@ extension AppContainer {
             return
         }
         for wid in activatedWindowIDs {
-            activateTabbedPaneForWindowIfNeeded(windowID: wid, stageID: nil)
+            activateTabbedPaneForWindowIfNeeded(windowID: wid, stageID: nil, isExplicitSelection: true)
         }
     }
 
@@ -1149,16 +1299,28 @@ extension AppContainer {
 
         let handleSwipeExposurePoll: @Sendable (TrackpadGesture) -> Void = { [weak self] gesture in
             switch gesture {
-            case .threeFingerSwipeUp, .threeFingerSwipeDown, .fourFingerSwipeUp, .fourFingerSwipeDown:
+            case .threeFingerSwipeUp, .fourFingerSwipeUp:
                 Task { @MainActor [weak self] in
                     guard let self, !self.isShutDown, self.isStarted else { return }
                     self.desktopExposureMonitor.requestOnDemandPoll()
-                    try? await Task.sleep(for: .milliseconds(150))
-                    guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                    for delayMs in [60, 100, 180] {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                        self.desktopExposureMonitor.requestOnDemandPoll()
+                    }
+                }
+            case .threeFingerSwipeDown, .fourFingerSwipeDown:
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShutDown, self.isStarted else { return }
+                    if self.tabStackOverviewController.isShowing && self.tabStackOverviewController.openedByMissionControl {
+                        self.tabStackOverviewController.dismiss()
+                    }
                     self.desktopExposureMonitor.requestOnDemandPoll()
-                    try? await Task.sleep(for: .milliseconds(200))
-                    guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
-                    self.desktopExposureMonitor.requestOnDemandPoll()
+                    for delayMs in [60, 100, 180] {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                        self.desktopExposureMonitor.requestOnDemandPoll()
+                    }
                 }
             default:
                 break
@@ -1167,10 +1329,11 @@ extension AppContainer {
         rawTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
         systemTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
 
-        let exposureToken = desktopExposureMonitor.addObserver { [weak self] isExposureActive in
+        let exposureToken = desktopExposureMonitor.addStateObserver { [weak self] exposureState in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.rawTrackpadGestureMonitor.resetTransientState()
+                let isExposureActive = (exposureState != .none)
                 if isExposureActive {
                     self.wasDesktopExposureActive = true
                     self.exposureRecoveryTask?.cancel()
@@ -1185,8 +1348,15 @@ extension AppContainer {
                     self.presetPaneTabOverlayController.dismiss()
                     self.tabStackDropOverlayController.dismiss()
                     self.nativeTabGroupStripOverlayController.dismiss()
+                    if exposureState == .missionControl {
+                        self.handleMissionControlEnteredForTabStackOverview()
+                    } else if self.tabStackOverviewController.isShowing
+                                && self.tabStackOverviewController.openedByMissionControl {
+                        self.handleMissionControlExitedForTabStackOverview()
+                    }
                 } else if self.wasDesktopExposureActive {
                     self.wasDesktopExposureActive = false
+                    self.handleMissionControlExitedForTabStackOverview()
                     self.exposureRecoveryTask?.cancel()
                     self.exposureRecoveryTask = Task { @MainActor [weak self] in
                         // Wait for macOS Mission Control / Spaces exit animation to settle,
@@ -1210,6 +1380,15 @@ extension AppContainer {
                         self.lastRequestedFrameByWindowID.removeAll()
                         await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
                         await self.performBoundedDriftRepairIfNeeded()
+                        if let pendingFloat = self.consumePendingOverviewFloatingSelection() {
+                            await self.activateAndFocusWindow(pendingFloat.windowID)
+                            self.stageManager.recordFocusedWindow(
+                                pendingFloat.windowID,
+                                inStageID: pendingFloat.stageID,
+                                displayKey: pendingFloat.displayKey
+                            )
+                            self.presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+                        }
                     }
                 }
             }
@@ -1253,6 +1432,13 @@ extension AppContainer {
             }
         }
 
+        presetPaneTabOverlayController.onTearOffTabs = { [weak self] paneID, windowIDs in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handlePresetTearOffTabs(paneID: paneID, windowIDs: windowIDs)
+            }
+        }
+
         presetPaneTabOverlayController.onLaunchAppInEmptyPane = { [weak self] paneID, bundleID in
             guard let self else { return }
             self.handlePresetLaunchApp(paneID: paneID, bundleID: bundleID)
@@ -1262,6 +1448,18 @@ extension AppContainer {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 await self?.handlePresetMergeDrop(windowID: windowID, sourcePaneID: sourcePaneID, targetPaneID: targetPaneID)
+            }
+        }
+
+        presetPaneTabOverlayController.onMergeTabsDrop = { [weak self] windowIDs, leadWindowID, sourcePaneID, targetPaneID in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handlePresetMergeDrop(
+                    windowIDs: windowIDs,
+                    leadWindowID: leadWindowID,
+                    sourcePaneID: sourcePaneID,
+                    targetPaneID: targetPaneID
+                )
             }
         }
 
@@ -1276,6 +1474,18 @@ extension AppContainer {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 await self?.handlePresetReorderTab(paneID: paneID, windowID: windowID, toIndex: toIndex)
+            }
+        }
+
+        presetPaneTabOverlayController.onReorderTabs = { [weak self] paneID, windowIDs, leadWindowID, toIndex in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handlePresetReorderTabs(
+                    paneID: paneID,
+                    windowIDs: windowIDs,
+                    leadWindowID: leadWindowID,
+                    toIndex: toIndex
+                )
             }
         }
 
@@ -1322,6 +1532,27 @@ extension AppContainer {
             guard let self else { return }
             Task { @MainActor [weak self] in
                 await self?.handlePresetContainerDragEnded(paneID: paneID, translation: translation)
+            }
+        }
+
+        presetPaneTabOverlayController.onContainerDragAtPointChanged = { [weak self] paneID, translation, globalPoint, optionPressed in
+            self?.handlePresetContainerDragChanged(
+                paneID: paneID,
+                translation: translation,
+                globalAppKitPoint: globalPoint,
+                optionPressed: optionPressed
+            )
+        }
+
+        presetPaneTabOverlayController.onContainerDragAtPointEnded = { [weak self] paneID, translation, globalPoint, optionPressed in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handlePresetContainerDragEnded(
+                    paneID: paneID,
+                    translation: translation,
+                    globalAppKitPoint: globalPoint,
+                    optionPressed: optionPressed
+                )
             }
         }
 
@@ -1464,7 +1695,33 @@ extension AppContainer {
             }
         }
 
+        presetPaneTabOverlayController.onTabsDualDragChanged = { [weak self] sourcePaneID, windowIDs, leadWindowID, globalPoint, optionPressed in
+            self?.handleTabDualDragChanged(
+                sourcePaneID: sourcePaneID,
+                windowIDs: windowIDs,
+                leadWindowID: leadWindowID,
+                globalAppKitPoint: globalPoint,
+                optionPressed: optionPressed
+            )
+        }
+
+        presetPaneTabOverlayController.onTabsDualDragEnded = { [weak self] sourcePaneID, windowIDs, leadWindowID, sourceIndex, translation, globalPoint, optionPressed in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleTabDualDragEnded(
+                    sourcePaneID: sourcePaneID,
+                    windowIDs: windowIDs,
+                    leadWindowID: leadWindowID,
+                    sourceIndex: sourceIndex,
+                    translation: translation,
+                    globalAppKitPoint: globalPoint,
+                    optionPressed: optionPressed
+                )
+            }
+        }
+
         presetPaneTabOverlayController.onTabDualDragCancel = { [weak self] in
+            self?.stagesBarController.setExternalDropTarget(stageID: nil, optionShare: false)
             self?.presetPaneTabOverlayController.clearAllDropHighlights()
             self?.tabStackDropOverlayController.dismiss()
         }
@@ -1528,16 +1785,22 @@ extension AppContainer {
             let currentPlacement = self.presetPaneTabOverlayController.activeModels[paneID]?.placement
                 ?? self.preferencesStore.bentoTabBarPlacement
             if currentPlacement == .left || currentPlacement == .right {
-                if self.preferencesStore.bentoTabBarPlacement == .left
-                    || self.preferencesStore.bentoTabBarPlacement == .right {
-                    self.preferencesStore.bentoTabBarPlacement = .top
-                }
+                self.preferencesStore.bentoTabBarPlacement = .top
                 self.preferencesStore.bentoSinglePaneVerticalTabs = false
             } else {
-                if self.preferencesStore.bentoTabBarPlacement == .bottom {
-                    self.preferencesStore.bentoTabBarPlacement = .top
-                }
-                self.preferencesStore.bentoSinglePaneVerticalTabs = true
+                self.preferencesStore.bentoTabBarPlacement = .left
+            }
+            self.syncPresetTabOverlayAppearance()
+            self.lastRetileStructureSignature = nil
+            Task { @MainActor [weak self] in
+                await self?.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+            }
+        }
+        presetPaneTabOverlayController.onSetTabBarPlacement = { [weak self] placement in
+            guard let self else { return }
+            self.preferencesStore.bentoTabBarPlacement = placement
+            if placement == .top || placement == .bottom {
+                self.preferencesStore.bentoSinglePaneVerticalTabs = false
             }
             self.syncPresetTabOverlayAppearance()
             self.lastRetileStructureSignature = nil

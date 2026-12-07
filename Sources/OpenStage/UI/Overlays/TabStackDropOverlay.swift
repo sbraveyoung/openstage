@@ -33,16 +33,36 @@ public struct TabStackDropOverlayModel: Sendable, Equatable {
     }
 
     public var splitPreviewLocalRect: CGRect {
+        localRect(fromCGFrame: previewCGFrame) ?? CGRect(origin: .zero, size: paneAppKitFrame.size)
+    }
+
+    /// Exact local top-left rect matching `TabStackDropZoneResolver.effectiveSwapZoneRect` so the
+    /// rendered dashed "Drop to Swap" box aligns pixel-for-pixel with the pointer hit-test zone.
+    public var swapZoneLocalRect: CGRect? {
+        guard resolution.showSwapZone else { return nil }
+        let fallbackFraction = Double(resolution.splitZonePercent) / 100.0
+        guard let swapCG = resolution.swapZoneCGFrame
+            ?? TabStackDropZoneResolver.effectiveSwapZoneRect(for: paneCGFrame, splitDropZoneFraction: fallbackFraction) else {
+            return nil
+        }
+        let clamped = swapCG.intersection(paneCGFrame)
+        guard !clamped.isNull, clamped.width >= 20, clamped.height >= 20 else {
+            return nil
+        }
+        return localRect(fromCGFrame: clamped)
+    }
+
+    private func localRect(fromCGFrame cgFrame: CGRect) -> CGRect? {
         guard paneCGFrame.width > 0, paneCGFrame.height > 0 else {
-            return CGRect(origin: .zero, size: paneAppKitFrame.size)
+            return nil
         }
         let scaleX = paneAppKitFrame.width / paneCGFrame.width
         let scaleY = paneAppKitFrame.height / paneCGFrame.height
         return CGRect(
-            x: (previewCGFrame.minX - paneCGFrame.minX) * scaleX,
-            y: (previewCGFrame.minY - paneCGFrame.minY) * scaleY,
-            width: max(0, previewCGFrame.width * scaleX),
-            height: max(0, previewCGFrame.height * scaleY)
+            x: (cgFrame.minX - paneCGFrame.minX) * scaleX,
+            y: (cgFrame.minY - paneCGFrame.minY) * scaleY,
+            width: max(0, cgFrame.width * scaleX),
+            height: max(0, cgFrame.height * scaleY)
         )
     }
 }
@@ -93,88 +113,99 @@ public struct TabStackDropOverlayView: View {
                 .offset(x: preview.minX, y: preview.minY)
             }
 
-            VStack(spacing: 10) {
-                Spacer(minLength: 4)
+            let swapLocal = model.swapZoneLocalRect
+            let overlaySize = model.paneAppKitFrame.size
 
-                // Primary center Join-as-Tab pill
-                HStack(spacing: 6) {
-                    Image(systemName: "plus.rectangle.on.rectangle")
-                        .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
-                    Text(L10n.string("overlay.tabstack_drop.join_as_tab", language: model.language))
-                        .font(.subheadline.weight(.semibold))
+            // Primary Join-as-Tab pill centered in the non-swap upper area so it never overlaps the dashed swap frame.
+            let joinCenterY: CGFloat = {
+                if let swapLocal {
+                    let topBand = overlaySize.height * CGFloat(min(max(0, model.resolution.splitZonePercent), 40)) / 100.0
+                    let upperMid = (topBand + swapLocal.minY) * 0.5
+                    return max(28, min(swapLocal.minY - 26, upperMid))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            model.resolution.highlight == .joinAsTab
-                                ? accent.opacity(0.85)
-                                : Color.black.opacity(0.35)
-                        )
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            model.resolution.highlight == .joinAsTab
-                                ? Color.white.opacity(0.65)
-                                : Color.white.opacity(0.22),
-                            lineWidth: 1.2
-                        )
-                )
-                .foregroundStyle(.white)
+                return overlaySize.height * 0.5
+            }()
+            HStack(spacing: 6) {
+                Image(systemName: "plus.rectangle.on.rectangle")
+                    .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
+                Text(L10n.string("overlay.tabstack_drop.join_as_tab", language: model.language))
+                    .font(.subheadline.weight(.semibold))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        model.resolution.highlight == .joinAsTab
+                            ? accent.opacity(0.85)
+                            : Color.black.opacity(0.35)
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        model.resolution.highlight == .joinAsTab
+                            ? Color.white.opacity(0.65)
+                            : Color.white.opacity(0.22),
+                        lineWidth: 1.2
+                    )
+            )
+            .foregroundStyle(.white)
+            .position(x: overlaySize.width * 0.5, y: joinCenterY)
 
-                // Dashed Drop-to-Swap target
-                if model.resolution.showSwapZone {
-                    let swapActive = (model.resolution.highlight == .swap)
+            // Dashed Drop-to-Swap target positioned at the exact hit-test rectangle (1:1 pointer alignment).
+            if let swapLocal {
+                let swapActive = (model.resolution.highlight == .swap)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(swapActive ? accent.opacity(0.28) : Color.black.opacity(0.20))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            swapActive ? accent : Color.white.opacity(0.50),
+                            style: StrokeStyle(lineWidth: swapActive ? 2.5 : 1.5, dash: [7, 5])
+                        )
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.left.arrow.right")
                             .font(.system(size: ObsidianTheme.hudBodyFontSize, weight: .semibold))
                         Text(L10n.string("overlay.tabstack_drop.drop_to_swap", language: model.language))
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(swapActive ? accent.opacity(0.28) : Color.black.opacity(0.22))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                swapActive ? accent : Color.white.opacity(0.45),
-                                style: StrokeStyle(lineWidth: swapActive ? 2.0 : 1.5, dash: [6, 4])
-                            )
+                        Capsule(style: .continuous)
+                            .fill(swapActive ? accent.opacity(0.82) : Color.black.opacity(0.35))
                     )
                     .foregroundStyle(.white)
                 }
-
-                Spacer(minLength: 4)
-
-                if model.resolution.sourcePaneWillClose {
-                    HStack(spacing: 5) {
-                        Image(systemName: "rectangle.badge.minus")
-                            .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
-                        Text(L10n.string("overlay.tabstack_drop.source_pane_closes", language: model.language))
-                            .font(.caption2.weight(.medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(warn.opacity(0.24))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(warn.opacity(0.6), lineWidth: 1)
-                    )
-                    .foregroundStyle(.white)
-                    .padding(.bottom, 8)
-                }
+                .frame(width: swapLocal.width, height: swapLocal.height)
+                .offset(x: swapLocal.minX, y: swapLocal.minY)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if model.resolution.sourcePaneWillClose {
+                HStack(spacing: 5) {
+                    Image(systemName: "rectangle.badge.minus")
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
+                    Text(L10n.string("overlay.tabstack_drop.source_pane_closes", language: model.language))
+                        .font(.caption2.weight(.medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(warn.opacity(0.24))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(warn.opacity(0.6), lineWidth: 1)
+                )
+                .foregroundStyle(.white)
+                .position(x: overlaySize.width * 0.5, y: max(22, overlaySize.height - 20))
+            }
         }
-        .padding(3)
+        .frame(width: model.paneAppKitFrame.width, height: model.paneAppKitFrame.height, alignment: .topLeading)
     }
 
     private var splitSymbolName: String {
@@ -320,6 +351,7 @@ public final class TabStackDropOverlayController {
             glassStyle: .clear,
             forceVisualEffectFallback: forceVisualEffectFallback
         )
+        panel.animationBehavior = .none
         panel.ignoresMouseEvents = true
         panel.level = .popUpMenu
         panel.collectionBehavior = [.ignoresCycle, .transient]

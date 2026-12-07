@@ -353,7 +353,8 @@ public final class WindowTracker {
                 isHiddenByApp: false,
                 fingerprint: win.fingerprint,
                 lastSeenAt: win.lastSeenAt,
-                documentURL: win.documentURL
+                documentURL: win.documentURL,
+                processLaunchDate: win.processLaunchDate
             )
         }
         if changed {
@@ -386,7 +387,8 @@ public final class WindowTracker {
                 isHiddenByApp: win.isHiddenByApp,
                 fingerprint: win.fingerprint,
                 lastSeenAt: win.lastSeenAt,
-                documentURL: win.documentURL
+                documentURL: win.documentURL,
+                processLaunchDate: win.processLaunchDate
             )
         }
         if changed {
@@ -533,7 +535,7 @@ public final class WindowTracker {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let startEpoch = self.trackingEpoch
-                for delayMs in [0, 400, 1500, 3500] {
+                for delayMs in [0, 400, 1000, 1500, 2500] {
                     if delayMs > 0 {
                         try? await Task.sleep(for: .milliseconds(delayMs))
                     }

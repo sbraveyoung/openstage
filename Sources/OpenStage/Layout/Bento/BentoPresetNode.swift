@@ -207,3 +207,59 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
         )
     }
 }
+
+/// Single source of truth for Bento / TabStack wireframe geometry in CG top-left coordinates,
+/// matching `BentoLayoutSolver.solve(..., gap: 0)` 1:1 across thumbnails, BSP editors, and live windows.
+public enum BentoLayoutWireframeGeometry: Sendable {
+    public static func canvasRect(
+        for canvasBounds: PersistedRect,
+        in size: CGSize
+    ) -> CGRect {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+            return .zero
+        }
+        let norm = BentoPreset.clampCanvasBounds(canvasBounds)
+        return CGRect(
+            x: size.width * CGFloat(norm.x),
+            y: size.height * CGFloat(norm.y),
+            width: size.width * CGFloat(norm.width),
+            height: size.height * CGFloat(norm.height)
+        ).integral
+    }
+
+    public static func paneRects(
+        rootNode: BentoPresetNode,
+        canvasBounds: PersistedRect = BentoPreset.fullScreenCanvasBounds,
+        in size: CGSize
+    ) -> [(id: UUID, rect: CGRect)] {
+        let rootRect = canvasRect(for: canvasBounds, in: size)
+        guard rootRect.width > 0, rootRect.height > 0 else {
+            return []
+        }
+        var results: [(id: UUID, rect: CGRect)] = []
+        collectPaneRects(rootNode, in: rootRect, into: &results)
+        return results
+    }
+
+    private static func collectPaneRects(
+        _ node: BentoPresetNode,
+        in rect: CGRect,
+        into results: inout [(id: UUID, rect: CGRect)]
+    ) {
+        switch node {
+        case let .pane(id, _, _, _):
+            results.append((id: id, rect: rect))
+        case let .split(_, axis, ratio, first, second):
+            let clamped = CGFloat(BentoPresetNode.clampRatio(ratio))
+            let (firstRect, secondRect, _) = LayoutGeometry.splitRect(
+                rect,
+                axis: LayoutSplitAxis(record: axis),
+                ratio: clamped,
+                gap: 0,
+                dividerThickness: 0
+            )
+            collectPaneRects(first, in: firstRect, into: &results)
+            collectPaneRects(second, in: secondRect, into: &results)
+        }
+    }
+}

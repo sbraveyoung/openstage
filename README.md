@@ -32,12 +32,15 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 - **Instant Multi-Monitor Stages (`⌥1–5` default, `1–9` configurable)**: Named workspaces spanning all connected displays at once with zero slide animation.
 - **Clean Window Stashing**: Inactive windows wait in private macOS Spaces (with automatic graceful degradation fallback and `WindowStashWatchdog` crash rescue) rather than parking at screen corners.
 - **Native Spaces Compatibility**: Supports native macOS Spaces inside a Stage, plus **Pinned Displays** that stay visible across Stage switches.
-- **Cross-Stage Window Sharing**: Per-window `Show in Stages / All Stages` membership with independent per-stage frames, plus `⌥`-drag sharing directly on the **StageStrip** (`⌥↑`).
+- **Cross-Stage Window Sharing & Animated StageStrip (`⌥↑`)**: Per-window `Show in Stages / All Stages` membership with independent per-stage frames, `⌥`-drag sharing directly on the **StageStrip**, and live spring drag-reordering of Stages (oscillation-free swap threshold across variable card heights, dashed `#N` landing slot, insertion seam indicator, Force Touch alignment haptics, and `Esc` revert).
+- **Delayed Relaunch & SIP-Safe Isolation**: Preserves Stage ownership across delayed browser/PWA relaunches and isolates inactive same-PID sibling tabs under full SIP without evicting minimized tabs.
 
 ### 2. Per-Monitor Window Modes (`Enhanced Native` / `TabStack` / `TileGrid`)
 - **TabStack**: Resizable BSP/preset pane tree with multi-app tabbed panes:
+  - **Full-Screen TabStack Overview (`⌃⌥O` / Mission Control 4-finger swipe-up)**: Mirrors all pane layouts and 4-edge tab bars with Retina in-memory thumbnails, unread badge pills, and a horizontal floating-window tray (first-mouse click inside scroll containers, distinct mini-program/window titles, and Mission Control exit focus recovery).
+  - **Multi-Select & Flexible Tab Dragging**: Multi-select tabs (`⌘`/`⇧`-click) and drag them together, drag unfocused tabs directly without switching first, drag an individual pane tab container independently without shifting other panes, and automatically adapt tab-bar width/height to size-limited apps.
   - Full-pane frosted placeholder for empty panes (`Drag a window here` + `Launch app here`).
-  - Dual-target drag overlay (`Join as Tab`, dashed `Drop to Swap`, live edge `Split %` preview, and `Source: Pane Closes` hint).
+  - Dual-target drag overlay (`Join as Tab`, cursor-aligned dashed `Drop to Swap`, live edge `Split %` preview, and `Source: Pane Closes` hint).
   - **Ghost Frame** divider drag preview showing app icon, window title, and live `W × H` pixel dimensions.
   - 4-edge tab bar (`Top` / `Bottom` / `Left` / `Right`), `Icons only` narrow vertical rail (`32–48pt` with hover title popover), scrollable wide rail, and true **Auto-hide** (minimal edge handle sliding out an opaque tab bar on hover).
   - `Compact`, `Comfortable`, and `Custom` layout styles (padding, opacity, narrow/wide tabs, contrast text, proportional height scaling).

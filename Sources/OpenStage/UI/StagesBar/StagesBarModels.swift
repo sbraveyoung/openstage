@@ -329,3 +329,186 @@ public struct StagesBarStageReorderPayload: Codable, Sendable, Equatable, Transf
         )
     }
 }
+
+/// Insertion seam side shown on a hovered neighbor card while dragging a stage before crossing its swap threshold.
+public enum StagesBarInsertionEdge: String, Sendable, Equatable {
+    /// Top edge in vertical StageStrip, left edge in horizontal StageStrip.
+    case leading
+    /// Bottom edge in vertical StageStrip, right edge in horizontal StageStrip.
+    case trailing
+}
+
+/// Identifies the neighbor card and seam edge showing a pre-swap stage reorder indicator.
+public struct StagesBarReorderEdgeHint: Sendable, Equatable {
+    public let stageID: StageID
+    public let edge: StagesBarInsertionEdge
+
+    public init(stageID: StageID, edge: StagesBarInsertionEdge) {
+        self.stageID = stageID
+        self.edge = edge
+    }
+}
+
+/// Pure, oscillation-free reorder geometry and preview projection for `StagesBarView` stage dragging.
+public enum StagesBarStageReorderLogic: Sendable {
+    public static let defaultCardSpacing: CGFloat = 10.0
+    private static let minimumDeadZonePoints: CGFloat = 32.0
+    private static let minimumOverlapRatio: CGFloat = 0.28
+
+    /// Computes the axis distance into `targetExtent` required to swap a dragged card past a neighbor
+    /// without ping-pong oscillation across arbitrary positive `(sourceExtent, targetExtent)` ratios.
+    ///
+    /// Moving `source` past `target` shifts `target` backward by `source + spacing`, so requiring
+    /// `2 * d > target - (source + spacing)` guarantees a strictly positive dead zone of at least
+    /// `min(source + spacing, 32pt)` for every positive card size pair.
+    public static func swapThreshold(
+        sourceExtent: CGFloat?,
+        targetExtent: CGFloat,
+        spacing: CGFloat = defaultCardSpacing
+    ) -> CGFloat {
+        guard targetExtent.isFinite, targetExtent > 0 else { return 0 }
+        let midpoint = targetExtent * 0.50
+        guard let sourceExtent, sourceExtent.isFinite, sourceExtent > 0 else {
+            return midpoint
+        }
+        let safeSpacing = (spacing.isFinite && spacing >= 0) ? spacing : 0
+        let halfMargin = minimumDeadZonePoints * 0.50
+        let stabilityFloor = (targetExtent - sourceExtent - safeSpacing) * 0.50 + halfMargin
+        let responsiveFloor = targetExtent * minimumOverlapRatio
+        return min(midpoint, max(responsiveFloor, stabilityFloor))
+    }
+
+    /// Projects canonical `cards` into `previewOrder`, resilient to concurrent stage additions or removals.
+    public static func orderedCards(
+        _ cards: [StageCardViewModel],
+        previewOrder: [StageID]?
+    ) -> [StageCardViewModel] {
+        guard let previewOrder, !previewOrder.isEmpty else { return cards }
+        var byID = Dictionary(uniqueKeysWithValues: cards.map { ($0.id, $0) })
+        var projected: [StageCardViewModel] = []
+        projected.reserveCapacity(cards.count)
+        for id in previewOrder {
+            if let card = byID.removeValue(forKey: id) {
+                projected.append(card)
+            }
+        }
+        if !byID.isEmpty {
+            for card in cards where byID[card.id] != nil {
+                projected.append(card)
+            }
+        }
+        return projected
+    }
+
+    /// Evaluates dragging `draggedID` over `targetID` at local `axisPosition` (`y` vertically, `x` horizontally).
+    /// Returns either a new preview order (when crossing threshold or jumping across skipped cards) or a
+    /// pre-swap seam edge hint on `targetID`.
+    public static func evaluateHover(
+        currentOrder: [StageID],
+        draggedID: StageID,
+        targetID: StageID,
+        axisPosition: CGFloat,
+        targetExtent: CGFloat,
+        sourceExtent: CGFloat? = nil,
+        spacing: CGFloat = defaultCardSpacing
+    ) -> (updatedOrder: [StageID]?, edgeHint: StagesBarInsertionEdge?) {
+        guard draggedID != targetID,
+              let sourceIndex = currentOrder.firstIndex(of: draggedID),
+              let targetIndex = currentOrder.firstIndex(of: targetID) else {
+            return (nil, nil)
+        }
+        guard targetExtent.isFinite, targetExtent > 1, axisPosition.isFinite else {
+            var next = currentOrder
+            let moved = next.remove(at: sourceIndex)
+            next.insert(moved, at: targetIndex)
+            return (next, nil)
+        }
+
+        let clampedPos = min(max(axisPosition, 0), targetExtent)
+        let threshold = swapThreshold(
+            sourceExtent: sourceExtent,
+            targetExtent: targetExtent,
+            spacing: spacing
+        )
+
+        if sourceIndex < targetIndex {
+            if clampedPos >= threshold {
+                var next = currentOrder
+                let moved = next.remove(at: sourceIndex)
+                next.insert(moved, at: targetIndex)
+                return (next, nil)
+            }
+            if targetIndex - sourceIndex > 1 {
+                var next = currentOrder
+                let moved = next.remove(at: sourceIndex)
+                next.insert(moved, at: targetIndex - 1)
+                return (next, nil)
+            }
+            return (nil, .leading)
+        } else {
+            if clampedPos <= targetExtent - threshold {
+                var next = currentOrder
+                let moved = next.remove(at: sourceIndex)
+                next.insert(moved, at: targetIndex)
+                return (next, nil)
+            }
+            if sourceIndex - targetIndex > 1 {
+                var next = currentOrder
+                let moved = next.remove(at: sourceIndex)
+                next.insert(moved, at: targetIndex + 1)
+                return (next, nil)
+            }
+            return (nil, .trailing)
+        }
+    }
+
+    /// Moves `draggedID` to the trailing slot of `currentOrder` (e.g. when hovering over `+ New Stage`).
+    public static func moveToEnd(
+        currentOrder: [StageID],
+        draggedID: StageID
+    ) -> [StageID]? {
+        guard let sourceIndex = currentOrder.firstIndex(of: draggedID),
+              sourceIndex < currentOrder.count - 1 else {
+            return nil
+        }
+        var next = currentOrder
+        let moved = next.remove(at: sourceIndex)
+        next.append(moved)
+        return next
+    }
+
+    /// Resolves the final stage order to persist on drop. Prefers a mutated `previewOrder` (including drops
+    /// onto the dragged card's own placeholder slot or between-card gaps). When `allowFallback` is `false`
+    /// (live hover already kept the order unchanged), avoids a surprise post-release swap.
+    public static func resolvedCommitOrder(
+        canonicalOrder: [StageID],
+        previewOrder: [StageID]?,
+        draggedID: StageID,
+        fallbackTargetID: StageID?,
+        allowFallback: Bool
+    ) -> [StageID]? {
+        guard canonicalOrder.contains(draggedID) else { return nil }
+        if let previewOrder {
+            let canonicalSet = Set(canonicalOrder)
+            var normalized = previewOrder.filter { canonicalSet.contains($0) }
+            let seen = Set(normalized)
+            for id in canonicalOrder where !seen.contains(id) {
+                normalized.append(id)
+            }
+            if normalized.count == canonicalOrder.count, normalized != canonicalOrder {
+                return normalized
+            }
+        }
+        guard allowFallback,
+              let fallbackTargetID,
+              fallbackTargetID != draggedID,
+              let sourceIndex = canonicalOrder.firstIndex(of: draggedID),
+              let targetIndex = canonicalOrder.firstIndex(of: fallbackTargetID) else {
+            return nil
+        }
+        var next = canonicalOrder
+        let moved = next.remove(at: sourceIndex)
+        next.insert(moved, at: targetIndex)
+        return next == canonicalOrder ? nil : next
+    }
+}

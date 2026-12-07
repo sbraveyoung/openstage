@@ -1628,7 +1628,15 @@ struct ParityRemediationP0P3Tests {
         #expect(centerBounds.width < 0.99)
 
         let dragOverlayA = harness.container.overlayToRealPaneID.first(where: { $0.value.realPaneID == paneA })?.key ?? paneA
+        // Multi-pane container drag must NOT drag along sibling panes (shared canvasBounds stays pinned).
         await harness.container.handlePresetContainerDragEnded(paneID: dragOverlayA, translation: CGSize(width: 96, height: 32))
+        #expect(harness.container.canvasBoundsOverrideByStage[stage1ID] == centerBounds)
+
+        // Single-pane container drag shifts + persists canvasBoundsOverride.
+        try harness.container.tabbedPresetStore.assignPreset(TabbedLayoutPresetStore.singleFullTabbedPresetID, to: stage1ID, persist: false)
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        let soloOverlay = try #require(harness.container.presetPaneTabOverlayController.activeModels.keys.first)
+        await harness.container.handlePresetContainerDragEnded(paneID: soloOverlay, translation: CGSize(width: 96, height: 32))
         let draggedBounds = try #require(harness.container.canvasBoundsOverrideByStage[stage1ID])
         #expect(draggedBounds != centerBounds)
 
@@ -1636,6 +1644,12 @@ struct ParityRemediationP0P3Tests {
         let reloaded = try #require(harness.container.loadWorkspaceLayoutRecord())
         let s1Snap = try #require(reloaded.stageSnapshots.first(where: { $0.stageID == stage1ID }))
         #expect(s1Snap.canvasBoundsOverride == draggedBounds)
+
+        try harness.container.tabbedPresetStore.assignPreset(dualPreset.id, to: stage1ID, persist: false)
+        harness.container.bentoPaneStatesByStageDisplay[sdKey1] = [
+            paneA: BentoPaneRuntimeState(id: paneA, title: "Pane 1", windowIDs: [w1], activeTabIndex: 0),
+            paneB: BentoPaneRuntimeState(id: paneB, title: "Pane 2", windowIDs: [w2], activeTabIndex: 0)
+        ]
 
         // Move Virtual App moves all tabs belonging to the same Tabbed pane together to Stage 2
         if var states = harness.container.bentoPaneStatesByStageDisplay[sdKey1] {

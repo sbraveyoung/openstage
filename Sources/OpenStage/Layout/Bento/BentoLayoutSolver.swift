@@ -142,6 +142,7 @@ public struct TabStackDropResolution: Sendable, Equatable {
     public let previewCGFrame: CGRect
     public let showSwapZone: Bool
     public let splitZonePercent: Int
+    public let swapZoneCGFrame: CGRect?
 
     public init(
         target: TabStackDropTarget,
@@ -149,7 +150,8 @@ public struct TabStackDropResolution: Sendable, Equatable {
         sourcePaneWillClose: Bool,
         previewCGFrame: CGRect,
         showSwapZone: Bool,
-        splitZonePercent: Int
+        splitZonePercent: Int,
+        swapZoneCGFrame: CGRect? = nil
     ) {
         self.target = target
         self.highlight = highlight
@@ -157,6 +159,7 @@ public struct TabStackDropResolution: Sendable, Equatable {
         self.previewCGFrame = previewCGFrame
         self.showSwapZone = showSwapZone
         self.splitZonePercent = splitZonePercent
+        self.swapZoneCGFrame = swapZoneCGFrame
     }
 }
 
@@ -173,6 +176,36 @@ public enum TabStackDropZoneResolver: Sendable {
         )
     }
 
+    /// Returns the exact reachable dashed swap-zone rectangle inside `contentFrame` clipped strictly
+    /// inside the non-split interior band, shared as the single source of truth by both hit-testing
+    /// and `TabStackDropOverlayView` drawing so pointer alignment and highlight state match 1:1.
+    public static func effectiveSwapZoneRect(
+        for contentFrame: CGRect,
+        splitDropZoneFraction: Double
+    ) -> CGRect? {
+        guard contentFrame.width > 0, contentFrame.height > 0 else { return nil }
+        let base = dashedSwapZoneRect(for: contentFrame)
+        let clampedFrac = min(max(0.0, splitDropZoneFraction), 0.40)
+        guard clampedFrac > 0.001, contentFrame.width > 20, contentFrame.height > 20 else {
+            return (base.width >= 36 && base.height >= 24) ? base : nil
+        }
+        // Inset by +1pt past the `minDist <= clampedFrac` edge-split boundary so every pixel
+        // inside the returned rectangle resolves strictly to `.swap` (never intercepted by split).
+        let insetX = contentFrame.width * CGFloat(clampedFrac) + 1.0
+        let insetY = contentFrame.height * CGFloat(clampedFrac) + 1.0
+        let inner = CGRect(
+            x: contentFrame.minX + insetX,
+            y: contentFrame.minY + insetY,
+            width: max(0, contentFrame.width - insetX * 2.0),
+            height: max(0, contentFrame.height - insetY * 2.0)
+        )
+        let clipped = base.intersection(inner)
+        guard !clipped.isNull, clipped.width >= 36, clipped.height >= 24 else {
+            return nil
+        }
+        return clipped
+    }
+
     public static func resolve(
         point: CGPoint,
         in pane: BentoSolvedPane,
@@ -187,7 +220,14 @@ public enum TabStackDropZoneResolver: Sendable {
         let clampedFrac = min(max(0.0, splitDropZoneFraction), 0.40)
         let splitZonePct = Int((clampedFrac * 100.0).rounded())
         let canSwapWithSource = (sourcePaneID != nil && sourcePaneID != pane.id)
-        let showSwapZone = canSwapWithSource && (swapDropZoneEnabled || optionPressed)
+        let content = pane.contentFrame.isEmpty ? pane.frame : pane.contentFrame
+        let effectiveSwapRect: CGRect? = canSwapWithSource
+            ? (effectiveSwapZoneRect(for: content, splitDropZoneFraction: clampedFrac)
+                ?? (optionPressed ? dashedSwapZoneRect(for: content) : nil))
+            : nil
+        let showSwapZone = canSwapWithSource && (
+            (swapDropZoneEnabled && effectiveSwapRect != nil) || optionPressed
+        )
         let sourceWillClose = canSwapWithSource && sourcePaneWindowCount == 1 && !keepEmptyPaneOnLastClose
 
         // Tab bars remain Join targets even when Swap is disabled or Option is held.
@@ -198,7 +238,8 @@ public enum TabStackDropZoneResolver: Sendable {
                 sourcePaneWillClose: sourceWillClose,
                 previewCGFrame: pane.frame,
                 showSwapZone: showSwapZone,
-                splitZonePercent: splitZonePct
+                splitZonePercent: splitZonePct,
+                swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
             )
         }
 
@@ -209,11 +250,11 @@ public enum TabStackDropZoneResolver: Sendable {
                 sourcePaneWillClose: false,
                 previewCGFrame: pane.frame,
                 showSwapZone: showSwapZone,
-                splitZonePercent: splitZonePct
+                splitZonePercent: splitZonePct,
+                swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
             )
         }
 
-        let content = pane.contentFrame.isEmpty ? pane.frame : pane.contentFrame
         if clampedFrac > 0.001, content.width > 20, content.height > 20 {
             let normX = min(max(0.0, Double((point.x - content.minX) / content.width)), 1.0)
             let normY = min(max(0.0, Double((point.y - content.minY) / content.height)), 1.0)
@@ -239,7 +280,8 @@ public enum TabStackDropZoneResolver: Sendable {
                         sourcePaneWillClose: false,
                         previewCGFrame: pane.frame,
                         showSwapZone: showSwapZone,
-                        splitZonePercent: splitZonePct
+                        splitZonePercent: splitZonePct,
+                        swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
                     )
                 }
                 let (firstRect, secondRect, _) = LayoutGeometry.splitRect(
@@ -254,23 +296,22 @@ public enum TabStackDropZoneResolver: Sendable {
                     sourcePaneWillClose: sourceWillClose,
                     previewCGFrame: splitPreview,
                     showSwapZone: showSwapZone,
-                    splitZonePercent: splitZonePct
+                    splitZonePercent: splitZonePct,
+                    swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
                 )
             }
         }
 
-        if showSwapZone && swapDropZoneEnabled {
-            let swapRect = dashedSwapZoneRect(for: content)
-            if swapRect.contains(point) {
-                return TabStackDropResolution(
-                    target: .swap(sourcePaneID: sourcePaneID, targetPaneID: pane.id),
-                    highlight: .swap,
-                    sourcePaneWillClose: false,
-                    previewCGFrame: pane.frame,
-                    showSwapZone: showSwapZone,
-                    splitZonePercent: splitZonePct
-                )
-            }
+        if showSwapZone && swapDropZoneEnabled, let effectiveSwapRect, effectiveSwapRect.contains(point) {
+            return TabStackDropResolution(
+                target: .swap(sourcePaneID: sourcePaneID, targetPaneID: pane.id),
+                highlight: .swap,
+                sourcePaneWillClose: false,
+                previewCGFrame: pane.frame,
+                showSwapZone: showSwapZone,
+                splitZonePercent: splitZonePct,
+                swapZoneCGFrame: effectiveSwapRect
+            )
         }
 
         return TabStackDropResolution(
@@ -279,7 +320,8 @@ public enum TabStackDropZoneResolver: Sendable {
             sourcePaneWillClose: sourceWillClose,
             previewCGFrame: pane.frame,
             showSwapZone: showSwapZone,
-            splitZonePercent: splitZonePct
+            splitZonePercent: splitZonePct,
+            swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
         )
     }
 
@@ -634,6 +676,107 @@ public struct BentoSolvedPane: Identifiable, Sendable, Equatable {
         self.runtime = runtime
         self.activeWindowID = activeWindowID
         self.inactiveWindowIDs = inactiveWindowIDs
+    }
+
+    /// Shrinks this solved pane's overlay geometry (`frame`, `tabBarFrame`, `contentFrame`)
+    /// to hug `actualFrame` when the active application enforces a maximum window size smaller
+    /// than the preset pane's `contentFrame`. Never expands beyond the preset geometry and
+    /// ignores tiny or non-intersecting (e.g. corner-parked) window frames.
+    public func adaptedForConstrainedWindow(
+        _ actualFrame: CGRect,
+        placement: BentoTabBarPlacement,
+        reserveTabBarSpace: Bool,
+        tolerance: CGFloat = 4.0
+    ) -> BentoSolvedPane {
+        guard actualFrame.width >= 60.0,
+              actualFrame.height >= 40.0,
+              contentFrame.width > 0,
+              contentFrame.height > 0,
+              actualFrame.intersects(frame) else {
+            return self
+        }
+
+        let shrinkW = actualFrame.width < contentFrame.width - tolerance
+        let shrinkH = actualFrame.height < contentFrame.height - tolerance
+        guard shrinkW || shrinkH else {
+            return self
+        }
+
+        let adaptedW = shrinkW ? min(actualFrame.width, contentFrame.width) : contentFrame.width
+        let adaptedH = shrinkH ? min(actualFrame.height, contentFrame.height) : contentFrame.height
+        let adaptedX = shrinkW
+            ? min(max(actualFrame.minX, contentFrame.minX), max(contentFrame.minX, contentFrame.maxX - adaptedW))
+            : contentFrame.minX
+        let adaptedY = shrinkH
+            ? min(max(actualFrame.minY, contentFrame.minY), max(contentFrame.minY, contentFrame.maxY - adaptedH))
+            : contentFrame.minY
+        let adaptedContent = CGRect(x: adaptedX, y: adaptedY, width: adaptedW, height: adaptedH)
+
+        if tabBarFrame.isEmpty || tabBarFrame.width <= 0 || tabBarFrame.height <= 0 {
+            return BentoSolvedPane(
+                id: id,
+                frame: adaptedContent,
+                tabBarFrame: .zero,
+                contentFrame: adaptedContent,
+                runtime: runtime,
+                activeWindowID: activeWindowID,
+                inactiveWindowIDs: inactiveWindowIDs
+            )
+        }
+
+        let adaptedTabBar: CGRect
+        switch placement {
+        case .top:
+            let barH = tabBarFrame.height
+            let barY: CGFloat
+            if reserveTabBarSpace {
+                let gap = max(0, contentFrame.minY - tabBarFrame.maxY)
+                barY = max(frame.minY, adaptedContent.minY - gap - barH)
+            } else {
+                barY = adaptedContent.minY
+            }
+            adaptedTabBar = CGRect(x: adaptedContent.minX, y: barY, width: adaptedContent.width, height: barH)
+        case .bottom:
+            let barH = tabBarFrame.height
+            let barY: CGFloat
+            if reserveTabBarSpace {
+                let gap = max(0, tabBarFrame.minY - contentFrame.maxY)
+                barY = min(frame.maxY - barH, adaptedContent.maxY + gap)
+            } else {
+                barY = max(adaptedContent.minY, adaptedContent.maxY - barH)
+            }
+            adaptedTabBar = CGRect(x: adaptedContent.minX, y: barY, width: adaptedContent.width, height: barH)
+        case .left:
+            let barW = tabBarFrame.width
+            let barX: CGFloat
+            if reserveTabBarSpace {
+                let gap = max(0, contentFrame.minX - tabBarFrame.maxX)
+                barX = max(frame.minX, adaptedContent.minX - gap - barW)
+            } else {
+                barX = adaptedContent.minX
+            }
+            adaptedTabBar = CGRect(x: barX, y: adaptedContent.minY, width: barW, height: adaptedContent.height)
+        case .right:
+            let barW = tabBarFrame.width
+            let barX: CGFloat
+            if reserveTabBarSpace {
+                let gap = max(0, tabBarFrame.minX - contentFrame.maxX)
+                barX = min(frame.maxX - barW, adaptedContent.maxX + gap)
+            } else {
+                barX = max(adaptedContent.minX, adaptedContent.maxX - barW)
+            }
+            adaptedTabBar = CGRect(x: barX, y: adaptedContent.minY, width: barW, height: adaptedContent.height)
+        }
+
+        return BentoSolvedPane(
+            id: id,
+            frame: adaptedContent.union(adaptedTabBar),
+            tabBarFrame: adaptedTabBar,
+            contentFrame: adaptedContent,
+            runtime: runtime,
+            activeWindowID: activeWindowID,
+            inactiveWindowIDs: inactiveWindowIDs
+        )
     }
 }
 
@@ -1229,6 +1372,55 @@ public struct BentoLayoutSolver: Sendable, Equatable {
         state.windowIDs.insert(windowID, at: boundedIndex)
         state.activeTabIndex = boundedIndex
         state.recordMRUFocus(windowID)
+        state.syncLauncherState()
+        paneStates[paneID] = state
+    }
+
+    /// Reorders one or more selected tabs (`windowIDs`) within `paneID` as a contiguous block,
+    /// preserving their original relative order in the strip, and focuses `leadWindowID`.
+    public func reorderTabs(
+        _ windowIDs: [WindowID],
+        leadWindowID: WindowID? = nil,
+        toIndex: Int,
+        inPane paneID: UUID,
+        paneStates: inout [UUID: BentoPaneRuntimeState]
+    ) throws {
+        guard var state = paneStates[paneID] else {
+            throw BentoLayoutError.paneNotFound(paneID)
+        }
+        let requestedSet = Set(windowIDs)
+        let moving = state.windowIDs.filter { requestedSet.contains($0) }
+        guard !moving.isEmpty else {
+            throw BentoLayoutError.windowNotFound(leadWindowID ?? windowIDs.first ?? WindowID(0))
+        }
+        if moving.count == 1 {
+            try reorderTab(moving[0], toIndex: toIndex, inPane: paneID, paneStates: &paneStates)
+            return
+        }
+        let movingSet = Set(moving)
+        let effectiveLead = leadWindowID.flatMap { movingSet.contains($0) ? $0 : nil } ?? moving[0]
+        let leadSourceIndex = state.windowIDs.firstIndex(of: effectiveLead) ?? 0
+        let clampedTarget = min(max(0, toIndex), max(0, state.windowIDs.count - 1))
+        let movingLeft = clampedTarget < leadSourceIndex
+
+        var remaining: [WindowID] = []
+        remaining.reserveCapacity(state.windowIDs.count - moving.count)
+        var insertionIndex = 0
+        for (idx, wid) in state.windowIDs.enumerated() where !movingSet.contains(wid) {
+            if movingLeft ? (idx < clampedTarget) : (idx <= clampedTarget) {
+                insertionIndex += 1
+            }
+            remaining.append(wid)
+        }
+        let boundedInsertion = min(max(0, insertionIndex), remaining.count)
+        remaining.insert(contentsOf: moving, at: boundedInsertion)
+        state.windowIDs = remaining
+        if let leadNewIndex = remaining.firstIndex(of: effectiveLead) {
+            state.activeTabIndex = leadNewIndex
+        } else {
+            state.activeTabIndex = min(max(0, boundedInsertion), max(0, remaining.count - 1))
+        }
+        state.recordMRUFocus(effectiveLead)
         state.syncLauncherState()
         paneStates[paneID] = state
     }

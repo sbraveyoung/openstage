@@ -716,6 +716,7 @@ public final class AppContainer: URLRouteHandling {
     public let tabStackDropOverlayController: TabStackDropOverlayController
     public let displayIdentifyOverlayController: DisplayIdentifyOverlayController
     public let stagesBarController: StagesBarController
+    public let tabStackOverviewController: TabStackOverviewController
     public let switcherController: SwitcherController
     public let snapWheelActionExecutor: LiveSnapWheelActionExecutor
     public let snapWheelController: SnapWheelController
@@ -827,7 +828,43 @@ public final class AppContainer: URLRouteHandling {
     var liveContainerDragFrameTask: Task<Void, Never>?
     var pendingContainerDragFrames: [WindowID: CGRect] = [:]
     var lastObservedWindowFrameByID: [WindowID: CGRect] = [:]
+    struct PendingOverviewFloatingSelection: Sendable, Equatable {
+        let windowID: WindowID
+        let stageID: StageID
+        let displayKey: String
+        let expiresAtUptime: TimeInterval
+    }
+
     var focusedTabTitleSyncTask: Task<Void, Never>?
+    var tabStackThumbnailPrewarmTask: Task<Void, Never>?
+    var pendingOverviewFloatingSelection: PendingOverviewFloatingSelection?
+
+    func activePendingOverviewFloatingWindowID(
+        forStageID stageID: StageID,
+        displayKey: String,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> WindowID? {
+        guard let pending = pendingOverviewFloatingSelection else { return nil }
+        if nowUptime >= pending.expiresAtUptime {
+            pendingOverviewFloatingSelection = nil
+            return nil
+        }
+        guard pending.stageID == stageID, pending.displayKey == displayKey else {
+            return nil
+        }
+        return pending.windowID
+    }
+
+    func consumePendingOverviewFloatingSelection(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> PendingOverviewFloatingSelection? {
+        guard let pending = pendingOverviewFloatingSelection else { return nil }
+        pendingOverviewFloatingSelection = nil
+        guard nowUptime < pending.expiresAtUptime else { return nil }
+        let isActiveOnDisplay = (stageManager.activeStage(forDisplayKey: pending.displayKey)?.id == pending.stageID)
+            || (stageManager.activeStageID == pending.stageID)
+        return isActiveOnDisplay ? pending : nil
+    }
     var canvasBoundsOverrideByStage: [StageID: PersistedRect] {
         get {
             var result: [StageID: PersistedRect] = [:]
@@ -895,8 +932,374 @@ public final class AppContainer: URLRouteHandling {
             syncAlphaHiddenTabWindowIDsLock()
         }
     }
+    struct RecentClosedTabSlot: Sendable, Equatable {
+        let closedWindowID: WindowID
+        let closedPID: pid_t
+        let stageID: StageID
+        let displayKey: String
+        let paneID: UUID
+        let tabIndex: Int
+        let wasActiveTab: Bool
+        let bundleIdentifier: String
+        let normalizedTitle: String
+        let closedAtUptime: TimeInterval
+        let closedAtDate: Date
+    }
+
+    var recentClosedTabSlotsByBundleID: [String: [RecentClosedTabSlot]] = [:]
+    var recentClosedTabSlotRetentionSeconds: TimeInterval = 300.0
+    var recentClosedTabSlotDiscoveryRetentionSeconds: TimeInterval = 86_400.0
+    private static let recentClosedTabSlotPreCloseLaunchSlackSeconds: TimeInterval = 10.0
+    private static let recentClosedTabSlotMaxTotalCount = 256
+
+    func recordRecentClosedTabSlotIfNeeded(
+        for window: TrackedWindow,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        nowDate: Date? = nil
+    ) {
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        let normalizedWindowBundle = window.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let normalizedTitle = window.title
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        for (sdKey, paneMap) in bentoPaneStatesByStageDisplay {
+            let recordBundle = stageManager.stage(for: sdKey.stageID)?
+                .windowRecords[window.windowID]?
+                .bundleIdentifier
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let bundleID = (normalizedWindowBundle?.isEmpty == false ? normalizedWindowBundle : nil)
+                ?? (recordBundle?.isEmpty == false ? recordBundle : nil)
+            guard let bundleID else { continue }
+            for (paneID, paneState) in paneMap {
+                guard let tabIndex = paneState.windowIDs.firstIndex(of: window.windowID) else {
+                    continue
+                }
+                let slot = RecentClosedTabSlot(
+                    closedWindowID: window.windowID,
+                    closedPID: window.pid,
+                    stageID: sdKey.stageID,
+                    displayKey: sdKey.displayKey,
+                    paneID: paneID,
+                    tabIndex: tabIndex,
+                    wasActiveTab: paneState.activeWindowID == window.windowID,
+                    bundleIdentifier: bundleID,
+                    normalizedTitle: normalizedTitle,
+                    closedAtUptime: nowUptime,
+                    closedAtDate: resolvedNowDate
+                )
+                var queue = (recentClosedTabSlotsByBundleID[bundleID] ?? []).filter {
+                    max(0, resolvedNowDate.timeIntervalSince($0.closedAtDate)) <= recentClosedTabSlotDiscoveryRetentionSeconds
+                        && !($0.closedWindowID == window.windowID && $0.stageID == sdKey.stageID && $0.displayKey == sdKey.displayKey)
+                }
+                queue.append(slot)
+                if queue.count > 8 {
+                    queue.removeFirst(queue.count - 8)
+                }
+                recentClosedTabSlotsByBundleID[bundleID] = queue
+                break
+            }
+        }
+        pruneExpiredRecentClosedTabSlots(relativeTo: resolvedNowDate)
+    }
+
+    func snapshotRecentClosedTabSlots(nowDate: Date? = nil) -> [PersistedRecentClosedTabSlot] {
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        pruneExpiredRecentClosedTabSlots(relativeTo: resolvedNowDate)
+        return recentClosedTabSlotsByBundleID.values
+            .flatMap { $0 }
+            .filter { stageManager.stage(for: $0.stageID) != nil }
+            .map { slot in
+                PersistedRecentClosedTabSlot(
+                    closedWindowID: slot.closedWindowID,
+                    closedPID: slot.closedPID,
+                    stageID: slot.stageID,
+                    displayKey: slot.displayKey,
+                    paneID: slot.paneID,
+                    tabIndex: slot.tabIndex,
+                    wasActiveTab: slot.wasActiveTab,
+                    bundleIdentifier: slot.bundleIdentifier,
+                    normalizedTitle: slot.normalizedTitle,
+                    closedAt: slot.closedAtDate
+                )
+            }
+            .sorted {
+                if $0.bundleIdentifier != $1.bundleIdentifier {
+                    return $0.bundleIdentifier < $1.bundleIdentifier
+                }
+                if $0.stageID.rawValue.uuidString != $1.stageID.rawValue.uuidString {
+                    return $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString
+                }
+                if $0.paneID.uuidString != $1.paneID.uuidString {
+                    return $0.paneID.uuidString < $1.paneID.uuidString
+                }
+                if $0.tabIndex != $1.tabIndex {
+                    return $0.tabIndex < $1.tabIndex
+                }
+                return $0.closedWindowID.rawValue < $1.closedWindowID.rawValue
+            }
+    }
+
+    func restorePersistedRecentClosedTabSlots(
+        _ slots: [PersistedRecentClosedTabSlot],
+        replaceExisting: Bool = false,
+        nowDate: Date? = nil
+    ) {
+        if replaceExisting {
+            recentClosedTabSlotsByBundleID.removeAll()
+        }
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        let currentUptime = ProcessInfo.processInfo.systemUptime
+        for entry in slots {
+            let normalizedBundle = entry.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedBundle.isEmpty else { continue }
+            let elapsed = max(0, resolvedNowDate.timeIntervalSince(entry.closedAt))
+            guard elapsed <= recentClosedTabSlotDiscoveryRetentionSeconds else { continue }
+            let restored = RecentClosedTabSlot(
+                closedWindowID: entry.closedWindowID,
+                closedPID: entry.closedPID,
+                stageID: entry.stageID,
+                displayKey: entry.displayKey,
+                paneID: entry.paneID,
+                tabIndex: entry.tabIndex,
+                wasActiveTab: entry.wasActiveTab,
+                bundleIdentifier: normalizedBundle,
+                normalizedTitle: entry.normalizedTitle,
+                closedAtUptime: max(0, currentUptime - elapsed),
+                closedAtDate: entry.closedAt
+            )
+            var queue = (recentClosedTabSlotsByBundleID[normalizedBundle] ?? []).filter {
+                !($0.closedWindowID == restored.closedWindowID && $0.stageID == restored.stageID && $0.displayKey == restored.displayKey)
+            }
+            queue.append(restored)
+            queue.sort { $0.closedAtDate < $1.closedAtDate }
+            if queue.count > 8 {
+                queue.removeFirst(queue.count - 8)
+            }
+            recentClosedTabSlotsByBundleID[normalizedBundle] = queue
+        }
+        pruneExpiredRecentClosedTabSlots(relativeTo: resolvedNowDate)
+    }
+
+    private func pruneExpiredRecentClosedTabSlots(relativeTo currentDate: Date) {
+        var total = 0
+        for bundleID in Array(recentClosedTabSlotsByBundleID.keys) {
+            let kept = (recentClosedTabSlotsByBundleID[bundleID] ?? []).filter { slot in
+                max(0, currentDate.timeIntervalSince(slot.closedAtDate)) <= recentClosedTabSlotDiscoveryRetentionSeconds
+            }
+            if kept.isEmpty {
+                recentClosedTabSlotsByBundleID.removeValue(forKey: bundleID)
+            } else {
+                recentClosedTabSlotsByBundleID[bundleID] = kept
+                total += kept.count
+            }
+        }
+        if total > Self.recentClosedTabSlotMaxTotalCount {
+            var all: [(bundleID: String, slot: RecentClosedTabSlot)] = []
+            all.reserveCapacity(total)
+            for (bundleID, slots) in recentClosedTabSlotsByBundleID {
+                for slot in slots {
+                    all.append((bundleID, slot))
+                }
+            }
+            all.sort { $0.slot.closedAtDate < $1.slot.closedAtDate }
+            let kept = all.suffix(Self.recentClosedTabSlotMaxTotalCount)
+            var rebuilt: [String: [RecentClosedTabSlot]] = [:]
+            for item in kept {
+                rebuilt[item.bundleID, default: []].append(item.slot)
+            }
+            recentClosedTabSlotsByBundleID = rebuilt
+        }
+    }
+
+    func consumeRecentClosedTabSlot(
+        forBundleID bundleID: String?,
+        title: String?,
+        pid: pid_t? = nil,
+        stageID: StageID,
+        displayKey: String,
+        validPaneIDs: Set<UUID>,
+        processLaunchDate: Date? = nil,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        nowDate: Date? = nil
+    ) -> RecentClosedTabSlot? {
+        guard let normalizedBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedBundle.isEmpty,
+              var queue = recentClosedTabSlotsByBundleID[normalizedBundle] else {
+            return nil
+        }
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        queue.removeAll { slot in
+            max(0, resolvedNowDate.timeIntervalSince(slot.closedAtDate)) > recentClosedTabSlotDiscoveryRetentionSeconds
+        }
+        let retentionSeconds = recentClosedTabSlotRetentionSeconds
+        let isWithinRelaunchWindow: (RecentClosedTabSlot) -> Bool = { slot in
+            let discoveryElapsed = max(0, resolvedNowDate.timeIntervalSince(slot.closedAtDate))
+            if let launchDate = processLaunchDate {
+                let relaunchGap = launchDate.timeIntervalSince(slot.closedAtDate)
+                if relaunchGap >= -Self.recentClosedTabSlotPreCloseLaunchSlackSeconds
+                    && relaunchGap <= retentionSeconds {
+                    return true
+                }
+                if relaunchGap > retentionSeconds {
+                    return false
+                }
+            }
+            let uptimeElapsed = max(0, nowUptime - slot.closedAtUptime)
+            return max(discoveryElapsed, uptimeElapsed) <= retentionSeconds
+        }
+        guard !queue.isEmpty else {
+            recentClosedTabSlotsByBundleID.removeValue(forKey: normalizedBundle)
+            return nil
+        }
+        let normalizedTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isCompatibleWithCallerPID: (RecentClosedTabSlot) -> Bool = { slot in
+            // If the app process did NOT exit/relaunch (same running PID) and both titles are non-empty
+            // and different (e.g., WeChat main window vs. separate voice/video call window), do not let
+            // the sibling window hijack the closed window's tab slot.
+            if let pid, pid > 0, slot.closedPID > 0, pid == slot.closedPID,
+               !normalizedTitle.isEmpty, !slot.normalizedTitle.isEmpty,
+               normalizedTitle != slot.normalizedTitle {
+                return false
+            }
+            return true
+        }
+        let matchIndex: Int?
+        if !normalizedTitle.isEmpty,
+           let exactIdx = queue.lastIndex(where: {
+               $0.stageID == stageID
+                   && $0.displayKey == displayKey
+                   && validPaneIDs.contains($0.paneID)
+                   && $0.normalizedTitle == normalizedTitle
+                   && isWithinRelaunchWindow($0)
+           }) {
+            matchIndex = exactIdx
+        } else {
+            matchIndex = queue.lastIndex(where: {
+                $0.stageID == stageID
+                    && $0.displayKey == displayKey
+                    && validPaneIDs.contains($0.paneID)
+                    && isCompatibleWithCallerPID($0)
+                    && isWithinRelaunchWindow($0)
+            })
+        }
+        guard let idx = matchIndex else {
+            if let launchDate = processLaunchDate {
+                queue.removeAll { slot in
+                    launchDate.timeIntervalSince(slot.closedAtDate) > recentClosedTabSlotRetentionSeconds
+                        && max(0, resolvedNowDate.timeIntervalSince(slot.closedAtDate)) > recentClosedTabSlotRetentionSeconds
+                }
+            }
+            if queue.isEmpty {
+                recentClosedTabSlotsByBundleID.removeValue(forKey: normalizedBundle)
+            } else {
+                recentClosedTabSlotsByBundleID[normalizedBundle] = queue
+            }
+            return nil
+        }
+        let consumed = queue.remove(at: idx)
+        if queue.isEmpty {
+            recentClosedTabSlotsByBundleID.removeValue(forKey: normalizedBundle)
+        } else {
+            recentClosedTabSlotsByBundleID[normalizedBundle] = queue
+        }
+        return consumed
+    }
+
+    static func insertWindow(
+        _ windowID: WindowID,
+        into paneStates: inout [UUID: BentoPaneRuntimeState],
+        using slot: RecentClosedTabSlot
+    ) {
+        guard var paneState = paneStates[slot.paneID],
+              !paneState.windowIDs.contains(windowID) else {
+            return
+        }
+        if slot.closedWindowID != windowID,
+           let deadIndex = paneState.windowIDs.firstIndex(of: slot.closedWindowID) {
+            paneState.windowIDs[deadIndex] = windowID
+            paneState.mruWindowIDs.removeAll { $0 == slot.closedWindowID }
+            if slot.wasActiveTab || paneState.activeTabIndex == deadIndex {
+                paneState.activeTabIndex = deadIndex
+                paneState.recordMRUFocus(windowID)
+            }
+            paneState.syncLauncherState()
+            paneStates[slot.paneID] = paneState
+            return
+        }
+        let insertIndex = min(max(0, slot.tabIndex), paneState.windowIDs.count)
+        paneState.windowIDs.insert(windowID, at: insertIndex)
+        if slot.wasActiveTab || paneState.windowIDs.count == 1 {
+            paneState.activeTabIndex = insertIndex
+            paneState.recordMRUFocus(windowID)
+        } else if insertIndex <= paneState.activeTabIndex {
+            paneState.activeTabIndex += 1
+        }
+        paneState.syncLauncherState()
+        paneStates[slot.paneID] = paneState
+    }
+
+    @discardableResult
+    func claimRecentClosedTabSlotsIfNeeded(
+        for windows: [TrackedWindow],
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard !recentClosedTabSlotsByBundleID.isEmpty, !windows.isEmpty else {
+            return false
+        }
+        let monitors = activeNonMirroredMonitors()
+        var claimedAny = false
+        for window in windows {
+            guard !window.isFullscreen,
+                  windowBehaviorRules.runtimeWindowBehaviorOverride(for: window.windowID) != .keepFloating,
+                  let owningStage = stageManager.stageContaining(windowID: window.windowID) else {
+                continue
+            }
+            let displayKey = resolvedMonitor(for: window, in: monitors)?.stableKey
+                ?? owningStage.windowRecords[window.windowID]?.displayKey
+                ?? monitors.first?.stableKey
+            guard let displayKey else { continue }
+            let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: displayKey, stageMode: owningStage.mode)
+            guard effectiveMode == .tabbedLayout,
+                  let config = resolvedPresetAndTabConfig(for: owningStage, displayKey: displayKey, effectiveMode: effectiveMode) else {
+                continue
+            }
+            let sdKey = StageDisplayKey(stageID: owningStage.id, displayKey: displayKey)
+            var paneStates = bentoPaneStatesByStageDisplay[sdKey] ?? bentoSolver.initialPaneStates(for: config.preset)
+            let alreadyAssigned = paneStates.values.contains { $0.windowIDs.contains(window.windowID) }
+            guard !alreadyAssigned else { continue }
+            let validPaneIDs = Set(config.preset.rootNode.allPaneIDs)
+            guard let slot = consumeRecentClosedTabSlot(
+                forBundleID: window.bundleIdentifier,
+                title: window.title,
+                pid: window.pid,
+                stageID: owningStage.id,
+                displayKey: displayKey,
+                validPaneIDs: validPaneIDs,
+                processLaunchDate: window.processLaunchDate,
+                nowUptime: nowUptime,
+                nowDate: stageManager.currentTime()
+            ) else {
+                continue
+            }
+            Self.insertWindow(window.windowID, into: &paneStates, using: slot)
+            bentoPaneStatesByStageDisplay[sdKey] = paneStates
+            claimedAny = true
+        }
+        return claimedAny
+    }
+
     var lastTabStackHideUptimeByPID: [pid_t: TimeInterval] = [:]
+    var lastTabStackHideActionUptime: TimeInterval = 0
+    var tabStackHideBounceWindowSeconds: TimeInterval = 1.6
+    var tabStackDockUnminimizeCooldownSeconds: TimeInterval = 1.6
     var lastTabStackMinimizeUptimeByWindowID: [WindowID: TimeInterval] = [:]
+    var lastTabStackUnminimizeUptimeByWindowID: [WindowID: TimeInterval] = [:]
+    var recentImplicitTabActivationUptimesByPaneID: [UUID: [TimeInterval]] = [:]
+    var implicitTabActivationSuppressedUntilByPaneID: [UUID: TimeInterval] = [:]
     var tabStackVisibilityEpochByWindowID: [WindowID: UInt64] = [:]
     var tabStackDeferredResyncTasksByPID: [pid_t: Task<Void, Never>] = [:]
     var tabStackSelectionInFlightCount: Int = 0
@@ -929,6 +1332,139 @@ public final class AppContainer: URLRouteHandling {
     func isWindowMinimizedByTabStack(_ windowID: WindowID) -> Bool {
         tabStackMinimizedWindowIDs.contains(windowID)
             || retainedMinimizedTabWindowIDs.contains(windowID)
+    }
+
+    func recordTabStackUnminimizeInitiated(
+        for windowID: WindowID,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        lastTabStackUnminimizeUptimeByWindowID[windowID] = nowUptime
+        if lastTabStackUnminimizeUptimeByWindowID.count > 64 {
+            lastTabStackUnminimizeUptimeByWindowID = lastTabStackUnminimizeUptimeByWindowID.filter {
+                (nowUptime - $0.value) <= 5.0
+            }
+        }
+    }
+
+    func wasWindowRecentlyUnminimizedByTabStack(
+        _ windowID: WindowID,
+        within seconds: TimeInterval = 2.0,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard let stamped = lastTabStackUnminimizeUptimeByWindowID[windowID] else {
+            return false
+        }
+        if (nowUptime - stamped) <= seconds {
+            return true
+        }
+        lastTabStackUnminimizeUptimeByWindowID.removeValue(forKey: windowID)
+        return false
+    }
+
+    func resetImplicitTabActivationOscillation(forPaneIDs paneIDs: some Sequence<UUID>) {
+        for paneID in paneIDs {
+            recentImplicitTabActivationUptimesByPaneID.removeValue(forKey: paneID)
+            implicitTabActivationSuppressedUntilByPaneID.removeValue(forKey: paneID)
+        }
+    }
+
+    func shouldTripImplicitTabActivationCircuitBreaker(
+        forPaneID paneID: UUID,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        if let suppressedUntil = implicitTabActivationSuppressedUntilByPaneID[paneID] {
+            if nowUptime < suppressedUntil {
+                return true
+            }
+            implicitTabActivationSuppressedUntilByPaneID.removeValue(forKey: paneID)
+        }
+        var timestamps = (recentImplicitTabActivationUptimesByPaneID[paneID] ?? []).filter {
+            (nowUptime - $0) <= 2.0
+        }
+        timestamps.append(nowUptime)
+        if timestamps.count >= 3 {
+            recentImplicitTabActivationUptimesByPaneID.removeValue(forKey: paneID)
+            implicitTabActivationSuppressedUntilByPaneID[paneID] = nowUptime + 1.5
+            OpenStageLog.app.warning(
+                "Tripped implicit TabStack oscillation circuit breaker for pane \(paneID.uuidString); holding current active tab for 1.5s."
+            )
+            return true
+        }
+        recentImplicitTabActivationUptimesByPaneID[paneID] = timestamps
+        return false
+    }
+
+    func isPIDInTabStackHideBounceWindow(
+        _ pid: pid_t,
+        within seconds: TimeInterval? = nil,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        let window = seconds ?? tabStackHideBounceWindowSeconds
+        if let last = lastTabStackHideUptimeByPID[pid], (nowUptime - last) < window {
+            return true
+        }
+        if tabStackAppHiddenPIDs.contains(pid),
+           lastTabStackHideActionUptime > 0,
+           (nowUptime - lastTabStackHideActionUptime) < window {
+            return true
+        }
+        return false
+    }
+
+    func shouldSuppressTabStackFocusBounce(
+        forPID pid: pid_t,
+        isExplicitSystemChromeClick: Bool,
+        within seconds: TimeInterval? = nil,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard pid > 0, !isExplicitSystemChromeClick else { return false }
+        if isCommittingTabStackSelection {
+            return true
+        }
+        let window = seconds ?? tabStackHideBounceWindowSeconds
+        let inRecentGlobalTabHide = lastTabStackHideActionUptime > 0
+            && (nowUptime - lastTabStackHideActionUptime) < window
+        guard inRecentGlobalTabHide || isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) else {
+            return false
+        }
+        let visibility = collectActiveMonitorTabStackVisibilitySets()
+        let ownsActiveTab = visibility.active.contains { resolvePIDForTabWindow($0) == pid }
+        let ownsInactiveTab = visibility.inactive.contains { resolvePIDForTabWindow($0) == pid }
+        return ownsInactiveTab && !ownsActiveTab
+    }
+
+    func shouldSuppressTabStackFocusedWindowBounce(
+        _ windowID: WindowID,
+        isExplicitSystemChromeClick: Bool,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard !isExplicitSystemChromeClick else { return false }
+        if isCommittingTabStackSelection {
+            return true
+        }
+        let visibility = collectActiveMonitorTabStackVisibilitySets()
+        guard visibility.inactive.contains(windowID), !visibility.active.contains(windowID) else {
+            return false
+        }
+        if isWindowAlphaOffscreenStashed(windowID) {
+            return true
+        }
+        let window = tabStackHideBounceWindowSeconds
+        if lastTabStackHideActionUptime > 0,
+           (nowUptime - lastTabStackHideActionUptime) < window {
+            return true
+        }
+        if isWindowMinimizedByTabStack(windowID),
+           let lastMin = lastTabStackMinimizeUptimeByWindowID[windowID],
+           (nowUptime - lastMin) < window {
+            return true
+        }
+        if let pid = resolvePIDForTabWindow(windowID),
+           isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) {
+            return true
+        }
+        return false
     }
 
     func isPIDRecentlyHiddenByTabStack(
@@ -978,6 +1514,7 @@ public final class AppContainer: URLRouteHandling {
     var autoRetileTask: Task<Void, Never>?
     var stageModeTransitionTask: Task<Void, Never>?
     var stageActivationLayoutTask: Task<Void, Never>?
+    var lastPreSwitchedOverlayStageID: StageID?
     var windowStageAssignmentsTask: Task<Void, Never>?
     var workspaceAutoSaveTask: Task<Void, Never>?
     var workspaceLayoutSaveDebounceTask: Task<Void, Never>?
@@ -987,13 +1524,135 @@ public final class AppContainer: URLRouteHandling {
     )
     var lastPersistedWorkspaceLayoutDigest: Data?
     public internal(set) var workspaceLayoutDiskWriteCount: Int = 0
+    struct ObservedConstrainedWindowFrame: Sendable, Equatable {
+        let requestedSize: CGSize
+        let actualFrame: CGRect
+    }
+
     var lastRequestedFrameByWindowID: [WindowID: CGRect] = [:]
+    var observedConstrainedFrameByWindowID: [WindowID: ObservedConstrainedWindowFrame] = [:]
+    var unclampedTabContentFrameByWindowID: [WindowID: CGRect] = [:]
     var pendingPaneTabBlueprintsBySDKey: [StageDisplayKey: [UUID: [PersistedPaneTabSlot]]] = [:]
     var pendingStageWindowBlueprintsByStageID: [StageID: [WindowIdentityRecord]] = [:]
     var pendingRebootBlueprintExpiresAt: Date?
     var claimedRebootLiveWindowIDs: Set<WindowID> = []
     var postAnimationRaiseTask: Task<Void, Never>?
     var postAnimationRaiseEpoch: UInt64 = 0
+    var postSamePIDMinimizeFocusTask: Task<Void, Never>?
+    var postSamePIDMinimizeFocusEpoch: UInt64 = 0
+
+    static let constrainedWindowSizeTolerance: CGFloat = 4.0
+
+    @discardableResult
+    func recordObservedWindowFrameAfterResize(
+        windowID: WindowID,
+        requestedFrame: CGRect,
+        actualFrame: CGRect,
+        bundleIdentifier: String?
+    ) -> Bool {
+        let displayBounds = monitorManager.connectedMonitors().map(\.frame)
+        if !displayBounds.isEmpty && liveWindowFrameParker.isFrameCornerParked(actualFrame, in: displayBounds) {
+            return false
+        }
+        guard actualFrame.width >= 60.0, actualFrame.height >= 40.0 else {
+            return false
+        }
+        if nativeSpaceCoordinator.isFrameConverged(
+            actual: actualFrame,
+            expected: requestedFrame,
+            bundleIdentifier: bundleIdentifier,
+            windowID: windowID
+        ) {
+            return observedConstrainedFrameByWindowID.removeValue(forKey: windowID) != nil
+        }
+        let tolerance = Self.constrainedWindowSizeTolerance
+        let isConstrained = (actualFrame.width < requestedFrame.width - tolerance
+            || actualFrame.height < requestedFrame.height - tolerance)
+            && actualFrame.intersects(requestedFrame)
+        if isConstrained {
+            let next = ObservedConstrainedWindowFrame(
+                requestedSize: requestedFrame.size,
+                actualFrame: actualFrame
+            )
+            if let existing = observedConstrainedFrameByWindowID[windowID],
+               abs(existing.requestedSize.width - next.requestedSize.width) <= 1.0,
+               abs(existing.requestedSize.height - next.requestedSize.height) <= 1.0,
+               abs(existing.actualFrame.origin.x - next.actualFrame.origin.x) <= 1.0,
+               abs(existing.actualFrame.origin.y - next.actualFrame.origin.y) <= 1.0,
+               abs(existing.actualFrame.width - next.actualFrame.width) <= 1.0,
+               abs(existing.actualFrame.height - next.actualFrame.height) <= 1.0 {
+                return false
+            }
+            observedConstrainedFrameByWindowID[windowID] = next
+            return true
+        }
+        return observedConstrainedFrameByWindowID.removeValue(forKey: windowID) != nil
+    }
+
+    func adaptedSolvedPaneForConstrainedActiveWindow(
+        _ pane: BentoSolvedPane,
+        placement: BentoTabBarPlacement,
+        reserveTabBarSpace: Bool
+    ) -> BentoSolvedPane {
+        guard let activeWID = pane.activeWindowID,
+              let observed = observedConstrainedFrameByWindowID[activeWID] else {
+            return pane
+        }
+        let tolerance = Self.constrainedWindowSizeTolerance
+        guard abs(observed.requestedSize.width - pane.contentFrame.width) <= tolerance,
+              abs(observed.requestedSize.height - pane.contentFrame.height) <= tolerance else {
+            return pane
+        }
+        return pane.adaptedForConstrainedWindow(
+            observed.actualFrame,
+            placement: placement,
+            reserveTabBarSpace: reserveTabBarSpace,
+            tolerance: tolerance
+        )
+    }
+
+    func reconcileObservedConstrainedFramesIfNeeded(for windows: [TrackedWindow]) {
+        guard !windows.isEmpty,
+              !isShutDown,
+              !stageManager.isSwitching,
+              !desktopExposureMonitor.isExposureActive,
+              !tileAnimator.isAnimating,
+              !animationMailbox.metrics.hasPending else {
+            return
+        }
+        if NSApp != nil && (NSEvent.pressedMouseButtons & 1) != 0 {
+            return
+        }
+        let tolerance = Self.constrainedWindowSizeTolerance
+        let usesLiveAX = windowAccessibility.usesLiveAXClient
+        var changed = false
+        for win in windows {
+            let wid = win.windowID
+            guard usesLiveAX || observedConstrainedFrameByWindowID[wid] != nil else { continue }
+            guard !win.isMinimized,
+                  !win.isHiddenByApp,
+                  !isWindowAlphaOffscreenStashed(wid),
+                  !tabStackAppHiddenWindowIDs.contains(wid),
+                  !isWindowMinimizedByTabStack(wid),
+                  let requested = lastRequestedFrameByWindowID[wid],
+                  let unclamped = unclampedTabContentFrameByWindowID[wid],
+                  abs(requested.width - unclamped.width) <= tolerance,
+                  abs(requested.height - unclamped.height) <= tolerance else {
+                continue
+            }
+            if recordObservedWindowFrameAfterResize(
+                windowID: wid,
+                requestedFrame: requested,
+                actualFrame: win.frame,
+                bundleIdentifier: win.bundleIdentifier
+            ) {
+                changed = true
+            }
+        }
+        if changed {
+            refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
+        }
+    }
     var nativeStackHoverTask: Task<Void, Never>?
     var nativeStackHoverTargetWindowID: WindowID?
     var nativeStackHoverReadyTargetWindowID: WindowID?
@@ -1112,6 +1771,7 @@ public final class AppContainer: URLRouteHandling {
                 }
             }
             if wasMinimized && isTabStackSIPFallbackEnabled && !stashedOrInactiveOnly {
+                recordTabStackUnminimizeInitiated(for: windowID)
                 Task { @MainActor [weak self] in
                     await self?.windowAccessibility.unminimizeWindow(windowID, pid: pid)
                 }
@@ -1126,6 +1786,7 @@ public final class AppContainer: URLRouteHandling {
         tabStackMinimizedWindowIDs.remove(windowID)
         retainedMinimizedTabWindowIDs.remove(windowID)
         lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
+        lastTabStackUnminimizeUptimeByWindowID.removeValue(forKey: windowID)
         pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
     }
 
@@ -1745,6 +2406,12 @@ public final class AppContainer: URLRouteHandling {
 
         let routerForSwitcher = self.hotkeyRouter
         let switcherPermissionChecker = resolvedPermissions.checker
+        self.tabStackOverviewController = TabStackOverviewController(
+            thumbnailProvider: resolvedThumbnailProvider,
+            permissionCheck: { switcherPermissionChecker.checkScreenRecording() },
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
         let cachedInstalledAppProvider = CachedInstalledApplicationProvider()
         self.cachedInstalledAppProvider = cachedInstalledAppProvider
         self.switcherController = SwitcherController(
@@ -2107,7 +2774,11 @@ public final class AppContainer: URLRouteHandling {
         self.settingsViewModel = settingsVM
         let switcherRef = self.switcherController
         let snapWheelRef = self.snapWheelController
+        let overviewRef = self.tabStackOverviewController
         self.hotkeyRouter.setPreFilterHandler { snapshot in
+            if overviewRef.handleEventTapSnapshot(snapshot) == .consume {
+                return .consume
+            }
             if switcherRef.handleEventTapSnapshot(snapshot) == .consume {
                 return .consume
             }
@@ -2358,7 +3029,7 @@ public final class AppContainer: URLRouteHandling {
         self.stagesBarController.onBeforeActivateWindow = activateTabbedPane
         self.menuBarManager.onBeforeActivateWindow = activateTabbedPane
 
-        // P3-2: ForegroundCommandArbiter serializes Switcher / SnapWheel / AIStaging HUDs.
+        // P3-2: ForegroundCommandArbiter serializes Switcher / SnapWheel / AIStaging / TabStackOverview HUDs.
         self.foregroundCommandArbiter.register(surface: .switcher) { [weak self] in
             self?.switcherController.dismiss()
         }
@@ -2367,6 +3038,9 @@ public final class AppContainer: URLRouteHandling {
         }
         self.foregroundCommandArbiter.register(surface: .aiStaging) { [weak self] in
             self?.aiStagingPanelController.hide()
+        }
+        self.foregroundCommandArbiter.register(surface: .tabStackOverview) { [weak self] in
+            self?.tabStackOverviewController.dismiss()
         }
         self.switcherController.onWillShow = { [weak self] in
             self?.foregroundCommandArbiter.activate(.switcher)
@@ -2385,6 +3059,12 @@ public final class AppContainer: URLRouteHandling {
         }
         self.aiStagingPanelController.onDidDismiss = { [weak self] in
             self?.foregroundCommandArbiter.deactivate(.aiStaging)
+        }
+        self.tabStackOverviewController.onWillShow = { [weak self] in
+            self?.foregroundCommandArbiter.activate(.tabStackOverview)
+        }
+        self.tabStackOverviewController.onDidDismiss = { [weak self] in
+            self?.foregroundCommandArbiter.deactivate(.tabStackOverview)
         }
 
         // P3-3: ActivationPolicyCoordinator elevates to .regular while Settings/Onboarding are visible.
@@ -2500,6 +3180,19 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.tabStackInactiveWindowIDsForStageProvider = { [weak self] stageID in
             self?.collectTabStackVisibilitySets(forStageID: stageID).inactive ?? []
         }
+        self.stageManager.onHandOffHiddenInactiveTabs = { [weak self] windowIDs, pids in
+            guard let self else { return }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            self.tabStackHiddenWindowIDs.formUnion(windowIDs)
+            self.tabStackAppHiddenWindowIDs.formUnion(windowIDs)
+            for pid in pids where pid > 0 {
+                self.tabStackAppHiddenPIDs.insert(pid)
+                self.lastTabStackHideUptimeByPID[pid] = nowUptime
+            }
+            if !pids.isEmpty {
+                self.lastTabStackHideActionUptime = nowUptime
+            }
+        }
         self.stageManager.tabStackPreferredFocusWindowIDProvider = { [weak self] stageID, displayKey in
             self?.preferredActiveTabWindowID(forStageID: stageID, displayKey: displayKey)
         }
@@ -2517,6 +3210,47 @@ public final class AppContainer: URLRouteHandling {
             self.postAnimationRaiseTask?.cancel()
             self.postAnimationRaiseTask = nil
             self.postAnimationRaiseEpoch &+= 1
+        }
+        self.stageManager.onWillCommitSwitchVisibility = { [weak self] in
+            guard let self else { return }
+            self.lastPreSwitchedOverlayStageID = nil
+            self.tabStackThumbnailPrewarmTask?.cancel()
+            self.tabStackThumbnailPrewarmTask = nil
+            self.snapOverlayController.dismiss()
+            self.bspInsertionOverlayController.dismiss()
+            self.bspResizeGhostOverlayController.dismiss()
+            self.bspResizeOverlayController.dismiss()
+            self.tabStackDropOverlayController.dismiss()
+            self.nativeTabGroupStripOverlayController.dismiss()
+            CompactHoverTooltipController.shared.dismiss()
+            self.presetPaneTabOverlayController.hideForStageTransition()
+        }
+        self.stageManager.onDidAbortSwitchVisibility = { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            self.lastPreSwitchedOverlayStageID = nil
+            self.refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
+        }
+        self.stageManager.onDidCommitSwitchState = { [weak self] targetStageID in
+            guard let self,
+                  !self.isShutDown,
+                  !self.desktopExposureMonitor.isExposureActive,
+                  !self.isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+                  let switchedStage = self.stageManager.stage(for: targetStageID) else {
+                return
+            }
+            let monitors = self.activeNonMirroredMonitors()
+            let usesTabbedOnActiveMonitor = monitors.isEmpty
+                ? (switchedStage.mode == .tabbedLayout)
+                : monitors.contains { monitor in
+                    let monStage = self.stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? switchedStage
+                    return self.windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: monStage.mode) == .tabbedLayout
+                }
+            guard usesTabbedOnActiveMonitor,
+                  self.bentoPaneStatesByStageDisplay.keys.contains(where: { $0.stageID == targetStageID }) else {
+                return
+            }
+            self.refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
+            self.lastPreSwitchedOverlayStageID = targetStageID
         }
         self.stageManager.shouldRestoreFrameOnSwitch = { [weak self] stage, _ in
             guard let self else { return stage.mode == .native }
@@ -2582,6 +3316,13 @@ public final class AppContainer: URLRouteHandling {
 
         await animationWindowWriter.start()
         await windowTracker.start()
+
+        if let savedOrigins = savedWorkspaceLayout?.recentClosedStageOrigins, !savedOrigins.isEmpty {
+            stageManager.restorePersistedRecentClosedOrigins(savedOrigins)
+        }
+        if let savedSlots = savedWorkspaceLayout?.recentClosedTabSlots, !savedSlots.isEmpty {
+            restorePersistedRecentClosedTabSlots(savedSlots)
+        }
 
         do {
             try await stageManager.bootstrap()
@@ -2748,6 +3489,11 @@ public final class AppContainer: URLRouteHandling {
         postAnimationRaiseTask?.cancel()
         postAnimationRaiseTask = nil
         postAnimationRaiseEpoch &+= 1
+        postSamePIDMinimizeFocusTask?.cancel()
+        postSamePIDMinimizeFocusTask = nil
+        postSamePIDMinimizeFocusEpoch &+= 1
+        observedConstrainedFrameByWindowID.removeAll()
+        unclampedTabContentFrameByWindowID.removeAll()
         nativeStackHoverTask?.cancel()
         nativeStackHoverTask = nil
         nativeStackHoverTargetWindowID = nil
@@ -2852,7 +3598,11 @@ public final class AppContainer: URLRouteHandling {
         bspInsertionOverlayController.teardown()
         bspResizeGhostOverlayController.teardown()
         bspResizeOverlayController.teardown()
+        tabStackThumbnailPrewarmTask?.cancel()
+        tabStackThumbnailPrewarmTask = nil
+        pendingOverviewFloatingSelection = nil
         presetPaneTabOverlayController.teardown()
+        tabStackOverviewController.teardown()
         tabStackDropOverlayController.teardown()
         displayIdentifyOverlayController.teardown()
         snapWheelController.teardown()
@@ -2938,6 +3688,9 @@ public final class AppContainer: URLRouteHandling {
         tabStackMinimizedWindowIDs.removeAll()
         retainedMinimizedTabWindowIDs.removeAll()
         lastTabStackMinimizeUptimeByWindowID.removeAll()
+        lastTabStackUnminimizeUptimeByWindowID.removeAll()
+        recentImplicitTabActivationUptimesByPaneID.removeAll()
+        implicitTabActivationSuppressedUntilByPaneID.removeAll()
         restoreSavedNativeFramesSynchronouslyOnQuit()
 
         let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())

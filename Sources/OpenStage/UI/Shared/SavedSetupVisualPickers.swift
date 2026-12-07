@@ -12,6 +12,7 @@ public enum ForegroundUISurface: String, Sendable, Equatable, Hashable, CaseIter
     case switcher
     case snapWheel
     case aiStaging
+    case tabStackOverview
     case savedSetupPicker
     case settings
     case onboarding

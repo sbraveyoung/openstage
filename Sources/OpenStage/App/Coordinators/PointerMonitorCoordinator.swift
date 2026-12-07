@@ -312,6 +312,7 @@ extension AppContainer {
             tabStackVisibilityEpochByWindowID = tabStackVisibilityEpochByWindowID.filter {
                 allCGIDs.contains($0.key)
             }
+            tabStackOverviewController.thumbnailCache.prune(keeping: allCGIDs)
             pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
         }
         let unmanageable = (try? stageManager.pruneUnmanageablePersistedWindows())

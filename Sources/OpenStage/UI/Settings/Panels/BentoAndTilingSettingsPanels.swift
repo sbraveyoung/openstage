@@ -36,6 +36,7 @@ public struct BentoBoxSettingsPanel: View {
                 editorSection(preset: preset, resolvedPaneID: resolvedPaneID)
             }
 
+            overviewSection
             tabBarSection
             appearanceSection
             behaviorSection
@@ -69,6 +70,9 @@ public struct BentoBoxSettingsPanel: View {
 
     @ViewBuilder
     private func presetsSection(presets: [BentoPreset], activePreset: BentoPreset?) -> some View {
+            let hasModifiedBuiltIn = presets.contains {
+                $0.isBuiltIn && !TabbedLayoutPresetStore.matchesCanonicalBuiltInGeometry($0)
+            }
             Section(L10n.string("settings.bento_box.presets_section", language: language)) {
                 HStack {
                     TextField(
@@ -80,9 +84,21 @@ public struct BentoBoxSettingsPanel: View {
                         newPresetName = ""
                     }
                     .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if hasModifiedBuiltIn {
+                        Button(L10n.string("settings.bento_box.reset_all_built_ins", language: language)) {
+                            viewModel.resetAllBuiltInBentoPresets()
+                            if let currentID = selectedPresetID,
+                               let refreshed = viewModel.tabbedPresetStore.preset(id: currentID) {
+                                selectPreset(refreshed)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 ForEach(presets) { preset in
+                    let needsBuiltInReset = preset.isBuiltIn && !TabbedLayoutPresetStore.matchesCanonicalBuiltInGeometry(preset)
                     GlassCard(
                         cornerRadius: 10,
                         padding: 12,
@@ -98,17 +114,27 @@ public struct BentoBoxSettingsPanel: View {
                                 )
                                 .frame(width: 56, height: 36)
 
-                                Text(L10n.localizedPresetName(id: preset.id, fallbackName: preset.name, language: language))
-                                    .font(.headline)
-                                    .lineLimit(1)
-                                GlassStatusBadge(
-                                    L10n.string(
-                                        preset.isBuiltIn ? "settings.bento_box.built_in" : "settings.bento_box.custom",
-                                        language: language
-                                    ),
-                                    tone: preset.isBuiltIn ? .neutral : .info,
-                                    compact: true
-                                )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(L10n.localizedPresetName(id: preset.id, fallbackName: preset.name, language: language))
+                                            .font(.headline)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        GlassStatusBadge(
+                                            L10n.string(
+                                                preset.isBuiltIn ? "settings.bento_box.built_in" : "settings.bento_box.custom",
+                                                language: language
+                                            ),
+                                            tone: preset.isBuiltIn ? .neutral : .info,
+                                            compact: true
+                                        )
+                                    }
+                                    Text(geometrySummary(for: preset))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
                                 Spacer(minLength: 4)
                                 KeyRecorderView(
                                     combo: Binding(
@@ -147,6 +173,17 @@ public struct BentoBoxSettingsPanel: View {
                                 .controlSize(.small)
 
                                 Spacer(minLength: 4)
+
+                                if needsBuiltInReset {
+                                    Button(L10n.string("settings.bento_box.reset_built_in", language: language)) {
+                                        viewModel.resetBuiltInBentoPreset(id: preset.id)
+                                        if activePreset?.id == preset.id,
+                                           let refreshed = viewModel.tabbedPresetStore.preset(id: preset.id) {
+                                            selectPreset(refreshed)
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                }
 
                                 Button(L10n.string("settings.bento_box.duplicate_custom", language: language)) {
                                     if let copy = viewModel.duplicateBentoPreset(id: preset.id) {
@@ -217,19 +254,10 @@ public struct BentoBoxSettingsPanel: View {
                             syncPaneDraft(to: paneID, title: desc?.title)
                         },
                         onSplitPane: { paneID, axis in
-                            if let createdID = viewModel.splitBentoPane(presetID: preset.id, paneID: paneID, axis: axis) {
-                                selectedPaneID = createdID
-                                let desc = viewModel.tabbedPresetStore.preset(id: preset.id)?
-                                    .rootNode.allPaneDescriptors().first(where: { $0.id == createdID })
-                                syncPaneDraft(to: createdID, title: desc?.title)
-                            }
+                            performSplitPane(in: preset, paneID: paneID, axis: axis)
                         },
                         onRemovePane: { paneID in
-                            viewModel.removeBentoPane(presetID: preset.id, paneID: paneID)
-                            let remainingFirst = viewModel.tabbedPresetStore.preset(id: preset.id)?
-                                .rootNode.allPaneDescriptors().first
-                            selectedPaneID = remainingFirst?.id
-                            syncPaneDraft(to: remainingFirst?.id, title: remainingFirst?.title)
+                            performRemovePane(in: preset, paneID: paneID)
                         }
                     )
                     .padding(.vertical, 4)
@@ -347,33 +375,19 @@ public struct BentoBoxSettingsPanel: View {
                        let paneDesc = preset.rootNode.allPaneDescriptors().first(where: { $0.id == paneID }) {
                         HStack(spacing: 8) {
                             Button(L10n.string("settings.bento_box.split_horizontal", language: language)) {
-                                if let createdID = viewModel.splitBentoPane(presetID: preset.id, paneID: paneID, axis: .horizontal) {
-                                    selectedPaneID = createdID
-                                    let desc = viewModel.tabbedPresetStore.preset(id: preset.id)?
-                                        .rootNode.allPaneDescriptors().first(where: { $0.id == createdID })
-                                    syncPaneDraft(to: createdID, title: desc?.title)
-                                }
+                                performSplitPane(in: preset, paneID: paneID, axis: .horizontal)
                             }
                             .disabled(preset.isLockedStructure)
 
                             Button(L10n.string("settings.bento_box.split_vertical", language: language)) {
-                                if let createdID = viewModel.splitBentoPane(presetID: preset.id, paneID: paneID, axis: .vertical) {
-                                    selectedPaneID = createdID
-                                    let desc = viewModel.tabbedPresetStore.preset(id: preset.id)?
-                                        .rootNode.allPaneDescriptors().first(where: { $0.id == createdID })
-                                    syncPaneDraft(to: createdID, title: desc?.title)
-                                }
+                                performSplitPane(in: preset, paneID: paneID, axis: .vertical)
                             }
                             .disabled(preset.isLockedStructure)
 
                             Spacer()
 
                             Button(L10n.string("settings.bento_box.remove_pane", language: language), role: .destructive) {
-                                viewModel.removeBentoPane(presetID: preset.id, paneID: paneID)
-                                let remainingFirst = viewModel.tabbedPresetStore.preset(id: preset.id)?
-                                    .rootNode.allPaneDescriptors().first
-                                selectedPaneID = remainingFirst?.id
-                                syncPaneDraft(to: remainingFirst?.id, title: remainingFirst?.title)
+                                performRemovePane(in: preset, paneID: paneID)
                             }
                             .disabled(preset.isLockedStructure || preset.rootNode.paneCount <= 1)
                         }
@@ -509,6 +523,50 @@ public struct BentoBoxSettingsPanel: View {
     }
 
     @ViewBuilder
+    private var overviewSection: some View {
+            Section(L10n.string("settings.bento_box.overview_section", language: language)) {
+                Toggle(
+                    L10n.string("settings.bento_box.overview_auto_show", language: language),
+                    isOn: Binding(
+                        get: { viewModel.preferencesStore.tabStackOverviewAutoShowOnMissionControl },
+                        set: { viewModel.setTabStackOverviewAutoShowOnMissionControl($0) }
+                    )
+                )
+
+                Toggle(
+                    L10n.string("settings.bento_box.overview_prefer_thumbnails", language: language),
+                    isOn: Binding(
+                        get: { viewModel.preferencesStore.tabStackOverviewPreferThumbnails },
+                        set: { viewModel.setTabStackOverviewPreferThumbnails($0) }
+                    )
+                )
+
+                LabeledContent(L10n.string("settings.bento_box.overview_hotkey", language: language)) {
+                    KeyRecorderView(
+                        combo: Binding(
+                            get: { viewModel.preferencesStore.tabStackOverviewHotkey },
+                            set: { viewModel.updateTabStackOverviewHotkey($0) }
+                        ),
+                        language: language,
+                        useGlassBackground: false,
+                        onConflictCheck: { candidate in
+                            viewModel.conflictDescriptionForTabStackOverview(candidate)
+                        },
+                        onRecordingStateChanged: { isRecording in
+                            viewModel.setRecordingShortcut(isRecording)
+                        }
+                    )
+                    .frame(width: 170, height: 26)
+                }
+
+                Button(L10n.string("settings.bento_box.overview_open", language: language)) {
+                    viewModel.openTabStackOverview()
+                }
+                .controlSize(.small)
+            }
+    }
+
+    @ViewBuilder
     private var tabBarSection: some View {
             Section(L10n.string("settings.bento_box.tab_bar_section", language: language)) {
                 Stepper(
@@ -554,6 +612,11 @@ public struct BentoBoxSettingsPanel: View {
                     .labelsHidden()
                     .frame(maxWidth: 260)
                 }
+
+                Text(L10n.string("settings.bento_box.tab_bar_placement.help", language: language))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Toggle(
                     L10n.string("settings.bento_box.single_pane_vertical_tabs", language: language),
@@ -905,6 +968,115 @@ public struct BentoBoxSettingsPanel: View {
             }
     }
 
+    private func resolveEditableTarget(for preset: BentoPreset, paneID: UUID) -> (presetID: UUID, paneID: UUID) {
+        guard preset.isBuiltIn else {
+            return (preset.id, paneID)
+        }
+        let originalPaneIDs = preset.rootNode.allPaneIDs
+        let paneIndex = originalPaneIDs.firstIndex(of: paneID) ?? 0
+        guard let copy = viewModel.duplicateBentoPreset(id: preset.id) else {
+            return (preset.id, paneID)
+        }
+        selectedPresetID = copy.id
+        let clonedIDs = copy.rootNode.allPaneIDs
+        let mappedPaneID = clonedIDs.indices.contains(paneIndex) ? clonedIDs[paneIndex] : (clonedIDs.first ?? paneID)
+        return (copy.id, mappedPaneID)
+    }
+
+    private func performSplitPane(in preset: BentoPreset, paneID: UUID, axis: BentoSplitAxisRecord) {
+        let target = resolveEditableTarget(for: preset, paneID: paneID)
+        if let createdID = viewModel.splitBentoPane(presetID: target.presetID, paneID: target.paneID, axis: axis) {
+            selectedPresetID = target.presetID
+            selectedPaneID = createdID
+            let desc = viewModel.tabbedPresetStore.preset(id: target.presetID)?
+                .rootNode.allPaneDescriptors().first(where: { $0.id == createdID })
+            syncPaneDraft(to: createdID, title: desc?.title)
+        }
+    }
+
+    private func performRemovePane(in preset: BentoPreset, paneID: UUID) {
+        let target = resolveEditableTarget(for: preset, paneID: paneID)
+        viewModel.removeBentoPane(presetID: target.presetID, paneID: target.paneID)
+        selectedPresetID = target.presetID
+        let remainingFirst = viewModel.tabbedPresetStore.preset(id: target.presetID)?
+            .rootNode.allPaneDescriptors().first
+        selectedPaneID = remainingFirst?.id
+        syncPaneDraft(to: remainingFirst?.id, title: remainingFirst?.title)
+    }
+
+    private func geometrySummary(for preset: BentoPreset) -> String {
+        let bounds = BentoPreset.clampCanvasBounds(preset.canvasBounds)
+        let isFullScreen = abs(bounds.x) < 0.005
+            && abs(bounds.y) < 0.005
+            && abs(bounds.width - 1.0) < 0.005
+            && abs(bounds.height - 1.0) < 0.005
+        let wPct = Int((bounds.width * 100).rounded())
+        let hPct = Int((bounds.height * 100).rounded())
+
+        let treeSummary: String
+        switch preset.rootNode {
+        case .pane:
+            if isFullScreen {
+                return L10n.string("settings.bento_box.summary.single_full", language: language)
+            }
+            return String(
+                format: L10n.string("settings.bento_box.summary.single_region", language: language),
+                wPct,
+                hPct
+            )
+        case let .split(_, .horizontal, ratio, .pane, .pane):
+            let leftPct = Int((ratio * 100).rounded())
+            treeSummary = String(
+                format: L10n.string("settings.bento_box.summary.horizontal_two", language: language),
+                leftPct,
+                max(0, 100 - leftPct)
+            )
+        case let .split(_, .vertical, ratio, .pane, .pane):
+            let topPct = Int((ratio * 100).rounded())
+            treeSummary = String(
+                format: L10n.string("settings.bento_box.summary.vertical_two", language: language),
+                topPct,
+                max(0, 100 - topPct)
+            )
+        case let .split(_, .horizontal, r1, .pane, .split(_, .horizontal, r2, .pane, .pane)):
+            let c1 = Int((r1 * 100).rounded())
+            let c2 = Int(((1.0 - r1) * r2 * 100).rounded())
+            let c3 = max(0, 100 - c1 - c2)
+            treeSummary = String(
+                format: L10n.string("settings.bento_box.summary.three_columns", language: language),
+                c1,
+                c2,
+                c3
+            )
+        case let .split(_, .horizontal, r1, .pane, .split(_, .vertical, r2, .pane, .pane)):
+            let leftPct = Int((r1 * 100).rounded())
+            let topPct = Int((r2 * 100).rounded())
+            treeSummary = String(
+                format: L10n.string("settings.bento_box.summary.trio_left_main", language: language),
+                leftPct,
+                topPct,
+                max(0, 100 - topPct)
+            )
+        case .split(_, .horizontal, _, .split(_, .vertical, _, .pane, .pane), .split(_, .vertical, _, .pane, .pane)):
+            treeSummary = L10n.string("settings.bento_box.summary.quad_grid", language: language)
+        default:
+            treeSummary = String(
+                format: L10n.string("settings.bento_box.summary.custom_panes", language: language),
+                preset.rootNode.paneCount
+            )
+        }
+
+        if isFullScreen {
+            return treeSummary
+        }
+        return String(
+            format: L10n.string("settings.bento_box.summary.region_prefix", language: language),
+            wPct,
+            hPct,
+            treeSummary
+        )
+    }
+
     private func selectPreset(_ preset: BentoPreset) {
         selectedPresetID = preset.id
         let firstPane = preset.rootNode.allPaneDescriptors().first
@@ -1011,13 +1183,10 @@ private struct BentoLayoutWireframeThumbnail: View {
     var body: some View {
         let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         GeometryReader { proxy in
-            let w = proxy.size.width
-            let h = proxy.size.height
-            let canvasRect = CGRect(
-                x: max(0, canvasBounds.x) * w,
-                y: max(0, canvasBounds.y) * h,
-                width: max(8, canvasBounds.width * w),
-                height: max(8, canvasBounds.height * h)
+            let paneRects = BentoLayoutWireframeGeometry.paneRects(
+                rootNode: rootNode,
+                canvasBounds: canvasBounds,
+                in: proxy.size
             )
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
@@ -1026,44 +1195,17 @@ private struct BentoLayoutWireframeThumbnail: View {
                         RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
                             .strokeBorder(isSelected ? accent : Color.primary.opacity(0.18), lineWidth: isSelected ? 1.2 : 0.75)
                     )
-                renderThumbnailNode(rootNode, in: canvasRect, accent: accent)
-            }
-        }
-    }
-
-    private func renderThumbnailNode(_ node: BentoPresetNode, in rect: CGRect, accent: Color) -> AnyView {
-        switch node {
-        case .pane:
-            return AnyView(
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(isSelected ? accent.opacity(0.26) : Color.primary.opacity(0.14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .strokeBorder(isSelected ? accent.opacity(0.7) : Color.primary.opacity(0.28), lineWidth: 0.6)
-                    )
-                    .frame(width: max(3, rect.width - 2), height: max(3, rect.height - 2))
-                    .offset(x: rect.minX + 1, y: rect.minY + 1)
-            )
-        case let .split(_, axis, ratio, first, second):
-            let clamped = CGFloat(min(max(0.15, ratio), 0.85))
-            let (firstRect, secondRect): (CGRect, CGRect) = switch axis {
-            case .horizontal:
-                (
-                    CGRect(x: rect.minX, y: rect.minY, width: rect.width * clamped, height: rect.height),
-                    CGRect(x: rect.minX + rect.width * clamped, y: rect.minY, width: rect.width * (1.0 - clamped), height: rect.height)
-                )
-            case .vertical:
-                (
-                    CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * clamped),
-                    CGRect(x: rect.minX, y: rect.minY + rect.height * clamped, width: rect.width, height: rect.height * (1.0 - clamped))
-                )
-            }
-            return AnyView(
-                ZStack(alignment: .topLeading) {
-                    renderThumbnailNode(first, in: firstRect, accent: accent)
-                    renderThumbnailNode(second, in: secondRect, accent: accent)
+                ForEach(paneRects, id: \.id) { pane in
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(isSelected ? accent.opacity(0.26) : Color.primary.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .strokeBorder(isSelected ? accent.opacity(0.7) : Color.primary.opacity(0.28), lineWidth: 0.6)
+                        )
+                        .frame(width: max(3, pane.rect.width - 2), height: max(3, pane.rect.height - 2))
+                        .offset(x: pane.rect.minX + 1, y: pane.rect.minY + 1)
                 }
-            )
+            }
         }
     }
 }

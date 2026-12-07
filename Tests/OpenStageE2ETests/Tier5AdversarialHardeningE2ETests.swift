@@ -2420,6 +2420,78 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         #expect(harness.axClient.raisedWindows.contains(wFloat))
     }
 
+    // MARK: - T5-RAISE-FLOATS-01
+
+    @Test("T5-RAISE-FLOATS-01: performRaiseFloats raises non-resizable, unassigned keepFloating, and minimized/hidden floats while skipping tiled pane tabs")
+    func t5PerformRaiseFloatsCoversUnassignedNonResizableAndHiddenFloats() async throws {
+        let harness = E2EM8AppHarness(prefix: "t5-raise-floats-01", axGranted: true)
+        defer { harness.teardown() }
+
+        let wTiled = WindowID(94301)
+        let wNonResizable = WindowID(94302)
+        let wUnassignedFloat = WindowID(94303)
+        let wMinimizedFloat = WindowID(94304)
+        let pidTiled: pid_t = 943
+        let pidNonResizable: pid_t = 944
+        let pidUnassigned: pid_t = 945
+        let pidMinimized: pid_t = 946
+
+        harness.runningAppProvider.setApplications([
+            RunningApplicationDescriptor(pid: pidTiled, bundleIdentifier: "com.t5.rf.tiled", localizedName: "CodeApp", isRegularActivationPolicy: true, isActive: true),
+            RunningApplicationDescriptor(pid: pidNonResizable, bundleIdentifier: "com.t5.rf.fixed", localizedName: "MiniProgram", isRegularActivationPolicy: true, isActive: false),
+            RunningApplicationDescriptor(pid: pidUnassigned, bundleIdentifier: "com.t5.rf.unassigned", localizedName: "QuickNote", isRegularActivationPolicy: true, isActive: false),
+            RunningApplicationDescriptor(pid: pidMinimized, bundleIdentifier: "com.t5.rf.minimized", localizedName: "HiddenFloat", isRegularActivationPolicy: true, isHidden: true, isActive: false)
+        ])
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wTiled, pid: pidTiled, title: "Editor", frame: CGRect(x: 0, y: 25, width: 960, height: 1000), isMain: true, isFocused: true, isResizable: true)
+        ], for: pidTiled)
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wNonResizable, pid: pidNonResizable, title: "Fixed Utility", frame: CGRect(x: 420, y: 180, width: 420, height: 640), isMain: true, isFocused: false, isResizable: false)
+        ], for: pidNonResizable)
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wUnassignedFloat, pid: pidUnassigned, title: "Scratchpad", frame: CGRect(x: 680, y: 200, width: 480, height: 360), isMain: true, isFocused: false, isResizable: true)
+        ], for: pidUnassigned)
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wMinimizedFloat, pid: pidMinimized, title: "Minimized Float", frame: CGRect(x: 520, y: 220, width: 440, height: 500), isMinimized: true, isMain: false, isFocused: false, isResizable: true)
+        ], for: pidMinimized)
+
+        await harness.start()
+        harness.container.preferencesStore.springAnimationEnabled = false
+        await harness.container.windowTracker.refreshAll()
+
+        let stageID = try #require(harness.container.stageManager.activeStageID)
+        _ = try harness.container.stageManager.setStageMode(id: stageID, mode: .tabbedLayout)
+        let monitor = try #require(harness.container.monitorManager.connectedMonitors().first)
+        let sdKey = AppContainer.StageDisplayKey(stageID: stageID, displayKey: monitor.stableKey)
+
+        try await harness.container.stageManager.assignWindow(wTiled, toStageID: stageID)
+        try await harness.container.stageManager.assignWindow(wNonResizable, toStageID: stageID)
+        try await harness.container.stageManager.assignWindow(wUnassignedFloat, toStageID: stageID)
+        try await harness.container.stageManager.assignWindow(wMinimizedFloat, toStageID: stageID)
+
+        // Only wTiled is assigned into a TabStack pane; the other three are floating windows
+        // (non-resizable .ignoreTile, unassigned .keepFloating placement, and minimized/hidden float).
+        let preset = try #require(harness.container.tabbedPresetStore.allPresets().first)
+        let firstPaneID = try #require(preset.rootNode.allPaneIDs.first)
+        var paneStates = harness.container.bentoSolver.initialPaneStates(for: preset)
+        paneStates[firstPaneID]?.windowIDs = [wTiled]
+        paneStates[firstPaneID]?.activeTabIndex = 0
+        harness.container.bentoPaneStatesByStageDisplay[sdKey] = paneStates
+
+        let raisedBefore = harness.axClient.raisedWindows.count
+        let focusedBefore = harness.axClient.focusedWindows.count
+        await harness.container.performRaiseFloats()
+        let newlyRaised = Set(harness.axClient.raisedWindows.dropFirst(raisedBefore))
+        let newlyFocused = Array(harness.axClient.focusedWindows.dropFirst(focusedBefore))
+
+        #expect(!newlyRaised.contains(wTiled), "Tiled pane window must not be raised as a floating window")
+        #expect(newlyRaised.contains(wNonResizable), "Non-resizable floating window (.ignoreTile) must be raised")
+        #expect(newlyRaised.contains(wUnassignedFloat), "Unassigned keepFloating window must be raised")
+        #expect(newlyRaised.contains(wMinimizedFloat), "Hidden/minimized floating window must be unminimized and raised")
+        #expect(!newlyFocused.isEmpty, "Top-most floating window must receive focus")
+        #expect(newlyFocused.last != wTiled)
+    }
+
     // MARK: - T5-MULTIDISP-02 (T5-BUG-15, T5-BUG-16, T5-BUG-17)
 
     @Test("T5-MULTIDISP-02: Split multi-display focus entry points, focused-stage shortcuts, global switch stash, and display-active deleteStage preserve stage isolation")
@@ -7182,7 +7254,17 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         let w2AfterSnapUndo = try #require(try harness.axClient.readWindowSnapshot(pid: pid1, windowID: w2)?.frame)
         #expect(w2AfterSnapUndo.maxX > 1500)
 
-        // 2. Re-snap leftHalf, then drag container right -> undoLayout restores leftHalf override.
+        // 2. Multi-pane container drag must NOT drag along sibling panes (canvasBounds stays pinned).
+        _ = await harness.container.handleVirtualAppSnapZone(.leftHalf, targetWindowID: w1, monitor: d1)
+        let dualSnappedBounds = try #require(harness.container.canvasBoundsOverrideByStageDisplay[sd1])
+        let dualPaneOverlayID = try #require(harness.container.presetPaneTabOverlayController.activeModels.keys.first)
+        await harness.container.handlePresetContainerDragEnded(paneID: dualPaneOverlayID, translation: CGSize(width: 480, height: 0))
+        #expect(harness.container.canvasBoundsOverrideByStageDisplay[sd1] == dualSnappedBounds)
+
+        // 3. Single-pane container drag moves canvasBoundsOverride right -> undoLayout restores leftHalf override.
+        let singlePreset = try #require(harness.container.tabbedPresetStore.allPresets().first(where: { $0.rootNode.allPaneIDs.count == 1 }))
+        try harness.container.tabbedPresetStore.assignPreset(singlePreset.id, to: s1, persist: true)
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         _ = await harness.container.handleVirtualAppSnapZone(.leftHalf, targetWindowID: w1, monitor: d1)
         let snappedBounds = try #require(harness.container.canvasBoundsOverrideByStageDisplay[sd1])
         let paneAOverlayID = try #require(harness.container.presetPaneTabOverlayController.activeModels.keys.first)
@@ -7190,13 +7272,13 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         await harness.container.handlePresetContainerDragEnded(paneID: paneAOverlayID, translation: CGSize(width: 480, height: 0))
         let draggedBounds = try #require(harness.container.canvasBoundsOverrideByStageDisplay[sd1])
         #expect(draggedBounds.x > snappedBounds.x + 0.1)
-        let w2AfterDrag = try #require(try harness.axClient.readWindowSnapshot(pid: pid1, windowID: w2)?.frame)
-        #expect(w2AfterDrag.maxX > 1100)
+        let w1AfterDrag = try #require(try harness.axClient.readWindowSnapshot(pid: pid1, windowID: w1)?.frame)
+        #expect(w1AfterDrag.maxX > 1100)
 
         await harness.container.dispatchShortcutAction(.undoLayout)
         #expect(harness.container.canvasBoundsOverrideByStageDisplay[sd1] == snappedBounds)
-        let w2AfterDragUndo = try #require(try harness.axClient.readWindowSnapshot(pid: pid1, windowID: w2)?.frame)
-        #expect(w2AfterDragUndo.maxX <= 965)
+        let w1AfterDragUndo = try #require(try harness.axClient.readWindowSnapshot(pid: pid1, windowID: w1)?.frame)
+        #expect(w1AfterDragUndo.maxX <= 965)
     }
 
     // MARK: - T5-MULTIDISP-43 (T5-BUG-60)

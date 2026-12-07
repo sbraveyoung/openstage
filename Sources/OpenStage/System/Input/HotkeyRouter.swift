@@ -20,6 +20,7 @@ public final class HotkeyRouter: @unchecked Sendable {
         case extendedOptionStageDigit(stageIndex: Int, moveFocusedWindow: Bool)
         case bentoPreset(UUID)
         case savedWorkspace(UUID)
+        case tabStackOverview
     }
 
     private struct MouseTriggerKey: Hashable, Sendable {
@@ -40,6 +41,8 @@ public final class HotkeyRouter: @unchecked Sendable {
         var comboToBentoPresetIDs: [ShortcutKeyCombo: [UUID]] = [:]
         var savedWorkspaceHotkeysByID: [UUID: ShortcutKeyCombo] = [:]
         var comboToSavedWorkspaceIDs: [ShortcutKeyCombo: [UUID]] = [:]
+        var tabStackOverviewHotkey: ShortcutKeyCombo?
+        var tabStackOverviewCarbonID: UInt32?
         var carbonIDToTarget: [UInt32: DispatchTarget] = [:]
         var actionToCarbonID: [ShortcutAction: UInt32] = [:]
         var bentoPresetToCarbonID: [UUID: UInt32] = [:]
@@ -50,6 +53,7 @@ public final class HotkeyRouter: @unchecked Sendable {
         var optionStageDigitHandler: (@Sendable (_ stageIndex: Int, _ moveFocusedWindow: Bool) -> Void)?
         var bentoPresetHandler: (@Sendable (_ presetID: UUID) -> Void)?
         var savedWorkspaceHandler: (@Sendable (_ setupID: UUID) -> Void)?
+        var tabStackOverviewHandler: (@Sendable () -> Void)?
         var singleKeyTextInputSuppressionCheck: (@Sendable () -> Bool)?
         var preFilterHandler: (@Sendable (EventTapEventSnapshot) -> EventTapDisposition)?
     }
@@ -130,6 +134,25 @@ public final class HotkeyRouter: @unchecked Sendable {
         lock.withLock { $0.savedWorkspaceHandler = handler }
     }
 
+    /// Registers a handler for toggling/showing TabStack Overview.
+    public func setTabStackOverviewHandler(
+        _ handler: (@Sendable () -> Void)?
+    ) {
+        lock.withLock { $0.tabStackOverviewHandler = handler }
+    }
+
+    /// Synchronizes the optional global hotkey bound to TabStack Overview (`⌃⌥O` by default when configured).
+    public func syncTabStackOverviewHotkey(_ combo: ShortcutKeyCombo?) {
+        let registrationEpoch = lock.withLock { state -> UInt64? in
+            state.tabStackOverviewHotkey = combo?.normalizedForMatching
+            state.carbonEpoch &+= 1
+            return (state.isStarted && !state.isRecordingShortcut) ? state.carbonEpoch : nil
+        }
+        if let registrationEpoch {
+            registerCarbonBindings(expectedEpoch: registrationEpoch)
+        }
+    }
+
     /// Registers a check evaluated before dispatching unmodified single-key Saved Workspace hotkeys
     /// so typing into focused text inputs passes through unmodified.
     public func setSingleKeyTextInputSuppressionCheck(
@@ -203,6 +226,7 @@ public final class HotkeyRouter: @unchecked Sendable {
                     state.actionToCarbonID.removeAll()
                     state.bentoPresetToCarbonID.removeAll()
                     state.savedWorkspaceToCarbonID.removeAll()
+                    state.tabStackOverviewCarbonID = nil
                     return .suspendCarbon
                 } else {
                     return .restoreCarbon(state.carbonEpoch)
@@ -317,6 +341,7 @@ public final class HotkeyRouter: @unchecked Sendable {
                     state.actionToCarbonID.removeAll()
                     state.bentoPresetToCarbonID.removeAll()
                     state.savedWorkspaceToCarbonID.removeAll()
+                    state.tabStackOverviewCarbonID = nil
                 }
                 suspendAllCarbonBindingsIfInactive()
                 throw error
@@ -339,6 +364,7 @@ public final class HotkeyRouter: @unchecked Sendable {
             state.actionToCarbonID.removeAll()
             state.bentoPresetToCarbonID.removeAll()
             state.savedWorkspaceToCarbonID.removeAll()
+            state.tabStackOverviewCarbonID = nil
             return previous
         }
 
@@ -558,17 +584,19 @@ public final class HotkeyRouter: @unchecked Sendable {
         for combo: ShortcutKeyCombo,
         excluding excludingAction: ShortcutAction? = nil,
         excludingPresetID: UUID? = nil,
-        excludingWorkspaceID: UUID? = nil
+        excludingWorkspaceID: UUID? = nil,
+        excludingTabStackOverview: Bool = false
     ) -> String? {
         let appConflicts = conflictingActions(for: combo, excluding: excludingAction)
         if let first = appConflicts.first {
             return "Already assigned to \(first.displayTitle)"
         }
         let normalized = combo.normalizedForMatching
-        let (hasConflictingPreset, hasConflictingWorkspace) = lock.withLock { state in
+        let (hasConflictingPreset, hasConflictingWorkspace, hasConflictingOverview) = lock.withLock { state in
             (
                 (state.comboToBentoPresetIDs[normalized] ?? []).contains { $0 != excludingPresetID },
-                (state.comboToSavedWorkspaceIDs[normalized] ?? []).contains { $0 != excludingWorkspaceID }
+                (state.comboToSavedWorkspaceIDs[normalized] ?? []).contains { $0 != excludingWorkspaceID },
+                !excludingTabStackOverview && state.tabStackOverviewHotkey == normalized
             )
         }
         if hasConflictingPreset {
@@ -576,6 +604,9 @@ public final class HotkeyRouter: @unchecked Sendable {
         }
         if hasConflictingWorkspace {
             return "Already assigned to a Saved Workspace"
+        }
+        if hasConflictingOverview {
+            return "Already assigned to TabStack Overview"
         }
         if combo.keyCode == UInt16(kVK_Space) && combo.modifiers == [.command] {
             return "Conflicts with macOS Spotlight shortcut"
@@ -602,6 +633,7 @@ public final class HotkeyRouter: @unchecked Sendable {
             case actionCandidate(ShortcutAction, suppressionCheck: (@Sendable () -> Bool)?)
             case bentoPresetCandidate(UUID, suppressionCheck: (@Sendable () -> Bool)?)
             case savedWorkspaceCandidate(UUID, suppressionCheck: (@Sendable () -> Bool)?)
+            case tabStackOverviewCandidate(suppressionCheck: (@Sendable () -> Bool)?)
         }
         let needsSystemCycleCheck = lock.withLock { state -> Bool in
             !state.isRecordingShortcut && state.comboToAction[normalized] == .showAppWindowsSwitcher
@@ -622,6 +654,9 @@ public final class HotkeyRouter: @unchecked Sendable {
             }
             if let setupID = state.comboToSavedWorkspaceIDs[normalized]?.first {
                 return .savedWorkspaceCandidate(setupID, suppressionCheck: state.singleKeyTextInputSuppressionCheck)
+            }
+            if state.tabStackOverviewHotkey == normalized {
+                return .tabStackOverviewCandidate(suppressionCheck: state.singleKeyTextInputSuppressionCheck)
             }
             return nil
         }
@@ -684,6 +719,25 @@ public final class HotkeyRouter: @unchecked Sendable {
             }
             handlerToInvoke?(setupID)
             return (nil, true)
+        case let .tabStackOverviewCandidate(suppressionCheck):
+            if isSingleKey && (suppressionCheck?() ?? false) {
+                return (nil, false)
+            }
+            if isAutoRepeat {
+                return (nil, true)
+            }
+            let handlerToInvoke = lock.withLock { state -> (@Sendable () -> Void)? in
+                guard !state.isRecordingShortcut else { return nil }
+                let allowed = Self.shouldDispatch(
+                    .tabStackOverview,
+                    channel: channel,
+                    isLiveEvent: isLiveEvent,
+                    state: &state
+                )
+                return allowed ? state.tabStackOverviewHandler : nil
+            }
+            handlerToInvoke?()
+            return (nil, true)
         case nil:
             return (nil, false)
         }
@@ -717,6 +771,7 @@ public final class HotkeyRouter: @unchecked Sendable {
             case action(ShortcutAction)
             case bentoPreset(UUID, (@Sendable (UUID) -> Void)?)
             case savedWorkspace(UUID, (@Sendable (UUID) -> Void)?)
+            case tabStackOverview((@Sendable () -> Void)?)
         }
         let resolution = lock.withLock { state -> CarbonDispatch? in
             guard !state.isRecordingShortcut,
@@ -736,6 +791,8 @@ public final class HotkeyRouter: @unchecked Sendable {
                 return .bentoPreset(presetID, state.bentoPresetHandler)
             case let .savedWorkspace(setupID):
                 return .savedWorkspace(setupID, state.savedWorkspaceHandler)
+            case .tabStackOverview:
+                return .tabStackOverview(state.tabStackOverviewHandler)
             case .extendedOptionStageDigit:
                 return nil
             }
@@ -747,6 +804,8 @@ public final class HotkeyRouter: @unchecked Sendable {
             handler?(presetID)
         case let .savedWorkspace(setupID, handler):
             handler?(setupID)
+        case let .tabStackOverview(handler):
+            handler?()
         case nil:
             break
         }
@@ -862,7 +921,7 @@ public final class HotkeyRouter: @unchecked Sendable {
             }
         case let .extendedOptionStageDigit(_, moveFocusedWindow):
             return moveFocusedWindow ? dedupWindowNs : stageSwitchDedupWindowNs
-        case .bentoPreset, .savedWorkspace:
+        case .bentoPreset, .savedWorkspace, .tabStackOverview:
             return dedupWindowNs
         }
     }
@@ -995,7 +1054,8 @@ public final class HotkeyRouter: @unchecked Sendable {
                               !bound.modifiers.contains(.shift),
                               state.comboToAction[directCombo] == nil,
                               (state.comboToBentoPresetIDs[directCombo]?.isEmpty ?? true),
-                              (state.comboToSavedWorkspaceIDs[directCombo]?.isEmpty ?? true) else {
+                              (state.comboToSavedWorkspaceIDs[directCombo]?.isEmpty ?? true),
+                              state.tabStackOverviewHotkey != directCombo else {
                             return false
                         }
                         let unshifted = ShortcutKeyCombo(
@@ -1144,6 +1204,7 @@ public final class HotkeyRouter: @unchecked Sendable {
             state.actionToCarbonID.removeAll()
             state.bentoPresetToCarbonID.removeAll()
             state.savedWorkspaceToCarbonID.removeAll()
+            state.tabStackOverviewCarbonID = nil
             var items: [(UInt32, DispatchTarget, ShortcutKeyCombo)] = []
 
             for binding in state.preset.bindings where binding.isEnabled {
@@ -1196,6 +1257,20 @@ public final class HotkeyRouter: @unchecked Sendable {
                 state.savedWorkspaceToCarbonID[setupID] = id
                 items.append((id, target, combo))
             }
+            if let overviewCombo = state.tabStackOverviewHotkey,
+               !Self.isUnmodifiedPrintableSingleKey(overviewCombo),
+               state.comboToAction[overviewCombo] == nil,
+               (state.comboToBentoPresetIDs[overviewCombo]?.isEmpty ?? true),
+               (state.comboToSavedWorkspaceIDs[overviewCombo]?.isEmpty ?? true),
+               !isSwitcherCombo(overviewCombo, systemWindowCycle: systemCycle) {
+                let id = state.nextCarbonID
+                state.nextCarbonID &+= 1
+                if state.nextCarbonID == 0 { state.nextCarbonID = 1 }
+                let target = DispatchTarget.tabStackOverview
+                state.carbonIDToTarget[id] = target
+                state.tabStackOverviewCarbonID = id
+                items.append((id, target, overviewCombo))
+            }
             return items
         }
 
@@ -1234,6 +1309,8 @@ public final class HotkeyRouter: @unchecked Sendable {
                     matches = state.bentoPresetToCarbonID[presetID] == id
                 case let .savedWorkspace(setupID):
                     matches = state.savedWorkspaceToCarbonID[setupID] == id
+                case .tabStackOverview:
+                    matches = state.tabStackOverviewCarbonID == id
                 case .extendedOptionStageDigit:
                     matches = false
                 }
@@ -1280,6 +1357,8 @@ public final class HotkeyRouter: @unchecked Sendable {
                     matches = state.bentoPresetToCarbonID[presetID] == id
                 case let .savedWorkspace(setupID):
                     matches = state.savedWorkspaceToCarbonID[setupID] == id
+                case .tabStackOverview:
+                    matches = state.tabStackOverviewCarbonID == id
                 case .extendedOptionStageDigit:
                     matches = false
                 }
