@@ -2412,16 +2412,17 @@ public final class StageManager {
         if NSApp != nil, let liveAccessibility, !wasHiddenIncomingPIDs.isEmpty {
             let targetHiddenIncomingPIDs = wasHiddenIncomingPIDs
             let liveVisController = liveVisibilityController
+            let isStillCurrentSwitch: @MainActor @Sendable () -> Bool = { [weak self] in
+                self?.switchRequestSequence == expectedSwitchSequence
+            }
             await withTaskGroup(of: Void.self) { group in
                 for pid in targetHiddenIncomingPIDs {
-                    group.addTask { [weak self] in
+                    group.addTask {
                         guard !Task.isCancelled,
                               liveVisController?.isPIDHiddenByOpenStage(pid) != true else {
                             return
                         }
-                        let stillCurrentSequence = await MainActor.run {
-                            self?.switchRequestSequence == expectedSwitchSequence
-                        }
+                        let stillCurrentSequence = await isStillCurrentSwitch()
                         guard stillCurrentSequence,
                               liveVisController?.isPIDHiddenByOpenStage(pid) != true else {
                             return
