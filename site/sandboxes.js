@@ -24,6 +24,386 @@
     }
   }
 
+  var svgUid = 0;
+  function nextSvgId(prefix) {
+    svgUid += 1;
+    return prefix + '-' + svgUid;
+  }
+
+  function openstageLogoSvg(size) {
+    var s = size || 16;
+    var gBg = nextSvgId('osbg');
+    var gFr = nextSvgId('osfr');
+    return (
+      '<svg class="os-inline-logo" width="' + s + '" height="' + s + '" viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+        '<defs>' +
+          '<linearGradient id="' + gBg + '" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">' +
+            '<stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#09111E"/>' +
+          '</linearGradient>' +
+          '<linearGradient id="' + gFr + '" x1="21" y1="21" x2="50" y2="50" gradientUnits="userSpaceOnUse">' +
+            '<stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#2563EB"/>' +
+          '</linearGradient>' +
+        '</defs>' +
+        '<rect x="4" y="4" width="56" height="56" rx="14" fill="url(#' + gBg + ')" stroke="#7DD3FC" stroke-opacity="0.48" stroke-width="2"/>' +
+        '<rect x="11.5" y="12.5" width="29" height="25" rx="6" fill="#818CF8" fill-opacity="0.26" stroke="white" stroke-opacity="0.28" stroke-width="1.5"/>' +
+        '<rect x="17" y="18" width="30" height="26" rx="6" fill="#38BDF8" fill-opacity="0.34" stroke="white" stroke-opacity="0.38" stroke-width="1.5"/>' +
+        '<rect x="22.5" y="23.5" width="30" height="27.5" rx="6.5" fill="url(#' + gFr + ')" stroke="white" stroke-opacity="0.72" stroke-width="1.5"/>' +
+        '<line x1="39.5" y1="28.5" x2="39.5" y2="46" stroke="white" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round"/>' +
+        '<rect x="26.8" y="28.5" width="8.5" height="3" rx="1.5" fill="white" fill-opacity="0.95"/>' +
+        '<circle cx="45.2" cy="30" r="1.8" fill="white" fill-opacity="0.9"/>' +
+      '</svg>'
+    );
+  }
+
+  function appIconSvg(appName, size) {
+    var s = size || 18;
+    var gid = nextSvgId('ico');
+    var inner = '';
+    switch (appName) {
+      case 'Xcode':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#1D4ED8"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<path d="M5 7h14M5 17h14M7 5v14M17 5v14" stroke="white" stroke-opacity="0.25" stroke-width="0.9"/>' +
+          '<path d="M8.2 15.8l5.6-5.6m-2.2-2.2l4.2 4.2-1.8 1.8-4.2-4.2z" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="white" fill-opacity="0.22"/>';
+        break;
+      case 'Ghostty':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0B1120"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')" stroke="#64748B" stroke-opacity="0.45"/>' +
+          '<path d="M7.5 16.5v-5a4.5 4.5 0 0 1 9 0v5l-2.2-1.5-2.3 1.5-2.2-1.5-2.3 1.5z" fill="#38BDF8" fill-opacity="0.9"/>' +
+          '<circle cx="10.4" cy="11.2" r="0.9" fill="#0B1120"/><circle cx="13.6" cy="11.2" r="0.9" fill="#0B1120"/>';
+        break;
+      case 'Safari':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0284C7"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<circle cx="12" cy="12" r="7.2" fill="white" fill-opacity="0.16" stroke="white" stroke-width="1.3"/>' +
+          '<polygon points="14.8,9.2 12.9,12.9 9.2,14.8 11.1,11.1" fill="#EF4444"/>' +
+          '<polygon points="12.9,12.9 9.2,14.8 11.1,11.1" fill="white"/>';
+        break;
+      case 'Notes':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#FEFCE8" stroke="#D97706" stroke-opacity="0.35"/>' +
+          '<path d="M1 6.5C1 3.46 3.46 1 6.5 1h11C20.54 1 23 3.46 23 6.5V7H1V6.5z" fill="#FACC15"/>' +
+          '<path d="M5.5 11h13M5.5 14.5h13M5.5 18h8.5" stroke="#94A3B8" stroke-width="1.4" stroke-linecap="round"/>';
+        break;
+      case 'Figma':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#18181B"/>' +
+          '<path d="M9.5 6h2.5v3.5H9.5a1.75 1.75 0 0 1 0-3.5z" fill="#F24E1E"/>' +
+          '<path d="M12 6h2.5a1.75 1.75 0 0 1 0 3.5H12V6z" fill="#FF7262"/>' +
+          '<path d="M9.5 9.5H12V13H9.5a1.75 1.75 0 0 1 0-3.5z" fill="#A259FF"/>' +
+          '<circle cx="13.75" cy="11.25" r="1.75" fill="#1ABCFE"/>' +
+          '<path d="M9.5 13H12v1.75a1.75 1.75 0 1 1-2.5-1.75z" fill="#0ACF83"/>';
+        break;
+      case 'Preview':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34D399"/><stop offset="100%" stop-color="#0D9488"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<rect x="4.5" y="5.5" width="11" height="12" rx="2" fill="white" fill-opacity="0.9"/>' +
+          '<circle cx="14.5" cy="14.5" r="3.6" fill="#0F172A" stroke="white" stroke-width="1.3"/>' +
+          '<line x1="17.1" y1="17.1" x2="19.5" y2="19.5" stroke="white" stroke-width="1.6" stroke-linecap="round"/>';
+        break;
+      case 'Finder':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#60A5FA"/>' +
+          '<path d="M1 6.5C1 3.46 3.46 1 6.5 1H12v22H6.5C3.46 23 1 20.54 1 17.5V6.5z" fill="#2563EB"/>' +
+          '<path d="M12.5 7.5c-1.2 2.4-1.2 4.6 0 6.5h2" stroke="#0F172A" stroke-width="1.2" stroke-linecap="round" fill="none"/>' +
+          '<circle cx="8" cy="9.5" r="1" fill="#0F172A"/><circle cx="16" cy="9.5" r="1" fill="#0F172A"/>' +
+          '<path d="M7.5 15.2c1.4 1.6 7.6 1.6 9 0" stroke="#0F172A" stroke-width="1.3" stroke-linecap="round" fill="none"/>';
+        break;
+      case 'System Color':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0F172A"/>' +
+          '<circle cx="12" cy="12" r="7.5" fill="none" stroke="#F43F5E" stroke-width="2.4" stroke-dasharray="12 36"/>' +
+          '<circle cx="12" cy="12" r="7.5" fill="none" stroke="#22C55E" stroke-width="2.4" stroke-dasharray="12 36" stroke-dashoffset="-15"/>' +
+          '<circle cx="12" cy="12" r="7.5" fill="none" stroke="#38BDF8" stroke-width="2.4" stroke-dasharray="12 36" stroke-dashoffset="-31"/>' +
+          '<circle cx="12" cy="12" r="3" fill="white" fill-opacity="0.92"/>';
+        break;
+      case 'Mail':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#2563EB"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<rect x="4.5" y="7" width="15" height="10" rx="2" fill="white" fill-opacity="0.94"/>' +
+          '<path d="M5 7.8l7 5.2 7-5.2" stroke="#2563EB" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>';
+        break;
+      case 'Calendar':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#F8FAFC" stroke="#CBD5E1"/>' +
+          '<path d="M1 6.5C1 3.46 3.46 1 6.5 1h11C20.54 1 23 3.46 23 6.5V7.5H1V6.5z" fill="#EF4444"/>' +
+          '<text x="12" y="18.2" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0F172A" font-family="-apple-system,sans-serif">7</text>';
+        break;
+      case 'Messages':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4ADE80"/><stop offset="100%" stop-color="#16A34A"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<path d="M12 6.2c-3.9 0-7 2.4-7 5.3 0 1.6.95 3 2.45 4l-.65 2.4 2.55-1.3c.82.22 1.72.34 2.65.34 3.9 0 7-2.4 7-5.44 0-2.9-3.1-5.3-7-5.3z" fill="white"/>';
+        break;
+      case 'Music':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FB7185"/><stop offset="100%" stop-color="#E11D48"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<path d="M10 15.5V7.5l7-1.5v8" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+          '<circle cx="8.5" cy="16" r="1.9" fill="white"/><circle cx="15.5" cy="14.5" r="1.9" fill="white"/>';
+        break;
+      case 'Terminal':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#0F172A" stroke="#475569"/>' +
+          '<rect x="3" y="3" width="18" height="18" rx="3.5" fill="#090D16"/>' +
+          '<path d="M6.5 8.5l3.2 2.5-3.2 2.5" stroke="#4ADE80" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+          '<line x1="11.5" y1="14" x2="16.5" y2="14" stroke="#E2E8F0" stroke-width="1.6" stroke-linecap="round"/>';
+        break;
+      case 'Claude':
+        inner =
+          '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#EA580C"/><stop offset="100%" stop-color="#C2410C"/></linearGradient></defs>' +
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#' + gid + ')"/>' +
+          '<path d="M12 5.5v13M5.5 12h13M7.4 7.4l9.2 9.2M16.6 7.4l-9.2 9.2" stroke="#FFF7ED" stroke-width="1.7" stroke-linecap="round"/>';
+        break;
+      case 'Google Chrome':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#F8FAFC" stroke="#CBD5E1"/>' +
+          '<circle cx="12" cy="12" r="7" fill="none" stroke="#EF4444" stroke-width="2.6" stroke-dasharray="16 40"/>' +
+          '<circle cx="12" cy="12" r="7" fill="none" stroke="#FACC15" stroke-width="2.6" stroke-dasharray="16 40" stroke-dashoffset="-15"/>' +
+          '<circle cx="12" cy="12" r="7" fill="none" stroke="#22C55E" stroke-width="2.6" stroke-dasharray="16 40" stroke-dashoffset="-30"/>' +
+          '<circle cx="12" cy="12" r="3.4" fill="#2563EB" stroke="white" stroke-width="1.2"/>';
+        break;
+      case 'Freeform':
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#F8FAFC" stroke="#CBD5E1"/>' +
+          '<circle cx="9" cy="10" r="3.2" fill="#FB7185" fill-opacity="0.88"/>' +
+          '<rect x="11.5" y="11" width="6.5" height="6.5" rx="1.8" fill="#14B8A6" fill-opacity="0.88"/>' +
+          '<path d="M6.5 16.5l3-4.5 3 4.5z" fill="#3B82F6" fill-opacity="0.85"/>';
+        break;
+      default:
+        inner =
+          '<rect x="1" y="1" width="22" height="22" rx="5.5" fill="#15803D"/>' +
+          '<text x="12" y="15.5" text-anchor="middle" font-size="9" font-weight="700" fill="#FFFFFF" font-family="-apple-system,sans-serif">' + esc((appName || '?').slice(0, 2)) + '</text>';
+        break;
+    }
+    return '<svg class="macos-app-icon" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" aria-hidden="true">' + inner + '</svg>';
+  }
+
+  function renderMacMenuBar(appName, stageBadge, opts) {
+    var hasNotch = !!(opts && opts.notch);
+    return (
+      '<div class="sim-menubar' + (hasNotch ? ' has-notch' : '') + '" aria-hidden="true">' +
+        '<div class="sim-mb-left">' +
+          openstageLogoSvg(14) +
+          '<span class="sim-mb-app">' + esc(appName) + '</span>' +
+          '<span class="sim-mb-menus">' +
+            '<span>' + L('文件', 'File') + '</span>' +
+            '<span>' + L('编辑', 'Edit') + '</span>' +
+            '<span>' + L('视图', 'View') + '</span>' +
+            '<span>' + L('窗口', 'Window') + '</span>' +
+            '<span>' + L('帮助', 'Help') + '</span>' +
+          '</span>' +
+        '</div>' +
+        '<div class="sim-mb-right">' +
+          (stageBadge ? '<span class="sim-mb-stage">' + esc(stageBadge) + '</span>' : '') +
+          '<span class="sim-mb-sys-icons">' +
+            '<svg width="12" height="10" viewBox="0 0 12 10" fill="none"><path d="M1 3.5a7 7 0 0 1 10 0M3 5.8a4.2 4.2 0 0 1 6 0M5.1 8.1a1.4 1.4 0 0 1 1.8 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>' +
+            '<svg width="16" height="10" viewBox="0 0 18 10" fill="none"><rect x="1" y="1.5" width="13.5" height="7" rx="1.8" stroke="currentColor" stroke-width="1.1"/><rect x="2.5" y="3" width="10.5" height="4" rx="0.9" fill="currentColor"/><rect x="15.4" y="3.5" width="1.6" height="3" rx="0.6" fill="currentColor"/></svg>' +
+            '<svg width="12" height="10" viewBox="0 0 12 10" fill="none"><rect x="1" y="1.2" width="10" height="3.2" rx="1.6" stroke="currentColor" stroke-width="1.05"/><circle cx="3" cy="2.8" r="1.1" fill="currentColor"/><rect x="1" y="5.6" width="10" height="3.2" rx="1.6" stroke="currentColor" stroke-width="1.05"/><circle cx="9" cy="7.2" r="1.1" fill="currentColor"/></svg>' +
+          '</span>' +
+          '<span class="sim-mb-clock">' + L('周一 09:41', 'Mon 09:41') + '</span>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderMacDock(apps, activeApps) {
+    var activeSet = {};
+    (activeApps || []).forEach(function (a) { activeSet[a] = true; });
+    var splitAt = apps.length > 4 ? apps.length - 1 : -1;
+    var items = apps.map(function (app, idx) {
+      var act = activeSet[app] ? ' is-running' : '';
+      var sep = idx === splitAt ? '<span class="sim-dock-sep"></span>' : '';
+      return sep + '<span class="sim-dock-item' + act + '" title="' + esc(app) + '">' + appIconSvg(app, 22) + '</span>';
+    }).join('');
+    return '<div class="sim-dock" aria-hidden="true">' + items + '</div>';
+  }
+
+  function renderAppContentPreview(appName, compact) {
+    var cls = compact ? 'sim-app-preview is-compact' : 'sim-app-preview';
+    switch (appName) {
+      case 'Xcode':
+        return (
+          '<div class="' + cls + '">' +
+            '<div class="sim-xcode-shell">' +
+              '<div class="sim-xcode-sidebar">' +
+                '<div class="sim-tree-row">▾ OpenStage</div>' +
+                '<div class="sim-tree-row">▾ Layout</div>' +
+                '<div class="sim-tree-row is-active">BentoSolver.swift</div>' +
+                '<div class="sim-tree-row">StageManager.swift</div>' +
+                '<div class="sim-tree-row">SnapDeck.swift</div>' +
+              '</div>' +
+              '<div class="sim-xcode-editor">' +
+                '<div class="sim-code-lines">' +
+                  '<div class="sim-code-line"><span class="sim-ln">1</span><span class="sim-tok-kw">import</span> <span class="sim-tok-type">CoreGraphics</span></div>' +
+                  '<div class="sim-code-line"><span class="sim-ln">2</span><span class="sim-tok-kw">struct</span> <span class="sim-tok-type">StageWorkspace</span> {</div>' +
+                  '<div class="sim-code-line"><span class="sim-ln">3</span>  <span class="sim-tok-kw">let</span> panes: [<span class="sim-tok-type">TabPane</span>]</div>' +
+                  (compact ? '' : '<div class="sim-code-line"><span class="sim-ln">4</span>  <span class="sim-tok-kw">let</span> gap: <span class="sim-tok-type">CGFloat</span> = <span class="sim-tok-str">8</span></div>') +
+                  '<div class="sim-code-line"><span class="sim-ln">' + (compact ? '4' : '5') + '</span>}</div>' +
+                '</div>' +
+                (compact ? '' : '<div class="sim-xcode-status"><span class="sim-status-ok">✓ Build Succeeded</span><span>Swift 6 · 0 warnings</span></div>') +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      case 'Ghostty':
+      case 'Terminal':
+        return (
+          '<div class="' + cls + ' sim-preview-term">' +
+            '<div class="sim-code-line"><span class="sim-term-prompt">dev@mac</span> ~/openstage % swift test</div>' +
+            '<div class="sim-code-line sim-term-dim">Building OpenStageTests (Swift 6)…</div>' +
+            '<div class="sim-code-line sim-term-ok">✓ 762 passed · 0 warnings</div>' +
+            (compact ? '' : '<div class="sim-code-line sim-term-ok">✓ SIP enabled · Signed Apple Dev</div>') +
+          '</div>'
+        );
+      case 'Safari':
+      case 'Google Chrome':
+        return (
+          '<div class="' + cls + ' sim-preview-web">' +
+            '<div class="sim-browser-bar">' +
+              '<span class="sim-nav-arrows">‹ ›</span>' +
+              '<div class="sim-url-bar">' + (appName === 'Google Chrome' ? 'github.com/sbraveyoung/openstage' : 'developer.apple.com/macos') + '</div>' +
+            '</div>' +
+            '<div class="sim-web-body">' +
+              '<div class="sim-web-h">' + (appName === 'Google Chrome' ? 'OpenStage · Pull Request #42' : 'Window & Space APIs') + '</div>' +
+              '<div class="sim-web-p">' + (appName === 'Google Chrome' ? 'All 9 CI checks passed · GPL-3.0' : 'ScreenCaptureKit · AXUIElement') + '</div>' +
+              '<div class="sim-skel-row is-wide"></div>' +
+              (compact ? '' : '<div class="sim-skel-row is-mid"></div>') +
+            '</div>' +
+          '</div>'
+        );
+      case 'Notes':
+        return (
+          '<div class="' + cls + '">' +
+            '<div class="sim-notes-shell">' +
+              '<div class="sim-notes-list">' +
+                '<div class="sim-note-item is-active">' + L('发版清单', 'Checklist') + '</div>' +
+                '<div class="sim-note-item">' + L('布局方案', 'Layouts') + '</div>' +
+              '</div>' +
+              '<div class="sim-notes-page">' +
+                '<div class="sim-notes-title">v0.0.1 Release</div>' +
+                '<div class="sim-check-row"><span class="sim-check-done">✓</span><span>SIP enabled · Zero slide</span></div>' +
+                '<div class="sim-check-row"><span class="sim-check-done">✓</span><span>TabStack 4-edge dock</span></div>' +
+                (compact ? '' : '<div class="sim-check-row"><span>○</span><span>Verify 3-col preset parity</span></div>') +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      case 'Figma':
+      case 'Freeform':
+        return (
+          '<div class="' + cls + ' sim-preview-canvas">' +
+            '<div class="sim-canvas-layers">' +
+              '<div>▾ Glass Kit</div>' +
+              '<div style="color:#4ade80;">▪ SnapDeck</div>' +
+              '<div>▪ StageStrip</div>' +
+            '</div>' +
+            '<div class="sim-canvas-board">' +
+              '<div class="sim-artboard"><span class="sim-artboard-bar"></span><span class="sim-artboard-bar" style="width:62%;"></span></div>' +
+              '<div class="sim-artboard is-accent"><span class="sim-artboard-bar"></span><span class="sim-artboard-bar" style="width:76%;"></span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      case 'Claude':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-chat-bubble">⌥Z · ' + L('按 60/40 重排当前开发台', 'Arrange Dev stage 60/40') + '</div>' +
+            '<div class="sim-chat-bubble is-accent">✓ Xcode 60% · Ghostty 40%</div>' +
+          '</div>'
+        );
+      case 'Preview':
+        return (
+          '<div class="' + cls + ' sim-preview-canvas">' +
+            '<div class="sim-canvas-layers">' +
+              '<div>Page 1</div>' +
+              '<div style="color:#4ade80;">Spec.svg</div>' +
+            '</div>' +
+            '<div class="sim-canvas-board">' +
+              '<div class="sim-artboard is-accent"><span class="sim-artboard-bar"></span><span class="sim-artboard-bar" style="width:70%;"></span></div>' +
+            '</div>' +
+          '</div>'
+        );
+      case 'Finder':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-tree-row is-active">📁 CustomSymbols</div>' +
+            '<div class="sim-tree-row">📄 third_left.svg</div>' +
+            '<div class="sim-tree-row">📄 third_right.svg</div>' +
+          '</div>'
+        );
+      case 'System Color':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-web-p">Obsidian Precision Tokens</div>' +
+            '<div class="sim-swatch-row">' +
+              '<span class="sim-swatch" style="background:#0c141d;"></span>' +
+              '<span class="sim-swatch" style="background:#15803d;"></span>' +
+              '<span class="sim-swatch" style="background:#22c55e;"></span>' +
+              '<span class="sim-swatch" style="background:#38bdf8;"></span>' +
+            '</div>' +
+          '</div>'
+        );
+      case 'Mail':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-chat-bubble is-accent">● [PR #42] TabStack Overview</div>' +
+            '<div class="sim-chat-bubble">Release v0.0.1 notes draft</div>' +
+          '</div>'
+        );
+      case 'Calendar':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-chat-bubble is-accent">10:00 · OpenStage Design Review</div>' +
+            '<div class="sim-chat-bubble">15:00 · Multi-Display QA</div>' +
+          '</div>'
+        );
+      case 'Messages':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-chat-bubble">' + L('多屏瞬切实测非常顺滑', 'Multi-display switch feels instant') + '</div>' +
+            '<div class="sim-chat-bubble is-accent">' + L('已合入 v0.0.1 主分支 ✓', 'Merged into v0.0.1 main ✓') + '</div>' +
+          '</div>'
+        );
+      case 'Music':
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-web-h">♪ Focus Ambient · 02:14</div>' +
+            '<div class="sim-skel-row is-wide" style="background:var(--accent);opacity:0.8;"></div>' +
+          '</div>'
+        );
+      default:
+        return (
+          '<div class="' + cls + ' sim-rich-list">' +
+            '<div class="sim-skel-row is-wide"></div>' +
+            '<div class="sim-skel-row is-mid"></div>' +
+          '</div>'
+        );
+    }
+  }
+
+  function snapGlyphSvg(kind) {
+    var rect = '';
+    switch (kind) {
+      case 'n-left': case 'ts-w': rect = '<rect x="2" y="2.5" width="7.2" height="11" rx="1.4" fill="currentColor"/>'; break;
+      case 'n-right': case 'ts-e': rect = '<rect x="10.8" y="2.5" width="7.2" height="11" rx="1.4" fill="currentColor"/>'; break;
+      case 'n-top': case 'ts-n': rect = '<rect x="2" y="2.5" width="16" height="5" rx="1.4" fill="currentColor"/>'; break;
+      case 'n-bot': case 'ts-s': rect = '<rect x="2" y="8.5" width="16" height="5" rx="1.4" fill="currentColor"/>'; break;
+      case 'n-tl': case 'ts-nw': rect = '<rect x="2" y="2.5" width="7.2" height="5" rx="1.2" fill="currentColor"/>'; break;
+      case 'n-tr': case 'ts-ne': rect = '<rect x="10.8" y="2.5" width="7.2" height="5" rx="1.2" fill="currentColor"/>'; break;
+      case 'n-bl': case 'ts-sw': rect = '<rect x="2" y="8.5" width="7.2" height="5" rx="1.2" fill="currentColor"/>'; break;
+      case 'n-br': case 'ts-se': rect = '<rect x="10.8" y="8.5" width="7.2" height="5" rx="1.2" fill="currentColor"/>'; break;
+      case 'out-max': case 'out-zoom': rect = '<rect x="2" y="2.5" width="16" height="11" rx="1.5" fill="currentColor"/>'; break;
+      case 'out-retile': rect = '<rect x="2" y="2.5" width="7" height="11" rx="1" fill="currentColor"/><rect x="10.5" y="2.5" width="7.5" height="5" rx="1" fill="currentColor" fill-opacity="0.65"/><rect x="10.5" y="8.5" width="7.5" height="5" rx="1" fill="currentColor" fill-opacity="0.65"/>'; break;
+      default: return null;
+    }
+    return '<svg class="sd-glyph-svg" width="18" height="14" viewBox="0 0 20 16" fill="none" aria-hidden="true"><rect x="0.8" y="1.2" width="18.4" height="13.6" rx="2.4" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.1"/>' + rect + '</svg>';
+  }
+
   /* ========================================================================
      Sandbox #1: Dual-Display Stage Switcher (#sandbox-stages)
      ======================================================================== */
@@ -139,26 +519,31 @@
         });
       }
 
-      var modeClass = mode === 'tabstack' ? 'mode-tabstack' : 'mode-native';
-      var colsStyle = mode === 'tabstack' && wins.length >= 3
-        ? ' style="grid-template-columns: repeat(3, minmax(0, 1fr));"'
-        : '';
+      var modeClass = mode === 'tabstack'
+        ? ('mode-tabstack' + (wins.length >= 3 ? ' has-three' : ''))
+        : 'mode-native';
 
-      var cardsHtml = wins.map(function (w) {
+      var cardsHtml = wins.map(function (w, winIdx) {
         var styleAttr = '';
         if (mode === 'native') {
-          var p = w.pos || { left: '8%', top: '12%', width: '54%', height: '70%' };
+          var p = w.pos || { left: '6%', top: '8%', width: '56%', height: '72%' };
           styleAttr = ' style="left:' + p.left + ';top:' + p.top + ';width:' + p.width + ';height:' + p.height + ';"';
         }
         var sharedBadge = w.isShared
-          ? '<span class="sim-shared-badge">' + L('跨台共享', 'Show in Stages') + '</span>'
+          ? '<span class="sim-shared-badge">' + L('跨台共享', 'Shared') + '</span>'
           : '';
+        var isFullHeightLeft = (mode === 'tabstack' && wins.length >= 3 && winIdx === 0);
         return (
           '<div class="sim-win"' + styleAttr + '>' +
             '<div class="sim-win-head">' +
-              '<span>' + esc(w.app) + ' · ' + esc(L(w.titleZh, w.titleEn)) + '</span>' +
+              '<div class="sim-win-title-left">' +
+                '<span class="traffic-lights" aria-hidden="true"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' +
+                appIconSvg(w.app, 14) +
+                '<span class="sim-win-title-text">' + esc(w.app) + '</span>' +
+              '</div>' +
               sharedBadge +
             '</div>' +
+            renderAppContentPreview(w.app, !isFullHeightLeft) +
             '<div class="sim-win-body">' +
               (mode === 'tabstack' ? esc(w.rect || '50% × 100%') + ' · ' : '') +
               esc(w.frame) +
@@ -167,7 +552,21 @@
         );
       }).join('');
 
-      return '<div class="monitor-screen ' + modeClass + '"' + colsStyle + '>' + cardsHtml + '</div>';
+      var frontApp = wins.length ? wins[0].app : 'Finder';
+      var dockApps = isPrimary
+        ? ['Finder', 'Xcode', 'Ghostty', 'Figma', 'Claude', 'Mail']
+        : ['Finder', 'Safari', 'Notes', 'Preview', 'Messages', 'Music'];
+      var activeApps = wins.map(function (w) { return w.app; });
+
+      return (
+        '<div class="monitor-screen">' +
+          renderMacMenuBar(frontApp, L(stage.nameZh, stage.nameEn), { notch: !isPrimary }) +
+          '<div class="monitor-desktop-area ' + modeClass + '">' +
+            cardsHtml +
+          '</div>' +
+          renderMacDock(dockApps, activeApps) +
+        '</div>'
+      );
     }
 
     function render() {
@@ -196,7 +595,7 @@
 
       root.innerHTML =
         '<div class="stages-bar-sim" role="toolbar" aria-label="StageStrip">' +
-          '<span class="badge">' + L('工作台栏 StageStrip', 'StageStrip') + '</span>' +
+          '<span class="badge">' + openstageLogoSvg(14) + ' ' + L('工作台栏 StageStrip', 'StageStrip') + '</span>' +
           stagePills +
           '<button type="button" class="btn btn-xs" id="sb1-new-stage"' + (state.customCreated ? ' disabled' : '') + '>' +
             L('+ 新建 Stage', '+ New Stage') +
@@ -670,7 +1069,7 @@
           var actCls = isAct ? ' is-active' : '';
           return (
             '<div class="ts-tab' + actCls + '" role="tab" aria-selected="' + (isAct ? 'true' : 'false') + '" draggable="true" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '" title="' + esc(tab.app + ' · ' + L(tab.titleZh, tab.titleEn)) + '">' +
-              '<span class="ts-tab-icon" style="background:' + esc(tab.color) + ';">' + esc(tab.abbr) + '</span>' +
+              '<span class="ts-tab-icon">' + appIconSvg(tab.app, 15) + '</span>' +
               '<span class="ts-tab-label">' + esc(tab.app) + '</span>' +
               '<button type="button" class="ts-tab-close" data-close-tab="' + esc(tab.id) + '" data-pane-id="' + esc(pane.id) + '" aria-label="Close tab">×</button>' +
             '</div>'
@@ -681,16 +1080,20 @@
         if (activeTab) {
           bodyHtml =
             '<div class="ts-pane-head">' +
-              '<div>' +
-                '<div style="font-weight:700;font-size:0.92rem;">' + esc(activeTab.app) + ' · ' + esc(L(activeTab.titleZh, activeTab.titleEn)) + '</div>' +
-                '<div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--text-secondary);">' +
-                  pxW + ' × ' + pxH + ' px (' + Math.round(pane.weight) + '%)' +
+              '<div class="ts-pane-head-left">' +
+                appIconSvg(activeTab.app, 22) +
+                '<div>' +
+                  '<div style="font-weight:700;font-size:0.9rem;">' + esc(activeTab.app) + ' · ' + esc(L(activeTab.titleZh, activeTab.titleEn)) + '</div>' +
+                  '<div style="font-family:var(--font-mono);font-size:0.74rem;color:var(--text-secondary);">' +
+                    pxW + ' × ' + pxH + ' px (' + Math.round(pane.weight) + '%)' +
+                  '</div>' +
                 '</div>' +
               '</div>' +
               (state.zoomedPaneId === pane.id
                 ? '<button type="button" class="btn btn-xs btn-primary" data-gm-restore="1">' + L('Restore Panes', 'Restore Panes') + '</button>'
                 : '') +
             '</div>' +
+            renderAppContentPreview(activeTab.app, false) +
             '<div class="ts-pane-actions">' +
               (other ? '<button type="button" class="btn btn-xs" data-act-join="' + esc(pane.id) + '">' + L('合并为 Tab →', 'Join as Tab →') + '</button>' : '') +
               (other && other.tabs.length ? '<button type="button" class="btn btn-xs" data-act-swap="' + esc(pane.id) + '">' + L('⌥ 互换窗格 ↔', '⌥ Drop to Swap ↔') + '</button>' : '') +
@@ -703,9 +1106,9 @@
               '<div style="font-weight:700;font-size:0.88rem;">' + L('空窗格 · Drag a window here', 'Empty Pane · Drag a window here') + '</div>' +
               '<div style="font-size:0.76rem;color:var(--text-secondary);">' + L('拖入标签合并，或就地启动应用：', 'Drop a tab here or Launch app…') + '</div>' +
               '<div class="ts-drop-target-row">' +
-                '<button type="button" class="btn btn-xs btn-primary" data-launch-app="Safari" data-pane-id="' + esc(pane.id) + '">Launch Safari</button>' +
-                '<button type="button" class="btn btn-xs" data-launch-app="Terminal" data-pane-id="' + esc(pane.id) + '">Launch Terminal</button>' +
-                '<button type="button" class="btn btn-xs" data-launch-app="Notes" data-pane-id="' + esc(pane.id) + '">Launch Notes</button>' +
+                '<button type="button" class="btn btn-xs btn-primary" data-launch-app="Safari" data-pane-id="' + esc(pane.id) + '">' + appIconSvg('Safari', 14) + ' Launch Safari</button>' +
+                '<button type="button" class="btn btn-xs" data-launch-app="Terminal" data-pane-id="' + esc(pane.id) + '">' + appIconSvg('Terminal', 14) + ' Launch Terminal</button>' +
+                '<button type="button" class="btn btn-xs" data-launch-app="Notes" data-pane-id="' + esc(pane.id) + '">' + appIconSvg('Notes', 14) + ' Launch Notes</button>' +
               '</div>' +
             '</div>';
         }
@@ -743,7 +1146,7 @@
           var isAct = activeTab && activeTab.id === tab.id;
           return (
             '<button type="button" class="ts-tab' + (isAct ? ' is-active' : '') + '" role="tab" aria-selected="' + (isAct ? 'true' : 'false') + '" data-pane-id="' + esc(pane.id) + '" data-tab-id="' + esc(tab.id) + '">' +
-              '<span class="ts-tab-icon" style="background:' + esc(tab.color) + ';">' + esc(tab.abbr) + '</span>' +
+              '<span class="ts-tab-icon">' + appIconSvg(tab.app, 14) + '</span>' +
               '<span>' + esc(tab.app) + '</span>' +
             '</button>'
           );
@@ -755,20 +1158,23 @@
           var t2 = pane.tabs[1];
           body =
             '<div data-ns-split-grid style="display:grid;grid-template-columns:' + state.nativeSplitRatio + '% ' + (100 - state.nativeSplitRatio) + '%;gap:6px;min-height:130px;">' +
-              '<div style="padding:8px;border-radius:8px;background:var(--glass-subtle);border:1px solid var(--glass-border);">' +
-                '<div style="font-weight:700;font-size:0.82rem;">' + esc(t1.app) + '</div>' +
+              '<div class="ns-subpane">' +
+                '<div class="ns-subpane-head">' + appIconSvg(t1.app, 15) + '<span style="font-weight:700;font-size:0.82rem;">' + esc(t1.app) + '</span></div>' +
                 '<div style="font-size:0.74rem;color:var(--text-secondary);">' + esc(L(t1.titleZh, t1.titleEn)) + ' · <span data-ns-left-pct>' + state.nativeSplitRatio + '%</span></div>' +
+                renderAppContentPreview(t1.app, true) +
               '</div>' +
-              '<div style="padding:8px;border-radius:8px;background:var(--glass-subtle);border:1px solid var(--glass-border);">' +
-                '<div style="font-weight:700;font-size:0.82rem;">' + esc(t2.app) + '</div>' +
+              '<div class="ns-subpane">' +
+                '<div class="ns-subpane-head">' + appIconSvg(t2.app, 15) + '<span style="font-weight:700;font-size:0.82rem;">' + esc(t2.app) + '</span></div>' +
                 '<div style="font-size:0.74rem;color:var(--text-secondary);">' + esc(L(t2.titleZh, t2.titleEn)) + ' · <span data-ns-right-pct>' + (100 - state.nativeSplitRatio) + '%</span></div>' +
+                renderAppContentPreview(t2.app, true) +
               '</div>' +
             '</div>';
         } else if (activeTab) {
           body =
-            '<div style="padding:10px;border-radius:8px;background:var(--glass-subtle);border:1px solid var(--glass-border);min-height:110px;">' +
-              '<div style="font-weight:700;font-size:0.86rem;">' + esc(activeTab.app) + ' · ' + esc(L(activeTab.titleZh, activeTab.titleEn)) + '</div>' +
+            '<div class="ns-subpane" style="min-height:110px;">' +
+              '<div class="ns-subpane-head">' + appIconSvg(activeTab.app, 16) + '<span style="font-weight:700;font-size:0.86rem;">' + esc(activeTab.app) + ' · ' + esc(L(activeTab.titleZh, activeTab.titleEn)) + '</span></div>' +
               '<div style="font-size:0.76rem;color:var(--text-secondary);margin-top:4px;">' + L('NativeStack 浮动叠组（⌥ 拖拽加入/拆出，无损互转 TabStack）', 'NativeStack floating tab group (⌥-drag stack, lossless TabStack conversion)') + '</div>' +
+              renderAppContentPreview(activeTab.app, true) +
             '</div>';
         } else {
           body = '<div class="ts-empty-placeholder">' + L('空浮动组', 'Empty Stack') + '</div>';
@@ -777,7 +1183,10 @@
         return (
           '<div class="nativestack-card">' +
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-              '<span style="font-weight:700;font-size:0.82rem;">NativeStack #' + (idx + 1) + '</span>' +
+              '<div style="display:flex;align-items:center;gap:8px;">' +
+                '<span class="traffic-lights" aria-hidden="true"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' +
+                '<span style="font-weight:700;font-size:0.82rem;">NativeStack #' + (idx + 1) + '</span>' +
+              '</div>' +
               '<span class="badge">' + pane.tabs.length + ' ' + L('标签', 'tabs') + '</span>' +
             '</div>' +
             '<div role="tablist" style="display:flex;flex-wrap:wrap;gap:4px;">' + tabsHtml + '</div>' +
@@ -831,6 +1240,11 @@
         return '<button type="button" class="seg-btn' + (state.edge === e.id ? ' is-active' : '') + '" data-ts-edge="' + e.id + '">' + L(e.zh, e.en) + '</button>';
       }).join('');
 
+      var activeApps = [];
+      state.panes.forEach(function (p) {
+        p.tabs.forEach(function (t) { activeApps.push(t.app); });
+      });
+
       root.innerHTML =
         '<div class="sandbox-controls" style="margin-bottom:12px;justify-content:space-between;">' +
           '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
@@ -850,7 +1264,11 @@
         '</div>' +
 
         '<div class="tabstack-stage">' +
-          (state.mode === 'tabstack' ? renderTabStackGrid() : renderNativeStackView()) +
+          renderMacMenuBar(state.mode === 'tabstack' ? 'OpenStage · TabStack' : 'OpenStage · NativeStack', L('Stage 1 · 开发 Dev', 'Stage 1 · Dev')) +
+          '<div class="tabstack-desktop-body">' +
+            (state.mode === 'tabstack' ? renderTabStackGrid() : renderNativeStackView()) +
+          '</div>' +
+          renderMacDock(['Finder', 'Xcode', 'Safari', 'Ghostty', 'Notes', 'Figma', 'Terminal'], activeApps) +
         '</div>' +
 
         '<div class="sandbox-status-bar">' +
@@ -1266,12 +1684,12 @@
 
       return [
         topSector,
-        { id: 'out-more', icon: '⋯', labelZh: '更多…', labelEn: 'More…', zh: '展开更多吸附热区与窗口规则', en: 'More Actions… (Thirds, 2/3, Almost Max, Rules)', kbd: '⌃⌥Y / R', submenu: 'more' },
+        { id: 'out-more', icon: '⋯', labelZh: '更多', labelEn: 'More', zh: '展开更多吸附热区与窗口规则', en: 'More Actions… (Thirds, 2/3, Almost Max, Rules)', kbd: '⌃⌥Y / R', submenu: 'more' },
         { id: 'out-retile', icon: '▦', labelZh: '重排', labelEn: 'Retile', zh: '重新平铺当前 Stage 窗格', en: 'Retile Active Stage', kbd: '⌥↓', rect: { left: 4, top: 4, width: 45, height: 92 } },
-        { id: 'out-send', icon: '↗', labelZh: '发送…', labelEn: 'Send…', zh: 'Send to…（合并 Stages 与多显示器目标）', en: 'Send to… (Merged Stages & Displays)', kbd: '⌥⇧1–3', submenu: 'send' },
-        { id: 'out-switch', icon: '◫', labelZh: '切换台…', labelEn: 'Stage…', zh: '快速切换工作台或新建 Stage', en: 'Switch Stage or Create New Stage', kbd: '⌥1–9', submenu: 'switch' },
+        { id: 'out-send', icon: '↗', labelZh: '发送', labelEn: 'Send', zh: 'Send to…（合并 Stages 与多显示器目标）', en: 'Send to… (Merged Stages & Displays)', kbd: '⌥⇧1–3', submenu: 'send' },
+        { id: 'out-switch', icon: '◫', labelZh: '切换台', labelEn: 'Stage', zh: '快速切换工作台或新建 Stage', en: 'Switch Stage or Create New Stage', kbd: '⌥1–9', submenu: 'switch' },
         { id: 'out-settings', icon: '⚙', labelZh: '设置', labelEn: 'Settings', zh: '打开 OpenStage 设置（4 大分组）', en: 'Open OpenStage Settings', kbd: '⌃⌥,', action: 'settings' },
-        { id: 'out-ws', icon: '✦', labelZh: '工作区…', labelEn: 'AI & WS…', zh: 'Workspaces & AI Staging（⌥Z）', en: 'Workspaces & AI Staging (⌥Z)', kbd: '⌥Z', submenu: 'ws' },
+        { id: 'out-ws', icon: '✦', labelZh: '工作区', labelEn: 'AI & WS', zh: 'Workspaces & AI Staging（⌥Z）', en: 'Workspaces & AI Staging (⌥Z)', kbd: '⌥Z', submenu: 'ws' },
         { id: 'out-modes', icon: '◩', labelZh: modeLabelZh, labelEn: modeLabelEn, zh: '当前模式: ' + modeLabelZh + '（点击切换）', en: 'Window Modes… (Active: ' + modeLabelEn + ')', kbd: '⌥B', submenu: 'modes' }
       ];
     }
@@ -1356,9 +1774,10 @@
           );
         }
         var sec = inner[idx];
+        var svgGlyph = snapGlyphSvg(sec.id);
         return (
           '<button type="button" class="snapdeck-tile wheel-sector" data-wheel-ring="inner" data-wheel-idx="' + idx + '">' +
-            '<span>' + esc(sec.icon) + '</span>' +
+            (svgGlyph ? svgGlyph : '<span>' + esc(sec.icon) + '</span>') +
             '<span class="sd-title">' + esc(L(sec.zh, sec.en)) + '</span>' +
           '</button>'
         );
@@ -1366,9 +1785,10 @@
 
       var dockCards = outer.map(function (sec, i) {
         var isActiveSub = sec.submenu && state.activeSubmenu === sec.submenu;
+        var svgGlyph = snapGlyphSvg(sec.id);
         return (
           '<button type="button" class="snapdeck-card wheel-sector' + (isActiveSub ? ' is-active' : '') + '" data-wheel-ring="outer" data-wheel-idx="' + i + '">' +
-            '<span>' + esc(sec.icon) + '</span>' +
+            (svgGlyph ? svgGlyph : '<span>' + esc(sec.icon) + '</span>') +
             '<span class="sd-title">' + esc(L(sec.labelZh, sec.labelEn)) + '</span>' +
             (sec.submenu ? '<span style="opacity:0.65;font-size:0.65rem;">▾</span>' : '') +
           '</button>'
@@ -1379,7 +1799,8 @@
         '<div class="snapdeck-panel" role="region" aria-label="OpenStage SnapDeck">' +
           '<div class="snapdeck-header">' +
             '<div class="snapdeck-target">' +
-              '<span style="opacity:0.65;">' + L('当前目标', 'Target') + '</span>' +
+              openstageLogoSvg(16) +
+              appIconSvg('Xcode', 16) +
               '<span>Xcode · OpenStage</span>' +
               '<span class="badge badge-accent" style="font-size:0.68rem;">Stage 1</span>' +
             '</div>' +
@@ -1437,16 +1858,34 @@
             '</div>' +
 
             '<div class="wheel-preview-desktop">' +
-              gridOverlay +
-              '<div class="wheel-preview-win" style="left:' + pr.left + '%;top:' + pr.top + '%;width:' + pr.width + '%;height:' + pr.height + '%;">' +
-                '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:0.78rem;font-weight:700;">' +
-                  '<span class="traffic-lights"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' +
-                  '<span>Xcode · OpenStage</span>' +
+              renderMacMenuBar('Xcode', L('Stage 1 · 开发 Dev', 'Stage 1 · Dev')) +
+              '<div class="wheel-preview-canvas">' +
+                '<div class="wheel-bg-win" aria-hidden="true">' +
+                  '<div class="sim-win-head">' +
+                    '<div class="sim-win-title-left">' +
+                      '<span class="traffic-lights"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' +
+                      appIconSvg('Ghostty', 13) +
+                      '<span class="sim-win-title-text">Ghostty</span>' +
+                    '</div>' +
+                  '</div>' +
+                  renderAppContentPreview('Ghostty', true) +
                 '</div>' +
-                '<div style="font-family:var(--font-mono);font-size:0.73rem;color:var(--text-secondary);">' +
-                  Math.round(pr.width) + '% × ' + Math.round(pr.height) + '% · ' + esc(state.activeAction.kbd) +
+                gridOverlay +
+                '<div class="wheel-preview-win" style="left:' + pr.left + '%;top:' + pr.top + '%;width:' + pr.width + '%;height:' + pr.height + '%;">' +
+                  '<div class="wheel-win-head">' +
+                    '<div class="sim-win-title-left">' +
+                      '<span class="traffic-lights" aria-hidden="true"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' +
+                      appIconSvg('Xcode', 14) +
+                      '<span class="sim-win-title-text">Xcode · OpenStage</span>' +
+                    '</div>' +
+                  '</div>' +
+                  renderAppContentPreview('Xcode', true) +
+                  '<div class="wheel-win-foot">' +
+                    Math.round((pr.width / 100) * 2560) + ' × ' + Math.round((pr.height / 100) * 1370) + ' px (' + Math.round(pr.width) + '% × ' + Math.round(pr.height) + '%) · ' + esc(state.activeAction.kbd) +
+                  '</div>' +
                 '</div>' +
               '</div>' +
+              renderMacDock(['Finder', 'Xcode', 'Safari', 'Ghostty', 'Notes', 'Figma'], ['Xcode', 'Ghostty']) +
             '</div>' +
 
             '<div>' +
@@ -1596,7 +2035,7 @@
     function createInitialState() {
       return {
         layout: 'grid', // 'grid' | 'list'
-        tint: 76,
+        tint: 68,
         visibleOnly: false,
         keepOpen: false,
         grouping: 'all', // 'all' | 'stage' | 'app' | 'display'
@@ -1782,8 +2221,9 @@
 
     function renderCardHtml(w) {
       var isSel = state.selectedId === w.id;
-      var badges = '<span class="badge">' + esc(stageLabel(w.stageId)) + '</span>' +
-        '<span class="badge">' + esc(w.display) + '</span>';
+      var badges = state.layout === 'list'
+        ? ('<span class="badge">' + esc(stageLabel(w.stageId)) + '</span><span class="badge">' + esc(w.display) + '</span>')
+        : '';
 
       if (w.tabstackHidden) {
         badges += '<span class="badge badge-accent">' + L('TabStack 后台标签', 'TabStack Hidden') + '</span>';
@@ -1797,24 +2237,42 @@
         badges += '<span class="badge">' + L('未保存', 'Unsaved') + '</span>';
       }
 
+      var gridThumb = state.layout !== 'list'
+        ? '<div class="sw-card-thumb" aria-hidden="true">' +
+            '<div class="sw-card-thumb-bar">' +
+              '<span class="sw-card-thumb-dots"><span style="background:var(--tl-red);"></span><span style="background:var(--tl-yellow);"></span><span style="background:var(--tl-green);"></span></span>' +
+              '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:center;">' + esc(w.display) + '</span>' +
+              '<span class="sw-card-thumb-badge">' + esc(stageLabel(w.stageId)) + '</span>' +
+            '</div>' +
+            renderAppContentPreview(w.app, true) +
+          '</div>'
+        : '';
+
       var previewBox = state.layout === 'list'
-        ? '<div class="sw-preview-box">' + esc(L(w.previewZh, w.previewEn)) + '</div>'
+        ? '<div class="sw-preview-box">' +
+            '<div class="sw-preview-thumb">' + renderAppContentPreview(w.app, true) + '</div>' +
+            '<div class="sw-preview-caption">' + esc(L(w.previewZh, w.previewEn)) + '</div>' +
+          '</div>'
         : '';
 
       return (
         '<div class="sw-card' + (isSel ? ' is-selected' : '') + '" data-sw-card="' + esc(w.id) + '">' +
+          gridThumb +
           '<div class="sw-card-top">' +
-            '<div>' +
-              '<div style="font-weight:700;font-size:0.88rem;">' + highlightText(w.app, state.query) + '</div>' +
-              '<div style="font-size:0.8rem;color:var(--text-secondary);">' + highlightText(w.title, state.query) + '</div>' +
+            '<div class="sw-card-identity">' +
+              '<span class="sw-card-icon-wrap">' + appIconSvg(w.app, 24) + '</span>' +
+              '<div class="sw-card-titles">' +
+                '<div class="sw-card-title-main" style="font-weight:700;font-size:0.84rem;">' + highlightText(w.app, state.query) + '</div>' +
+                '<div class="sw-card-title-sub" style="font-size:0.74rem;color:var(--text-secondary);">' + highlightText(w.title, state.query) + '</div>' +
+              '</div>' +
             '</div>' +
             '<button type="button" class="btn btn-xs" data-sw-close="' + esc(w.id) + '" title="' + L('关闭窗口 (⌘⌥W)', 'Close (⌘⌥W)') + '">×</button>' +
           '</div>' +
-          '<div class="sw-card-meta">' + badges + '</div>' +
+          (badges ? '<div class="sw-card-meta">' + badges + '</div>' : '') +
           previewBox +
           '<div class="sw-card-actions">' +
-            '<button type="button" class="btn btn-xs" data-sw-bring="' + esc(w.id) + '">' + L('调取到当前台 (⌘⌥B)', 'Bring Here (⌘⌥B)') + '</button>' +
-            '<button type="button" class="btn btn-xs" data-sw-close-btn="' + esc(w.id) + '">' + L('关闭 (⌘⌥W)', 'Close (⌘⌥W)') + '</button>' +
+            '<button type="button" class="btn btn-xs" data-sw-bring="' + esc(w.id) + '">' + L('调取 ⌘⌥B', 'Bring ⌘⌥B') + '</button>' +
+            '<button type="button" class="btn btn-xs" data-sw-close-btn="' + esc(w.id) + '">' + L('关闭 ⌘⌥W', 'Close ⌘⌥W') + '</button>' +
           '</div>' +
         '</div>'
       );
@@ -1851,9 +2309,12 @@
         html += (
           '<div class="sw-card" data-sw-launch="' + esc(u.app) + '">' +
             '<div class="sw-card-top">' +
-              '<div>' +
-                '<div style="font-weight:700;font-size:0.88rem;">' + highlightText(u.app, state.query) + '</div>' +
-                '<div style="font-size:0.8rem;color:var(--text-secondary);">' + esc(L(u.titleZh, u.titleEn)) + '</div>' +
+              '<div class="sw-card-identity">' +
+                '<span class="sw-card-icon-wrap">' + appIconSvg(u.app, 28) + '</span>' +
+                '<div class="sw-card-titles">' +
+                  '<div style="font-weight:700;font-size:0.88rem;">' + highlightText(u.app, state.query) + '</div>' +
+                  '<div style="font-size:0.8rem;color:var(--text-secondary);">' + esc(L(u.titleZh, u.titleEn)) + '</div>' +
+                '</div>' +
               '</div>' +
               '<span class="badge badge-ok">' + L('未运行应用', 'Not Running') + '</span>' +
             '</div>' +
@@ -1975,38 +2436,62 @@
       }).join('');
 
       root.innerHTML =
-        '<div class="switcher-hud glass-panel" id="sw-hud-box">' +
-          '<div class="sw-toolbar-row">' +
-            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
-              '<div class="seg-group" role="group" aria-label="Switcher Layout">' +
-                '<button type="button" class="seg-btn' + (state.layout === 'grid' ? ' is-active' : '') + '" data-sw-layout="grid">' + L('网格 Grid', 'Grid') + '</button>' +
-                '<button type="button" class="seg-btn' + (state.layout === 'list' ? ' is-active' : '') + '" data-sw-layout="list">' + L('列表 + 预览', 'List + Preview') + '</button>' +
+        '<div class="sw-desktop-stage">' +
+          renderMacMenuBar('OpenStage · ⌘Tab', stageLabel(state.activeStageId)) +
+          '<div class="sw-desktop-backdrop">' +
+            '<div class="sw-bg-desktop-windows" aria-hidden="true">' +
+              '<div class="sw-bg-win">' +
+                '<div class="sim-win-head"><div class="sim-win-title-left"><span class="traffic-lights"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' + appIconSvg('Xcode', 13) + '<span>Xcode</span></div></div>' +
+                renderAppContentPreview('Xcode', false) +
               '</div>' +
-              '<div class="seg-group" role="group" aria-label="Switcher Grouping">' + groupBtns + '</div>' +
-              '<button type="button" class="btn btn-xs" id="sw-cycle-group">' + L('切换分组 (⌘⌥G)', 'Cycle Group (⌘⌥G)') + '</button>' +
+              '<div class="sw-bg-win">' +
+                '<div class="sim-win-head"><div class="sim-win-title-left"><span class="traffic-lights"><span class="tl-dot tl-red"></span><span class="tl-dot tl-yellow"></span><span class="tl-dot tl-green"></span></span>' + appIconSvg('Safari', 13) + '<span>Safari</span></div></div>' +
+                renderAppContentPreview('Safari', false) +
+              '</div>' +
             '</div>' +
-            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
-              '<label class="sw-tint-wrap">' +
-                '<span>' + L('背景 Tint', 'Background Tint') + '</span>' +
-                '<input type="range" min="35" max="96" value="' + state.tint + '" id="sw-tint-slider">' +
-              '</label>' +
-              '<button type="button" class="btn btn-xs' + (state.visibleOnly ? ' is-active' : '') + '" id="sw-visible-toggle">' + L('仅当前空间 Visible Spaces Only', 'Visible Spaces Only') + '</button>' +
-              '<button type="button" class="btn btn-xs' + (state.keepOpen ? ' is-active' : '') + '" id="sw-keep-toggle">' + L('保持打开 Keep Open ⌥', 'Keep Open ⌥') + '</button>' +
+
+            '<div class="switcher-hud glass-panel" id="sw-hud-box">' +
+              '<div class="sw-hud-chrome" aria-hidden="true">' +
+                '<div class="sw-hud-brand">' +
+                  openstageLogoSvg(16) +
+                  '<span>OpenStage ⌘Tab Switcher</span>' +
+                '</div>' +
+                '<span class="badge badge-accent">' + esc(stageLabel(state.activeStageId)) + '</span>' +
+              '</div>' +
+              '<div class="sw-toolbar-row">' +
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+                  '<div class="seg-group" role="group" aria-label="Switcher Layout">' +
+                    '<button type="button" class="seg-btn' + (state.layout === 'grid' ? ' is-active' : '') + '" data-sw-layout="grid">' + L('网格 Grid', 'Grid') + '</button>' +
+                    '<button type="button" class="seg-btn' + (state.layout === 'list' ? ' is-active' : '') + '" data-sw-layout="list">' + L('列表 + 预览', 'List + Preview') + '</button>' +
+                  '</div>' +
+                  '<div class="seg-group" role="group" aria-label="Switcher Grouping">' + groupBtns + '</div>' +
+                  '<button type="button" class="btn btn-xs" id="sw-cycle-group">' + L('切换分组 (⌘⌥G)', 'Cycle Group (⌘⌥G)') + '</button>' +
+                '</div>' +
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+                  '<label class="sw-tint-wrap">' +
+                    '<span>' + L('背景 Tint', 'Background Tint') + '</span>' +
+                    '<input type="range" min="35" max="96" value="' + state.tint + '" id="sw-tint-slider">' +
+                  '</label>' +
+                  '<button type="button" class="btn btn-xs' + (state.visibleOnly ? ' is-active' : '') + '" id="sw-visible-toggle">' + L('仅当前空间 Visible Spaces Only', 'Visible Spaces Only') + '</button>' +
+                  '<button type="button" class="btn btn-xs' + (state.keepOpen ? ' is-active' : '') + '" id="sw-keep-toggle">' + L('保持打开 Keep Open ⌥', 'Keep Open ⌥') + '</button>' +
+                '</div>' +
+              '</div>' +
+
+              '<div class="switcher-search-row">' +
+                '<input type="search" id="sw-search-input" class="switcher-input" value="' + esc(state.query) + '" placeholder="' + esc(L('模糊搜索窗口或应用（试试输入 xc、gc、Preview、Draft）…', 'Fuzzy search windows or apps (try xc, gc, Preview, Draft)…')) + '">' +
+                '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+                  '<button type="button" class="btn btn-xs' + (state.activeStageId === 'dev' ? ' is-active' : '') + '" data-sw-jump="dev"><kbd>⌘1</kbd> Dev</button>' +
+                  '<button type="button" class="btn btn-xs' + (state.activeStageId === 'design' ? ' is-active' : '') + '" data-sw-jump="design"><kbd>⌘2</kbd> Design</button>' +
+                  '<button type="button" class="btn btn-xs' + (state.activeStageId === 'comms' ? ' is-active' : '') + '" data-sw-jump="comms"><kbd>⌘3</kbd> Comms</button>' +
+                  '<button type="button" class="btn btn-xs" id="sw-bring-selected">' + L('调取选中 (⌘⌥B)', 'Bring Here (⌘⌥B)') + '</button>' +
+                  '<button type="button" class="btn btn-xs" id="sw-reset">' + L('重置', 'Reset') + '</button>' +
+                '</div>' +
+              '</div>' +
+
+              '<div id="sw-results-container" class="switcher-cards"></div>' +
             '</div>' +
           '</div>' +
-
-          '<div class="switcher-search-row">' +
-            '<input type="search" id="sw-search-input" class="switcher-input" value="' + esc(state.query) + '" placeholder="' + esc(L('模糊搜索窗口或应用（试试输入 xc、gc、Preview、Draft）…', 'Fuzzy search windows or apps (try xc, gc, Preview, Draft)…')) + '">' +
-            '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
-              '<button type="button" class="btn btn-xs' + (state.activeStageId === 'dev' ? ' is-active' : '') + '" data-sw-jump="dev"><kbd>⌘1</kbd> Dev</button>' +
-              '<button type="button" class="btn btn-xs' + (state.activeStageId === 'design' ? ' is-active' : '') + '" data-sw-jump="design"><kbd>⌘2</kbd> Design</button>' +
-              '<button type="button" class="btn btn-xs' + (state.activeStageId === 'comms' ? ' is-active' : '') + '" data-sw-jump="comms"><kbd>⌘3</kbd> Comms</button>' +
-              '<button type="button" class="btn btn-xs" id="sw-bring-selected">' + L('调取选中 (⌘⌥B)', 'Bring Here (⌘⌥B)') + '</button>' +
-              '<button type="button" class="btn btn-xs" id="sw-reset">' + L('重置', 'Reset') + '</button>' +
-            '</div>' +
-          '</div>' +
-
-          '<div id="sw-results-container" class="switcher-cards"></div>' +
+          renderMacDock(['Finder', 'Xcode', 'Google Chrome', 'Safari', 'Figma', 'Notes', 'Ghostty', 'Messages'], ['Xcode', 'Google Chrome', 'Safari', 'Notes', 'Messages']) +
         '</div>' +
 
         '<div class="sandbox-status-bar">' +

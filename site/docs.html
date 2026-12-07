@@ -15,10 +15,10 @@
   <script>
     (function(){try{var t=localStorage.getItem('openstage.site.theme');if(t==='auto'||t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);var q=new URLSearchParams(location.search).get('lang');var l=q||(localStorage.getItem('openstage.site.lang'));if(l==='en'||l==='zh-Hans')document.documentElement.setAttribute('lang',l);}catch(_){}})();
   </script>
-  <link rel="stylesheet" href="styles.css">
-  <script defer src="i18n.js"></script>
-  <script defer src="docs.js"></script>
-  <script defer src="app.js"></script>
+  <link rel="stylesheet" href="styles.css?v=20261207b">
+  <script defer src="i18n.js?v=20261207b"></script>
+  <script defer src="docs.js?v=20261207b"></script>
+  <script defer src="app.js?v=20261207b"></script>
 </head>
 <body data-page-title-key="doc.title.docs">
   <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_content">跳至主要内容</a>
@@ -66,13 +66,15 @@
     <section class="docs-hero">
       <h1 data-i18n="docs.hero_title">OpenStage v0.0.1 技术文档与快捷键参考</h1>
       <p data-i18n="docs.hero_lead">涵盖首启 TCC 权限与自签名恢复、Standard / European 双快捷键预设（68 个动作）、38 种触控板手势、窗口模式、17 个吸附热区、openstage:// URL 路由与 28 家 BYO-Key AI 服务商清单。</p>
-      <p class="hero-shortcut-bar" data-docs-i18n-html="hero.jump_hint">按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可在下方 6 个文档章节间快速跳转（在搜索框输入时自动避让）。</p>
-      <div class="docs-hero-badges">
-        <span class="badge badge-ok">GNU GPL-3.0 · v0.0.1</span>
-        <span class="badge badge-accent" data-docs-i18n="hero.badge_actions">68 动作快捷键 · 38 触控板手势</span>
-        <span class="badge" data-docs-i18n="hero.badge_zones">17 吸附热区 · 28 家 AI 预设</span>
-        <span class="badge" data-docs-i18n="hero.badge_sip">SIP 全程开启 · 零遥测</span>
-      </div>
+      <p class="hero-meta-line">
+        <span>GNU GPL-3.0 · v0.0.1</span>
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <span data-docs-i18n="hero.badge_actions">68 动作快捷键 · 38 触控板手势</span>
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <span data-docs-i18n="hero.badge_zones">17 吸附热区 · 28 家 AI 预设</span>
+        <span class="meta-dot" aria-hidden="true">·</span>
+        <span data-docs-i18n="hero.badge_sip">SIP 全程开启 · 零遥测</span>
+      </p>
     </section>
 
     <div class="docs-layout">
@@ -175,7 +177,7 @@ codesign --verify --deep --strict build/OpenStage.app
               </h3>
               <ul>
                 <li data-docs-i18n="modes.m2_l1">标签栏支持 Top / Bottom / Left / Right 四边停靠；左右竖排支持 32–48pt Icons Only 窄条 + 悬停标题气泡，宽栏可滚动。</li>
-                <li data-docs-i18n="modes.m2_l2">真 Auto-hide 模式收起为微小边缘拉手，鼠标悬停即滑出完整不透明标签栏。</li>
+                <li data-docs-i18n="modes.m2_l2">支持「自动隐藏标签栏（悬停时显示）」与「单窗口窗格隐藏标签栏」（均默认关闭，可在 设置 ⌃⌥, → 分格布局 → 窗格标签栏选项 开启）；隐藏作用于整个窗格标签栏，收起为边缘微拉手，悬停即滑出完整不透明标签栏。</li>
                 <li data-docs-i18n="modes.m2_l3">提供 Compact / Comfortable / Custom 视觉样式（窗格与标签内边距、透明度、标签宽窄风格、对比文字色、大屏高度等比缩放）。</li>
                 <li data-docs-i18n="modes.m2_l4">内置新窗口落位规则（Active / Adjacent / Own Pane）、布局选择器线框预览与单布局快捷键。</li>
               </ul>

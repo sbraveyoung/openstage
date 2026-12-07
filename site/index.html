@@ -15,10 +15,10 @@
   <script>
     (function(){try{var t=localStorage.getItem('openstage.site.theme');if(t==='auto'||t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);var q=new URLSearchParams(location.search).get('lang');var l=q||(localStorage.getItem('openstage.site.lang'));if(l==='en'||l==='zh-Hans')document.documentElement.setAttribute('lang',l);}catch(_){}})();
   </script>
-  <link rel="stylesheet" href="styles.css">
-  <script defer src="i18n.js"></script>
-  <script defer src="sandboxes.js"></script>
-  <script defer src="app.js"></script>
+  <link rel="stylesheet" href="styles.css?v=20261207b">
+  <script defer src="i18n.js?v=20261207b"></script>
+  <script defer src="sandboxes.js?v=20261207b"></script>
+  <script defer src="app.js?v=20261207b"></script>
 </head>
 <body data-page-title-key="doc.title.home">
   <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_content">跳至主要内容</a>
@@ -33,27 +33,21 @@
       <nav class="nav-pills" aria-label="Main sections">
         <a class="nav-pill is-active" href="#overview" data-section-target="1">
           <span class="nav-label" data-i18n="nav.overview">概览</span>
-          <kbd class="nav-key">⌥1</kbd>
         </a>
         <a class="nav-pill" href="#stages" data-section-target="2">
           <span class="nav-label" data-i18n="nav.stages">工作台</span>
-          <kbd class="nav-key">⌥2</kbd>
         </a>
         <a class="nav-pill" href="#layouts" data-section-target="3">
           <span class="nav-label" data-i18n="nav.layouts">布局</span>
-          <kbd class="nav-key">⌥3</kbd>
         </a>
         <a class="nav-pill" href="#controls" data-section-target="4">
           <span class="nav-label" data-i18n="nav.controls">面板与切换器</span>
-          <kbd class="nav-key">⌥4</kbd>
         </a>
         <a class="nav-pill" href="#compare" data-section-target="5">
           <span class="nav-label" data-i18n="nav.compare">对比与隐私</span>
-          <kbd class="nav-key">⌥5</kbd>
         </a>
         <a class="nav-pill" href="#install" data-section-target="6">
           <span class="nav-label" data-i18n="nav.install">开源与文档</span>
-          <kbd class="nav-key">⌥6</kbd>
         </a>
         <a class="nav-pill" href="docs.html" data-i18n="nav.docs_link">文档参考</a>
       </nav>
@@ -72,62 +66,82 @@
     <!-- Section 1: Overview (⌥1) -->
     <section id="overview" class="page-section hero-section" data-section-index="1">
       <div class="hero-panel">
-        <div>
+        <div class="hero-copy">
           <h1 class="hero-title" data-i18n="hero.title">为多屏 macOS 打造的精密工作台与光学玻璃窗口空间</h1>
           <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置 TabStack 多应用分屏标签、NativeStack 浮动叠组、矩形快捷面板（SnapDeck）、Stage 感知 ⌘Tab 切换器与 BYO-Key / 本地 AI 编排。</p>
           <div class="hero-actions">
-            <a class="btn btn-primary" href="https://github.com/sbraveyoung/openstage" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta_github">GitHub 源码仓库</a>
-            <a class="btn" href="docs.html" data-i18n="hero.cta_docs">快捷键与文档</a>
-            <a class="btn" href="#stages" data-i18n="hero.cta_try">体验互动沙盒</a>
+            <a class="btn btn-primary btn-lg" href="https://github.com/sbraveyoung/openstage" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta_github">GitHub 源码仓库</a>
+            <a class="btn btn-lg" href="#hero-showcase" data-i18n="hero.cta_try">观看演示视频</a>
+            <a class="hero-text-link" href="docs.html" data-i18n="hero.cta_docs">快捷键与文档</a>
           </div>
-          <p class="hero-shortcut-bar" data-i18n-html="hero.shortcut_hint">在页面任意位置按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可瞬间跳转对应章节（在搜索框内输入时自动避让）。</p>
-          <div class="hero-meta">
-            <span class="badge badge-ok" data-i18n="hero.badge_gpl">GNU GPL-3.0 开源协议</span>
-            <span class="badge badge-accent" data-i18n="hero.badge_native">Swift 6 · AppKit + SwiftUI · 零第三方依赖</span>
-            <span class="badge" data-i18n="hero.badge_sip">全程保持 SIP 开启</span>
-          </div>
+          <p class="hero-meta-line">
+            <span data-i18n="hero.badge_gpl">GNU GPL-3.0 开源协议</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span data-i18n="hero.badge_native">Swift 6 · AppKit + SwiftUI · 零第三方依赖</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span data-i18n="hero.badge_sip">全程保持 SIP 开启</span>
+          </p>
         </div>
 
         <div class="hero-specimen-stack">
-          <div class="hero-stage-hud" aria-hidden="true">
-            <div class="hero-hud-strip">
-              <div class="hero-hud-pills">
-                <span class="hero-hud-pill is-live">⌥1 Work · Active</span>
-                <span class="hero-hud-pill">⌥2 Research</span>
-                <span class="hero-hud-pill">⌥3 Social</span>
-              </div>
-              <span class="traffic-lights">
-                <span class="tl-dot tl-red"></span>
-                <span class="tl-dot tl-yellow"></span>
-                <span class="tl-dot tl-green"></span>
-              </span>
+          <figure id="hero-showcase" class="video-showcase hero-video-showcase">
+            <div class="video-viewport" data-video-surface="hero-demo-video">
+              <video
+                id="hero-demo-video"
+                class="demo-video"
+                autoplay
+                muted
+                loop
+                playsinline
+                preload="auto"
+                poster="assets/demo-poster.jpg"
+                data-i18n-aria="demo.hero_aria"
+                aria-label="OpenStage v0.0.1 隐私脱敏产品演示视频"
+              >
+                <source src="assets/openstage-demo.mp4" type="video/mp4">
+              </video>
+              <button class="video-center-play" type="button" data-video-overlay="hero-demo-video" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+                <span class="video-center-play-glyph" aria-hidden="true">▶</span>
+              </button>
             </div>
-            <div class="hero-hud-displays">
-              <div class="hero-hud-pane">
-                <div class="hero-hud-pane-top">
-                  <span>Studio Display</span>
-                  <span>TabStack</span>
-                </div>
-                <div class="hero-hud-tabs">
-                  <span class="hero-hud-tab is-active">Xcode</span>
-                  <span class="hero-hud-tab">Ghostty</span>
-                  <span class="hero-hud-tab">Safari</span>
-                </div>
+            <div class="video-progress-track" data-video-seek="hero-demo-video" aria-hidden="true">
+              <div id="hero-demo-progress" class="video-progress-fill"></div>
+            </div>
+            <div class="video-bar">
+              <div class="video-chapters" role="group" data-i18n-aria="demo.chapters_aria" aria-label="演示章节">
+                <button class="video-chapter-btn is-active" type="button" data-hero-chapter="0" data-chapter-end="7.5">
+                  <span class="ch-idx">01</span>
+                  <span data-i18n="demo.ch1">工作台与排序</span>
+                </button>
+                <button class="video-chapter-btn" type="button" data-hero-chapter="7.5" data-chapter-end="15.5">
+                  <span class="ch-idx">02</span>
+                  <span data-i18n="demo.ch2">TabStack 与自动隐藏</span>
+                </button>
+                <button class="video-chapter-btn" type="button" data-hero-chapter="15.5" data-chapter-end="21.5">
+                  <span class="ch-idx">03</span>
+                  <span data-i18n="demo.ch3">全屏总览</span>
+                </button>
+                <button class="video-chapter-btn" type="button" data-hero-chapter="21.5" data-chapter-end="28">
+                  <span class="ch-idx">04</span>
+                  <span data-i18n="demo.ch4">快捷面板与 ⌘Tab</span>
+                </button>
               </div>
-              <div class="hero-hud-pane">
-                <div class="hero-hud-pane-top">
-                  <span>MacBook Pro</span>
-                  <span>NativeStack</span>
-                </div>
-                <div class="hero-hud-tabs">
-                  <span class="hero-hud-tab is-active">Notes</span>
-                  <span class="hero-hud-tab">WeChat</span>
-                </div>
+              <div class="video-actions">
+                <span id="hero-demo-time" class="video-time">0:00 / 0:28</span>
+                <button class="video-ctrl-btn" type="button" data-video-toggle="hero-demo-video" data-state="playing" data-i18n-aria="demo.pause_aria" aria-label="暂停演示视频">
+                  <span class="video-ctrl-glyph" aria-hidden="true">❚❚</span>
+                  <span class="video-ctrl-label" data-i18n="demo.pause">暂停</span>
+                </button>
+                <button class="video-ctrl-btn video-ctrl-fs" type="button" data-video-fullscreen="hero-demo-video" data-i18n-aria="demo.fullscreen_aria" aria-label="全屏观看">
+                  <span class="video-fs-glyph" aria-hidden="true">⛶</span>
+                  <span class="video-ctrl-label video-fs-label" data-i18n="demo.fullscreen">全屏</span>
+                </button>
               </div>
             </div>
-          </div>
+            <figcaption class="video-caption" data-i18n="demo.privacy_note">1080p · 30fps 隐私脱敏演示视频 · 基于合成示例工作区录制（仅含通用开发应用与开源示例，不含任何真实个人数据）</figcaption>
+          </figure>
 
-          <aside class="hero-spec-card" aria-label="Technical specifications">
+          <aside class="hero-spec-strip" aria-label="Technical specifications">
             <ul class="spec-list">
               <li class="spec-item">
                 <span class="spec-label" data-i18n="hero.spec_version_k">当前版本</span>
@@ -181,23 +195,71 @@
           <h2 data-i18n="stages.title">多显示器工作台（Stages）：全屏同步瞬切</h2>
           <p class="section-lead" data-i18n="stages.lead">按 ⌥1–5（默认 5 组，可扩展绑定 1–9）在工作台之间瞬间切换，所有已连接显示器同时响应且无 Spaces 滑屏动画。未激活窗口稳妥暂存于私有 Space（崩溃自救守护），绝不堆叠在屏幕角落。</p>
         </div>
-        <span class="section-shortcut-hint"><kbd>⌥2</kbd></span>
       </div>
 
-      <div class="glass-panel sandbox-shell">
-        <div class="sandbox-toolbar">
-          <div class="sandbox-title-group">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl-dot tl-red"></span>
-              <span class="tl-dot tl-yellow"></span>
-              <span class="tl-dot tl-green"></span>
-            </span>
-            <h3 data-i18n="stages.sb_title">互动沙盒 #1 · 双屏 Stage 瞬切与跨 Stage 共享</h3>
-          </div>
-          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
+      <figure class="video-showcase section-video-showcase">
+        <div class="video-viewport" data-video-surface="stages-demo-video">
+          <video
+            id="stages-demo-video"
+            class="demo-video section-demo-video"
+            muted
+            loop
+            playsinline
+            preload="auto"
+            poster="assets/demo-stages-poster.jpg"
+            data-i18n-aria="stages.video_aria"
+            aria-label="多屏工作台瞬切与侧边栏弹簧排序演示视频"
+          >
+            <source src="assets/demo-stages.mp4" type="video/mp4">
+          </video>
+          <button class="video-center-play" type="button" data-video-overlay="stages-demo-video" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+            <span class="video-center-play-glyph" aria-hidden="true">▶</span>
+          </button>
         </div>
-        <div id="sandbox-stages"></div>
-      </div>
+        <div class="video-progress-track" data-video-seek="stages-demo-video" aria-hidden="true">
+          <div id="stages-demo-progress" class="video-progress-fill"></div>
+        </div>
+        <div class="video-bar">
+          <div class="video-meta-title">
+            <span class="ch-idx">01</span>
+            <span data-i18n="stages.video_title">⌥1 / ⌥2 同步瞬切 · StageStrip 弹簧让位与 #N 虚线占位槽</span>
+          </div>
+          <div class="video-actions">
+            <span id="stages-demo-time" class="video-time" data-default-duration="0:07">0:00 / 0:07</span>
+            <button class="video-ctrl-btn" type="button" data-video-toggle="stages-demo-video" data-state="paused" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+              <span class="video-ctrl-glyph" aria-hidden="true">▶</span>
+              <span class="video-ctrl-label" data-i18n="demo.play">播放</span>
+            </button>
+            <button class="video-ctrl-btn video-ctrl-fs" type="button" data-video-fullscreen="stages-demo-video" data-i18n-aria="demo.fullscreen_aria" aria-label="全屏观看">
+              <span class="video-fs-glyph" aria-hidden="true">⛶</span>
+              <span class="video-ctrl-label video-fs-label" data-i18n="demo.fullscreen">全屏</span>
+            </button>
+          </div>
+        </div>
+      </figure>
+
+      <details class="sandbox-disclosure" open>
+        <summary class="sandbox-disclosure-summary">
+          <span class="disclosure-summary-left">
+            <span class="badge badge-accent" data-i18n="sandbox.live_badge">实时互动</span>
+            <span data-i18n="stages.sb_toggle">展开 macOS 交互模拟器 · 双屏 Stage 瞬切与跨 Stage 共享</span>
+          </span>
+          <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="glass-panel sandbox-shell sandbox-shell-nested">
+          <div class="sandbox-toolbar">
+            <div class="sandbox-title-group">
+              <span class="traffic-lights" aria-hidden="true">
+                <span class="tl-dot tl-red"></span>
+                <span class="tl-dot tl-yellow"></span>
+                <span class="tl-dot tl-green"></span>
+              </span>
+              <h3 data-i18n="stages.sb_title">互动沙盒 #1 · 双屏 Stage 瞬切与跨 Stage 共享</h3>
+            </div>
+          </div>
+          <div id="sandbox-stages"></div>
+        </div>
+      </details>
 
       <div class="feature-grid">
         <article class="glass-card feature-card">
@@ -205,8 +267,8 @@
           <p data-i18n="stages.f1_d">同一个 Stage 内，主屏 Studio Display 可运行 TabStack 平铺标签，副屏 MacBook Pro 保持 Enhanced Native 自由排布。</p>
         </article>
         <article class="glass-card feature-card">
-          <h3 data-i18n="stages.f2_t">单窗口跨 Stage 独立坐标</h3>
-          <p data-i18n="stages.f2_d">通过 Show in Stages / All Stages 或在工作台栏（StageStrip）按住 ⌥ 拖拽，让 Claude、微信或终端在多个工作台中各自记住专属尺寸与位置。</p>
+          <h3 data-i18n="stages.f2_t">跨 Stage 共享 & 侧边栏弹簧排序</h3>
+          <p data-i18n="stages.f2_d">支持 Show in Stages / All Stages 独立坐标与 ⌥ 拖拽共享；工作台栏（StageStrip）拖动舞台提供实时弹簧让位、虚线 #N 占位槽、插入线与微震反馈。</p>
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="stages.f3_t">兼容原生 Spaces 与固定显示器</h3>
@@ -222,36 +284,102 @@
           <h2 data-i18n="layouts.title">TabStack 与 NativeStack：窗格树与多应用标签</h2>
           <p class="section-lead" data-i18n="layouts.lead">告别单窗口反复挪动。同一窗格可容纳任意应用组合为标签页，拖动分割线实时显示 W × H 像素尺寸；无需重排也能用 ⌥ 拖拽在原生模式形成 NativeStack 浮动叠组。</p>
         </div>
-        <span class="section-shortcut-hint"><kbd>⌥3</kbd></span>
       </div>
 
-      <div class="glass-panel sandbox-shell">
-        <div class="sandbox-toolbar">
-          <div class="sandbox-title-group">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl-dot tl-red"></span>
-              <span class="tl-dot tl-yellow"></span>
-              <span class="tl-dot tl-green"></span>
-            </span>
-            <h3 data-i18n="layouts.sb_title">互动沙盒 #2 · TabStack 分屏、标签栏停靠与绿灯悬停菜单</h3>
-          </div>
-          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
+      <figure class="video-showcase section-video-showcase">
+        <div class="video-viewport" data-video-surface="layouts-demo-video">
+          <video
+            id="layouts-demo-video"
+            class="demo-video section-demo-video"
+            muted
+            loop
+            playsinline
+            preload="auto"
+            poster="assets/demo-tabstack-poster.jpg"
+            data-i18n-aria="layouts.video_aria"
+            aria-label="TabStack 多选标签拖拽、自动隐藏标签栏与全屏总览演示视频"
+          >
+            <source src="assets/demo-tabstack.mp4" type="video/mp4">
+          </video>
+          <button class="video-center-play" type="button" data-video-overlay="layouts-demo-video" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+            <span class="video-center-play-glyph" aria-hidden="true">▶</span>
+          </button>
         </div>
-        <div id="sandbox-tabstack"></div>
-      </div>
+        <div class="video-progress-track" data-video-seek="layouts-demo-video" aria-hidden="true">
+          <div id="layouts-demo-progress" class="video-progress-fill"></div>
+        </div>
+        <div class="video-bar">
+          <div class="video-chapters" role="group" data-i18n-aria="layouts.clip_group_aria" aria-label="布局演示片段切换">
+            <button
+              class="video-chapter-btn is-active"
+              type="button"
+              data-layouts-clip="assets/demo-tabstack.mp4"
+              data-clip-poster="assets/demo-tabstack-poster.jpg"
+              data-clip-duration="0:08"
+            >
+              <span class="ch-idx">02</span>
+              <span data-i18n="layouts.clip_tabstack">多选拖拽 · Ghost Frame · 自动隐藏标签栏</span>
+            </button>
+            <button
+              class="video-chapter-btn"
+              type="button"
+              data-layouts-clip="assets/demo-overview.mp4"
+              data-clip-poster="assets/demo-overview-poster.jpg"
+              data-clip-duration="0:06"
+            >
+              <span class="ch-idx">03</span>
+              <span data-i18n="layouts.clip_overview">TabStack 全屏总览（⌃⌥O）· 浮动窗口托盘</span>
+            </button>
+          </div>
+          <div class="video-actions">
+            <span id="layouts-demo-duration" class="video-time" data-default-duration="0:08">0:00 / 0:08</span>
+            <button class="video-ctrl-btn" type="button" data-video-toggle="layouts-demo-video" data-state="paused" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+              <span class="video-ctrl-glyph" aria-hidden="true">▶</span>
+              <span class="video-ctrl-label" data-i18n="demo.play">播放</span>
+            </button>
+            <button class="video-ctrl-btn video-ctrl-fs" type="button" data-video-fullscreen="layouts-demo-video" data-i18n-aria="demo.fullscreen_aria" aria-label="全屏观看">
+              <span class="video-fs-glyph" aria-hidden="true">⛶</span>
+              <span class="video-ctrl-label video-fs-label" data-i18n="demo.fullscreen">全屏</span>
+            </button>
+          </div>
+        </div>
+      </figure>
+
+      <details class="sandbox-disclosure" open>
+        <summary class="sandbox-disclosure-summary">
+          <span class="disclosure-summary-left">
+            <span class="badge badge-accent" data-i18n="sandbox.live_badge">实时互动</span>
+            <span data-i18n="layouts.sb_toggle">展开 macOS 交互模拟器 · TabStack 分屏、停靠与绿灯菜单</span>
+          </span>
+          <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="glass-panel sandbox-shell sandbox-shell-nested">
+          <div class="sandbox-toolbar">
+            <div class="sandbox-title-group">
+              <span class="traffic-lights" aria-hidden="true">
+                <span class="tl-dot tl-red"></span>
+                <span class="tl-dot tl-yellow"></span>
+                <span class="tl-dot tl-green"></span>
+              </span>
+              <h3 data-i18n="layouts.sb_title">互动沙盒 #2 · TabStack 分屏、标签栏停靠与绿灯悬停菜单</h3>
+            </div>
+          </div>
+          <div id="sandbox-tabstack"></div>
+        </div>
+      </details>
 
       <div class="feature-grid">
         <article class="glass-card feature-card">
-          <h3 data-i18n="layouts.f1_t">双目标拖拽热区 & 空窗格占位</h3>
-          <p data-i18n="layouts.f1_d">拖拽标签覆盖窗格中心合并为 Tab，按住 ⌥ 显示虚线 Swap 交换，拖向四边实时预览 Split 50%；空窗格展示毛玻璃占位与快捷启动器。</p>
+          <h3 data-i18n="layouts.f1_t">多选标签拖拽 & 双目标热区</h3>
+          <p data-i18n="layouts.f1_d">支持 ⌘/⇧ 多选批量拖动、未聚焦标签直接拖拽与单窗格独立移动；拖入中心合并、⌥ 对齐虚线 Swap 交换、拖向四边实时预览 Split 50%。</p>
         </article>
         <article class="glass-card feature-card">
-          <h3 data-i18n="layouts.f2_t">四边停靠、Icons Only 与真 Auto-hide</h3>
-          <p data-i18n="layouts.f2_d">标签栏支持上/下/左/右停靠；左右竖排支持 32–48pt Icons Only 窄条与悬停气泡，开启 Auto-hide 后仅保留边缘微拉手。</p>
+          <h3 data-i18n="layouts.f2_t">四边停靠、尺寸自适应 & 标签栏自动隐藏</h3>
+          <p data-i18n="layouts.f2_d">整个窗格标签栏支持四边停靠、32–48pt Icons Only 窄条，并可在「设置 ⌃⌥, → 分格布局」开启自动隐藏（悬停边缘拉手展开，默认关闭）或单窗口窗格隐藏标签栏；遇有尺寸上限的应用自动适配标签框宽高。</p>
         </article>
         <article class="glass-card feature-card">
-          <h3 data-i18n="layouts.f3_t">绿灯悬停菜单 & NativeStack 互转</h3>
-          <p data-i18n="layouts.f3_d">悬停或点击绿色缩放按钮直接打开 Move & Resize / Fill & Arrange / Zoom Pane 菜单；TabStack ↔ Native 无损互转，支持 2 标签 Split View。</p>
+          <h3 data-i18n="layouts.f3_t">全屏总览（⌃⌥O）& 绿灯菜单</h3>
+          <p data-i18n="layouts.f3_d">四指上滑调度中心或按 ⌃⌥O 唤出 TabStack 总览，含 Retina 缩略图、未读角标与首击直达的浮动窗口托盘；绿灯悬停支持缩放与无损切回 Native。</p>
         </article>
       </div>
     </section>
@@ -263,38 +391,94 @@
           <h2 data-i18n="controls.title">矩形快捷面板（SnapDeck）与 Stage 感知 ⌘Tab 切换器</h2>
           <p class="section-lead" data-i18n="controls.lead">无需死记数十个快捷键：四指轻点或 ⌃⌥; 唤出矩形屏幕矩阵卡片流（SnapDeck），在 TabStack 下自动切为 8 向移入窗格；按住 ⌘Tab（或改绑 ⌃Tab）即可按 Stage 实时搜索、跨台调取并检测未保存文档。</p>
         </div>
-        <span class="section-shortcut-hint"><kbd>⌥4</kbd></span>
       </div>
 
-      <div class="glass-panel sandbox-shell">
-        <div class="sandbox-toolbar">
-          <div class="sandbox-title-group">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl-dot tl-red"></span>
-              <span class="tl-dot tl-yellow"></span>
-              <span class="tl-dot tl-green"></span>
-            </span>
-            <h3 data-i18n="controls.sb3_title">互动沙盒 #3 · 矩形快捷面板 SnapDeck（Native / TabStack 上下文自适应）</h3>
-          </div>
-          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
+      <figure class="video-showcase section-video-showcase">
+        <div class="video-viewport" data-video-surface="controls-demo-video">
+          <video
+            id="controls-demo-video"
+            class="demo-video section-demo-video"
+            muted
+            loop
+            playsinline
+            preload="auto"
+            poster="assets/demo-controls-poster.jpg"
+            data-i18n-aria="controls.video_aria"
+            aria-label="矩形快捷面板 SnapDeck 与 Stage 感知 ⌘Tab 切换器演示视频"
+          >
+            <source src="assets/demo-controls.mp4" type="video/mp4">
+          </video>
+          <button class="video-center-play" type="button" data-video-overlay="controls-demo-video" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+            <span class="video-center-play-glyph" aria-hidden="true">▶</span>
+          </button>
         </div>
-        <div id="sandbox-snapwheel"></div>
-      </div>
+        <div class="video-progress-track" data-video-seek="controls-demo-video" aria-hidden="true">
+          <div id="controls-demo-progress" class="video-progress-fill"></div>
+        </div>
+        <div class="video-bar">
+          <div class="video-meta-title">
+            <span class="ch-idx">04</span>
+            <span data-i18n="controls.video_title">矩形快捷面板 SnapDeck（⌃⌥;）· Stage 感知 ⌘Tab 实时模糊搜索</span>
+          </div>
+          <div class="video-actions">
+            <span id="controls-demo-time" class="video-time" data-default-duration="0:06">0:00 / 0:06</span>
+            <button class="video-ctrl-btn" type="button" data-video-toggle="controls-demo-video" data-state="paused" data-i18n-aria="demo.play_aria" aria-label="播放演示视频">
+              <span class="video-ctrl-glyph" aria-hidden="true">▶</span>
+              <span class="video-ctrl-label" data-i18n="demo.play">播放</span>
+            </button>
+            <button class="video-ctrl-btn video-ctrl-fs" type="button" data-video-fullscreen="controls-demo-video" data-i18n-aria="demo.fullscreen_aria" aria-label="全屏观看">
+              <span class="video-fs-glyph" aria-hidden="true">⛶</span>
+              <span class="video-ctrl-label video-fs-label" data-i18n="demo.fullscreen">全屏</span>
+            </button>
+          </div>
+        </div>
+      </figure>
 
-      <div class="glass-panel sandbox-shell">
-        <div class="sandbox-toolbar">
-          <div class="sandbox-title-group">
-            <span class="traffic-lights" aria-hidden="true">
-              <span class="tl-dot tl-red"></span>
-              <span class="tl-dot tl-yellow"></span>
-              <span class="tl-dot tl-green"></span>
-            </span>
-            <h3 data-i18n="controls.sb4_title">互动沙盒 #4 · ⌘Tab 切换器实时搜索、分组与 Needs attention 保护</h3>
+      <details class="sandbox-disclosure" open>
+        <summary class="sandbox-disclosure-summary">
+          <span class="disclosure-summary-left">
+            <span class="badge badge-accent" data-i18n="sandbox.live_badge">实时互动</span>
+            <span data-i18n="controls.sb3_toggle">展开 macOS 交互模拟器 · 矩形快捷面板 SnapDeck</span>
+          </span>
+          <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="glass-panel sandbox-shell sandbox-shell-nested">
+          <div class="sandbox-toolbar">
+            <div class="sandbox-title-group">
+              <span class="traffic-lights" aria-hidden="true">
+                <span class="tl-dot tl-red"></span>
+                <span class="tl-dot tl-yellow"></span>
+                <span class="tl-dot tl-green"></span>
+              </span>
+              <h3 data-i18n="controls.sb3_title">互动沙盒 #3 · 矩形快捷面板 SnapDeck（Native / TabStack 上下文自适应）</h3>
+            </div>
           </div>
-          <span class="badge badge-accent" data-i18n="sandbox.live_badge">Live Interactive</span>
+          <div id="sandbox-snapwheel"></div>
         </div>
-        <div id="sandbox-switcher"></div>
-      </div>
+      </details>
+
+      <details class="sandbox-disclosure" open>
+        <summary class="sandbox-disclosure-summary">
+          <span class="disclosure-summary-left">
+            <span class="badge badge-accent" data-i18n="sandbox.live_badge">实时互动</span>
+            <span data-i18n="controls.sb4_toggle">展开 macOS 交互模拟器 · Stage 感知 ⌘Tab 切换器</span>
+          </span>
+          <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="glass-panel sandbox-shell sandbox-shell-nested">
+          <div class="sandbox-toolbar">
+            <div class="sandbox-title-group">
+              <span class="traffic-lights" aria-hidden="true">
+                <span class="tl-dot tl-red"></span>
+                <span class="tl-dot tl-yellow"></span>
+                <span class="tl-dot tl-green"></span>
+              </span>
+              <h3 data-i18n="controls.sb4_title">互动沙盒 #4 · ⌘Tab 切换器实时搜索、分组与 Needs attention 保护</h3>
+            </div>
+          </div>
+          <div id="sandbox-switcher"></div>
+        </div>
+      </details>
     </section>
 
     <!-- Section 5: Honest Comparison & Privacy (⌥5) -->
@@ -304,7 +488,6 @@
           <h2 data-i18n="compare.title">开源诚实对比与隐私架构</h2>
           <p class="section-lead" data-i18n="compare.lead">OpenStage 并非对所有人都“唯一最好”。下面列出与其他原生开源/内置工具的真实能力边界，以及 OpenStage 的权限、零遥测与 BYO-Key 数据范围。</p>
         </div>
-        <span class="section-shortcut-hint"><kbd>⌥5</kbd></span>
       </div>
 
       <div class="table-scroll">
@@ -313,6 +496,7 @@
             <tr>
               <th data-i18n="compare.th_cap">能力 / 维度</th>
               <th data-i18n="compare.th_os">OpenStage v0.0.1</th>
+              <th data-i18n="compare.th_bs">BetterStage</th>
               <th data-i18n="compare.th_sm">macOS 台前调度</th>
               <th data-i18n="compare.th_mc">Mission Control Spaces</th>
               <th data-i18n="compare.th_rect">Rectangle</th>
@@ -325,6 +509,7 @@
             <tr>
               <td data-i18n="compare.r_lic">协议 / 费用</td>
               <td class="cell-yes" data-i18n="compare.r_lic_os">免费开源 (GPL-3.0)</td>
+              <td data-i18n="compare.r_lic_bs">商业付费 (闭源 · 免费限 3 台)</td>
               <td data-i18n="compare.r_lic_os2">系统内置</td>
               <td data-i18n="compare.r_lic_os2">系统内置</td>
               <td data-i18n="compare.r_lic_rect">开源 (MIT) + Pro</td>
@@ -335,6 +520,7 @@
             <tr>
               <td data-i18n="compare.r_stages">命名工作台 (⌥1–5 默认，可绑 1–9)</td>
               <td class="cell-yes" data-i18n="compare.r_stages_os">● 支持 (9+ Stages)</td>
+              <td class="cell-partial" data-i18n="compare.r_stages_bs">● 支持 (9+ 需 Pro)</td>
               <td class="cell-no" data-i18n="compare.r_stages_sm">○ 否 (最近应用组)</td>
               <td class="cell-no" data-i18n="compare.r_stages_mc">○ 否 (桌面 1, 2…)</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
@@ -345,6 +531,7 @@
             <tr>
               <td data-i18n="compare.r_multi">多显示器同步瞬切</td>
               <td class="cell-yes" data-i18n="compare.r_multi_os">● 全部屏幕同时切换</td>
+              <td class="cell-yes" data-i18n="compare.r_multi_bs">● 全部屏幕同时切换</td>
               <td class="cell-partial" data-i18n="compare.r_multi_part">◐ 部分 (各屏独立)</td>
               <td class="cell-partial" data-i18n="compare.r_multi_part">◐ 部分 (各屏独立)</td>
               <td class="cell-no" data-i18n="compare.na">○ 不适用</td>
@@ -354,6 +541,7 @@
             </tr>
             <tr>
               <td data-i18n="compare.r_anim">零滑屏动画切换</td>
+              <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
@@ -368,6 +556,7 @@
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
+              <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-partial" data-i18n="compare.r_sip_yabai">◐ 基础可；SA 需降级 SIP</td>
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
               <td class="cell-yes" data-i18n="compare.yes">● 支持</td>
@@ -375,6 +564,7 @@
             <tr>
               <td data-i18n="compare.r_tabstack">自动平铺 + 跨应用多标签</td>
               <td class="cell-yes" data-i18n="compare.r_tabstack_os">● TabStack + NativeStack</td>
+              <td class="cell-yes" data-i18n="compare.r_tabstack_bs">● Bento / 标签窗格</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.r_tabstack_no">○ 否 (仅吸附)</td>
@@ -385,6 +575,7 @@
             <tr>
               <td data-i18n="compare.r_wheel">17 吸附热区 & 快捷面板</td>
               <td class="cell-yes" data-i18n="compare.r_wheel_os">● 热区 + 快捷面板</td>
+              <td class="cell-yes" data-i18n="compare.r_wheel_bs">● 热区 + Snap Wheel</td>
               <td class="cell-partial" data-i18n="compare.r_wheel_sm">◐ 基础系统吸附</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-yes" data-i18n="compare.r_wheel_rect">● 专注热区吸附</td>
@@ -395,6 +586,7 @@
             <tr>
               <td data-i18n="compare.r_sw">Stage 感知 ⌘Tab 切换器</td>
               <td class="cell-yes" data-i18n="compare.r_sw_os">● 分组/搜索/⌘⌥B</td>
+              <td class="cell-yes" data-i18n="compare.r_sw_bs">● 分组 / 搜索</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
@@ -405,6 +597,7 @@
             <tr>
               <td data-i18n="compare.r_ws">连续性恢复 & 工作区快照</td>
               <td class="cell-yes" data-i18n="compare.r_ws_os">● 断点恢复 + 7 浏览器</td>
+              <td class="cell-yes" data-i18n="compare.r_ws_bs">● 工作区快照</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.r_ws_rect">○ 无 (Pro 含布局)</td>
@@ -415,6 +608,7 @@
             <tr>
               <td data-i18n="compare.r_cfg">配置交互方式</td>
               <td data-i18n="compare.r_cfg_os">原生 GUI + 三轨快捷键</td>
+              <td data-i18n="compare.r_cfg_bs">原生 GUI</td>
               <td data-i18n="compare.r_cfg_sys">系统设置 GUI</td>
               <td data-i18n="compare.r_cfg_sys">系统设置 GUI</td>
               <td data-i18n="compare.r_cfg_sys">系统设置 GUI</td>
@@ -425,6 +619,7 @@
             <tr>
               <td data-i18n="compare.r_ai">BYO-Key / 本地 AI 编排</td>
               <td class="cell-yes" data-i18n="compare.r_ai_os">● 钥匙串 / Ollama / 预览</td>
+              <td class="cell-partial" data-i18n="compare.r_ai_bs">● AI 编排 (需 Pro)</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
               <td class="cell-no" data-i18n="compare.no">○ 无</td>
@@ -460,7 +655,7 @@
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p2_t">屏幕录制（Screen Recording）— 可选</h3>
-            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器与工作台栏（StageStrip）打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
+            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器、工作台栏（StageStrip）与 TabStack 全屏总览打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p3_t">自动化（Automation）— 可选 & 零遥测</h3>
@@ -481,7 +676,6 @@
           <h2 data-i18n="install.title">源码构建、文档索引与常见问题</h2>
           <p class="section-lead" data-i18n="install.lead">使用 Xcode 16+ / Swift 6.0 在本地直接编译、签名并运行 Release 版 OpenStage.app，或查阅完整快捷键与 AI 服务商清单。</p>
         </div>
-        <span class="section-shortcut-hint"><kbd>⌥6</kbd></span>
       </div>
 
       <div class="feature-grid-2">
@@ -522,13 +716,6 @@ codesign --verify --deep --strict build/OpenStage.app
               <span class="faq-glyph" aria-hidden="true">−</span>
             </button>
             <div id="faq-a1" class="faq-body" data-i18n="faq.a1">不需要。OpenStage 在完全开启 SIP 的标准 macOS（14.0 Sonoma 至 macOS 26 Tahoe）上即可完成工作台瞬切、TabStack 分屏标签、快捷面板（SnapDeck）与 ⌘Tab 切换器全部功能；当私有 Space API 受环境限制时会自动降级并由 Watchdog 守护窗口安全。</div>
-          </div>
-          <div class="faq-item">
-            <button class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a2">
-              <span data-i18n="faq.q2">OpenStage 是否有“免费版 3 个工作台 / Pro 付费功能”限制？</span>
-              <span class="faq-glyph" aria-hidden="true">+</span>
-            </button>
-            <div id="faq-a2" class="faq-body" hidden data-i18n="faq.a2">完全没有。OpenStage 是基于 GNU GPL-3.0 协议的纯开源软件，所有 Stage 工作台、TabStack、NativeStack、⌘Tab 切换器、Saved Workspaces 与 AI 编排全部免费开放，不含任何账号系统、授权校验、试用期或付费墙。</div>
           </div>
           <div class="faq-item">
             <button class="faq-trigger" type="button" aria-expanded="false" aria-controls="faq-a3">
