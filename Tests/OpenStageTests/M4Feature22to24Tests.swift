@@ -870,6 +870,8 @@ struct M4Feature22to24Tests {
         // Share w1 with Stage 2 and give Stage 2 a distinct frame -> originalFrameProvider returns active Stage's frame.
         let activeS2 = try await appHarness.container.stageManager.createStage(name: "Stage 2", switchToNewStage: false)
         try await appHarness.container.stageManager.shareWindow(w1, toStageID: activeS2.id)
+        _ = try appHarness.axClient.setWindowFrame(s1WinFrame, pid: 556, windowID: w1)
+        await appHarness.container.windowTracker.refreshAll()
         appHarness.container.stageManager.updateWindowFrameRecord(w1, inStageID: activeS1.id, frame: PersistedRect(s1WinFrame))
         appHarness.container.stageManager.updateWindowFrameRecord(w1, inStageID: activeS2.id, frame: PersistedRect(s2WinFrame))
         _ = try await appHarness.container.stageManager.switchToStage(activeS2.id, reason: .userAction)
