@@ -42,9 +42,12 @@ jobs:
           if [[ -f /tmp/openstage-ci-build.log ]]; then
             python3 -B -c '
           import re
+          lines = [l.rstrip("\r\n") for l in open("/tmp/openstage-ci-build.log", encoding="utf-8", errors="replace")]
           seen = set()
-          for line in open("/tmp/openstage-ci-build.log", encoding="utf-8", errors="replace"):
-              m = re.match(r"^(/.+?):(\d+):(\d+):\s+(error|warning):\s+(.+)$", line.strip())
+          emitted = 0
+          for raw in lines:
+              clean = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip()
+              m = re.match(r"^(/[^\s:]+):(\d+):(\d+):\s+(error|warning):\s+(.+)$", clean)
               if m:
                   path, ln, col, level, msg = m.groups()
                   rel = path.split("/openstage/", 1)[-1] if "/openstage/" in path else path
@@ -53,13 +56,39 @@ jobs:
                       continue
                   seen.add(key)
                   print(f"::{level} file={rel},line={ln},col={col}::{msg}")
-                  if len(seen) >= 20:
+                  emitted += 1
+                  if emitted >= 15:
                       break
+          if emitted == 0:
+              interesting = [
+                  re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
+                  for l in lines
+                  if re.search(r"(error:|fatal|Undefined symbols|signal |failed|ld:|Assertion)", l, re.I)
+              ]
+              tail = interesting[-12:] if interesting else [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in lines[-12:] if l.strip()]
+              for msg in tail:
+                  if msg:
+                      print(f"::error::{msg[:300]}")
           '
           fi
 
       - name: Run unit tests
-        run: swift test --skip-build --no-parallel --filter OpenStageTests
+        run: |
+          set -o pipefail
+          swift test --skip-build --no-parallel --filter OpenStageTests 2>&1 | tee /tmp/openstage-ci-unit.log
+
+      - name: Emit unit test failure annotations
+        if: failure()
+        run: |
+          if [[ -f /tmp/openstage-ci-unit.log ]]; then
+            python3 -B -c '
+          import re
+          lines = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in open("/tmp/openstage-ci-unit.log", encoding="utf-8", errors="replace")]
+          hits = [l for l in lines if re.search(r"(✘|failed|Expectation failed|Issue recorded|Fatal error)", l)]
+          for msg in hits[:15]:
+              print(f"::error::{msg[:300]}")
+          '
+          fi
 
       - name: Build release app bundle
         run: ./scripts/build_app.sh --configuration release
@@ -71,7 +100,22 @@ jobs:
         run: ./scripts/verify_e2e.sh --strict-m8 --skip-build --skip-smoke
 
       - name: Run E2E tests
-        run: swift test --skip-build --no-parallel --filter OpenStageE2ETests
+        run: |
+          set -o pipefail
+          swift test --skip-build --no-parallel --filter OpenStageE2ETests 2>&1 | tee /tmp/openstage-ci-e2e.log
+
+      - name: Emit E2E test failure annotations
+        if: failure()
+        run: |
+          if [[ -f /tmp/openstage-ci-e2e.log ]]; then
+            python3 -B -c '
+          import re
+          lines = [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in open("/tmp/openstage-ci-e2e.log", encoding="utf-8", errors="replace")]
+          hits = [l for l in lines if re.search(r"(✘|failed|Expectation failed|Issue recorded|Fatal error)", l)]
+          for msg in hits[:15]:
+              print(f"::error::{msg[:300]}")
+          '
+          fi
 
       - name: Validate localization property lists
         run: |
