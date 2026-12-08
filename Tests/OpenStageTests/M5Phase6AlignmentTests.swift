@@ -285,7 +285,8 @@ struct M5Phase6AlignmentTests {
         aiVM.promptText = "Organize my workspace"
         let preview = try #require(aiVM.buildPromptPreview())
         #expect(!preview.fullSerializedPayload.contains("Vault Master Password"))
-        #expect(preview.redactedWindows.contains { $0.bundleIdentifier == "com.secret.vault" && $0.reason == .excludedApp })
+        let hasVaultRedaction = preview.redactedWindows.contains { $0.bundleIdentifier == "com.secret.vault" && $0.reason == .excludedApp }
+        #expect(hasVaultRedaction)
 
         // Region switch updates endpoint URL cleanly
         aiVM.applyCatalogProvider(minimax)

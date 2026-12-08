@@ -812,9 +812,11 @@ struct M2Phase3SnapWheelBehaviorTests {
         #expect(settingsVM.windowBehaviorRulesList().first?.behavior == .keepFloating)
 
         settingsVM.setSessionWindowBehaviorOverride(.manageInLayout, for: w1)
-        #expect(settingsVM.runtimeWindowBehaviorOverrides().contains(where: { $0.windowID == w1 && $0.mode == .manageInLayout }))
+        let hasManageInLayoutOverride = settingsVM.runtimeWindowBehaviorOverrides().contains { $0.windowID == w1 && $0.mode == .manageInLayout }
+        #expect(hasManageInLayoutOverride)
         settingsVM.setSessionWindowBehaviorOverride(.automatic, for: w1)
-        #expect(!settingsVM.runtimeWindowBehaviorOverrides().contains(where: { $0.windowID == w1 }))
+        let hasAnyW1Override = settingsVM.runtimeWindowBehaviorOverrides().contains { $0.windowID == w1 }
+        #expect(!hasAnyW1Override)
 
         settingsVM.deleteWindowBehaviorRule(id: createdRule.id)
         try await Task.sleep(for: .milliseconds(40))

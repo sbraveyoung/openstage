@@ -104,10 +104,14 @@ struct AIStagingSnapshotAndMentionsTests {
         let report = AIMentionResolver.resolveMentions(in: prompt, snapshot: snapshot)
         #expect(!report.hasIssues)
         #expect(report.resolvedEntities.count == 4)
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .app && $0.bundleIdentifier == "com.apple.Safari" }))
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .window && $0.windowID == WindowID(102) }))
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .stage && $0.stageID == workStage.id }))
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .display && $0.displayKey == monitor1.stableKey }))
+        let hasSafariApp = report.resolvedEntities.contains { $0.kind == .app && $0.bundleIdentifier == "com.apple.Safari" }
+        let hasWindow102 = report.resolvedEntities.contains { $0.kind == .window && $0.windowID == WindowID(102) }
+        let hasWorkStage = report.resolvedEntities.contains { $0.kind == .stage && $0.stageID == workStage.id }
+        let hasPrimaryDisplay = report.resolvedEntities.contains { $0.kind == .display && $0.displayKey == monitor1.stableKey }
+        #expect(hasSafariApp)
+        #expect(hasWindow102)
+        #expect(hasWorkStage)
+        #expect(hasPrimaryDisplay)
 
         // Ambiguous + missing mention detection
         let issuePrompt = "Organize @Work and @NonExistentApp"
@@ -151,12 +155,15 @@ struct AIStagingSnapshotAndMentionsTests {
 
         let report = AIMentionResolver.resolveMentions(in: "Move @Safari to @Work.", snapshot: snapshot)
         #expect(!report.hasIssues)
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .app && $0.bundleIdentifier == "com.apple.Safari" }))
-        #expect(report.resolvedEntities.contains(where: { $0.kind == .stage && $0.stageID == workStage.id }))
+        let hasTrimmedSafari = report.resolvedEntities.contains { $0.kind == .app && $0.bundleIdentifier == "com.apple.Safari" }
+        let hasTrimmedWork = report.resolvedEntities.contains { $0.kind == .stage && $0.stageID == workStage.id }
+        #expect(hasTrimmedSafari)
+        #expect(hasTrimmedWork)
 
         let quotedReport = AIMentionResolver.resolveMentions(in: "Focus @\"My Stage.\"", snapshot: snapshot)
         #expect(!quotedReport.hasIssues)
-        #expect(quotedReport.resolvedEntities.contains(where: { $0.stageID == dottedStage.id }))
+        let hasDottedStage = quotedReport.resolvedEntities.contains { $0.stageID == dottedStage.id }
+        #expect(hasDottedStage)
 
         // 2. Mid-surrogate UTF-16 offset must clamp backward rather than jump to endIndex
         let emojiPrompt = "🚀 @Work"
