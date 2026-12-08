@@ -375,19 +375,26 @@ struct Round7UXPolishTests {
         #expect(StagesBarPreviewStyle.load(from: defaults) == .collage)
 
         func makeGroups(_ count: Int) -> [StageCardAppGroup] {
-            (0..<count).map { idx in
-                StageCardAppGroup(
-                    id: "com.example.app\(idx)",
-                    appName: "App \(idx)",
-                    bundleIdentifier: "com.example.app\(idx)",
-                    windowIDs: [WindowID(UInt32(900 + idx))],
-                    frontmostWindowID: WindowID(UInt32(900 + idx)),
-                    title: "Win \(idx)",
-                    isFocused: idx == 0,
-                    isMinimized: false,
-                    sharedStageCount: 1
+            var groups: [StageCardAppGroup] = []
+            groups.reserveCapacity(count)
+            for idx in 0..<count {
+                let wid = WindowID(UInt32(900 + idx))
+                let bundleID = "com.example.app\(idx)"
+                groups.append(
+                    StageCardAppGroup(
+                        id: bundleID,
+                        appName: "App \(idx)",
+                        bundleIdentifier: bundleID,
+                        windowIDs: [wid],
+                        frontmostWindowID: wid,
+                        title: "Win \(idx)",
+                        isFocused: idx == 0,
+                        isMinimized: false,
+                        sharedStageCount: 1
+                    )
                 )
             }
+            return groups
         }
 
         let four = StagesBarPreviewStyle.collagePartition(groups: makeGroups(4))

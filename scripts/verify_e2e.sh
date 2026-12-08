@@ -270,7 +270,7 @@ log_pass "Signature valid and embedded entitlements verified"
 # Step 4: Zero third-party linkage (otool -L)
 # ---------------------------------------------------------------------------
 log_step "4/9" "Audit zero third-party dynamic library linkage (otool -L)"
-LINKED_LIBS="$(otool -L "$APP_BIN" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//')"
+LINKED_LIBS="$(otool -L "$APP_BIN" | grep -vE ':$' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//' | sort -u)"
 [[ -n "$LINKED_LIBS" ]] || fail "otool -L returned no linked libraries"
 
 DISALLOWED_LIBS=()

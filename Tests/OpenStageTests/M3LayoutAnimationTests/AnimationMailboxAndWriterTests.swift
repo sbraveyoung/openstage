@@ -382,7 +382,8 @@ struct AnimationMailboxAndWriterTests {
             exposureProvider: exposure,
             enableDisplayLink: true
         )
-        weak let weakAnimator = animator
+        weak var weakAnimator: TileAnimator?
+        weakAnimator = animator
 
         exposure.armNextCallbackGate(excludingCurrentThread: true)
         let windowID = WindowID(703)

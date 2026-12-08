@@ -40,7 +40,7 @@ actor E2EBundleArtifactLock {
         }
     }
 
-    static func withExclusiveAccess<T>(
+    static func withExclusiveAccess<T: Sendable>(
         isolation: isolated (any Actor)? = #isolation,
         _ body: () async throws -> T
     ) async throws -> T {
