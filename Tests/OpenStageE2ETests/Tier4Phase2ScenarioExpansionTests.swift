@@ -201,6 +201,7 @@ struct Tier4Phase2ScenarioExpansionTests {
         aiText.delegate?.textDidChange?(Notification(name: NSText.didChangeNotification, object: aiText))
         let mention = try #require(harness.container.aiStagingPanelController.viewModel.mentionSuggestions.first)
         harness.container.aiStagingPanelController.viewModel.insertMentionSuggestion(mention)
+        try await Task.sleep(for: .milliseconds(20))
         aiHost.layoutSubtreeIfNeeded()
         aiText.setMarkedText("zhengli", selectedRange: NSRange(location: 7, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         #expect(aiText.hasMarkedText() == true)
