@@ -1590,9 +1590,10 @@ struct Phase16SnapWheelE2ETests {
         // 1. Reload from app-routing-rules.json
         let reloadedStore = AppRoutingRuleStore(paths: harness.paths, durableFile: harness.durableFile)
         _ = try reloadedStore.load()
-        #expect(reloadedStore.allWindowBehaviorRules().contains(where: {
+        let hasReloadedRule = reloadedStore.allWindowBehaviorRules().contains {
             $0.id == rule.id && $0.appBundleID == "com.apple.preview" && $0.titlePattern == "^Invoice.*"
-        }))
+        }
+        #expect(hasReloadedRule)
 
         // 2. Export -> delete -> Import via SettingsBackupCoordinator
         let backupURL = harness.workspace.rootURL.appendingPathComponent("wb-backup.openstagebackup", isDirectory: false)
@@ -1602,8 +1603,9 @@ struct Phase16SnapWheelE2ETests {
         #expect(harness.settingsViewModel.windowBehaviorRulesList().isEmpty)
 
         _ = try harness.backupCoordinator.importBackup(from: backupURL)
-        #expect(harness.settingsViewModel.windowBehaviorRulesList().contains(where: {
+        let hasImportedRule = harness.settingsViewModel.windowBehaviorRulesList().contains {
             $0.id == rule.id && $0.behavior == .keepFloating && $0.titleMatchKind == .regex
-        }))
+        }
+        #expect(hasImportedRule)
     }
 }

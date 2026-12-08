@@ -761,15 +761,18 @@ struct Tier1Wave3F17F18Tests {
         #expect(report.ambiguousMentions.isEmpty)
         #expect(report.resolvedEntities.count == 3)
 
-        #expect(report.resolvedEntities.contains(where: {
+        let hasSafariEntity = report.resolvedEntities.contains {
             $0.kind == .app && $0.bundleIdentifier == "com.apple.Safari"
-        }))
-        #expect(report.resolvedEntities.contains(where: {
+        }
+        let hasWorkStageEntity = report.resolvedEntities.contains {
             $0.kind == .stage && $0.stageID == workStage.id
-        }))
-        #expect(report.resolvedEntities.contains(where: {
+        }
+        let hasPrimaryDisplayEntity = report.resolvedEntities.contains {
             $0.kind == .display && $0.displayKey == primary.stableKey
-        }))
+        }
+        #expect(hasSafariEntity)
+        #expect(hasWorkStageEntity)
+        #expect(hasPrimaryDisplayEntity)
 
         let viewModel = AIStagingViewModel(
             controller: harness.panelController,
