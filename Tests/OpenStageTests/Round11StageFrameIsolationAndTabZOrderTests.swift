@@ -665,7 +665,8 @@ struct Round11StageFrameIsolationAndTabZOrderTests {
         scheduler.setGated(false)
         await scheduler.waitUntilIdle()
 
-        #expect(axClient.hiddenCalls.contains { !$0.hidden && $0.pid == pid } == false)
+        let unhiddenPIDCall = axClient.hiddenCalls.contains { !$0.hidden && $0.pid == pid }
+        #expect(unhiddenPIDCall == false)
         #expect(controller.isPIDHiddenByOpenStage(pid) == true)
     }
 }

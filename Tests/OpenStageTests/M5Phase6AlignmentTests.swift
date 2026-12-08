@@ -587,7 +587,8 @@ struct M5Phase6AlignmentTests {
         let firstPlan = await vm.submitPrompt()
         #expect(firstPlan?.summary == "Plan V2")
         #expect(vm.chatSession.messages.count == 2)
-        #expect(vm.chatSession.messages.allSatisfy { !$0.isStreaming && !$0.content.isEmpty })
+        let allMessagesSettled = vm.chatSession.messages.allSatisfy { !$0.isStreaming && !$0.content.isEmpty }
+        #expect(allMessagesSettled)
 
         // 3. Failed submitChangeRequest preserves existing pendingPlan and leaves zero streaming/empty assistant messages
         transport.shouldFailNext = true
@@ -596,7 +597,8 @@ struct M5Phase6AlignmentTests {
         #expect(failedRefine == nil)
         #expect(vm.pendingPlan?.summary == "Plan V2")
         #expect(vm.chatSession.messages.count == 2)
-        #expect(vm.chatSession.messages.allSatisfy { !$0.isStreaming && !$0.content.isEmpty })
+        let allMessagesSettledAfterRefine = vm.chatSession.messages.allSatisfy { !$0.isStreaming && !$0.content.isEmpty }
+        #expect(allMessagesSettledAfterRefine)
         #expect(vm.chatTurnCount == 1)
     }
 

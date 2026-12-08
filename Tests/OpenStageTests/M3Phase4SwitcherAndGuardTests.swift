@@ -135,7 +135,8 @@ struct M3Phase4SwitcherAndGuardTests {
         for _ in 0..<8 { await Task.yield() }
         try await Task.sleep(for: .milliseconds(30))
         #expect(harness.container.stageManager.stage(for: stage1ID)?.windows.contains(wMinimized) == true)
-        #expect(harness.axClient.setMinimizedHistory.contains(where: { $0.windowID == wMinimized && $0.minimized == false }))
+        let unminimizedTarget = harness.axClient.setMinimizedHistory.contains { $0.windowID == wMinimized && $0.minimized == false }
+        #expect(unminimizedTarget)
     }
 
     @Test("F19: ⌘1–9 jumps Stage when search is empty, types digits when non-empty, ⌘-held letters always search, and ⌘⇧4 passes through")
@@ -536,7 +537,8 @@ struct M3Phase4SwitcherAndGuardTests {
         #expect(controller.handleKeyEvent(.cycleGrouping, modifiers: [.command, .option]) == true)
         #expect(controller.groupingMode == .byDisplay)
         #expect(controller.groups.count == 2)
-        #expect(controller.flattenedItems.allSatisfy { $0.displayKey != nil && $0.displayName != nil })
+        let allHaveDisplayInfo = controller.flattenedItems.allSatisfy { $0.displayKey != nil && $0.displayName != nil }
+        #expect(allHaveDisplayInfo)
 
         // Cycle -> .ungrouped (All: 1 group, 3 items)
         #expect(controller.handleKeyEvent(.cycleGrouping, modifiers: [.command, .option]) == true)

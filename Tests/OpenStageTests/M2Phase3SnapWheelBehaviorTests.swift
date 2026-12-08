@@ -571,7 +571,8 @@ struct M2Phase3SnapWheelBehaviorTests {
         let textFieldsA = viewsA.compactMap { $0 as? NSTextField }.map(\.stringValue)
         let segmentedA = viewsA.compactMap { $0 as? NSSegmentedControl }
         #expect(textFieldsA.contains("Alpha Pattern"))
-        #expect(segmentedA.contains(where: { $0.segmentCount == 3 && $0.selectedSegment == 2 }))
+        let hasSegmentedA2 = segmentedA.contains { $0.segmentCount == 3 && $0.selectedSegment == 2 }
+        #expect(hasSegmentedA2)
 
         // Immediately switch to Window B while Window A's popover is still open
         controller.show(context: ctxB, anchorAppKitPoint: CGPoint(x: 450, y: 450), language: .english)
@@ -587,7 +588,8 @@ struct M2Phase3SnapWheelBehaviorTests {
         let segmentedB = viewsB.compactMap { $0 as? NSSegmentedControl }
         #expect(!textFieldsB.contains("Alpha Pattern"))
         #expect(textFieldsB.contains("^Beta.*$"))
-        #expect(segmentedB.contains(where: { $0.segmentCount == 3 && $0.selectedSegment == 1 }))
+        let hasSegmentedB1 = segmentedB.contains { $0.segmentCount == 3 && $0.selectedSegment == 1 }
+        #expect(hasSegmentedB1)
 
         // updateContext also refreshes presentation identity & rendered view
         let ctxC = WindowBehaviorTargetContext(
@@ -614,7 +616,8 @@ struct M2Phase3SnapWheelBehaviorTests {
         let segmentedC = viewsC.compactMap { $0 as? NSSegmentedControl }
         #expect(!textFieldsC.contains("^Beta.*$"))
         #expect(textFieldsC.isEmpty)
-        #expect(segmentedC.filter { $0.segmentCount == 3 && $0.selectedSegment == 0 }.count == 2)
+        let resetSegmentedCount = segmentedC.filter { $0.segmentCount == 3 && $0.selectedSegment == 0 }.count
+        #expect(resetSegmentedCount == 2)
         controller.dismiss()
     }
 

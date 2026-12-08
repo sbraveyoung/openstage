@@ -74,7 +74,8 @@ struct AIStagingSnapshotAndMentionsTests {
             now: harness.stageHarness.clock.now
         )
         #expect(redacted.windows.count == 2)
-        #expect(redacted.windows.allSatisfy { $0.title == "[Redacted]" && !$0.isMinimized })
+        let allRedactedAndVisible = redacted.windows.allSatisfy { $0.title == "[Redacted]" && !$0.isMinimized }
+        #expect(allRedactedAndVisible)
     }
 
     @Test("AIMentionResolver parses and resolves @stage, @app, @window, @display, ambiguity, and autocomplete")

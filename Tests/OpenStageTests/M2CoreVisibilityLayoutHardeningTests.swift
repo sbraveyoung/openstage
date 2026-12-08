@@ -969,7 +969,8 @@ struct M2CoreVisibilityLayoutHardeningTests {
         let minCallsBeforeRestore = axSpy.minimizeCalls.count
         try await manager.moveWindow(wD1.windowID, toStageID: s1)
         let newMinCalls = axSpy.minimizeCalls.dropFirst(minCallsBeforeRestore)
-        #expect(!newMinCalls.contains(where: { $0.windowID == wD2.windowID && $0.minimized }))
+        let minimizedWD2 = newMinCalls.contains { $0.windowID == wD2.windowID && $0.minimized }
+        #expect(!minimizedWD2)
     }
 
     @Test("T2B-4: LiveWindowFrameParker.readFrame returns nil on zero-sized AX snapshot without clobbering restore")
@@ -1922,9 +1923,10 @@ struct M2CoreVisibilityLayoutHardeningTests {
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(!harness.container.presetPaneTabOverlayController.activeModels.values.contains {
-            extMon.frame.intersects($0.cgTabBarFrame) && $0.tabs.contains(where: { $0.windowID == wD2c })
-        })
+        let stillPresentOnExtMon = harness.container.presetPaneTabOverlayController.activeModels.values.contains {
+            extMon.frame.intersects($0.cgTabBarFrame) && $0.tabs.contains { $0.windowID == wD2c }
+        }
+        #expect(!stillPresentOnExtMon)
 
         await harness.container.dispatchShortcutAction(.undoLayout)
         let restoredPaneForC = try #require(

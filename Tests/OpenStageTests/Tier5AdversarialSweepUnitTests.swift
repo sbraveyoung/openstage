@@ -207,7 +207,8 @@ struct Tier5AdversarialSweepUnitTests {
         let snapshotBeforeMerge = controller.allGroups()
 
         let merged = try controller.mergeGroups(sourceID: g2.id, into: g1.id, activateMergedFirst: false)
-        #expect(merged.splitPairs.contains(where: { $0.leftWindowID == w4 && $0.rightWindowID == w5 }) == true)
+        let hasMergedW4W5Pair = merged.splitPairs.contains { $0.leftWindowID == w4 && $0.rightWindowID == w5 }
+        #expect(hasMergedW4W5Pair == true)
         #expect(merged.activeWindowID == w1)
 
         // restoreGroups restores pre-merge group structure cleanly (S1-BUG-02)

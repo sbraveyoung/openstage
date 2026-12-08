@@ -2060,7 +2060,8 @@ struct ParityRemediationP0P3Tests {
         for _ in 0..<25 where harness.axClient.fullscreenTransitions.isEmpty {
             try await Task.sleep(for: .milliseconds(25))
         }
-        #expect(harness.axClient.fullscreenTransitions.contains(where: { $0.windowID == w1 && $0.fullscreen == true }))
+        let enteredFullscreenW1 = harness.axClient.fullscreenTransitions.contains { $0.windowID == w1 && $0.fullscreen == true }
+        #expect(enteredFullscreenW1)
 
         overlay.triggerCloseWindow(w1)
         for _ in 0..<25 where !harness.axClient.closedWindows.contains(w1) {
