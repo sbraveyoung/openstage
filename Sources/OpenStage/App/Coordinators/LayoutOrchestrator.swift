@@ -3821,7 +3821,6 @@ extension AppContainer {
             var clampChanged = clearedConvergedClamp
             for result in results where result.succeeded {
                 guard let applied = result.appliedFrame else { continue }
-                windowTracker.recordAppliedFrame(applied, for: result.windowID, emitSnapshotEvent: false)
                 if recordObservedWindowFrameAfterResize(
                     windowID: result.windowID,
                     requestedFrame: result.requestedFrame,
