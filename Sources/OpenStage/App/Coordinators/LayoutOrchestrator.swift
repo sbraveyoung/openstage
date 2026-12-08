@@ -2449,7 +2449,12 @@ extension AppContainer {
                             processLaunchDate: trackedByID[wid]?.processLaunchDate,
                             nowDate: stageManager.currentTime()
                         ) {
-                            Self.insertWindow(wid, into: &paneStates, using: slot)
+                            Self.insertWindow(
+                                wid,
+                                into: &paneStates,
+                                using: slot,
+                                isWindowFocused: trackedByID[wid]?.isFocused == true
+                            )
                         }
                     }
                 }

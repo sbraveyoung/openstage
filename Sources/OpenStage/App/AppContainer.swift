@@ -1212,7 +1212,8 @@ public final class AppContainer: URLRouteHandling {
     static func insertWindow(
         _ windowID: WindowID,
         into paneStates: inout [UUID: BentoPaneRuntimeState],
-        using slot: RecentClosedTabSlot
+        using slot: RecentClosedTabSlot,
+        isWindowFocused: Bool = false
     ) {
         guard var paneState = paneStates[slot.paneID],
               !paneState.windowIDs.contains(windowID) else {
@@ -1222,7 +1223,7 @@ public final class AppContainer: URLRouteHandling {
            let deadIndex = paneState.windowIDs.firstIndex(of: slot.closedWindowID) {
             paneState.windowIDs[deadIndex] = windowID
             paneState.mruWindowIDs.removeAll { $0 == slot.closedWindowID }
-            if slot.wasActiveTab || paneState.activeTabIndex == deadIndex {
+            if slot.wasActiveTab || isWindowFocused || paneState.activeTabIndex == deadIndex {
                 paneState.activeTabIndex = deadIndex
                 paneState.recordMRUFocus(windowID)
             }
@@ -1232,7 +1233,7 @@ public final class AppContainer: URLRouteHandling {
         }
         let insertIndex = min(max(0, slot.tabIndex), paneState.windowIDs.count)
         paneState.windowIDs.insert(windowID, at: insertIndex)
-        if slot.wasActiveTab || paneState.windowIDs.count == 1 {
+        if slot.wasActiveTab || isWindowFocused || paneState.windowIDs.count == 1 {
             paneState.activeTabIndex = insertIndex
             paneState.recordMRUFocus(windowID)
         } else if insertIndex <= paneState.activeTabIndex {
@@ -1285,7 +1286,12 @@ public final class AppContainer: URLRouteHandling {
             ) else {
                 continue
             }
-            Self.insertWindow(window.windowID, into: &paneStates, using: slot)
+            Self.insertWindow(
+                window.windowID,
+                into: &paneStates,
+                using: slot,
+                isWindowFocused: window.isFocused
+            )
             bentoPaneStatesByStageDisplay[sdKey] = paneStates
             claimedAny = true
         }

@@ -530,10 +530,17 @@ struct Round11StageFrameIsolationAndTabZOrderTests {
         let immediatelyPending = Set((try? harness.stashJournal.pendingRescueEntries())?.map(\.windowID) ?? [])
         #expect(!immediatelyPending.contains(codexWin.windowID))
 
-        // Wait past the grace-scheduled post-switch verification sweep (~80ms + 30ms).
-        try await Task.sleep(for: .milliseconds(160))
-
-        let sweptPending = Set((try? harness.stashJournal.pendingRescueEntries())?.map(\.windowID) ?? [])
+        // Wait past the grace-scheduled post-switch verification sweep (~80ms + 30ms),
+        // with bounded headroom for slower CI runners.
+        var sweptPending = Set<WindowID>()
+        let sweepDeadline = ContinuousClock.now + .milliseconds(1500)
+        while ContinuousClock.now < sweepDeadline {
+            sweptPending = Set((try? harness.stashJournal.pendingRescueEntries())?.map(\.windowID) ?? [])
+            if sweptPending.contains(codexWin.windowID) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(sweptPending.contains(codexWin.windowID))
 
         // Verify uninvited background unhide re-isolation skips PID recently unhidden by OpenStage,
