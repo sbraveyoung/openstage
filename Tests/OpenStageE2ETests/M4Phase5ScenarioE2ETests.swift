@@ -235,7 +235,16 @@ struct M4Phase5ScenarioE2ETests {
         // Trigger restore via URLSchemeRouter -> AppContainer.restoreSavedWorkspace -> HUD surfaces -1743 recovery.
         let url = try #require(URL(string: "openstage://workspace/restore?name=Swift%20Docs"))
         _ = try harness.urlRouter.route(url, using: harness.container)
-        try await Task.sleep(for: .milliseconds(250))
+        let restoreDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < restoreDeadline {
+            let appliedFrame = try harness.axClient.readWindowSnapshot(pid: pid, windowID: safariWin)?.frame
+            if harness.container.workspaceRestoreHUDController.isShowing
+                && harness.container.workspaceRestoreHUDController.deniedBrowserBundleIDs == ["com.apple.Safari"]
+                && appliedFrame == safariFrame {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
 
         #expect(harness.container.workspaceRestoreHUDController.isShowing == true)
         #expect(harness.container.workspaceRestoreHUDController.deniedBrowserBundleIDs == ["com.apple.Safari"])

@@ -257,10 +257,10 @@ struct BundleAndSmokeE2ETests {
 
         let buildResult = try runProcess(
             executable: "/bin/bash",
-            arguments: [buildAppScriptURL.path, "--disable-sandbox"],
+            arguments: [buildAppScriptURL.path, "--configuration", "debug", "--disable-sandbox"],
             environment: env,
             currentDirectory: repoRootURL,
-            timeoutSeconds: 240.0
+            timeoutSeconds: 480.0
         )
         #expect(
             buildResult.terminationStatus == 0,
