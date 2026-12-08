@@ -177,8 +177,17 @@ struct Tier3Wave3PartBTests {
         }
         let scriptCalls = harness.scriptExecutor.recordedCalls
         #expect(scriptCalls.count == 2)
-        #expect(scriptCalls.contains { $0.script.contains("tell application id \"com.apple.Safari\"") && $0.script.contains("https://developer.apple.com") && $0.script.contains("https://swift.org") })
-        #expect(scriptCalls.contains { $0.script.contains("tell application id \"com.google.Chrome\"") && $0.script.contains("https://github.com/swiftlang") })
+        let hasSafariRestore = scriptCalls.contains {
+            $0.script.contains("tell application id \"com.apple.Safari\"")
+                && $0.script.contains("https://developer.apple.com")
+                && $0.script.contains("https://swift.org")
+        }
+        let hasChromeRestore = scriptCalls.contains {
+            $0.script.contains("tell application id \"com.google.Chrome\"")
+                && $0.script.contains("https://github.com/swiftlang")
+        }
+        #expect(hasSafariRestore)
+        #expect(hasChromeRestore)
 
         // Verify MissingDisplayPolicy.moveToPrimary moved "Dev" stage onto primaryMonitor instead of holding/skipping.
         #expect(restoreResult.heldStageIDs.isEmpty)

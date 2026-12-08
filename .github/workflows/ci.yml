@@ -63,9 +63,9 @@ jobs:
               interesting = [
                   re.sub(r"\x1b\[[0-9;]*m", "", l).strip()
                   for l in lines
-                  if re.search(r"(error:|fatal|Undefined symbols|signal |failed|ld:|Assertion)", l, re.I)
+                  if re.search(r"(error:|fatal|Undefined symbols|signal |failed|ld:|Assertion|in expansion of macro|expanded code originates)", l, re.I)
               ]
-              tail = interesting[-12:] if interesting else [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in lines[-12:] if l.strip()]
+              tail = interesting[-16:] if interesting else [re.sub(r"\x1b\[[0-9;]*m", "", l).strip() for l in lines[-12:] if l.strip()]
               for msg in tail:
                   if msg:
                       print(f"::error::{msg[:300]}")

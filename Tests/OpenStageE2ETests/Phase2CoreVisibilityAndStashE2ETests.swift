@@ -92,13 +92,16 @@ struct Phase2CoreVisibilityAndStashE2ETests {
         // Switch A -> B: sharedPID owns w2 in incoming Stage B -> must NOT call app.hide(); must AX-minimize w1.
         _ = try await stageManager.switchToStage(stageB.id, reason: .userAction)
         #expect(appVisibility.hideCalls.isEmpty)
-        #expect(axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == sharedPID && $0.windowID == w1 })
+        let minimizedW1 = axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == sharedPID && $0.windowID == w1 }
+        #expect(minimizedW1)
 
         // Switch B -> A: sharedPID owns w1 in incoming Stage A -> w2 minimized via AX and w1 unminimized without leaking w2.
         _ = try await stageManager.switchToStage(stageA.id, reason: .userAction)
         #expect(appVisibility.hideCalls.isEmpty)
-        #expect(axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == sharedPID && $0.windowID == w2 })
-        #expect(axClient.minimizeHistory.contains { $0.minimized == false && $0.pid == sharedPID && $0.windowID == w1 })
+        let minimizedW2 = axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == sharedPID && $0.windowID == w2 }
+        let unminimizedW1 = axClient.minimizeHistory.contains { $0.minimized == false && $0.pid == sharedPID && $0.windowID == w1 }
+        #expect(minimizedW2)
+        #expect(unminimizedW1)
 
         // Also verify sibling isolation directly when app was hidden as a whole and unhidden for a single incoming window.
         let pidSole: pid_t = 602
@@ -116,7 +119,8 @@ struct Phase2CoreVisibilityAndStashE2ETests {
         visController.prepareTransition(incomingWindowIDs: [wSoleA], windowPIDs: [wSoleA: pidSole, wSoleB: pidSole])
         #expect(visController.unminiaturize(windowID: wSoleA) == true)
         #expect(appVisibility.unhideCalls.contains(pidSole))
-        #expect(axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == pidSole && $0.windowID == wSoleB })
+        let minimizedSoleB = axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == pidSole && $0.windowID == wSoleB }
+        #expect(minimizedSoleB)
     }
 
     @Test("T1-F03-02 (P2-F03-02): Declined app.hide() falls back without RunLoop spin and empty-stage switch avoids focus theft")
@@ -141,7 +145,8 @@ struct Phase2CoreVisibilityAndStashE2ETests {
         // Regression guard: eliminated 20ms RunLoop.run spin when app.hide() returns false.
         #expect(elapsed < .milliseconds(15))
         #expect(appVisibility.hideCalls == [pid])
-        #expect(axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == pid && $0.windowID == w1 })
+        let declinedMinimizedW1 = axClient.minimizeHistory.contains { $0.minimized == true && $0.pid == pid && $0.windowID == w1 }
+        #expect(declinedMinimizedW1)
 
         // Empty-stage switch must yield zero focusWindow / raiseWindow calls (no focus theft onto OpenStage).
         let monitor = E2ELayoutFixtures.makeMonitor()

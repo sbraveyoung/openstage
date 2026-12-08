@@ -435,7 +435,8 @@ struct Tier5AdversarialHardeningE2ETests {
         // Switch Stage B -> Stage A after restart: w1 MUST be unminimized via AX and w2 isolated cleanly.
         _ = try await sm2.switchToStage(stageA.id, reason: .userAction)
         #expect(appVisibility.hideCalls.isEmpty)
-        #expect(axClient.minimizeHistory.contains { $0.minimized == false && $0.pid == sharedPID && $0.windowID == w1 })
+        let unminimizedW1 = axClient.minimizeHistory.contains { $0.minimized == false && $0.pid == sharedPID && $0.windowID == w1 }
+        #expect(unminimizedW1)
         #expect(try axClient.readWindowSnapshot(pid: sharedPID, windowID: w1)?.isMinimized == false)
         #expect(try axClient.readWindowSnapshot(pid: sharedPID, windowID: w2)?.isMinimized == true)
         let remainingAfterSwitch = try journal2.pendingRescueEntries()
