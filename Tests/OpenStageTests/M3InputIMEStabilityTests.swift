@@ -1087,6 +1087,7 @@ struct M3InputIMEStabilityTests {
         textView.delegate?.textViewDidChangeSelection?(Notification(name: NSTextView.didChangeSelectionNotification, object: textView))
         let suggestion = try #require(vm.mentionSuggestions.first)
         vm.insertMentionSuggestion(suggestion)
+        try await Task.sleep(for: .milliseconds(20))
         hosting.layoutSubtreeIfNeeded()
 
         #expect(vm.promptText == "Move @app:Safari  to Work")

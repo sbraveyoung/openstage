@@ -1531,6 +1531,7 @@ public final class AppContainer: URLRouteHandling {
 
     var lastRequestedFrameByWindowID: [WindowID: CGRect] = [:]
     var observedConstrainedFrameByWindowID: [WindowID: ObservedConstrainedWindowFrame] = [:]
+    var lastDirectConstrainedWriteUptimeByWindowID: [WindowID: TimeInterval] = [:]
     var unclampedTabContentFrameByWindowID: [WindowID: CGRect] = [:]
     var pendingPaneTabBlueprintsBySDKey: [StageDisplayKey: [UUID: [PersistedPaneTabSlot]]] = [:]
     var pendingStageWindowBlueprintsByStageID: [StageID: [WindowIdentityRecord]] = [:]
@@ -1548,8 +1549,12 @@ public final class AppContainer: URLRouteHandling {
         windowID: WindowID,
         requestedFrame: CGRect,
         actualFrame: CGRect,
-        bundleIdentifier: String?
+        bundleIdentifier: String?,
+        fromDirectAXWrite: Bool = false
     ) -> Bool {
+        if fromDirectAXWrite {
+            lastDirectConstrainedWriteUptimeByWindowID[windowID] = ProcessInfo.processInfo.systemUptime
+        }
         let displayBounds = monitorManager.connectedMonitors().map(\.frame)
         if !displayBounds.isEmpty && liveWindowFrameParker.isFrameCornerParked(actualFrame, in: displayBounds) {
             return false
@@ -1625,10 +1630,15 @@ public final class AppContainer: URLRouteHandling {
         }
         let tolerance = Self.constrainedWindowSizeTolerance
         let usesLiveAX = windowAccessibility.usesLiveAXClient
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         var changed = false
         for win in windows {
             let wid = win.windowID
             guard usesLiveAX || observedConstrainedFrameByWindowID[wid] != nil else { continue }
+            if let directAt = lastDirectConstrainedWriteUptimeByWindowID[wid],
+               (nowUptime - directAt) < 0.4 {
+                continue
+            }
             guard !win.isMinimized,
                   !win.isHiddenByApp,
                   !isWindowAlphaOffscreenStashed(wid),
@@ -3493,6 +3503,7 @@ public final class AppContainer: URLRouteHandling {
         postSamePIDMinimizeFocusTask = nil
         postSamePIDMinimizeFocusEpoch &+= 1
         observedConstrainedFrameByWindowID.removeAll()
+        lastDirectConstrainedWriteUptimeByWindowID.removeAll()
         unclampedTabContentFrameByWindowID.removeAll()
         nativeStackHoverTask?.cancel()
         nativeStackHoverTask = nil

@@ -321,6 +321,7 @@ struct Phase2M3InputIMEE2ETests {
 
         let suggestion = try #require(vm.mentionSuggestions.first)
         vm.insertMentionSuggestion(suggestion)
+        try await Task.sleep(for: .milliseconds(20))
         hosting.layoutSubtreeIfNeeded()
         #expect(vm.promptText == "Move @app:Safari  to Work")
         #expect(textView.selectedRange().location == ("Move @app:Safari " as NSString).length)

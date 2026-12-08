@@ -193,6 +193,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
 
         let pid: pid_t = 9301
         let w1 = WindowID(93011)
@@ -263,6 +264,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
 
         let pid1: pid_t = 9311
         let pid2: pid_t = 9312
@@ -327,6 +329,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
         #expect(container.preferencesStore.followActivatedWindowStage == false)
 
         let stage2AppPID: pid_t = 9401
@@ -552,6 +555,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
 
         let pidStage1: pid_t = 9370
         let wStage1 = WindowID(93701)
@@ -686,6 +690,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
 
         let pid: pid_t = 9390
         let w1 = WindowID(93901)
@@ -818,6 +823,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
 
         let pid1: pid_t = 9391
         let pid2: pid_t = 9392
@@ -1029,6 +1035,7 @@ struct Round13UserFeedbackRegressionsTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
         #expect(container.preferencesStore.followActivatedWindowStage == false)
 
         let wechatPID: pid_t = 9501

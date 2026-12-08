@@ -1013,7 +1013,8 @@ extension AppContainer {
                 windowID: windowID,
                 requestedFrame: targetFrame,
                 actualFrame: applied,
-                bundleIdentifier: tracked?.bundleIdentifier
+                bundleIdentifier: tracked?.bundleIdentifier,
+                fromDirectAXWrite: true
             ) && !isShutDown {
                 refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
             }

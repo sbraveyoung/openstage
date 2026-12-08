@@ -212,6 +212,8 @@ public struct AIStagingView: View {
 
             AIStagingPromptComposerView(
                 viewModel: viewModel,
+                promptText: viewModel.promptText,
+                pendingCaretUTF16Offset: viewModel.pendingCaretUTF16Offset,
                 placeholder: L10n.string(
                     "aistaging.placeholder.prompt",
                     fallback: "Describe how to organize stages & windows (type @stage, @app, @window, @display)…"
@@ -668,6 +670,8 @@ internal final class AIStagingPromptNSTextView: NSTextView {
 
 private struct AIStagingPromptComposerView: NSViewRepresentable {
     @Bindable var viewModel: AIStagingViewModel
+    let promptText: String
+    let pendingCaretUTF16Offset: Int?
     let placeholder: String
 
     func makeCoordinator() -> Coordinator {
@@ -711,11 +715,11 @@ private struct AIStagingPromptComposerView: NSViewRepresentable {
         }
         guard !textView.hasMarkedText() else { return }
 
-        if textView.string != viewModel.promptText {
+        if textView.string != promptText {
             let oldNSString = textView.string as NSString
-            let newNSString = viewModel.promptText as NSString
+            let newNSString = promptText as NSString
             let rawCaret: Int
-            if let explicitCaret = viewModel.pendingCaretUTF16Offset {
+            if let explicitCaret = pendingCaretUTF16Offset ?? viewModel.pendingCaretUTF16Offset {
                 rawCaret = explicitCaret
                 viewModel.pendingCaretUTF16Offset = nil
             } else {
@@ -723,7 +727,7 @@ private struct AIStagingPromptComposerView: NSViewRepresentable {
             }
             let newCaret = max(0, min(rawCaret, newNSString.length))
             context.coordinator.isProgrammaticUpdate = true
-            textView.string = viewModel.promptText
+            textView.string = promptText
             textView.setSelectedRange(NSRange(location: newCaret, length: 0))
             context.coordinator.isProgrammaticUpdate = false
             textView.needsDisplay = true
