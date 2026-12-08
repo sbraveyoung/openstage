@@ -1945,7 +1945,10 @@ struct Phase16PairwiseTier3E2ETests {
             #expect(artifact.contains(repoURL))
             #expect(!artifact.lowercased().contains("paddle.com"))
         }
-        for versioned in [readmeEn, readmeZh, indexHTML, docsHTML, llmsEn, llmsZh] {
+        for readme in [readmeEn, readmeZh] {
+            #expect(readme.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) == "# OpenStage")
+        }
+        for versioned in [indexHTML, docsHTML, llmsEn, llmsZh] {
             #expect(versioned.contains("v0.0.1"))
         }
     }

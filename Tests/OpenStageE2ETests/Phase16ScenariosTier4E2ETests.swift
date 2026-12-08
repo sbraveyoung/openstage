@@ -1466,7 +1466,8 @@ struct Phase16ScenariosTier4E2ETests {
                 #expect(!normalized.contains(forbidden))
             }
         }
-        #expect(readmeEn.contains("v0.0.1") && readmeZh.contains("v0.0.1"))
+        #expect(readmeEn.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) == "# OpenStage")
+        #expect(readmeZh.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces) == "# OpenStage")
         #expect(readmeEn.contains("https://sbraveyoung.github.io/openstage/") && readmeZh.contains("https://sbraveyoung.github.io/openstage/"))
 
         // Relative markdown links resolve on disk

@@ -32,7 +32,31 @@ jobs:
           xcodebuild -version || true
 
       - name: Build with warnings as errors
-        run: swift build --build-tests -Xswiftc -warnings-as-errors
+        run: |
+          set -o pipefail
+          swift build --build-tests -Xswiftc -warnings-as-errors 2>&1 | tee /tmp/openstage-ci-build.log
+
+      - name: Emit Swift build error annotations on failure
+        if: failure()
+        run: |
+          if [[ -f /tmp/openstage-ci-build.log ]]; then
+            python3 -B -c '
+          import re
+          seen = set()
+          for line in open("/tmp/openstage-ci-build.log", encoding="utf-8", errors="replace"):
+              m = re.match(r"^(/.+?):(\d+):(\d+):\s+(error|warning):\s+(.+)$", line.strip())
+              if m:
+                  path, ln, col, level, msg = m.groups()
+                  rel = path.split("/openstage/", 1)[-1] if "/openstage/" in path else path
+                  key = (rel, ln, col, level, msg)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  print(f"::{level} file={rel},line={ln},col={col}::{msg}")
+                  if len(seen) >= 20:
+                      break
+          '
+          fi
 
       - name: Run unit tests
         run: swift test --skip-build --no-parallel --filter OpenStageTests

@@ -1,4 +1,4 @@
-# OpenStage（`v0.0.1`）
+# OpenStage
 
 **原生 macOS 多显示器工作台与平铺窗口管理器**
 
@@ -87,8 +87,9 @@ OpenStage 将窗口组织为跨所有显示器的命名工作台（**Stages**）
 
 ---
 
-## 系统要求与源码构建
+## 直接下载与源码构建
 
+- **直接下载（通用架构 `.dmg` 安装包）**：前往 [**GitHub Releases 最新发行版**](https://github.com/sbraveyoung/openstage/releases/latest) 直接下载支持苹果芯片与英特尔芯片（`arm64` + `x86_64`）的安装镜像，打开后将 `OpenStage.app` 拖入 `/Applications` 即可使用。
 - **系统要求**：macOS 14.0+（Sonoma、Sequoia、macOS 26 Tahoe；支持 Apple Silicon 与 Intel）
 - **编译环境**：Xcode 16+ / Swift 6.0（`swift-tools-version: 6.0`）
 

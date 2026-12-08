@@ -1,4 +1,4 @@
-# OpenStage (`v0.0.1`)
+# OpenStage
 
 **Native macOS Multi-Display Workspace & Tiling Window Manager**
 
@@ -87,8 +87,9 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 
 ---
 
-## System Requirements & Build from Source
+## Download & Build from Source
 
+- **Direct Download (Universal `.dmg`)**: Grab the latest macOS (`arm64` + `x86_64`) installer directly from [**GitHub Releases**](https://github.com/sbraveyoung/openstage/releases/latest), open the DMG, and drag `OpenStage.app` into `/Applications`.
 - **macOS**: 14.0+ (Sonoma, Sequoia, macOS 26 Tahoe; Apple Silicon & Intel)
 - **Toolchain**: Xcode 16+ / Swift 6.0 (`swift-tools-version: 6.0`)
 

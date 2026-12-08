@@ -2,14 +2,32 @@ name: Release OpenStage
 
 on:
   push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'PRIVACY.md'
+      - 'SECURITY.md'
+      - 'NOTICE'
+      - 'LICENSE'
+      - 'AGENTS.md'
+      - 'DESIGN.md'
+      - 'docs/**'
+      - 'site/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/workflows/deploy-pages.yml'
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: Release version tag (e.g. v0.0.1)
+        description: Release tag (e.g. v0.0.1 or latest)
         required: false
-        default: v0.0.1
+        default: latest
 
 permissions:
   contents: write
@@ -20,7 +38,7 @@ concurrency:
 
 jobs:
   release-dmg:
-    name: Build Universal Release App & DMG
+    name: Build, Sign, Notarize & Publish Universal DMG
     runs-on: macos-15
     timeout-minutes: 45
 
@@ -28,47 +46,190 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve release metadata
         id: meta
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+          IS_ROLLING="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            TAG="latest"
+            VERSION="latest"
+            RELEASE_NAME="OpenStage Latest (${GITHUB_SHA::7})"
+            IS_ROLLING="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG="${{ inputs.version }}"
+            TAG="${TAG:-latest}"
+            if [[ "${TAG}" == "latest" ]]; then
+              VERSION="latest"
+              RELEASE_NAME="OpenStage Latest (${GITHUB_SHA::7})"
+              IS_ROLLING="true"
+            else
+              VERSION="${TAG#v}"
+              RELEASE_NAME="OpenStage ${TAG}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            RELEASE_NAME="OpenStage ${TAG}"
           fi
-          VERSION="${TAG#v}"
+          DMG_NAME="OpenStage-${VERSION}.dmg"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_rolling=${IS_ROLLING}" >> "$GITHUB_OUTPUT"
+
+      - name: Import code signing certificate into ephemeral keychain
+        id: signing
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [[ -z "${MACOS_CERT_P12_BASE64}" || -z "${MACOS_CERT_PASSWORD}" ]]; then
+            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
+            echo "==> No signing secrets configured; falling back to Ad-hoc signing."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/openstage-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/openstage-cert.p12"
+
+          printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 3600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -P "${MACOS_CERT_PASSWORD}" \
+            -f pkcs12 \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          rm -f "${P12_PATH}"
+
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          IDENTITIES="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}")"
+          echo "${IDENTITIES}"
+
+          DEV_ID_LINE="$(printf '%s\n' "${IDENTITIES}" | grep -F '"Developer ID Application:' | head -n 1 || true)"
+          if [[ -n "${DEV_ID_LINE}" ]]; then
+            IDENTITY_HASH="$(printf '%s\n' "${DEV_ID_LINE}" | awk '{ print $2 }')"
+            echo "OPENSTAGE_SIGNING_IDENTITY=${IDENTITY_HASH}" >> "$GITHUB_ENV"
+            echo "SIGNING_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+            echo "==> Imported Developer ID Application identity (${IDENTITY_HASH})."
+          else
+            ANY_LINE="$(printf '%s\n' "${IDENTITIES}" | grep -E '^[[:space:]]*[0-9]+\)' | head -n 1 || true)"
+            if [[ -z "${ANY_LINE}" ]]; then
+              echo "ERROR: Imported .p12 did not contain any valid code-signing identity." >&2
+              exit 1
+            fi
+            IDENTITY_HASH="$(printf '%s\n' "${ANY_LINE}" | awk '{ print $2 }')"
+            echo "OPENSTAGE_SIGNING_IDENTITY=${IDENTITY_HASH}" >> "$GITHUB_ENV"
+            echo "SIGNING_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+            echo "mode=custom" >> "$GITHUB_OUTPUT"
+            echo "==> Imported custom code-signing identity (${IDENTITY_HASH})."
+          fi
 
       - name: Build universal release app bundle
         run: ./scripts/build_app.sh --configuration release --universal
 
-      - name: Package DMG
-        run: ./scripts/package_dmg.sh --output "build/OpenStage-${{ steps.meta.outputs.version }}.dmg"
+      - name: Package & sign DMG
+        run: ./scripts/package_dmg.sh --output "build/${{ steps.meta.outputs.dmg_name }}"
 
       - name: Verify app bundle & clean-room gates
         run: ./scripts/verify_e2e.sh --strict-m8 --skip-build --skip-dmg --skip-smoke
 
-      - name: Generate SHA-256 checksums
+      - name: Notarize & staple DMG with Apple
+        id: notarize
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          DMG_PATH="build/${{ steps.meta.outputs.dmg_name }}"
+          if [[ "${{ steps.signing.outputs.mode }}" != "developer-id" || -z "${APPLE_NOTARY_KEY_BASE64}" || -z "${APPLE_NOTARY_KEY_ID}" || -z "${APPLE_NOTARY_ISSUER_ID}" ]]; then
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "==> Skipping Apple notarization (requires Developer ID Application cert + App Store Connect API secrets)."
+            exit 0
+          fi
+
+          P8_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+          printf '%s' "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${P8_PATH}"
+          chmod 600 "${P8_PATH}"
+
+          echo "==> Submitting ${DMG_PATH} to Apple Notary Service..."
+          xcrun notarytool submit "${DMG_PATH}" \
+            --key "${P8_PATH}" \
+            --key-id "${APPLE_NOTARY_KEY_ID}" \
+            --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+            --wait
+
+          rm -f "${P8_PATH}"
+
+          echo "==> Stapling & validating notarization ticket..."
+          xcrun stapler staple "${DMG_PATH}"
+          xcrun stapler validate "${DMG_PATH}"
+          spctl --assess --type open --context context:primary-signature -vv "${DMG_PATH}"
+
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA-256 checksums & release notes
         run: |
           cd build
-          shasum -a 256 "OpenStage-${{ steps.meta.outputs.version }}.dmg" > SHA256SUMS.txt
+          shasum -a 256 "${{ steps.meta.outputs.dmg_name }}" > SHA256SUMS.txt
+
+          if [[ "${{ steps.notarize.outputs.notarized }}" == "true" ]]; then
+            cat > RELEASE_BODY.md <<'EOF'
+          Universal macOS build (`arm64` + `x86_64`), GNU GPL-3.0-or-later, zero telemetry/DRM.
+
+          > **Signed & Notarized by Apple**
+          > This DMG is signed with an official Apple `Developer ID Application` certificate and notarized by Apple. Open the DMG, drag `OpenStage.app` into `/Applications`, and launch directly.
+          >
+          > 本安装包已通过苹果 `Developer ID Application` 正式签名与苹果公证（Notarization），打开 DMG 后将 `OpenStage.app` 拖入 `/Applications` 即可直接双击启动。
+          EOF
+          else
+            cat > RELEASE_BODY.md <<'EOF'
+          Universal macOS build (`arm64` + `x86_64`), GNU GPL-3.0-or-later, zero telemetry/DRM.
+
+          > **Gatekeeper note (Unsigned / Ad-hoc release)**
+          > After dragging `OpenStage.app` into `/Applications`, if macOS shows *"OpenStage can't be opened"* or *"damaged"*, run once in Terminal:
+          > ```bash
+          > xattr -cr /Applications/OpenStage.app
+          > ```
+          > 首次打开如遇 macOS 安全提示，将 `OpenStage.app` 拖入 `/Applications` 后在终端执行上述 `xattr -cr` 命令即可。
+          EOF
+          fi
+
+      - name: Move rolling latest tag to current commit
+        if: steps.meta.outputs.is_rolling == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
 
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.release_name }}
+          body_path: build/RELEASE_BODY.md
           generate_release_notes: true
-          body: |
-            Universal macOS build (`arm64` + `x86_64`), GNU GPL-3.0-or-later, zero telemetry/DRM.
-
-            > **Gatekeeper note (Ad-hoc signed release)**
-            > These GitHub Actions DMGs are Ad-hoc signed (`codesign -s -`). After dragging `OpenStage.app` into `/Applications`, if macOS shows *"OpenStage can't be opened"* or *"damaged"*, run once in Terminal:
-            > ```bash
-            > xattr -cr /Applications/OpenStage.app
-            > ```
-            > 首次打开如遇 macOS 安全提示，将 `OpenStage.app` 拖入 `/Applications` 后在终端执行上述 `xattr -cr` 命令即可。
+          make_latest: true
           files: |
-            build/OpenStage-${{ steps.meta.outputs.version }}.dmg
+            build/${{ steps.meta.outputs.dmg_name }}
             build/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up temporary signing materials
+        if: always()
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" && -f "${SIGNING_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN_PATH}" || true
+          fi
+          rm -f "${RUNNER_TEMP}/openstage-cert.p12" "${RUNNER_TEMP}"/AuthKey_*.p8

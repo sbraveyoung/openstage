@@ -52,7 +52,7 @@ struct Phase16SiteAndRepoE2ETests {
         #expect(license.contains("Free Software Foundation"))
     }
 
-    @Test("T1-P16-F31-02: README.md and README.zh-CN.md document v0.0.1, repo URL, GPL-3.0, and cross-link each other")
+    @Test("T1-P16-F31-02: README.md and README.zh-CN.md use versionless titles and document repo URL, GPL-3.0, and cross-links")
     func tier1ReadmesDocumentMetadataAndCrossLink() throws {
         let readmeEn = try readRepoFile("README.md")
         let readmeZh = try readRepoFile("README.zh-CN.md")
@@ -61,7 +61,8 @@ struct Phase16SiteAndRepoE2ETests {
         #expect(readmeZh.contains("README.md"))
 
         for doc in [readmeEn, readmeZh] {
-            #expect(doc.contains("v0.0.1"))
+            let firstLine = doc.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces)
+            #expect(firstLine == "# OpenStage")
             #expect(doc.contains("https://github.com/sbraveyoung/openstage"))
             #expect(doc.contains("https://sbraveyoung.github.io/openstage/"))
             #expect(doc.contains("GPL-3.0"))
