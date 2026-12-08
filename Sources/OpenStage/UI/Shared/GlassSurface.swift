@@ -351,7 +351,9 @@ public enum AppIconLoader: Sendable {
         }
 
         if bundle.bundleURL.pathExtension == "app" {
-            let appImage = MainActor.assumeIsolatedIfPossible { NSApp?.applicationIconImage }
+            let appImage = MainActor.assumeIsolatedIfPossible {
+                SendableNSImageBox(image: NSApp?.applicationIconImage)
+            }.image
             if let appImage, appImage.isValid {
                 return appImage
             }
@@ -372,6 +374,10 @@ public enum AppIconLoader: Sendable {
 
         return nil
     }
+}
+
+private struct SendableNSImageBox: @unchecked Sendable {
+    let image: NSImage?
 }
 
 private extension MainActor {

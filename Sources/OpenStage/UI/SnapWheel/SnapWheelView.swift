@@ -1463,85 +1463,24 @@ public struct SnapWheelActionCapsuleView: View {
         let selection = viewModel?.selectionState ?? selectionState
         let effectiveShortcutLookup = viewModel?.shortcutLookup ?? shortcutLookup
         let sector = SnapWheelView.activeSelectedSector(config: config, selection: selection)
-        let title: String = {
-            if let sector {
-                return sector.localizedLabel()
-            }
-            return L10n.string(
-                "snapwheel.capsule.cancel",
-                language: L10n.activeLanguageOverride,
-                fallback: "Cancel"
-            )
-        }()
-        let symbolName: String = sector?.effectiveSymbolName ?? "xmark.circle"
+        let title = resolvedTitle(for: sector)
+        let symbolName = sector?.effectiveSymbolName ?? "xmark.circle"
         let disabledReason: String? = (sector?.isEnabled == false) ? sector?.disabledReason : nil
-        let keycapTokens: [String] = {
-            guard let sector,
-                  sector.isEnabled,
-                  let combo = effectiveShortcutLookup?(sector.action) else {
-                return []
-            }
-            return SnapWheelCapsuleKeycaps.tokens(for: combo)
-        }()
+        let keycapTokens = resolvedKeycapTokens(for: sector, lookup: effectiveShortcutLookup)
         let isCompactWidth = (maxWidth ?? 280) < 200.0
+        let fillOpacity: Double = config.stylePreset == .classic ? 0.68 : 0.46
 
-        HStack(spacing: isCompactWidth ? 5 : 7) {
-            if let sector {
-                SnapWheelView.symbolView(for: sector, symbolLoader: symbolLoader, pointSize: 14)
-                    .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.95 : 0.48))
-            } else {
-                Image(systemName: symbolName)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.72))
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity((sector?.isEnabled ?? true) ? 0.96 : 0.56))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .truncationMode(.tail)
-                if let disabledReason, !disabledReason.isEmpty {
-                    Text(disabledReason)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.68))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .truncationMode(.tail)
-                }
-            }
-
-            if !keycapTokens.isEmpty {
-                HStack(spacing: 3) {
-                    ForEach(Array(keycapTokens.enumerated()), id: \.offset) { _, token in
-                        Text(token)
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(Color.white.opacity(0.92))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.16))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
-                            )
-                    }
-                }
-            }
-        }
+        capsuleRow(
+            sector: sector,
+            title: title,
+            symbolName: symbolName,
+            disabledReason: disabledReason,
+            keycapTokens: keycapTokens,
+            isCompactWidth: isCompactWidth
+        )
         .padding(.horizontal, isCompactWidth ? 10 : 14)
         .padding(.vertical, 7)
-        .background(
-            Capsule(style: .continuous)
-                .fill(.regularMaterial)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(Color.black.opacity(config.stylePreset == .classic ? 0.68 : 0.46))
-                )
-        )
+        .background(capsuleBackground(fillOpacity: fillOpacity))
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
@@ -1551,5 +1490,114 @@ public struct SnapWheelActionCapsuleView: View {
         .onReceive(NotificationCenter.default.publisher(for: L10n.languageDidChangeNotification)) { _ in
             languageRevision &+= 1
         }
+    }
+
+    private func resolvedTitle(for sector: SnapWheelSector?) -> String {
+        if let sector {
+            return sector.localizedLabel()
+        }
+        return L10n.string(
+            "snapwheel.capsule.cancel",
+            language: L10n.activeLanguageOverride,
+            fallback: "Cancel"
+        )
+    }
+
+    private func resolvedKeycapTokens(
+        for sector: SnapWheelSector?,
+        lookup: ((SnapWheelActionTarget) -> ShortcutKeyCombo?)?
+    ) -> [String] {
+        guard let sector,
+              sector.isEnabled,
+              let combo = lookup?(sector.action) else {
+            return []
+        }
+        return SnapWheelCapsuleKeycaps.tokens(for: combo)
+    }
+
+    @ViewBuilder
+    private func capsuleRow(
+        sector: SnapWheelSector?,
+        title: String,
+        symbolName: String,
+        disabledReason: String?,
+        keycapTokens: [String],
+        isCompactWidth: Bool
+    ) -> some View {
+        HStack(spacing: isCompactWidth ? 5 : 7) {
+            capsuleIcon(sector: sector, symbolName: symbolName)
+            capsuleTitleColumn(
+                title: title,
+                isEnabled: sector?.isEnabled ?? true,
+                disabledReason: disabledReason
+            )
+            if !keycapTokens.isEmpty {
+                capsuleKeycapsRow(tokens: keycapTokens)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func capsuleIcon(sector: SnapWheelSector?, symbolName: String) -> some View {
+        if let sector {
+            SnapWheelView.symbolView(for: sector, symbolLoader: symbolLoader, pointSize: 14)
+                .foregroundStyle(Color.white.opacity(sector.isEnabled ? 0.95 : 0.48))
+        } else {
+            Image(systemName: symbolName)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.72))
+        }
+    }
+
+    private func capsuleTitleColumn(
+        title: String,
+        isEnabled: Bool,
+        disabledReason: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(isEnabled ? 0.96 : 0.56))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .truncationMode(.tail)
+            if let disabledReason, !disabledReason.isEmpty {
+                Text(disabledReason)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .truncationMode(.tail)
+            }
+        }
+    }
+
+    private func capsuleKeycapsRow(tokens: [String]) -> some View {
+        HStack(spacing: 3) {
+            ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+                Text(token)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.white.opacity(0.16))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
+                    )
+            }
+        }
+    }
+
+    private func capsuleBackground(fillOpacity: Double) -> some View {
+        Capsule(style: .continuous)
+            .fill(.regularMaterial)
+            .overlay(
+                Capsule(style: .continuous)
+                    .fill(Color.black.opacity(fillOpacity))
+            )
     }
 }
