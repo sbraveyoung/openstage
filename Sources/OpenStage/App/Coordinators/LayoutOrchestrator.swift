@@ -3154,6 +3154,9 @@ extension AppContainer {
             ?? monitorManager.connectedMonitors().first(where: { $0.frame.intersects(targetWin.frame) })?.stableKey
             ?? monitorManager.connectedMonitors().first?.stableKey
             ?? "default"
+        let transferProtectedIDs: Set<WindowID> = [draggedWindowID]
+        stageManager.beginCrossDisplayTransferProtection(for: transferProtectedIDs)
+        defer { stageManager.endCrossDisplayTransferProtection(for: transferProtectedIDs) }
         if let monitor,
            let targetStage = stageManager.activeStage(forDisplayKey: monitor.stableKey)
             ?? stageManager.stageContaining(windowID: targetWindowID)

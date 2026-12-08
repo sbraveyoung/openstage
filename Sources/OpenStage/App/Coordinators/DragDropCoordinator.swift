@@ -564,6 +564,9 @@ extension AppContainer {
         }
         let (safeArea, gap) = effectiveLayoutSafeArea(for: monitor)
         let resolvedFrames = tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap)
+        let transferProtectedIDs: Set<WindowID> = [windowID]
+        stageManager.beginCrossDisplayTransferProtection(for: transferProtectedIDs)
+        defer { stageManager.endCrossDisplayTransferProtection(for: transferProtectedIDs) }
         await transferDroppedWindowOwnershipIfNeeded(
             windowID,
             to: stage,
@@ -2064,6 +2067,9 @@ extension AppContainer {
             )
         )
         let fallbackTargetFrame = solved.pane(id: resolvedTarget.realPaneID)?.contentFrame ?? safeArea
+        let transferProtectedIDs = Set(uniqueIDs)
+        stageManager.beginCrossDisplayTransferProtection(for: transferProtectedIDs)
+        defer { stageManager.endCrossDisplayTransferProtection(for: transferProtectedIDs) }
         for wid in uniqueIDs {
             let winFrame = solved.windowMutations.first(where: { $0.windowID == wid })?.frame ?? fallbackTargetFrame
             await transferDroppedWindowOwnershipIfNeeded(
@@ -3496,6 +3502,9 @@ extension AppContainer {
             )
         )
         let fallbackTargetFrame = preSolved.pane(id: destinationPaneID)?.contentFrame ?? safeArea
+        let transferProtectedIDs = Set(uniqueIDs)
+        stageManager.beginCrossDisplayTransferProtection(for: transferProtectedIDs)
+        defer { stageManager.endCrossDisplayTransferProtection(for: transferProtectedIDs) }
         for wid in uniqueIDs {
             let winFrame = preSolved.windowMutations.first(where: { $0.windowID == wid })?.frame ?? fallbackTargetFrame
             await transferDroppedWindowOwnershipIfNeeded(

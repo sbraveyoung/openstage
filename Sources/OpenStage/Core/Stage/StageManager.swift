@@ -195,6 +195,48 @@ public final class StageManager {
     /// Short grace interval preserving overlay protection across multi-phase transitions (crosshair -> annotation toolbar).
     @ObservationIgnored
     public var overlayTransitionGraceSeconds: TimeInterval = 0.45
+    /// Reference-counted protection for windows undergoing cross-display Stage transfer (ownership updated before AX frame + tracker refresh settle).
+    @ObservationIgnored
+    private var crossDisplayTransferDepthByWindowID: [WindowID: Int] = [:]
+    @ObservationIgnored
+    private var crossDisplayTransferGraceUntilByWindowID: [WindowID: TimeInterval] = [:]
+
+    public func beginCrossDisplayTransferProtection(for windowIDs: Set<WindowID>) {
+        for wid in windowIDs {
+            crossDisplayTransferDepthByWindowID[wid, default: 0] += 1
+        }
+    }
+
+    public func endCrossDisplayTransferProtection(
+        for windowIDs: Set<WindowID>,
+        settleGraceSeconds: TimeInterval = 0.35
+    ) {
+        let graceUntil = ProcessInfo.processInfo.systemUptime + max(0, settleGraceSeconds)
+        for wid in windowIDs {
+            guard let depth = crossDisplayTransferDepthByWindowID[wid] else { continue }
+            if depth <= 1 {
+                crossDisplayTransferDepthByWindowID.removeValue(forKey: wid)
+                if settleGraceSeconds > 0 {
+                    crossDisplayTransferGraceUntilByWindowID[wid] = graceUntil
+                }
+            } else {
+                crossDisplayTransferDepthByWindowID[wid] = depth - 1
+            }
+        }
+    }
+
+    private func isWindowProtectedByCrossDisplayTransfer(_ windowID: WindowID, nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        if (crossDisplayTransferDepthByWindowID[windowID] ?? 0) > 0 {
+            return true
+        }
+        if let until = crossDisplayTransferGraceUntilByWindowID[windowID] {
+            if nowUptime < until {
+                return true
+            }
+            crossDisplayTransferGraceUntilByWindowID.removeValue(forKey: windowID)
+        }
+        return false
+    }
 
     private struct PendingSwitchFrameRestoration {
         let stageID: StageID
@@ -3213,7 +3255,10 @@ public final class StageManager {
             for wid in stage.windows {
                 let tracked = windowTracker.window(for: wid)
                 let record = stage.windowRecords[wid]
-                if resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage) == displayKey {
+                let resolvedKey: String? = isWindowProtectedByCrossDisplayTransfer(wid)
+                    ? (record?.displayKey ?? resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage))
+                    : resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage)
+                if resolvedKey == displayKey {
                     visible.insert(wid)
                 }
             }
@@ -4706,6 +4751,7 @@ public final class StageManager {
               !isReStashingLeakedWindows,
               !isSwitching,
               !desktopExposure.isExposureActive,
+              !isWindowProtectedByCrossDisplayTransfer(tracked.windowID, nowUptime: uptime),
               (!tracked.isFocused || forceRecaptureFocusedLeak),
               !policy.isWindowSharedAcrossStages(tracked) else {
             return
