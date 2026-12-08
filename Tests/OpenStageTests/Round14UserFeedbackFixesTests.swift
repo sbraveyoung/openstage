@@ -407,6 +407,9 @@ struct Round14UserFeedbackFixesTests {
         // Cache must retain all 28 thumbnails instead of evicting down to 24 (causing preview <-> icon flicker)
         #expect(controller.thumbnails.count == 28)
 
+        // Allow show()'s initial selected-item preview debounce to settle before capturing the scrub baseline.
+        try await Task.sleep(for: .milliseconds(260))
+
         let baselineCaptureCount = thumbProvider.requestedCaptures.count
         let panel = try #require(controller.activePanel)
         controller.handlePointerMoved(globalAppKitPoint: CGPoint(x: panel.frame.midX + 20, y: panel.frame.midY + 20))
