@@ -749,6 +749,9 @@ struct M2CoreVisibilityLayoutHardeningTests {
 
     @Test("Post-animation Z-order raise executes after spring convergence for both .bentoBox and .tabbedLayout")
     func postAnimationZOrderRaiseForBentoAndTabbed() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
 

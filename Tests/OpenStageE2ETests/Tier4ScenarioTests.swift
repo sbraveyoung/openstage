@@ -328,6 +328,9 @@ struct Tier4ScenarioTests {
         let resizedBSPFrames = tileEngine.resolveFrames(tree: resizedBSPTree, in: safeArea, gap: 8)
         #expect(resizedBSPFrames[wEditor] != initialBSPFrames[wEditor])
 
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let writer = AnimationWindowWriter(
             mailbox: mailbox,
@@ -1176,6 +1179,9 @@ struct Tier4ScenarioTests {
         let resizedFrames = tileEngine.resolveFrames(tree: bspTree, in: safeArea, gap: 8)
 
         // 3. Concurrently run: stage switch (with wFullscreen isolated), hungPID write rejection, and BSP resize animation for healthy PIDs.
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let writer = AnimationWindowWriter(
             mailbox: mailbox,

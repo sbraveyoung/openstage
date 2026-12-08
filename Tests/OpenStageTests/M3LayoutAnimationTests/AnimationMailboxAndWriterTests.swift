@@ -56,6 +56,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator step(dt:) converges deterministically onto target frames")
     func tileAnimatorSpringConvergence() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let animator = TileAnimator(
             configuration: SpringConfiguration(stiffness: 360, dampingRatio: 0.9, convergenceThreshold: 0.5),
@@ -215,6 +218,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator with CVDisplayLink enabled supports start and immediate deinit without cancelAll")
     func tileAnimatorDisplayLinkStartAndImmediateDeinit() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         for cycle in 0..<10 {
             var animator: TileAnimator? = TileAnimator(
@@ -287,6 +293,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator concurrent cancelAll and immediate retarget during active CVDisplayLink step(dt:) do not ABBA deadlock")
     func tileAnimatorConcurrentCancelDuringActiveDisplayLinkStep() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         for useImmediateSetTargets in [false, true] {
             let mailbox = AnimationWriteMailbox()
             let exposure = BlockingDesktopExposureProvider(initialState: .none)
@@ -373,6 +382,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator drops last reference during active CVDisplayLink callback without deadlocking deinit")
     func tileAnimatorDeinitOnCallbackThreadDoesNotDeadlock() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let exposure = BlockingDesktopExposureProvider(initialState: .none)
 
@@ -477,6 +489,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator retains early-converged windows across mailbox overwrites until writer drains")
     func tileAnimatorRetainsEarlyConvergedWindowAcrossMailboxOverwrites() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let applier = GatedWindowFrameApplier()
         let writer = AnimationWindowWriter(mailbox: mailbox, windowApplier: applier)
@@ -539,6 +554,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator prunes early-converged window once AnimationWriteMailbox consumes its batch")
     func tileAnimatorPrunesConvergedWindowOnceMailboxConsumesBatch() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let applier = GatedWindowFrameApplier()
         let writer = AnimationWindowWriter(mailbox: mailbox, windowApplier: applier)
@@ -596,6 +614,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator preserves exact target frame when Terminal grid tolerance triggers early convergence")
     func tileAnimatorEarlyTerminalGridConvergencePreservesExactTargetFrame() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let skyBridge = FakeSkyLightBridge()
         let spaceBridge = WindowSpaceBridge(bridge: skyBridge)
         let spaceCoordinator = NativeSpaceCoordinator(spaceBridge: spaceBridge, transitionCooldownSeconds: 0)
@@ -660,6 +681,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator setTargets supersede, removal, immediate write, and cancelAll drop pendingConverged frames")
     func tileAnimatorSupersedeAndCancelDropPendingConvergedFrames() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let applier = GatedWindowFrameApplier()
         let writer = AnimationWindowWriter(mailbox: mailbox, windowApplier: applier)
@@ -757,6 +781,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator concurrent step(dt:) vs setTargets(animated: false) never overwrites immediate frame in writer")
     func tileAnimatorConcurrentStepVsImmediateSetTargetsNeverOverwritesWriterFinalFrame() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         final class DelayedRaceWindowFrameApplier: WindowFrameApplying, @unchecked Sendable {
             private let lock = OSAllocatedUnfairLock<[WindowID: CGRect]>(initialState: [:])
             private let delayMicroseconds: UInt64
@@ -872,6 +899,9 @@ struct AnimationMailboxAndWriterTests {
 
     @Test("TileAnimator concurrent step(dt:) vs cancelAll() never publishes after cancelAll() returns")
     func tileAnimatorConcurrentStepVsCancelAllNeverPublishesAfterCancel() async {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let animator = TileAnimator(
             configuration: SpringConfiguration(stiffness: 320, dampingRatio: 0.90, convergenceThreshold: 0.5),

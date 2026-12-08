@@ -373,6 +373,9 @@ struct Batch2ACoreSystemOverlayTests {
 
     @Test("P1-3: TileAnimator.handleDisplayLinkTick uses CVGetHostClockFrequency timebase and clamps dt")
     func tileAnimatorHostTimebaseAndClamp() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let animator = TileAnimator(mailbox: mailbox, enableDisplayLink: false)
         let wid = WindowID(710)

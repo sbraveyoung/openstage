@@ -699,6 +699,9 @@ struct Tier1Wave2F13F14Tests {
 
     @Test("T1-F14-02: TileAnimator (enableDisplayLink: false + step(dt:)) converges spring to target rect and settles")
     func tileAnimatorSpringConvergence() throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let animator = TileAnimator(mailbox: mailbox, enableDisplayLink: false)
         let w1 = WindowID(1411)
@@ -742,6 +745,9 @@ struct Tier1Wave2F13F14Tests {
 
     @Test("T1-F14-03: AnimationWindowWriter drains mailbox batches to E2EGatedWindowFrameApplier asynchronously")
     func animationWindowWriterDrainsToApplier() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let applier = E2EGatedWindowFrameApplier()
         let writer = AnimationWindowWriter(mailbox: mailbox, windowApplier: applier)

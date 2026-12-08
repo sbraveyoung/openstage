@@ -758,6 +758,9 @@ struct Tier3Wave2PartATests {
 
     @Test("T3-PW-08: F06×F14 60 spring steps coalesce in single-slot mailbox; cooled PID A skipped while PID B converges on AppAXThread")
     func mailboxCoalescingAndCooldownIsolation() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let pidA: pid_t = 6101
         let pidB: pid_t = 6102
         let wA = WindowID(211)
@@ -911,6 +914,9 @@ struct Tier3Wave2PartATests {
 
     @Test("T3-PW-09: F13×F14 BSP insert, resize, swap + two LayoutUndoStack pops animate cleanly back via TileAnimator")
     func bspTransformationsWithTwoStepLayoutUndoAndAnimation() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let monitor = E2ELayoutFixtures.makeMonitor()
         let safeArea = monitor.safeAreaFrame
         let stageID = StageID()

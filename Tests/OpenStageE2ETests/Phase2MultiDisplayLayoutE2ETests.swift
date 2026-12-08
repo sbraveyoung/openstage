@@ -226,6 +226,9 @@ struct Phase2MultiDisplayLayoutE2ETests {
 
     @Test("T1-F05-04 (P2-F05-03 part 2): Post-animation Z-order raise executes after spring convergence in .bentoBox and .tabbedLayout")
     func postAnimationZOrderRaiseForBentoAndTabbed() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let harness = E2EM8AppHarness(prefix: "p2f0503b")
         defer { harness.cleanup() }
 

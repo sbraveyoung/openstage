@@ -568,7 +568,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         try await Task.sleep(for: .milliseconds(30))
 
         let viewsA = Self.collectAllSubviews(in: content)
-        let textFieldsA = viewsA.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        let textFieldsA = viewsA.compactMap { $0 as? NSTextField }.filter(\.isEditable).map(\.stringValue)
         let segmentedA = viewsA.compactMap { $0 as? NSSegmentedControl }
         #expect(textFieldsA.contains("Alpha Pattern"))
         let hasSegmentedA2 = segmentedA.contains { $0.segmentCount == 3 && $0.selectedSegment == 2 }
@@ -584,7 +584,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         try await Task.sleep(for: .milliseconds(30))
 
         let viewsB = Self.collectAllSubviews(in: content)
-        let textFieldsB = viewsB.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        let textFieldsB = viewsB.compactMap { $0 as? NSTextField }.filter(\.isEditable).map(\.stringValue)
         let segmentedB = viewsB.compactMap { $0 as? NSSegmentedControl }
         #expect(!textFieldsB.contains("Alpha Pattern"))
         #expect(textFieldsB.contains("^Beta.*$"))
@@ -612,7 +612,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         content.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(30))
         let viewsC = Self.collectAllSubviews(in: content)
-        let textFieldsC = viewsC.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        let textFieldsC = viewsC.compactMap { $0 as? NSTextField }.filter(\.isEditable).map(\.stringValue)
         let segmentedC = viewsC.compactMap { $0 as? NSSegmentedControl }
         #expect(!textFieldsC.contains("^Beta.*$"))
         #expect(textFieldsC.isEmpty)

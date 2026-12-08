@@ -1027,6 +1027,9 @@ struct Tier2Wave2Tests {
 
     @Test("T2-F14-02: Zero-delta (from == to) and invalid spring params (stiffness <= 0) settle cleanly without NaN")
     func zeroDeltaAndInvalidSpringParamsSettleWithoutNaN() {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let w1 = WindowID(1411)
         let w2 = WindowID(1412)
 
@@ -1082,6 +1085,9 @@ struct Tier2Wave2Tests {
 
     @Test("T2-F14-03: Retargeting mid-flight from TargetA to TargetB preserves continuity and converges to TargetB")
     func retargetMidFlightConvergesToTargetB() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         let mailbox = AnimationWriteMailbox()
         let applier = E2EGatedWindowFrameApplier()
         let writer = AnimationWindowWriter(mailbox: mailbox, windowApplier: applier)
