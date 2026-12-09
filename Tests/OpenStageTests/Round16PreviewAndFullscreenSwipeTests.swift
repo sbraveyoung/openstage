@@ -386,12 +386,16 @@ struct Round16PreviewAndFullscreenSwipeTests {
 
         mcSampler.setState(.missionControl)
         _ = mcMonitor.evaluateNow()
-        try await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<40 where !mcContainer.presetPaneTabOverlayController.activePanels.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         #expect(mcContainer.presetPaneTabOverlayController.activePanels.isEmpty)
 
         mcSampler.setState(.none)
         _ = mcMonitor.evaluateNow()
-        try await Task.sleep(for: .milliseconds(260))
+        for _ in 0..<80 where mcContainer.presetPaneTabOverlayController.activePanels.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         #expect(!mcContainer.presetPaneTabOverlayController.activePanels.isEmpty)
     }
 }
