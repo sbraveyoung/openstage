@@ -1801,10 +1801,21 @@ struct Phase16TabStackCustomizationE2ETests {
         #expect(harness.container.tabbedPresetStore.assignedPresetID(for: stage.id) == initialID)
         harness.settingsViewModel.setRecordingShortcut(false)
 
-        // During Space transition exposure, presentCombinedOverlays dismisses TabStack overlays cleanly
-        harness.container.desktopExposureMonitor.notifyActiveSpaceDidChange()
+        // During genuine Dock exposure (.missionControl), retileActiveStage dismisses TabStack overlays cleanly
+        _ = harness.container.desktopExposureMonitor.evaluateNow(overrideDockState: .missionControl)
+        try await Task.sleep(for: .milliseconds(30))
         await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         #expect(harness.container.presetPaneTabOverlayController.isShowing == false)
+        _ = harness.container.desktopExposureMonitor.evaluateNow(overrideDockState: DesktopExposureState.none)
+        try await Task.sleep(for: .milliseconds(30))
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        #expect(harness.container.presetPaneTabOverlayController.isShowing == true)
+
+        // During Space transition (.nativeFullscreenTransition), Desktop-Space tab bars stay warm in place
+        harness.container.desktopExposureMonitor.notifyActiveSpaceDidChange()
+        try await Task.sleep(for: .milliseconds(30))
+        await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        #expect(harness.container.presetPaneTabOverlayController.isShowing == true)
     }
 
     // MARK: - Feature #13: File-Drag Hover Over Background Tab Auto-Activation (Tier 1 & Tier 2)

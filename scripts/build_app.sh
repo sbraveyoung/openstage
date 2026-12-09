@@ -201,6 +201,26 @@ xattr -cr "$APP_DIR"
 SIGNING_IDENTITY=""
 SIGNING_IDENTITY_NAME=""
 
+can_codesign_noninteractive() {
+    local identity="$1"
+    local probe_src="${2:-/usr/bin/true}"
+    if [[ ! -f "$probe_src" ]]; then
+        probe_src="/usr/bin/true"
+    fi
+    local probe_dir
+    probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/openstage_cs_probe.XXXXXX")"
+    cp "$probe_src" "$probe_dir/probe"
+    chmod 755 "$probe_dir/probe"
+    local ok=1
+    if codesign --force --sign "$identity" "$probe_dir/probe" >/dev/null 2>&1; then
+        ok=0
+    fi
+    rm -rf "$probe_dir"
+    return "$ok"
+}
+
+KEYCHAIN_IDENTITIES_LOCKED=0
+
 select_signing_identity() {
     if [[ -n "${OPENSTAGE_SIGNING_IDENTITY:-}" ]]; then
         SIGNING_IDENTITY="$OPENSTAGE_SIGNING_IDENTITY"
@@ -211,22 +231,36 @@ select_signing_identity() {
     local identities
     identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     local line
+    local saw_candidate=0
     for pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Development:'; do
-        line="$(printf '%s\n' "$identities" | grep -F "$pattern" | head -n 1 || true)"
-        if [[ -n "$line" ]]; then
-            SIGNING_IDENTITY="$(printf '%s\n' "$line" | awk '{ print $2 }')"
-            SIGNING_IDENTITY_NAME="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]+[A-F0-9]+[[:space:]]+"(.*)"$/\1/')"
-            return 0
-        fi
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            local candidate_id candidate_name
+            candidate_id="$(printf '%s\n' "$line" | awk '{ print $2 }')"
+            candidate_name="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]+[A-F0-9]+[[:space:]]+"(.*)"$/\1/')"
+            if [[ -n "$candidate_id" ]]; then
+                saw_candidate=1
+                if can_codesign_noninteractive "$candidate_id" "$MACOS_DIR/OpenStage"; then
+                    SIGNING_IDENTITY="$candidate_id"
+                    SIGNING_IDENTITY_NAME="$candidate_name"
+                    return 0
+                fi
+            fi
+        done < <(printf '%s\n' "$identities" | grep -F "$pattern" || true)
     done
 
+    KEYCHAIN_IDENTITIES_LOCKED="$saw_candidate"
     SIGNING_IDENTITY="-"
     SIGNING_IDENTITY_NAME="Ad-hoc (-)"
 }
 
 select_signing_identity
 if [[ "$SIGNING_IDENTITY" == "-" ]]; then
-    echo "==> WARNING: No Developer ID / Apple Development identity found; using Ad-hoc signing..."
+    if [[ "$KEYCHAIN_IDENTITIES_LOCKED" == "1" ]]; then
+        echo "==> WARNING: Keychain identities found but locked/non-interactive (errSecInternalComponent); falling back to Ad-hoc signing. Run 'security unlock-keychain ~/Library/Keychains/login.keychain-db' and re-run scripts/build_app.sh for Developer ID / Apple Development signing."
+    else
+        echo "==> WARNING: No Developer ID / Apple Development identity found; using Ad-hoc signing..."
+    fi
 else
     echo "==> Signing with Xcode certificate: $SIGNING_IDENTITY_NAME ($SIGNING_IDENTITY)"
 fi

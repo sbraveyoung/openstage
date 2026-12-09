@@ -285,13 +285,38 @@ extension AppContainer {
         from list: [[String: Any]],
         liveAXWindowIDsByPID: [pid_t: Set<WindowID>] = [:]
     ) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
-        let protectedIDs = protectedAlphaHiddenWindowIDs()
+        var protectedIDs = protectedAlphaHiddenWindowIDs()
             .union(collectActiveMonitorTabStackVisibilitySets().inactive)
+        // Protect windows belonging to currently visible Stages whose owning PID was recently unhidden
+        // by OpenStage while the process is still running (e.g. WeChat re-exposing after Stage switch-in).
+        let runningApps = runningAppProvider.runningApplications()
+        let runningPIDs = Set(runningApps.map(\.pid))
+        let runningBundles = Set(
+            runningApps.compactMap { $0.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        var switchGraceProtectedIDs = Set<WindowID>()
+        for stage in stageManager.stages where stageManager.isStageVisibleOnAnyDisplay(stage.id) {
+            for wid in stage.windows {
+                let rec = stage.windowRecords[wid]
+                let pid = windowTracker.window(for: wid)?.pid ?? rec?.pid ?? 0
+                let pidRecentlyUnhidden = pid > 0 && stageManager.wasPIDRecentlyUnhiddenByOpenStage(pid, within: 3.0)
+                guard pidRecentlyUnhidden else { continue }
+                let normalizedBundle = (windowTracker.window(for: wid)?.bundleIdentifier ?? rec?.bundleIdentifier ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if (pid > 0 && runningPIDs.contains(pid))
+                    || (!normalizedBundle.isEmpty && runningBundles.contains(normalizedBundle)) {
+                    protectedIDs.insert(wid)
+                    switchGraceProtectedIDs.insert(wid)
+                }
+            }
+        }
         let live = Self.liveWindowIDs(
             from: list,
             stashedWindowIDs: protectedIDs,
             liveAXWindowIDsByPID: liveAXWindowIDsByPID
-        )
+        ).union(switchGraceProtectedIDs)
         guard !live.isEmpty else { return (0, []) }
         let allCGIDs = Set(list.compactMap { info -> WindowID? in
             guard let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,

@@ -3477,9 +3477,9 @@ struct TabStackMissionControlIsolationTests {
         #expect(topPane.adaptedForConstrainedWindow(CGRect(x: 2558, y: 1412, width: 829, height: 1028), placement: .top, reserveTabBarSpace: true) == topPane)
     }
 
-    @Test("T43: Tab bar adapts to size-limited active app and restores full width for resizable sibling without shrink-locking")
+    @Test("T43: Tab bar preserves full preset pane length for size-limited active app while still requesting unclamped width for resizable sibling")
     @MainActor
-    func tabBarAdaptsToConstrainedActiveWindowAndRestoresFullWidth() async throws {
+    func tabBarPreservesFullPresetLengthForConstrainedActiveWindowAndRestoresFullWidth() async throws {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         configureSIPEnforcedSkyLight(harness.skyLightBridge)
@@ -3529,32 +3529,36 @@ struct TabStackMissionControlIsolationTests {
             )
         ]
 
-        // Retile with size-limited wMini active -> tab bar width must shrink to 620pt
+        // Retile with size-limited wMini active -> tab bar MUST keep full solved preset pane width (never shrink to 620pt)
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         let fullWidth = mon.safeAreaFrame.width
+        let fullHeight = mon.safeAreaFrame.height
         let topMiniModel = try #require(container.presetPaneTabOverlayController.activeModels.values.first)
-        #expect(abs(topMiniModel.cgTabBarFrame.width - capSize.width) <= 2.0)
-        #expect(topMiniModel.cgTabBarFrame.width < fullWidth - 100.0)
+        #expect(topMiniModel.cgTabBarFrame.width > capSize.width + 100.0)
+        #expect(abs(topMiniModel.cgTabBarFrame.width - fullWidth) <= 32.0)
 
-        // Bottom placement -> tab bar width shrinks to 620pt and hugs actual bottom of 480pt window
+        // Bottom placement -> tab bar retains full preset pane width
         container.preferencesStore.bentoTabBarPlacement = .bottom
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         let bottomMiniModel = try #require(container.presetPaneTabOverlayController.activeModels.values.first)
-        let miniAppliedBottom = try #require(try harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini)?.frame)
-        #expect(abs(bottomMiniModel.cgTabBarFrame.width - capSize.width) <= 2.0)
-        #expect(bottomMiniModel.cgTabBarFrame.minY >= miniAppliedBottom.maxY - 1.0)
-        #expect(bottomMiniModel.cgTabBarFrame.minY <= miniAppliedBottom.maxY + 20.0)
+        #expect(bottomMiniModel.cgTabBarFrame.width > capSize.width + 100.0)
+        #expect(abs(bottomMiniModel.cgTabBarFrame.width - fullWidth) <= 32.0)
 
-        // Right placement -> tab bar height shrinks to 480pt and hugs actual right edge of 620pt window
+        // Left placement -> vertical tab rail retains full preset pane height
+        container.preferencesStore.bentoTabBarPlacement = .left
+        await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        let leftMiniModel = try #require(container.presetPaneTabOverlayController.activeModels.values.first)
+        #expect(leftMiniModel.cgTabBarFrame.height > capSize.height + 100.0)
+        #expect(abs(leftMiniModel.cgTabBarFrame.height - fullHeight) <= 32.0)
+
+        // Right placement -> vertical tab rail retains full preset pane height
         container.preferencesStore.bentoTabBarPlacement = .right
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         let rightMiniModel = try #require(container.presetPaneTabOverlayController.activeModels.values.first)
-        let miniAppliedRight = try #require(try harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini)?.frame)
-        #expect(abs(rightMiniModel.cgTabBarFrame.height - capSize.height) <= 2.0)
-        #expect(rightMiniModel.cgTabBarFrame.minX >= miniAppliedRight.maxX - 1.0)
-        #expect(rightMiniModel.cgTabBarFrame.minX <= miniAppliedRight.maxX + 20.0)
+        #expect(rightMiniModel.cgTabBarFrame.height > capSize.height + 100.0)
+        #expect(abs(rightMiniModel.cgTabBarFrame.height - fullHeight) <= 32.0)
 
-        // Switch back to .top and switch active tab to resizable wFull -> tab bar expands back to full preset width
+        // Switch back to .top and switch active tab to resizable wFull -> still full width
         container.preferencesStore.bentoTabBarPlacement = .top
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         var switchToFull = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
@@ -3564,6 +3568,7 @@ struct TabStackMissionControlIsolationTests {
         #expect(fullModel.cgTabBarFrame.width > capSize.width + 100.0)
 
         // Switch back to wMini -> enforceActiveTabContentFrameIfNeeded MUST still request unclamped full width (never shrink-lock)
+        // AND tab bar stays at full preset width.
         let historyCountBefore = harness.axClient.setFrameHistory.count
         var switchBackToMini = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         switchBackToMini[paneID]?.activeTabIndex = 0
@@ -3571,7 +3576,8 @@ struct TabStackMissionControlIsolationTests {
         let requestedForMini = harness.axClient.setFrameHistory.dropFirst(historyCountBefore).last { $0.windowID == wMini }
         #expect((requestedForMini?.frame.width ?? 0) > capSize.width + 100.0)
         let miniModelAgain = try #require(container.presetPaneTabOverlayController.activeModels.values.first)
-        #expect(abs(miniModelAgain.cgTabBarFrame.width - capSize.width) <= 2.0)
+        #expect(miniModelAgain.cgTabBarFrame.width > capSize.width + 100.0)
+        #expect(abs(miniModelAgain.cgTabBarFrame.width - fullWidth) <= 32.0)
     }
 
     @Test("T44: Same-PID WeChat tab switch minimizes outgoing mini-program BEFORE raising and focusing main window")

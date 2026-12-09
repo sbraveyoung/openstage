@@ -10,6 +10,19 @@ public enum DesktopExposureState: String, Codable, Sendable, Equatable, Hashable
     case applicationWindows
     case showDesktop
     case nativeFullscreenTransition
+
+    /// Returns `true` only for Dock / WindowManager full-desktop exposures (Mission Control,
+    /// App Exposé, Show Desktop) where Desktop-Space tab bars must be ordered out, and `false`
+    /// for `.none` and `.nativeFullscreenTransition` (Space swipes where Desktop-Space panels
+    /// stay scoped to their Space natively via WindowServer).
+    public var isDockExposure: Bool {
+        switch self {
+        case .missionControl, .applicationWindows, .showDesktop:
+            return true
+        case .none, .nativeFullscreenTransition:
+            return false
+        }
+    }
 }
 
 /// Protocol providing thread-safe Mission Control / Show Desktop / fullscreen transition state (Red Line 4).
@@ -493,11 +506,11 @@ public final class DesktopExposureMonitor: DesktopExposureProviding, @unchecked 
 
     /// Evaluates current Dock overlay & Space settle state synchronously and notifies observers on transitions.
     @discardableResult
-    public func evaluateNow() -> Bool {
+    public func evaluateNow(overrideDockState: DesktopExposureState? = nil) -> Bool {
         if lock.withLock({ $0.isPausedForSleep }) {
             return isExposureActive
         }
-        let sampled = sampler.sampleExposureState()
+        let sampled = overrideDockState ?? sampler.sampleExposureState()
         let currentDate = now()
 
         let (isActive, resolvedState, observersToNotify, stateObserversToNotify, reschedule): (

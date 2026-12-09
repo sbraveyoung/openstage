@@ -794,15 +794,25 @@ struct Tier5AdversarialHardeningTests {
         #expect(harness.container.presetPaneTabOverlayController.isShowing == false)
         #expect(harness.container.bspResizeOverlayController.isShowing == false)
 
-        // 4. Red Line 4: DesktopExposureMonitor activation dismisses both PresetPaneTabOverlay and BSPResizeOverlay.
+        // 4. Red Line 4: Genuine Dock exposure (.missionControl) dismisses PresetPaneTabOverlay,
+        // while Space transition (.nativeFullscreenTransition) keeps Desktop-Space tab bars warm
+        // and still dismisses cross-Space BSPResizeOverlay handles.
         _ = harness.container.desktopExposureMonitor.evaluateNow()
         await harness.container.dispatchShortcutAction(.setModeTabbedLayout)
         #expect(harness.container.presetPaneTabOverlayController.isShowing == true)
-        harness.container.desktopExposureMonitor.notifyActiveSpaceDidChange()
+        _ = harness.container.desktopExposureMonitor.evaluateNow(overrideDockState: .missionControl)
         for _ in 0..<20 where harness.container.presetPaneTabOverlayController.isShowing {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(harness.container.presetPaneTabOverlayController.isShowing == false)
+        _ = harness.container.desktopExposureMonitor.evaluateNow(overrideDockState: DesktopExposureState.none)
+        #expect(harness.container.desktopExposureMonitor.isExposureActive == false)
+
+        await harness.container.dispatchShortcutAction(.setModeTabbedLayout)
+        #expect(harness.container.presetPaneTabOverlayController.isShowing == true)
+        harness.container.desktopExposureMonitor.notifyActiveSpaceDidChange()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(harness.container.presetPaneTabOverlayController.isShowing == true)
         try await Task.sleep(for: .milliseconds(550))
         #expect(harness.container.desktopExposureMonitor.evaluateNow() == false)
         #expect(harness.container.desktopExposureMonitor.isExposureActive == false)

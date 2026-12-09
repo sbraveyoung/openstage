@@ -273,23 +273,23 @@ public enum TabStackDropZoneResolver: Sendable {
                     axis = .vertical
                     slot = distTop <= distBottom ? .first : .second
                 }
-                if isLockedStructure {
-                    return TabStackDropResolution(
-                        target: .splitRejectedLocked(targetPaneID: pane.id),
-                        highlight: .splitRejectedLocked,
-                        sourcePaneWillClose: false,
-                        previewCGFrame: pane.frame,
-                        showSwapZone: showSwapZone,
-                        splitZonePercent: splitZonePct,
-                        swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
-                    )
-                }
                 let (firstRect, secondRect, _) = LayoutGeometry.splitRect(
                     pane.frame,
                     axis: LayoutSplitAxis(record: axis),
                     ratio: 0.5
                 )
                 let splitPreview = (slot == .first) ? firstRect : secondRect
+                if isLockedStructure {
+                    return TabStackDropResolution(
+                        target: .splitRejectedLocked(targetPaneID: pane.id),
+                        highlight: .splitRejectedLocked,
+                        sourcePaneWillClose: false,
+                        previewCGFrame: splitPreview,
+                        showSwapZone: showSwapZone,
+                        splitZonePercent: splitZonePct,
+                        swapZoneCGFrame: showSwapZone ? effectiveSwapRect : nil
+                    )
+                }
                 return TabStackDropResolution(
                     target: .split(targetPaneID: pane.id, axis: axis, slot: slot, ratio: 0.5, zonePercent: 50),
                     highlight: .split,

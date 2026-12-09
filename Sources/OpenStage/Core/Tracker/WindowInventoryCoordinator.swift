@@ -248,6 +248,8 @@ public actor WindowInventoryCoordinator {
     private var focusedWindowIDValue: WindowID?
     private var dirtyPIDs: Set<pid_t> = []
     private var pendingCloses: [WindowID: TrackedWindow] = [:]
+    private var recentlyUnhiddenUptimeByPID: [pid_t: TimeInterval] = [:]
+    private let postUnhideCloseGraceSeconds: TimeInterval = 2.5
     private var coalesceTask: Task<Void, Never>?
     private var closeConfirmationTask: Task<Void, Never>?
     private var eventSequence: UInt64 = 0
@@ -646,6 +648,22 @@ public actor WindowInventoryCoordinator {
                 continue
             }
 
+            // Step 3: Suppress transient post-unhide close races (e.g. WeChat/Qt main window
+            // re-exposing in kAXWindowsAttribute 100-600ms after app.unhide() on Stage switch-in).
+            if let unhiddenAt = recentlyUnhiddenUptimeByPID[candidate.pid] {
+                let elapsed = ProcessInfo.processInfo.systemUptime - unhiddenAt
+                if elapsed >= 0 && elapsed < postUnhideCloseGraceSeconds {
+                    let remainingMs = max(120, Int(((postUnhideCloseGraceSeconds - elapsed) * 1000.0).rounded(.up)) + 60)
+                    dirtyPIDs.insert(candidate.pid)
+                    scheduleCoalesceFlush(delay: .milliseconds(remainingMs))
+                    OpenStageLog.accessibility.debug(
+                        "Deferring close confirmation for window \(windowID.rawValue) (pid=\(candidate.pid)) within post-unhide grace."
+                    )
+                    continue
+                }
+                recentlyUnhiddenUptimeByPID.removeValue(forKey: candidate.pid)
+            }
+
             windowsByID.removeValue(forKey: windowID)
             OpenStageLog.accessibility.info(
                 "Emitting windowClosed for wid=\(windowID.rawValue) pid=\(candidate.pid) bundle=\(candidate.bundleIdentifier ?? "") reason=confirmedAbsentAXAndWindowServer."
@@ -694,6 +712,9 @@ public actor WindowInventoryCoordinator {
             )
         }
         let seenIDs = Set(manageableSnapshots.map(\.windowID))
+        if !manageableSnapshots.isEmpty {
+            recentlyUnhiddenUptimeByPID.removeValue(forKey: app.pid)
+        }
         for snapshot in manageableSnapshots {
             pendingCloses.removeValue(forKey: snapshot.windowID)
             let tracked = makeTrackedWindow(from: snapshot, app: app)
@@ -725,8 +746,12 @@ public actor WindowInventoryCoordinator {
         // Any previously tracked window for this PID not in `snapshots` enters close confirmation.
         // Clear any stale `isHiddenByApp` flag first because the owning process is no longer hidden.
         let disappeared = windowsByID.values.filter { $0.pid == app.pid && !seenIDs.contains($0.windowID) }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         for window in disappeared {
             if window.isHiddenByApp {
+                if manageableSnapshots.isEmpty && recentlyUnhiddenUptimeByPID[app.pid] == nil {
+                    recentlyUnhiddenUptimeByPID[app.pid] = nowUptime
+                }
                 let updated = Self.copyWindow(window, isHiddenByApp: false)
                 windowsByID[window.windowID] = updated
                 emit(.windowUpdated(updated))
@@ -739,12 +764,23 @@ public actor WindowInventoryCoordinator {
 
     public func markApplicationsUnhidden(pids: Set<pid_t>) {
         guard !pids.isEmpty else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        var unhiddenTransitionPIDs = Set<pid_t>()
+        for pid in pids where pid > 0 {
+            if appProvider.application(for: pid)?.isHidden == true {
+                unhiddenTransitionPIDs.insert(pid)
+            }
+        }
         var didChange = false
         for (wid, existing) in windowsByID where pids.contains(existing.pid) && existing.isHiddenByApp {
+            unhiddenTransitionPIDs.insert(existing.pid)
             let updated = Self.copyWindow(existing, isHiddenByApp: false)
             windowsByID[wid] = updated
             emit(.windowUpdated(updated))
             didChange = true
+        }
+        for pid in unhiddenTransitionPIDs {
+            recentlyUnhiddenUptimeByPID[pid] = nowUptime
         }
         if didChange {
             emit(.snapshotUpdated(Self.sortedWindows(Array(windowsByID.values))))

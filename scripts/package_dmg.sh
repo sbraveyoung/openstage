@@ -109,16 +109,40 @@ fi
 echo "==> Verifying DMG image integrity..."
 hdiutil verify "$OUTPUT_PATH"
 
+can_codesign_noninteractive() {
+    local identity="$1"
+    local probe_src="${2:-/usr/bin/true}"
+    if [[ ! -f "$probe_src" ]]; then
+        probe_src="/usr/bin/true"
+    fi
+    local probe_dir
+    probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/openstage_cs_probe.XXXXXX")"
+    cp "$probe_src" "$probe_dir/probe"
+    chmod 755 "$probe_dir/probe"
+    local ok=1
+    if codesign --force --sign "$identity" "$probe_dir/probe" >/dev/null 2>&1; then
+        ok=0
+    fi
+    rm -rf "$probe_dir"
+    return "$ok"
+}
+
 DMG_SIGNING_IDENTITY="${OPENSTAGE_SIGNING_IDENTITY:-}"
 if [[ -z "$DMG_SIGNING_IDENTITY" ]]; then
     IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
     for pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Development:'; do
-        LINE="$(printf '%s\n' "$IDENTITIES" | grep -F "$pattern" | head -n 1 || true)"
-        if [[ -n "$LINE" ]]; then
-            DMG_SIGNING_IDENTITY="$(printf '%s\n' "$LINE" | awk '{ print $2 }')"
-            break
-        fi
+        while IFS= read -r LINE; do
+            [[ -z "$LINE" ]] && continue
+            CANDIDATE_ID="$(printf '%s\n' "$LINE" | awk '{ print $2 }')"
+            if [[ -n "$CANDIDATE_ID" ]] && can_codesign_noninteractive "$CANDIDATE_ID" "$APP_PATH/Contents/MacOS/OpenStage"; then
+                DMG_SIGNING_IDENTITY="$CANDIDATE_ID"
+                break 2
+            fi
+        done < <(printf '%s\n' "$IDENTITIES" | grep -F "$pattern" || true)
     done
+    if [[ -z "$DMG_SIGNING_IDENTITY" && -n "$IDENTITIES" ]]; then
+        echo "==> WARNING: No non-interactive codesign identity available for outer DMG; preserving inner signed .app."
+    fi
 fi
 if [[ -n "$DMG_SIGNING_IDENTITY" && "$DMG_SIGNING_IDENTITY" != "-" ]]; then
     echo "==> Signing DMG with identity $DMG_SIGNING_IDENTITY..."

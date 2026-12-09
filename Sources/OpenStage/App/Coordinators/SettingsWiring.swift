@@ -963,7 +963,7 @@ extension AppContainer {
                     }
                 }()
                 if !keepsTabbedOverlays {
-                    self.presetPaneTabOverlayController.dismiss()
+                    self.presetPaneTabOverlayController.hideForStageTransition()
                 }
                 self.tabStackDropOverlayController.dismiss()
                 self.nativeTabGroupStripOverlayController.dismiss()
@@ -1225,6 +1225,7 @@ extension AppContainer {
             if let windowID,
                !stageManager.isSwitching,
                !desktopExposureMonitor.isExposureActive,
+               !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
                !isCommittingTabStackSelection {
                 let isExplicitChrome = hasRecentSystemChromeActivationClick()
                 if isExplicitChrome,
@@ -1333,25 +1334,47 @@ extension AppContainer {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.rawTrackpadGestureMonitor.resetTransientState()
-                let isExposureActive = (exposureState != .none)
-                if isExposureActive {
+                if exposureState.isDockExposure {
                     self.wasDesktopExposureActive = true
                     self.exposureRecoveryTask?.cancel()
                     self.autoRetileTask?.cancel()
                     self.postAnimationRaiseTask?.cancel()
                     self.postAnimationRaiseTask = nil
                     self.postAnimationRaiseEpoch &+= 1
+                    self.tileAnimator.cancelAll()
                     self.snapOverlayController.dismiss()
                     self.bspInsertionOverlayController.dismiss()
                     self.bspResizeGhostOverlayController.dismiss()
                     self.bspResizeOverlayController.dismiss()
-                    self.presetPaneTabOverlayController.dismiss()
+                    self.presetPaneTabOverlayController.hideForStageTransition()
                     self.tabStackDropOverlayController.dismiss()
                     self.nativeTabGroupStripOverlayController.dismiss()
                     if exposureState == .missionControl {
                         self.handleMissionControlEnteredForTabStackOverview()
                     } else if self.tabStackOverviewController.isShowing
                                 && self.tabStackOverviewController.openedByMissionControl {
+                        self.handleMissionControlExitedForTabStackOverview()
+                    }
+                } else if exposureState == .nativeFullscreenTransition {
+                    // Space / native fullscreen swipe: cancel in-flight layout animations and dismiss
+                    // cross-Space transient overlays, while keeping Desktop-Space-scoped tab panels warm
+                    // in place so WindowServer composites them at 0ms / 120Hz on 3-finger swipe back.
+                    self.autoRetileTask?.cancel()
+                    self.postAnimationRaiseTask?.cancel()
+                    self.postAnimationRaiseTask = nil
+                    self.postAnimationRaiseEpoch &+= 1
+                    self.tileAnimator.cancelAll()
+                    self.snapOverlayController.dismiss()
+                    self.bspInsertionOverlayController.dismiss()
+                    self.bspResizeGhostOverlayController.dismiss()
+                    self.bspResizeOverlayController.dismiss()
+                    self.tabStackDropOverlayController.dismiss()
+                    self.nativeTabGroupStripOverlayController.dismiss()
+                    self.presetPaneTabOverlayController.prepareForNativeFullscreenSpace(
+                        evictPanelIDsOnFullscreenSpace: self.fullscreenLeakedOverlayPanelIDs()
+                    )
+                    if self.tabStackOverviewController.isShowing
+                        && self.tabStackOverviewController.openedByMissionControl {
                         self.handleMissionControlExitedForTabStackOverview()
                     }
                 } else if self.wasDesktopExposureActive {
@@ -1365,7 +1388,7 @@ extension AppContainer {
                         try? await Task.sleep(for: .milliseconds(160))
                         guard let self,
                               !Task.isCancelled,
-                              !self.desktopExposureMonitor.isExposureActive else {
+                              !self.isDockDesktopExposureActive else {
                             return
                         }
                         await self.windowTracker.refreshAll()
@@ -1388,6 +1411,16 @@ extension AppContainer {
                                 displayKey: pendingFloat.displayKey
                             )
                             self.presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+                        }
+                    }
+                } else {
+                    // Settled out of `.nativeFullscreenTransition` without Mission Control / Dock exposure:
+                    // keep Desktop tab bars live with zero extra sleep and zero full-app AX refresh.
+                    if self.isStarted, !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() {
+                        self.presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+                        self.refreshNativeTabGroupStrips()
+                        Task { @MainActor [weak self] in
+                            await self?.performBoundedDriftRepairIfNeeded()
                         }
                     }
                 }

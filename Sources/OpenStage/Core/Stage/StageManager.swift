@@ -192,6 +192,17 @@ public final class StageManager {
     /// (such as a screenshot crosshair/toolbar) so background re-isolation pauses until it closes.
     @ObservationIgnored
     public var pidHasActiveOverlayWindowProvider: (@Sendable (pid_t) -> Bool)?
+    /// Optional provider returning `true` when any display or focused window is currently in native macOS fullscreen
+    /// so background leak stashing never focuses a desktop Stage window and yanks macOS out of fullscreen Space.
+    @ObservationIgnored
+    public var isNativeFullscreenActiveProvider: (@MainActor () -> Bool)?
+    /// Optional per-window concealment hook used during active transient overlay sessions (e.g. cross-stage WeChat screenshot)
+    /// to conceal the inactive Stage's `layer == 0` main window without calling `NSRunningApplication.hide()`.
+    @ObservationIgnored
+    public var onConcealInactiveWindowDuringOverlaySession: (@MainActor (WindowID, pid_t) -> Void)?
+    /// Optional hook to schedule deferred re-isolation once a transient overlay session finishes.
+    @ObservationIgnored
+    public var onScheduleDeferredOverlayReisolation: (@MainActor (pid_t) -> Void)?
     /// Short grace interval preserving overlay protection across multi-phase transitions (crosshair -> annotation toolbar).
     @ObservationIgnored
     public var overlayTransitionGraceSeconds: TimeInterval = 0.45
@@ -345,6 +356,8 @@ public final class StageManager {
     private var lastOpenStageUnhideUptimeByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
     private var lastObservedOverlayUptimeByPID: [pid_t: TimeInterval] = [:]
+    @ObservationIgnored
+    private var overlaySessionGraceUntilByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
     private var recentUserInitiatedOpenExpiryByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
@@ -2475,6 +2488,10 @@ public final class StageManager {
             }
         }
         if !incomingPIDs.isEmpty {
+            let unhideUptime = ProcessInfo.processInfo.systemUptime
+            for pid in incomingPIDs {
+                recordOpenStageUnhide(pid: pid, uptime: unhideUptime)
+            }
             (windowTracker as? WindowTracker)?.markApplicationsUnhidden(pids: incomingPIDs)
         }
 
@@ -2583,6 +2600,9 @@ public final class StageManager {
             for wid in eligibleVisibleSet where !targetInactiveTabIDs.contains(wid) {
                 if switchRequestSequence != expectedSwitchSequence {
                     break
+                }
+                if spaceBridge.capabilities.windowAlpha {
+                    _ = spaceBridge.setWindowAlpha(1.0, for: wid)
                 }
                 guard let savedFrame = incomingStage.windowRecords[wid]?.lastKnownFrame?.cgRect,
                       savedFrame.width >= 1,
@@ -2884,6 +2904,9 @@ public final class StageManager {
         let pid = windowTracker.window(for: windowID)?.pid
             ?? owningStage?.windowRecords[windowID]?.pid
             ?? WindowAccessibility.liveWindowServerPIDLookup(windowID)
+        if spaceBridge.capabilities.windowAlpha {
+            _ = spaceBridge.setWindowAlpha(1.0, for: windowID)
+        }
         let liveAccessibility = windowAccessibility as? WindowAccessibility
         let hasLiveWindowServerCheck = (isWindowOnScreenInWindowServerOverride != nil)
             || (liveAccessibility?.usesLiveAXClient == true && NSApp != nil)
@@ -3035,10 +3058,37 @@ public final class StageManager {
               !hasActiveOrRecentOverlayWindow(forPID: pid) else {
             return false
         }
+        if hasRecentUserInitiatedOpen(forPID: pid) {
+            let activeVisible = activeVisibleWindowIDsAcrossDisplays()
+            for stage in stages {
+                for wid in stage.windows where !activeVisible.contains(wid) {
+                    let ownerPID = windowTracker.window(for: wid)?.pid ?? stage.windowRecords[wid]?.pid ?? 0
+                    if ownerPID == pid {
+                        onConcealInactiveWindowDuringOverlaySession?(wid, pid)
+                    }
+                }
+            }
+            return false
+        }
         let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true))
             ? Self.captureWindowServerSnapshot()
             : [:]
         return stashLeakedInactiveWindows(matchingPID: pid, wsSnapshot: wsSnapshot)
+    }
+
+    /// Records an explicit startup grace window for a screenshot or floating overlay session so
+    /// OpenStage will not re-hide `pid` via `app.hide()` before its elevated overlay window appears.
+    public func recordRecentOverlaySession(
+        forPID pid: pid_t,
+        duration: TimeInterval = 3.0,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        guard pid > 0, duration > 0 else { return }
+        let until = nowUptime + duration
+        if let existing = overlaySessionGraceUntilByPID[pid], existing >= until {
+            return
+        }
+        overlaySessionGraceUntilByPID[pid] = until
     }
 
     public func hasActiveOrRecentOverlayWindow(
@@ -3057,6 +3107,12 @@ public final class StageManager {
         if isActiveOverlay {
             lastObservedOverlayUptimeByPID[pid] = nowUptime
             return true
+        }
+        if let graceUntil = overlaySessionGraceUntilByPID[pid] {
+            if nowUptime < graceUntil {
+                return true
+            }
+            overlaySessionGraceUntilByPID.removeValue(forKey: pid)
         }
         if let lastObserved = lastObservedOverlayUptimeByPID[pid] {
             if (nowUptime - lastObserved) <= overlayTransitionGraceSeconds {
@@ -3138,6 +3194,10 @@ public final class StageManager {
         }
         recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
         return false
+    }
+
+    public func clearRecentUserInitiatedOpen(pid: pid_t) {
+        recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
     }
 
     // MARK: - WindowTracker & Exposure Reconciliation
@@ -3832,6 +3892,14 @@ public final class StageManager {
     }
 
     private func isUserOpenedNewDocumentWindow(_ tracked: TrackedWindow, focusedWindowID: WindowID?) -> Bool {
+        let subrole = tracked.fingerprint.subrole
+        let isStandardWindow = (subrole == nil || subrole == kAXStandardWindowSubrole)
+            && !tracked.isMinimized
+            && tracked.frame.width >= 120
+            && tracked.frame.height >= 80
+        if hasRecentUserInitiatedOpen(forPID: tracked.pid), isStandardWindow {
+            return true
+        }
         guard tracked.isFocused || focusedWindowID == tracked.windowID else {
             return false
         }
@@ -3840,7 +3908,6 @@ public final class StageManager {
         }
         if let docURL = tracked.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !docURL.isEmpty {
-            let subrole = tracked.fingerprint.subrole
             return subrole == nil || subrole == kAXStandardWindowSubrole
         }
         return false
@@ -4752,7 +4819,6 @@ public final class StageManager {
               !isSwitching,
               !desktopExposure.isExposureActive,
               !isWindowProtectedByCrossDisplayTransfer(tracked.windowID, nowUptime: uptime),
-              (!tracked.isFocused || forceRecaptureFocusedLeak),
               !policy.isWindowSharedAcrossStages(tracked) else {
             return
         }
@@ -4761,7 +4827,19 @@ public final class StageManager {
         guard !isWindowOnPinnedDisplay(tracked: tracked, record: cachedRecord, monitors: monitors) else {
             return
         }
-        guard !activeVisibleWindowIDsAcrossDisplays().contains(tracked.windowID),
+        guard !activeVisibleWindowIDsAcrossDisplays().contains(tracked.windowID) else {
+            return
+        }
+        if hasActiveOrRecentOverlayWindow(forPID: tracked.pid)
+            || (hasRecentUserInitiatedOpen(forPID: tracked.pid) && !pidOwnsAnyActiveVisibleWindow(tracked.pid)) {
+            // Never call app.hide() or steal focus during a cross-stage screenshot / overlay or
+            // user-initiated cross-stage document open handoff; conceal only the inactive Stage's
+            // layer-0 window per-window and let deferred re-isolation clean up once settled.
+            onConcealInactiveWindowDuringOverlaySession?(tracked.windowID, tracked.pid)
+            onScheduleDeferredOverlayReisolation?(tracked.pid)
+            return
+        }
+        guard (!tracked.isFocused || forceRecaptureFocusedLeak),
               isInactiveTrackedWindowLeakedOnScreen(tracked, pendingEntry: stashedEntry) else {
             return
         }
@@ -4815,6 +4893,9 @@ public final class StageManager {
     }
 
     private func applyActiveStageFocusRestoration(windowID targetFocusWID: WindowID, pid targetPID: pid_t?) async {
+        guard !(isNativeFullscreenActiveProvider?() ?? false) else {
+            return
+        }
         let accessibility = windowAccessibility
         let liveAcc = accessibility as? WindowAccessibility
         if NSApp != nil,
@@ -4830,7 +4911,8 @@ public final class StageManager {
     }
 
     private func refocusActiveStagePrimaryWindowAfterLeakStash(excludingWindowID excludedWID: WindowID?) {
-        guard let target = resolveActiveStageFocusTarget(excludingWindowID: excludedWID) else {
+        guard !(isNativeFullscreenActiveProvider?() ?? false),
+              let target = resolveActiveStageFocusTarget(excludingWindowID: excludedWID) else {
             return
         }
         Task { @MainActor [weak self] in
@@ -5019,10 +5101,13 @@ public final class StageManager {
                     isPausedForOverlay = cached
                 } else {
                     let active = hasActiveOrRecentOverlayWindow(forPID: identity.pid)
+                        || (hasRecentUserInitiatedOpen(forPID: identity.pid) && !pidOwnsAnyActiveVisibleWindow(identity.pid))
                     overlayPauseByPID[identity.pid] = active
                     isPausedForOverlay = active
                 }
                 if isPausedForOverlay {
+                    onConcealInactiveWindowDuringOverlaySession?(wid, identity.pid)
+                    onScheduleDeferredOverlayReisolation?(identity.pid)
                     continue
                 }
                 if isWindowOnPinnedDisplay(tracked: tracked, record: record, monitors: monitors) {
@@ -5338,9 +5423,15 @@ public final class StageManager {
         isOnscreen: Bool,
         monitors: [(frame: CGRect, safeArea: CGRect)]
     ) -> Bool {
+        let isTransparentCaptureShield = (
+            layer >= 20
+                && bounds.width >= 400
+                && bounds.height >= 300
+                && alpha >= 0.0
+        )
         guard isOnscreen,
               layer > 0,
-              alpha > 0.01,
+              (alpha > 0.01 || isTransparentCaptureShield),
               bounds.width >= 16,
               bounds.height >= 16 else {
             return false
@@ -5372,12 +5463,35 @@ public final class StageManager {
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
+        let targetBundlePrefix = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let monitorBounds = monitors.map { (frame: $0.frame, safeArea: $0.safeAreaFrame) }
         for info in list {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
                   let layer = info[kCGWindowLayer as String] as? Int else {
                 continue
             }
+            let matchesOwner: Bool
+            if ownerPID == pid {
+                matchesOwner = true
+            } else if layer >= 20 {
+                let ownerName = (info[kCGWindowOwnerName as String] as? String)?.lowercased() ?? ""
+                if ownerName == "screencaptureui" {
+                    matchesOwner = true
+                } else if let targetBundlePrefix, !targetBundlePrefix.isEmpty,
+                          let ownerBundle = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased(),
+                          ownerBundle.hasPrefix(targetBundlePrefix) {
+                    matchesOwner = true
+                } else {
+                    matchesOwner = false
+                }
+            } else {
+                matchesOwner = false
+            }
+            guard matchesOwner else { continue }
             let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
             var rect = CGRect.zero

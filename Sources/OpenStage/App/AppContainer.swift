@@ -193,6 +193,12 @@ final class WeakAppContainerBox {
     weak var container: AppContainer?
 }
 
+private struct QuiescentDesktopExposureSampler: DesktopExposureSampling {
+    func sampleExposureState() -> DesktopExposureState {
+        .none
+    }
+}
+
 @MainActor
 final class NoOpStatusItemAdapter: StatusItemProviding {
     var buttonTitle: String = ""
@@ -218,11 +224,52 @@ final class SystemChromeClickTracker: @unchecked Sendable {
         let layer: Int
         let bounds: CGRect
         let alpha: Double
+        let ownerName: String?
+        let ownerBundleID: String?
+
+        init(
+            ownerPID: pid_t,
+            layer: Int,
+            bounds: CGRect,
+            alpha: Double,
+            ownerName: String? = nil,
+            ownerBundleID: String? = nil
+        ) {
+            self.ownerPID = ownerPID
+            self.layer = layer
+            self.bounds = bounds
+            self.alpha = alpha
+            self.ownerName = ownerName
+            self.ownerBundleID = ownerBundleID
+        }
     }
+
+    private static let knownSystemChromeBundleIDs: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver",
+        "com.apple.notificationcenterui",
+        "com.apple.windowmanager",
+        "com.apple.spotlight"
+    ]
+
+    private static let knownSystemChromeOwnerNames: Set<String> = [
+        "dock",
+        "control center",
+        "控制中心",
+        "systemuiserver",
+        "notification center",
+        "通知中心",
+        "windowmanager",
+        "spotlight",
+        "聚焦",
+        "window server"
+    ]
 
     private struct State {
         var cachedMonitors: [CachedMonitor] = []
         var lastSystemChromeClickUptime: TimeInterval = 0
+        var isNativeFullscreenActive: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
@@ -235,18 +282,25 @@ final class SystemChromeClickTracker: @unchecked Sendable {
         lock.withLock { $0.cachedMonitors = monitors }
     }
 
+    func setNativeFullscreenActive(_ active: Bool) {
+        lock.withLock { $0.isNativeFullscreenActive = active }
+    }
+
     static func isPointInSystemChromeGeometry(
         _ cgPoint: CGPoint,
-        monitors: [CachedMonitor]
+        monitors: [CachedMonitor],
+        isNativeFullscreenActive: Bool = false
     ) -> Bool {
-        monitors.contains { $0.frame.contains(cgPoint) && !$0.safeArea.contains(cgPoint) }
+        guard !isNativeFullscreenActive else { return false }
+        return monitors.contains { $0.frame.contains(cgPoint) && !$0.safeArea.contains(cgPoint) }
     }
 
     static func isWindowServerSystemChromeHit(
         _ cgPoint: CGPoint,
         windows: [WindowServerEntry],
         selfPID: pid_t,
-        monitors: [CachedMonitor]
+        monitors: [CachedMonitor],
+        isNativeFullscreenActive: Bool = false
     ) -> Bool {
         let containingMonitor = monitors.first(where: { $0.frame.contains(cgPoint) })
         for win in windows {
@@ -274,7 +328,31 @@ final class SystemChromeClickTracker: @unchecked Sendable {
                     continue
                 }
             }
-            return true
+            let normalizedBundle = win.ownerBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedOwner = win.ownerName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isKnownSystemChromeProcess = (normalizedBundle.map { knownSystemChromeBundleIDs.contains($0) } ?? false)
+                || (normalizedOwner.map { knownSystemChromeOwnerNames.contains($0) } ?? false)
+            if isKnownSystemChromeProcess {
+                return true
+            }
+            // On non-fullscreen Spaces, allow menu-bar-anchored chrome (status-item tray NSMenu dropdowns &
+            // Thaw/Ice expanded secondary bars anchored right below safeArea.minY) and screen-edge Dock windows,
+            // while rejecting mid-window in-app context menus (minY >> safeArea.minY) and all fullscreen popups.
+            if !isNativeFullscreenActive, let mon = containingMonitor {
+                if win.layer >= 24,
+                   mon.safeArea.minY > mon.frame.minY,
+                   win.bounds.minY <= mon.safeArea.minY + 12 {
+                    return true
+                }
+                if win.layer == 20 {
+                    let touchesBottom = abs(win.bounds.maxY - mon.frame.maxY) <= 4 && win.bounds.height <= 160
+                    let touchesLeft = abs(win.bounds.minX - mon.frame.minX) <= 4 && win.bounds.width <= 160
+                    let touchesRight = abs(win.bounds.maxX - mon.frame.maxX) <= 4 && win.bounds.width <= 160
+                    if touchesBottom || touchesLeft || touchesRight {
+                        return true
+                    }
+                }
+            }
         }
         return false
     }
@@ -285,7 +363,11 @@ final class SystemChromeClickTracker: @unchecked Sendable {
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         lock.withLock { state in
-            guard Self.isPointInSystemChromeGeometry(cgPoint, monitors: state.cachedMonitors) else {
+            guard Self.isPointInSystemChromeGeometry(
+                cgPoint,
+                monitors: state.cachedMonitors,
+                isNativeFullscreenActive: state.isNativeFullscreenActive
+            ) else {
                 return false
             }
             if uptime > state.lastSystemChromeClickUptime {
@@ -303,7 +385,11 @@ final class SystemChromeClickTracker: @unchecked Sendable {
         uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         lock.withLock { state in
-            let matchesGeometry = Self.isPointInSystemChromeGeometry(cgPoint, monitors: state.cachedMonitors)
+            let matchesGeometry = Self.isPointInSystemChromeGeometry(
+                cgPoint,
+                monitors: state.cachedMonitors,
+                isNativeFullscreenActive: state.isNativeFullscreenActive
+            )
             if matchesGeometry || isWindowServerSystemChrome {
                 if uptime > state.lastSystemChromeClickUptime {
                     state.lastSystemChromeClickUptime = uptime
@@ -1637,7 +1723,6 @@ public final class AppContainer: URLRouteHandling {
         let tolerance = Self.constrainedWindowSizeTolerance
         let usesLiveAX = windowAccessibility.usesLiveAXClient
         let nowUptime = ProcessInfo.processInfo.systemUptime
-        var changed = false
         for win in windows {
             let wid = win.windowID
             guard usesLiveAX || observedConstrainedFrameByWindowID[wid] != nil else { continue }
@@ -1656,17 +1741,12 @@ public final class AppContainer: URLRouteHandling {
                   abs(requested.height - unclamped.height) <= tolerance else {
                 continue
             }
-            if recordObservedWindowFrameAfterResize(
+            _ = recordObservedWindowFrameAfterResize(
                 windowID: wid,
                 requestedFrame: requested,
                 actualFrame: win.frame,
                 bundleIdentifier: win.bundleIdentifier
-            ) {
-                changed = true
-            }
-        }
-        if changed {
-            refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
+            )
         }
     }
     var nativeStackHoverTask: Task<Void, Never>?
@@ -1682,6 +1762,8 @@ public final class AppContainer: URLRouteHandling {
     var lastObservedFrontmostPID: pid_t = 0
     var lastObservedFrontmostBundleID: String?
     var lastFinderActiveUptime: TimeInterval = 0
+    var simulatedOnScreenWindowIDsForTesting: Set<WindowID>?
+    var cachedOnScreenWindowIDsSnapshot: (uptime: TimeInterval, ids: Set<WindowID>)?
 
     nonisolated func protectedAlphaHiddenWindowIDs() -> Set<WindowID> {
         let stashed = stashJournal.cachedStashedWindowIDs()
@@ -2046,7 +2128,16 @@ public final class AppContainer: URLRouteHandling {
             provider: notificationBadgeProvider ?? LiveDockNotificationBadgeProvider()
         )
 
-        let resolvedExposureMonitor = desktopExposureMonitor ?? DesktopExposureMonitor()
+        let resolvedExposureMonitor: DesktopExposureMonitor
+        if let desktopExposureMonitor {
+            resolvedExposureMonitor = desktopExposureMonitor
+        } else if runtimeConfiguration.enableLiveInputHooks
+                    || runtimeConfiguration.orderPanelsOnScreen
+                    || runtimeConfiguration.observeSystemNotifications {
+            resolvedExposureMonitor = DesktopExposureMonitor()
+        } else {
+            resolvedExposureMonitor = DesktopExposureMonitor(sampler: QuiescentDesktopExposureSampler())
+        }
         self.desktopExposureMonitor = resolvedExposureMonitor
 
         let resolvedMultitouchProvider = multitouchFrameProvider ?? LiveMultitouchSupportBridge()
@@ -2792,6 +2883,12 @@ public final class AppContainer: URLRouteHandling {
         let snapWheelRef = self.snapWheelController
         let overviewRef = self.tabStackOverviewController
         self.hotkeyRouter.setPreFilterHandler { snapshot in
+            if snapshot.kind == .keyDown,
+               AppContainer.isObservedScreenshotShortcut(keyCode: snapshot.keyCode, modifiers: snapshot.modifiers) {
+                Task { @MainActor in
+                    box.container?.prepareInactiveScreenshotAppsForShortcut()
+                }
+            }
             if overviewRef.handleEventTapSnapshot(snapshot) == .consume {
                 return .consume
             }
@@ -3186,6 +3283,15 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.hasRecentUserSystemChromeClickProvider = { [weakBox] in
             weakBox.container?.hasRecentSystemChromeActivationClick() ?? false
         }
+        self.stageManager.isNativeFullscreenActiveProvider = { [weakBox] in
+            weakBox.container?.isAnyDisplayOrFocusedWindowInNativeFullscreen() ?? false
+        }
+        self.stageManager.onConcealInactiveWindowDuringOverlaySession = { [weakBox] windowID, pid in
+            weakBox.container?.concealInactiveWindowDuringOverlaySession(windowID: windowID, pid: pid)
+        }
+        self.stageManager.onScheduleDeferredOverlayReisolation = { [weakBox] pid in
+            weakBox.container?.scheduleDeferredInactivePIDReisolation(for: pid)
+        }
         self.notificationBadgeMonitor.onBadgesChanged = { [weakBox] _ in
             weakBox.container?.refreshTabOverlayNotificationBadges()
         }
@@ -3249,7 +3355,7 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.onDidCommitSwitchState = { [weak self] targetStageID in
             guard let self,
                   !self.isShutDown,
-                  !self.desktopExposureMonitor.isExposureActive,
+                  !self.isDockDesktopExposureActive,
                   !self.isAnyDisplayOrFocusedWindowInNativeFullscreen(),
                   let switchedStage = self.stageManager.stage(for: targetStageID) else {
                 return
@@ -3497,6 +3603,7 @@ public final class AppContainer: URLRouteHandling {
         lastObservedFrontmostPID = 0
         lastObservedFrontmostBundleID = nil
         lastFinderActiveUptime = 0
+        cachedOnScreenWindowIDsSnapshot = nil
         retainedAlphaZeroTabWindowIDs.removeAll()
         windowStageAssignmentsTask?.cancel()
         windowStageAssignmentsTask = nil
@@ -3816,6 +3923,8 @@ public final class AppContainer: URLRouteHandling {
         if !monitors.isEmpty {
             systemChromeClickTracker.updateMonitors(monitors)
         }
+        let fullscreenNow = isAnyDisplayOrFocusedWindowInNativeFullscreen()
+        systemChromeClickTracker.setNativeFullscreenActive(fullscreenNow)
         let hitSystemChrome: Bool
         if switcherController.isShowing || snapWheelController.isShowing {
             hitSystemChrome = false
@@ -3836,7 +3945,8 @@ public final class AppContainer: URLRouteHandling {
                 cgPoint,
                 windows: resolvedWindows,
                 selfPID: selfPID,
-                monitors: cachedMonitors
+                monitors: cachedMonitors,
+                isNativeFullscreenActive: fullscreenNow
             )
         }
         if isDown && !hitSystemChrome && isStarted && !isShutDown
@@ -3903,11 +4013,15 @@ public final class AppContainer: URLRouteHandling {
                 return nil
             }
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            let ownerName = info[kCGWindowOwnerName as String] as? String
+            let ownerBundleID = NSRunningApplication(processIdentifier: pid_t(pidVal))?.bundleIdentifier
             return SystemChromeClickTracker.WindowServerEntry(
                 ownerPID: pid_t(pidVal),
                 layer: layer,
                 bounds: bounds,
-                alpha: alpha
+                alpha: alpha,
+                ownerName: ownerName,
+                ownerBundleID: ownerBundleID
             )
         }
     }

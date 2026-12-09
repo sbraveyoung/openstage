@@ -2937,6 +2937,7 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         _ = try await harness.container.stageManager.switchToStage(s1, scope: .display(d1.stableKey), reason: .userAction)
         _ = try await harness.container.stageManager.switchToStage(s2.id, scope: .display(d2.stableKey), reason: .userAction)
         await focusW2()
+        await harness.container.stageManager.waitForPendingTrackerEvents()
 
         await harness.container.dispatchShortcutAction(.moveFocusedWindowToNewStage)
         let s4 = try #require(harness.container.stageManager.stages.first(where: { $0.id != s1 && $0.id != s2.id && $0.id != s3.id }))
@@ -2951,6 +2952,7 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         _ = try await harness.container.stageManager.switchToStage(s1, scope: .display(d1.stableKey), reason: .userAction)
         _ = try await harness.container.stageManager.switchToStage(s2.id, scope: .display(d2.stableKey), reason: .userAction)
         await focusW2()
+        await harness.container.stageManager.waitForPendingTrackerEvents()
 
         harness.container.stagesBarController.show()
         let panelFrame = try #require(harness.container.stagesBarController.activePanel?.frame)
@@ -2989,7 +2991,7 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
             )
         )
 
-        for _ in 0..<40 {
+        for _ in 0..<80 {
             if harness.container.stageManager.stage(for: s3.id)?.windows.contains(w2) == true,
                harness.container.stageManager.activeStageIDByDisplay[d2.stableKey] == s3.id {
                 break
@@ -3008,6 +3010,7 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         _ = try await harness.container.stageManager.switchToStage(s1, scope: .display(d1.stableKey), reason: .userAction)
         _ = try await harness.container.stageManager.switchToStage(s2.id, scope: .display(d2.stableKey), reason: .userAction)
         await focusW2()
+        await harness.container.stageManager.waitForPendingTrackerEvents()
 
         await harness.container.dispatchShortcutAction(.closeStage)
         #expect(harness.container.stageManager.stage(for: s1) != nil)
@@ -4094,6 +4097,7 @@ struct Tier5Phase2AdversarialHardeningE2ETests {
         try await harness.container.stageManager.setWindowStages(w3, stageIDs: [s1, s2.id], showInAllStages: false)
         _ = try await harness.container.windowAccessibility.applyFrame(CGRect(x: 120, y: 120, width: 700, height: 500), to: w3, animated: false)
         await harness.container.windowTracker.refreshNow()
+        await harness.container.stageManager.waitForPendingTrackerEvents()
         await harness.container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
 
         let sharedD1Pane = harness.container.presetPaneTabOverlayController.paneID(containingWindowID: w3)

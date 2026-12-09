@@ -1002,9 +1002,7 @@ extension AppContainer {
             needsUpdate = true
         }
         guard needsUpdate else {
-            if observedConstrainedFrameByWindowID.removeValue(forKey: windowID) != nil {
-                refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
-            }
+            _ = observedConstrainedFrameByWindowID.removeValue(forKey: windowID)
             return
         }
 
@@ -1012,15 +1010,13 @@ extension AppContainer {
         let result = try? await windowAccessibility.applyFrame(targetFrame, to: windowID, animated: false)
         if let applied = result?.appliedFrame {
             windowTracker.recordAppliedFrame(applied, for: windowID, emitSnapshotEvent: false)
-            if recordObservedWindowFrameAfterResize(
+            _ = recordObservedWindowFrameAfterResize(
                 windowID: windowID,
                 requestedFrame: targetFrame,
                 actualFrame: applied,
                 bundleIdentifier: tracked?.bundleIdentifier,
                 fromDirectAXWrite: true
-            ) && !isShutDown {
-                refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
-            }
+            )
         } else {
             windowTracker.recordAppliedFrame(targetFrame, for: windowID, emitSnapshotEvent: false)
         }
@@ -3007,9 +3003,31 @@ extension AppContainer {
 
         let monitors = activeNonMirroredMonitors()
         let cgPt = presetPaneTabOverlayController.cgPoint(fromAppKitPoint: globalAppKitPoint)
-        guard let targetOverlayPaneID = presetPaneTabOverlayController.paneID(containingCGPoint: cgPt),
-              !(ignoreSelfPaneDrop && targetOverlayPaneID == sourcePaneID),
-              let resolved = resolveTabStackDrop(
+        guard let targetOverlayPaneID = presetPaneTabOverlayController.paneID(containingCGPoint: cgPt) else {
+            presetPaneTabOverlayController.clearAllDropHighlights()
+            tabStackDropOverlayController.dismiss()
+            return
+        }
+        if targetOverlayPaneID == sourcePaneID {
+            let resolvedSource = resolveOverlayPaneContext(overlayPaneID: sourcePaneID, active: active)
+            let sourceConfig = resolvedSource.flatMap { src in
+                let effMode = windowBehaviorRules.resolvedDisplayMode(for: src.monitor.stableKey, stageMode: src.stage.mode)
+                return resolvedPresetAndTabConfig(for: src.stage, displayKey: src.monitor.stableKey, effectiveMode: effMode)
+            }
+            let sourceWindowCount = resolvedSource.flatMap {
+                bentoPaneStatesByStageDisplay[$0.sdKey]?[$0.realPaneID]?.windowIDs.count
+            } ?? 0
+            // Never flash a self-pane drop or "Structure Locked" frosted wall when dragging out of a
+            // locked preset or when no sibling tabs remain in the source pane to split against.
+            if ignoreSelfPaneDrop
+                || sourceConfig?.preset.isLockedStructure == true
+                || sourceWindowCount <= max(1, windowIDs.count) {
+                presetPaneTabOverlayController.clearAllDropHighlights()
+                tabStackDropOverlayController.dismiss()
+                return
+            }
+        }
+        guard let resolved = resolveTabStackDrop(
                   atCGPoint: cgPt,
                   targetOverlayPaneID: targetOverlayPaneID,
                   sourceOverlayPaneID: sourcePaneID,
@@ -3021,11 +3039,15 @@ extension AppContainer {
             tabStackDropOverlayController.dismiss()
             return
         }
-        presetPaneTabOverlayController.clearDropHighlights(except: targetOverlayPaneID)
-        presetPaneTabOverlayController.setDropHighlight(
-            Self.overlayHighlight(from: resolved.resolution.highlight),
-            forPane: targetOverlayPaneID
-        )
+        if targetOverlayPaneID != sourcePaneID {
+            presetPaneTabOverlayController.clearDropHighlights(except: targetOverlayPaneID)
+            presetPaneTabOverlayController.setDropHighlight(
+                Self.overlayHighlight(from: resolved.resolution.highlight),
+                forPane: targetOverlayPaneID
+            )
+        } else {
+            presetPaneTabOverlayController.clearAllDropHighlights()
+        }
         tabStackDropOverlayController.showDropPreview(
             for: resolved.resolution,
             pane: resolved.pane,
@@ -3102,6 +3124,11 @@ extension AppContainer {
         stagesBarController.setExternalDropTarget(stageID: nil, optionShare: false)
 
         let cgPt = presetPaneTabOverlayController.cgPoint(fromAppKitPoint: globalAppKitPoint)
+        defer {
+            presetPaneTabOverlayController.dismissTabDragGhost()
+            presetPaneTabOverlayController.clearAllDropHighlights()
+            tabStackDropOverlayController.dismiss()
+        }
         guard let active = stageManager.activeStage,
               let targetOverlayPaneID = presetPaneTabOverlayController.paneID(containingCGPoint: cgPt) else {
             presetPaneTabOverlayController.clearAllDropHighlights()
@@ -3109,15 +3136,18 @@ extension AppContainer {
             await handlePresetTearOffTabs(paneID: sourcePaneID, windowIDs: uniqueIDs)
             return
         }
-        if isWholePaneDrag && targetOverlayPaneID == sourcePaneID {
-            presetPaneTabOverlayController.clearAllDropHighlights()
-            tabStackDropOverlayController.dismiss()
-            return
-        }
         let resolvedSource = resolveOverlayPaneContext(overlayPaneID: sourcePaneID, active: active)
         let sourcePaneAllCount = resolvedSource.flatMap {
             bentoPaneStatesByStageDisplay[$0.sdKey]?[$0.realPaneID]?.windowIDs.count
         } ?? 0
+        let sourcePresetLocked: Bool = resolvedSource.flatMap { src -> Bool? in
+            let effMode = windowBehaviorRules.resolvedDisplayMode(for: src.monitor.stableKey, stageMode: src.stage.mode)
+            return resolvedPresetAndTabConfig(for: src.stage, displayKey: src.monitor.stableKey, effectiveMode: effMode)?.preset.isLockedStructure
+        } ?? false
+        if targetOverlayPaneID == sourcePaneID
+            && (isWholePaneDrag || sourcePresetLocked || sourcePaneAllCount <= uniqueIDs.count) {
+            return
+        }
         let isDraggingAllSourceTabs = isWholePaneDrag || (sourcePaneAllCount > 0 && uniqueIDs.count >= sourcePaneAllCount)
         let resolved = resolveTabStackDrop(
             atCGPoint: cgPt,
