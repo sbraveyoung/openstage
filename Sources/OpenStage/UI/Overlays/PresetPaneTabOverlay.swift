@@ -2791,6 +2791,7 @@ public final class PresetPaneTabOverlayController {
     public private(set) var autoHideHandlePanels: [UUID: LiquidGlassPanel] = [:]
     public private(set) var revealedAutoHidePaneID: UUID?
     public private(set) var pinnedOpenAutoHidePaneIDs: Set<UUID> = []
+    @ObservationIgnored
     public private(set) var activeFileDragHoverTarget: (paneID: UUID, index: Int, windowID: WindowID)?
     public private(set) var dropHighlights: [UUID: PresetPaneDropHighlight] = [:]
     public private(set) var selectedWindowIDsByPaneID: [UUID: Set<WindowID>] = [:]
@@ -3817,6 +3818,7 @@ public final class PresetPaneTabOverlayController {
     }
 
     public func cancelFileDragHover() {
+        guard activeFileDragHoverTarget != nil || fileDragHoverTask != nil else { return }
         activeFileDragHoverTarget = nil
         fileDragHoverTask?.cancel()
         fileDragHoverTask = nil

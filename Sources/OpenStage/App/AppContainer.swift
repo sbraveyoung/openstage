@@ -101,7 +101,12 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
         var activeStageZOrder: [WindowID] = []
         var excludedWindowIDs: Set<WindowID> = []
         var excludedBundleIDs: Set<String> = []
+        var cachedLiveCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)] = []
+        var cachedLiveCandidatesUptime: TimeInterval = 0
+        var hasCachedLiveCandidates: Bool = false
     }
+
+    private static let liveCandidatesCacheTTL: TimeInterval = 0.06
 
     let lock = OSAllocatedUnfairLock(initialState: SnapshotState())
     private let liveFrontToBackWindowIDsProvider: (@Sendable () -> [WindowID])?
@@ -126,10 +131,12 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
             state.activeStageZOrder = activeStageZOrder
             state.excludedWindowIDs = excludedWindowIDs
             state.excludedBundleIDs = Set(excludedBundleIDs.map { $0.lowercased() })
+            state.hasCachedLiveCandidates = false
         }
     }
 
     public func windowCandidate(at point: CGPoint) -> DraggedWindowCandidate? {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let state = lock.withLock { $0 }
         let knownIDs = Set(state.windows.map(\.windowID))
         let eligible = state.windows.filter { window in
@@ -149,7 +156,23 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
         }
         let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
 
-        if let liveCandidates = liveOnScreenCandidatesProvider?() {
+        var resolvedLiveCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)]?
+        if let provider = liveOnScreenCandidatesProvider {
+            if state.hasCachedLiveCandidates,
+               (nowUptime - state.cachedLiveCandidatesUptime) <= Self.liveCandidatesCacheTTL {
+                resolvedLiveCandidates = state.cachedLiveCandidates
+            } else {
+                let fresh = provider()
+                lock.withLock { s in
+                    s.cachedLiveCandidates = fresh
+                    s.cachedLiveCandidatesUptime = nowUptime
+                    s.hasCachedLiveCandidates = true
+                }
+                resolvedLiveCandidates = fresh
+            }
+        }
+
+        if let liveCandidates = resolvedLiveCandidates {
             for candidate in liveCandidates {
                 guard !state.excludedWindowIDs.contains(candidate.windowID) else { continue }
                 if let matched = eligibleByID[candidate.windowID] {
@@ -168,7 +191,9 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
 
         guard !eligible.isEmpty else { return nil }
 
-        if let frontOrder = liveFrontToBackWindowIDsProvider?() {
+        let frontOrder: [WindowID]? = resolvedLiveCandidates.map { $0.map(\.windowID) }
+            ?? liveFrontToBackWindowIDsProvider?()
+        if let frontOrder {
             for windowID in frontOrder {
                 if let matched = eligibleByID[windowID] {
                     return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
@@ -413,6 +438,22 @@ final class SystemChromeClickTracker: @unchecked Sendable {
             return elapsed >= -0.05 && elapsed <= windowSeconds
         }
     }
+
+    func clearRecentSystemChromeClick() {
+        lock.withLock { state in
+            state.lastSystemChromeClickUptime = 0
+        }
+    }
+}
+
+/// Immutable reference box avoiding Swift `inout` reabstraction thunk accumulation when reading
+/// a closure stored inside `OSAllocatedUnfairLock` on the high-frequency `EventTapThread`.
+final class DeferredSystemChromeCheckBox: Sendable {
+    let invoke: @Sendable (CGPoint, TimeInterval, Bool) -> Void
+
+    init(_ invoke: @escaping @Sendable (CGPoint, TimeInterval, Bool) -> Void) {
+        self.invoke = invoke
+    }
 }
 
 /// Forwards intercepted mouse-drag events from `EventTapManaging` into `DragInteractionCoordinator`
@@ -422,7 +463,7 @@ final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable
     private weak var dragCoordinator: DragInteractionCoordinator?
     private let systemChromeClickTracker: SystemChromeClickTracker?
     let trackpadLock = OSAllocatedUnfairLock<RawTrackpadGestureMonitor?>(initialState: nil)
-    let deferredChromeCheckLock = OSAllocatedUnfairLock<(@Sendable (CGPoint, TimeInterval, Bool) -> Void)?>(initialState: nil)
+    let deferredChromeCheckLock = OSAllocatedUnfairLock<DeferredSystemChromeCheckBox?>(initialState: nil)
 
     init(
         wrapped: any EventTapManaging,
@@ -439,7 +480,7 @@ final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable
     }
 
     func setDeferredSystemChromeCheck(_ handler: (@Sendable (CGPoint, TimeInterval, Bool) -> Void)?) {
-        deferredChromeCheckLock.withLock { $0 = handler }
+        deferredChromeCheckLock.withLock { $0 = handler.map(DeferredSystemChromeCheckBox.init) }
     }
 
     var isRunning: Bool { wrapped.isRunning }
@@ -473,7 +514,7 @@ final class DragForwardingEventTapManager: EventTapManaging, @unchecked Sendable
                     let uptime = ProcessInfo.processInfo.systemUptime
                     let isDown = (snapshot.kind == .leftMouseDown || snapshot.kind == .rightMouseDown)
                     if !systemChromeClickTracker.recordFastGeometryClick(atCGPoint: snapshot.mouseLocation, uptime: uptime) {
-                        deferredChromeCheckLock.withLock { $0 }?(snapshot.mouseLocation, uptime, isDown)
+                        deferredChromeCheckLock.withLock { $0 }?.invoke(snapshot.mouseLocation, uptime, isDown)
                     }
                 }
             default:
@@ -895,6 +936,7 @@ public final class AppContainer: URLRouteHandling {
     var appHideObserver: NSObjectProtocol?
     var appActivationObserver: NSObjectProtocol?
     var activeSpaceObserver: NSObjectProtocol?
+    var willPowerOffObserver: NSObjectProtocol?
     var workspaceSystemWakeObservers: [NSObjectProtocol] = []
     var distributedWakeObservers: [NSObjectProtocol] = []
     var symbolicHotKeyCacheObservers: [NSObjectProtocol] = []
@@ -950,6 +992,16 @@ public final class AppContainer: URLRouteHandling {
         let isActiveOnDisplay = (stageManager.activeStage(forDisplayKey: pending.displayKey)?.id == pending.stageID)
             || (stageManager.activeStageID == pending.stageID)
         return isActiveOnDisplay ? pending : nil
+    }
+
+    var hasPendingOverviewDockedTabFocus: Bool = false
+    var hasUnfinishedPostAnimationFocusActivation: Bool = false
+    var overviewFloatingDockTask: Task<Void, Never>?
+
+    func consumePendingOverviewDockedTabFocus() -> Bool {
+        let pending = hasPendingOverviewDockedTabFocus
+        hasPendingOverviewDockedTabFocus = false
+        return pending
     }
     var canvasBoundsOverrideByStage: [StageID: PersistedRect] {
         get {
@@ -1394,9 +1446,18 @@ public final class AppContainer: URLRouteHandling {
     var implicitTabActivationSuppressedUntilByPaneID: [UUID: TimeInterval] = [:]
     var tabStackVisibilityEpochByWindowID: [WindowID: UInt64] = [:]
     var tabStackDeferredResyncTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var tabStackPendingUnminimizeWindowIDs: Set<WindowID> = []
+    var tabStackInFlightMinimizeWindowIDs: Set<WindowID> = []
+    var tabStackDeclinedHideRetryTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var tabStackDeclinedHideRetryEpochByPID: [pid_t: UInt64] = [:]
     var tabStackSelectionInFlightCount: Int = 0
     var isCommittingTabStackSelection: Bool {
         tabStackSelectionInFlightCount > 0
+    }
+    var hasInFlightTabStackVisibilityTransition: Bool {
+        !tabStackInFlightMinimizeWindowIDs.isEmpty
+            || !tabStackPendingUnminimizeWindowIDs.isEmpty
+            || !tabStackDeclinedHideRetryTasksByPID.isEmpty
     }
     var tabStackAppVisibilityDriver: (any AppVisibilityControlling)?
     var enableTabStackSIPFallbackOverride: Bool?
@@ -1424,6 +1485,8 @@ public final class AppContainer: URLRouteHandling {
     func isWindowMinimizedByTabStack(_ windowID: WindowID) -> Bool {
         tabStackMinimizedWindowIDs.contains(windowID)
             || retainedMinimizedTabWindowIDs.contains(windowID)
+            || tabStackPendingUnminimizeWindowIDs.contains(windowID)
+            || tabStackInFlightMinimizeWindowIDs.contains(windowID)
     }
 
     func recordTabStackUnminimizeInitiated(
@@ -1517,7 +1580,9 @@ public final class AppContainer: URLRouteHandling {
         let window = seconds ?? tabStackHideBounceWindowSeconds
         let inRecentGlobalTabHide = lastTabStackHideActionUptime > 0
             && (nowUptime - lastTabStackHideActionUptime) < window
-        guard inRecentGlobalTabHide || isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) else {
+        guard hasInFlightTabStackVisibilityTransition
+            || inRecentGlobalTabHide
+            || isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) else {
             return false
         }
         let visibility = collectActiveMonitorTabStackVisibilitySets()
@@ -1538,6 +1603,9 @@ public final class AppContainer: URLRouteHandling {
         let visibility = collectActiveMonitorTabStackVisibilitySets()
         guard visibility.inactive.contains(windowID), !visibility.active.contains(windowID) else {
             return false
+        }
+        if hasPendingOverviewDockedTabFocus || hasInFlightTabStackVisibilityTransition {
+            return true
         }
         if isWindowAlphaOffscreenStashed(windowID) {
             return true
@@ -1591,6 +1659,24 @@ public final class AppContainer: URLRouteHandling {
     var overlayToRealSplitID: [UUID: (displayKey: String, realSplitID: UUID)] = [:]
     var multiDisplayUndoStateBySnapshotID: [UUID: MultiDisplayUndoState] = [:]
     var multiDisplayUndoSnapshotOrder: [UUID] = []
+    struct DeletedStageUndoSnapshot {
+        let name: String
+        let mode: DefaultWindowMode
+        let primaryDisplayKey: String?
+        let isPinned: Bool
+        let originalIndex: Int
+        let wasActive: Bool
+        let activeDisplayKeys: [String]
+        let windowIDs: [WindowID]
+        let focusedWindowID: WindowID?
+        let assignedPresetID: UUID?
+        let bentoPaneStatesByDisplayKey: [String: [UUID: BentoPaneRuntimeState]]
+        let tileTreesByDisplayKey: [String: TileTreeRoot]
+        let canvasBoundsOverrideByDisplayKey: [String: PersistedRect]
+    }
+    var deletedStageUndoStack: [DeletedStageUndoSnapshot] = []
+    /// Optional confirmation hook for `.closeStage` shortcut (used in tests and custom UI flows).
+    public var closeStageShortcutConfirmationHandler: (@MainActor (Stage) -> Bool)?
     var pendingSplitResizeUndoBySDKey: [StageDisplayKey: PendingSplitResizeBaseline] = [:]
     var savedNativeFramesByStage: [StageID: [WindowID: CGRect]] = [:]
     var lastFloatingFrameByWindowID: [WindowID: CGRect] = [:]
@@ -1629,6 +1715,15 @@ public final class AppContainer: URLRouteHandling {
     var pendingStageWindowBlueprintsByStageID: [StageID: [WindowIdentityRecord]] = [:]
     var pendingRebootBlueprintExpiresAt: Date?
     var claimedRebootLiveWindowIDs: Set<WindowID> = []
+    struct HealthyWorkspaceLayoutBaseline {
+        let capturedAt: Date
+        let totalStageWindows: Int
+        let totalTabbedWindows: Int
+        let record: RuntimeWorkspaceLayoutRecord
+    }
+    var preShutdownLayoutBaseline: HealthyWorkspaceLayoutBaseline?
+    public internal(set) var isSystemPoweringOff: Bool = false
+    public var bootSessionUUIDProvider: @Sendable () -> String? = AppContainer.currentSystemBootSessionUUID
     var postAnimationRaiseTask: Task<Void, Never>?
     var postAnimationRaiseEpoch: UInt64 = 0
     var postSamePIDMinimizeFocusTask: Task<Void, Never>?
@@ -1837,9 +1932,11 @@ public final class AppContainer: URLRouteHandling {
             || tabStackAppHiddenWindowIDs.contains(windowID)
             || tabStackMinimizedWindowIDs.contains(windowID)
             || retainedMinimizedTabWindowIDs.contains(windowID)
+            || tabStackPendingUnminimizeWindowIDs.contains(windowID)
+            || tabStackInFlightMinimizeWindowIDs.contains(windowID)
         guard wasTracked else { return }
 
-        _ = nextTabStackVisibilityEpoch(for: windowID)
+        let epoch = nextTabStackVisibilityEpoch(for: windowID)
         let stashedOrInactiveOnly = isWindowStashedOrInactiveOnly(windowID)
 
         if !respectAlphaStash || !isWindowAlphaOffscreenStashed(windowID) {
@@ -1851,10 +1948,14 @@ public final class AppContainer: URLRouteHandling {
         let wasAppHidden = tabStackAppHiddenWindowIDs.remove(windowID) != nil
         let wasMinimized = (tabStackMinimizedWindowIDs.remove(windowID) != nil)
             || (retainedMinimizedTabWindowIDs.remove(windowID) != nil)
+            || (tabStackPendingUnminimizeWindowIDs.remove(windowID) != nil)
+            || (tabStackInFlightMinimizeWindowIDs.remove(windowID) != nil)
         lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
         tabStackHiddenWindowIDs.remove(windowID)
 
         if let pid = resolvedPID, pid > 0 {
+            tabStackDeclinedHideRetryTasksByPID.removeValue(forKey: pid)?.cancel()
+            tabStackDeclinedHideRetryEpochByPID[pid] = (tabStackDeclinedHideRetryEpochByPID[pid] ?? 0) &+ 1
             let stillHasAppHiddenSibling = tabStackAppHiddenWindowIDs.contains { otherWID in
                 otherWID != windowID && resolvePIDForTabWindow(otherWID) == pid
             }
@@ -1869,9 +1970,10 @@ public final class AppContainer: URLRouteHandling {
                 }
             }
             if wasMinimized && isTabStackSIPFallbackEnabled && !stashedOrInactiveOnly {
+                tabStackPendingUnminimizeWindowIDs.insert(windowID)
                 recordTabStackUnminimizeInitiated(for: windowID)
                 Task { @MainActor [weak self] in
-                    await self?.windowAccessibility.unminimizeWindow(windowID, pid: pid)
+                    await self?.completeTabStackUnminimize(windowID, pid: pid, expectedEpoch: epoch)
                 }
             }
         }
@@ -1883,6 +1985,8 @@ public final class AppContainer: URLRouteHandling {
         tabStackAppHiddenWindowIDs.remove(windowID)
         tabStackMinimizedWindowIDs.remove(windowID)
         retainedMinimizedTabWindowIDs.remove(windowID)
+        tabStackPendingUnminimizeWindowIDs.remove(windowID)
+        tabStackInFlightMinimizeWindowIDs.remove(windowID)
         lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
         lastTabStackUnminimizeUptimeByWindowID.removeValue(forKey: windowID)
         pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
@@ -3332,6 +3436,7 @@ public final class AppContainer: URLRouteHandling {
             self.postAnimationRaiseTask?.cancel()
             self.postAnimationRaiseTask = nil
             self.postAnimationRaiseEpoch &+= 1
+            self.hasUnfinishedPostAnimationFocusActivation = false
         }
         self.stageManager.onWillCommitSwitchVisibility = { [weak self] in
             guard let self else { return }
@@ -3446,8 +3551,12 @@ public final class AppContainer: URLRouteHandling {
             restorePersistedRecentClosedTabSlots(savedSlots)
         }
 
+        let didSystemReboot = Self.didSystemReboot(
+            savedBootSessionUUID: savedWorkspaceLayout?.bootSessionUUID,
+            currentBootSessionUUID: bootSessionUUIDProvider()
+        )
         do {
-            try await stageManager.bootstrap()
+            try await stageManager.bootstrap(clearStaleWindowMembershipsForReboot: didSystemReboot)
         } catch {
             OpenStageLog.stage.error("StageManager bootstrap failed (continuing fail-soft): \(error.localizedDescription)")
         }
@@ -3500,7 +3609,8 @@ public final class AppContainer: URLRouteHandling {
                 .sink { [weak self] _ in
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(400))
-                        self?.pruneDeadStageWindows()
+                        guard let self, !self.isSystemPoweringOff, !self.isShutDown else { return }
+                        self.pruneDeadStageWindows()
                     }
                 }
         }
@@ -3536,6 +3646,7 @@ public final class AppContainer: URLRouteHandling {
             }
         }
 
+        updatePreShutdownLayoutBaselineIfHealthy(force: true)
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
     }
@@ -3600,9 +3711,17 @@ public final class AppContainer: URLRouteHandling {
             task.cancel()
         }
         deferredReisolationTasksByPID.removeAll()
+        for (_, task) in tabStackDeclinedHideRetryTasksByPID {
+            task.cancel()
+        }
+        tabStackDeclinedHideRetryTasksByPID.removeAll()
+        tabStackDeclinedHideRetryEpochByPID.removeAll()
+        tabStackPendingUnminimizeWindowIDs.removeAll()
+        tabStackInFlightMinimizeWindowIDs.removeAll()
         lastObservedFrontmostPID = 0
         lastObservedFrontmostBundleID = nil
         lastFinderActiveUptime = 0
+        deletedStageUndoStack.removeAll()
         cachedOnScreenWindowIDsSnapshot = nil
         retainedAlphaZeroTabWindowIDs.removeAll()
         windowStageAssignmentsTask?.cancel()
@@ -3651,6 +3770,10 @@ public final class AppContainer: URLRouteHandling {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             activeSpaceObserver = nil
         }
+        if let observer = willPowerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            willPowerOffObserver = nil
+        }
         for observer in workspaceSystemWakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -3687,7 +3810,9 @@ public final class AppContainer: URLRouteHandling {
         }
 
         if wasStarted {
-            if preferencesStore.quitBehavior == .restoreAllWindows {
+            if isSystemPoweringOff {
+                stageManager.suspendWithoutRestoring()
+            } else if preferencesStore.quitBehavior == .restoreAllWindows {
                 liveWindowVisibilityController.setSynchronousRestoreMode(true)
                 liveWindowFrameParker.setSynchronousRestoreMode(true)
                 restoreAllTabStackHiddenWindows(synchronous: true, includeRetainedMinimized: true)
@@ -3724,7 +3849,11 @@ public final class AppContainer: URLRouteHandling {
         bspResizeOverlayController.teardown()
         tabStackThumbnailPrewarmTask?.cancel()
         tabStackThumbnailPrewarmTask = nil
+        overviewFloatingDockTask?.cancel()
+        overviewFloatingDockTask = nil
         pendingOverviewFloatingSelection = nil
+        hasPendingOverviewDockedTabFocus = false
+        hasUnfinishedPostAnimationFocusActivation = false
         presetPaneTabOverlayController.teardown()
         tabStackOverviewController.teardown()
         tabStackDropOverlayController.teardown()
@@ -3795,7 +3924,11 @@ public final class AppContainer: URLRouteHandling {
             if !unhiddenPIDs.isEmpty {
                 windowTracker.markApplicationsUnhidden(pids: unhiddenPIDs)
             }
-            let minimizedIDs = Array(tabStackMinimizedWindowIDs.union(retainedMinimizedTabWindowIDs))
+            let minimizedIDs = Array(
+                tabStackMinimizedWindowIDs
+                    .union(retainedMinimizedTabWindowIDs)
+                    .union(tabStackPendingUnminimizeWindowIDs)
+            )
             for wid in minimizedIDs {
                 _ = nextTabStackVisibilityEpoch(for: wid)
                 guard let pid = resolvePIDForTabWindow(wid), pid > 0 else { continue }
@@ -3805,12 +3938,19 @@ public final class AppContainer: URLRouteHandling {
             }
         }
 
+        for (_, task) in tabStackDeclinedHideRetryTasksByPID {
+            task.cancel()
+        }
+        tabStackDeclinedHideRetryTasksByPID.removeAll()
+        tabStackDeclinedHideRetryEpochByPID.removeAll()
         tabStackHiddenWindowIDs.removeAll()
         retainedAlphaZeroTabWindowIDs.removeAll()
         tabStackAppHiddenWindowIDs.removeAll()
         tabStackAppHiddenPIDs.removeAll()
         tabStackMinimizedWindowIDs.removeAll()
         retainedMinimizedTabWindowIDs.removeAll()
+        tabStackPendingUnminimizeWindowIDs.removeAll()
+        tabStackInFlightMinimizeWindowIDs.removeAll()
         lastTabStackMinimizeUptimeByWindowID.removeAll()
         lastTabStackUnminimizeUptimeByWindowID.removeAll()
         recentImplicitTabActivationUptimesByPaneID.removeAll()
@@ -3910,6 +4050,10 @@ public final class AppContainer: URLRouteHandling {
 
     func hasRecentSystemChromeActivationClick(within windowSeconds: TimeInterval = 2.0) -> Bool {
         systemChromeClickTracker.hasRecentSystemChromeClick(within: windowSeconds)
+    }
+
+    func clearRecentSystemChromeActivationClick() {
+        systemChromeClickTracker.clearRecentSystemChromeClick()
     }
 
     @discardableResult

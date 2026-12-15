@@ -472,6 +472,30 @@ public final class WindowBehaviorRules: WindowLayoutEligibility, @unchecked Send
                         source: .systemExclusion(msg)
                     )
                 }
+            }
+
+            if !candidate.isMovable {
+                return makeResult(
+                    disposition: .exclude,
+                    reason: "window is not movable",
+                    effectiveBehaviorMode: .automatic,
+                    source: .systemExclusion("window is not movable")
+                )
+            }
+
+            // Explicit per-window `.manageInLayout` session override (e.g. user dragged a floating
+            // window into a TabStack pane) wins over bundle-level exclusion/popup lists while
+            // still respecting hard system exclusions above.
+            if runtimeOverride == .manageInLayout {
+                return makeResult(
+                    disposition: .tile,
+                    reason: "window has runtime manage-in-layout override",
+                    effectiveBehaviorMode: .manageInLayout,
+                    source: .runtimeWindowOverride(.manageInLayout)
+                )
+            }
+
+            if let bundle, !bundle.isEmpty {
                 if state.stageExcludedBundleIDs.contains(bundle) {
                     let msg = "bundle '\(bundle)' is stage-excluded"
                     return makeResult(
@@ -492,33 +516,14 @@ public final class WindowBehaviorRules: WindowLayoutEligibility, @unchecked Send
                 }
             }
 
-            if !candidate.isMovable {
+            // 2. Runtime per-window float override (highest non-exclusion priority)
+            if runtimeOverride == .keepFloating {
                 return makeResult(
-                    disposition: .exclude,
-                    reason: "window is not movable",
-                    effectiveBehaviorMode: .automatic,
-                    source: .systemExclusion("window is not movable")
+                    disposition: .float,
+                    reason: "window has runtime float override",
+                    effectiveBehaviorMode: .keepFloating,
+                    source: .runtimeWindowOverride(.keepFloating)
                 )
-            }
-
-            // 2. Runtime per-window override (highest non-exclusion priority)
-            if let runtimeOverride {
-                switch runtimeOverride {
-                case .keepFloating:
-                    return makeResult(
-                        disposition: .float,
-                        reason: "window has runtime float override",
-                        effectiveBehaviorMode: .keepFloating,
-                        source: .runtimeWindowOverride(.keepFloating)
-                    )
-                case .manageInLayout:
-                    return makeResult(
-                        disposition: .tile,
-                        reason: "window has runtime manage-in-layout override",
-                        effectiveBehaviorMode: .manageInLayout,
-                        source: .runtimeWindowOverride(.manageInLayout)
-                    )
-                }
             }
 
             if state.tileIgnoredWindowIDs.contains(candidate.windowID) {

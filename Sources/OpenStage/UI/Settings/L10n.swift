@@ -35,6 +35,22 @@ public enum L10n: Sendable {
 
     private static let overrideLanguageLock = OSAllocatedUnfairLock<AppLanguage>(initialState: .system)
 
+    private struct DefaultLookupCache: @unchecked Sendable {
+        var bundlesByCode: [String: [Bundle]] = [:]
+        var resolvedStringsByCode: [String: [String: String?]] = [:]
+        var loadedTablesByCode: [String: [String: String]?] = [:]
+    }
+
+    private static let defaultCacheLock = OSAllocatedUnfairLock<DefaultLookupCache>(initialState: DefaultLookupCache())
+
+    private static func resolvedPreferredCode(for language: AppLanguage) -> String {
+        if let explicit = language.lprojDirectoryName {
+            return explicit
+        }
+        let systemPreferred = Locale.preferredLanguages.first?.lowercased() ?? "en"
+        return systemPreferred.hasPrefix("zh") ? "zh-Hans" : "en"
+    }
+
     public static var activeLanguageOverride: AppLanguage {
         get { overrideLanguageLock.withLock { $0 } }
         set {
@@ -63,23 +79,69 @@ public enum L10n: Sendable {
         fallback: String? = nil
     ) -> String {
         let resolvedLanguage = language ?? activeLanguageOverride
-        let sentinel = "__OPENSTAGE_MISSING_L10N_KEY__"
-        for localizedBundle in candidateLocalizationBundles(
-            for: resolvedLanguage,
-            baseBundle: bundle,
-            searchDirectories: searchDirectories
-        ) {
-            let value = localizedBundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
-            if value != sentinel, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return value
+        let useDefaultCache = (bundle === Bundle.main && searchDirectories.isEmpty)
+        let preferredCode = resolvedPreferredCode(for: resolvedLanguage)
+
+        if useDefaultCache {
+            if let cached = defaultCacheLock.withLock({ $0.resolvedStringsByCode[preferredCode]?[key] }) {
+                if let resolved = cached {
+                    return resolved
+                }
+                if let fallback, !fallback.isEmpty {
+                    return fallback
+                }
+                return key
             }
         }
 
-        let mainValue = bundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
-        if mainValue != sentinel, !mainValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return mainValue
+        let sentinel = "__OPENSTAGE_MISSING_L10N_KEY__"
+        let bundles: [Bundle]
+        if useDefaultCache {
+            if let cachedBundles = defaultCacheLock.withLock({ $0.bundlesByCode[preferredCode] }) {
+                bundles = cachedBundles
+            } else {
+                let computed = candidateLocalizationBundles(
+                    for: resolvedLanguage,
+                    baseBundle: bundle,
+                    searchDirectories: searchDirectories
+                )
+                defaultCacheLock.withLock { $0.bundlesByCode[preferredCode] = computed }
+                bundles = computed
+            }
+        } else {
+            bundles = candidateLocalizationBundles(
+                for: resolvedLanguage,
+                baseBundle: bundle,
+                searchDirectories: searchDirectories
+            )
         }
 
+        var resolvedValue: String?
+        for localizedBundle in bundles {
+            let value = localizedBundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
+            if value != sentinel, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolvedValue = value
+                break
+            }
+        }
+
+        if resolvedValue == nil {
+            let mainValue = bundle.localizedString(forKey: key, value: sentinel, table: "Localizable")
+            if mainValue != sentinel, !mainValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolvedValue = mainValue
+            }
+        }
+
+        if useDefaultCache {
+            let finalValue = resolvedValue
+            defaultCacheLock.withLock { cache in
+                cache.resolvedStringsByCode[preferredCode, default: [:]][key] = finalValue
+            }
+        }
+
+        if let resolvedValue {
+            return resolvedValue
+        }
         if let fallback, !fallback.isEmpty {
             return fallback
         }
@@ -160,6 +222,11 @@ public enum L10n: Sendable {
         searchDirectories: [URL] = []
     ) -> [String: String]? {
         let code = language.lprojDirectoryName ?? "en"
+        let useDefaultCache = (baseBundle === Bundle.main && searchDirectories.isEmpty)
+        if useDefaultCache,
+           let cached = defaultCacheLock.withLock({ $0.loadedTablesByCode[code] }) {
+            return cached
+        }
         var candidates: [URL] = []
         for directory in searchDirectories {
             candidates.append(
@@ -195,12 +262,18 @@ public enum L10n: Sendable {
             )
         }
 
+        var loaded: [String: String]?
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
             if let dict = NSDictionary(contentsOf: url) as? [String: String] {
-                return dict
+                loaded = dict
+                break
             }
         }
-        return nil
+        if useDefaultCache {
+            let finalTable = loaded
+            defaultCacheLock.withLock { $0.loadedTablesByCode[code] = finalTable }
+        }
+        return loaded
     }
 
     private static func fallbackSearchDirectories(filePath: StaticString = #filePath) -> [URL] {

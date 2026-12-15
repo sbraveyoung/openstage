@@ -245,6 +245,65 @@ public struct TabStackOverviewDisplaySnapshot: Identifiable, Sendable, Equatable
     }
 }
 
+/// Composite identity for one tab chip inside a specific overview pane.
+public struct TabStackOverviewPaneTabKey: Hashable, Sendable {
+    public let paneID: UUID
+    public let windowID: WindowID
+
+    public init(paneID: UUID, windowID: WindowID) {
+        self.paneID = paneID
+        self.windowID = windowID
+    }
+}
+
+/// Resolved drop target when dragging a floating window onto an upper pane tab bar in `TabStackOverview`.
+public struct TabStackOverviewDropTarget: Sendable, Equatable {
+    public let paneID: UUID
+    /// Insertion index in `0...pane.tabs.count`.
+    public let insertionIndex: Int
+    /// `true` when pointer directly hovers the pane's tab strip; `false` when hovering the pane header/body.
+    public let isDirectTabBarHit: Bool
+
+    public init(paneID: UUID, insertionIndex: Int, isDirectTabBarHit: Bool) {
+        self.paneID = paneID
+        self.insertionIndex = insertionIndex
+        self.isDirectTabBarHit = isDirectTabBarHit
+    }
+}
+
+/// Active drag session state while dragging one or more floating window cards inside `TabStackOverview`.
+public struct TabStackOverviewFloatingDragState: Sendable, Equatable {
+    public let items: [TabStackOverviewTabItem]
+    /// Pointer location in AppKit `NSWindow` coordinates (bottom-left origin).
+    public var currentWindowPoint: CGPoint
+    public var dropTarget: TabStackOverviewDropTarget?
+
+    public var item: TabStackOverviewTabItem { items[0] }
+    public var windowIDs: [WindowID] { items.map(\.windowID) }
+    public var count: Int { items.count }
+
+    public init(
+        item: TabStackOverviewTabItem,
+        currentWindowPoint: CGPoint,
+        dropTarget: TabStackOverviewDropTarget? = nil
+    ) {
+        self.items = [item]
+        self.currentWindowPoint = currentWindowPoint
+        self.dropTarget = dropTarget
+    }
+
+    public init(
+        items: [TabStackOverviewTabItem],
+        currentWindowPoint: CGPoint,
+        dropTarget: TabStackOverviewDropTarget? = nil
+    ) {
+        precondition(!items.isEmpty, "TabStackOverviewFloatingDragState requires at least one item")
+        self.items = items
+        self.currentWindowPoint = currentWindowPoint
+        self.dropTarget = dropTarget
+    }
+}
+
 /// Deterministic pure geometry, positional localization, and keyboard navigation helpers
 /// for the full-screen TabStack Overview.
 public enum TabStackOverviewGeometry: Sendable {
@@ -360,6 +419,88 @@ public enum TabStackOverviewGeometry: Sendable {
         let count = ordered.count
         let nextIdx = ((idx + delta) % count + count) % count
         return ordered[nextIdx]
+    }
+
+    public static func resolveFloatingDropTarget(
+        atWindowPoint point: CGPoint,
+        panes: [TabStackOverviewPaneItem],
+        paneCardRectsInWindow: [UUID: CGRect],
+        tabBarRectsInWindow: [UUID: CGRect],
+        tabChipRectsInWindow: [TabStackOverviewPaneTabKey: CGRect]
+    ) -> TabStackOverviewDropTarget? {
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+
+        // Pass 1: Direct hit on any pane's tab bar (expanded with ergonomic hit slop >= 54pt)
+        for pane in panes {
+            guard let barRect = tabBarRectsInWindow[pane.paneID],
+                  barRect.width > 1, barRect.height > 1 else {
+                continue
+            }
+            let hitRect: CGRect
+            switch pane.tabBarPlacement {
+            case .top, .bottom:
+                hitRect = barRect.insetBy(dx: -8, dy: -12)
+            case .left, .right:
+                hitRect = barRect.insetBy(dx: -12, dy: -8)
+            }
+            guard hitRect.contains(point) else { continue }
+
+            let insertionIndex: Int
+            if pane.tabs.isEmpty {
+                insertionIndex = 0
+            } else {
+                switch pane.tabBarPlacement {
+                case .top, .bottom:
+                    var countBefore = 0
+                    for tab in pane.tabs {
+                        let key = TabStackOverviewPaneTabKey(paneID: pane.paneID, windowID: tab.windowID)
+                        if let chipRect = tabChipRectsInWindow[key], chipRect.width > 0 {
+                            if chipRect.midX < point.x {
+                                countBefore += 1
+                            }
+                        } else {
+                            countBefore += 1
+                        }
+                    }
+                    insertionIndex = min(max(0, countBefore), pane.tabs.count)
+                case .left, .right:
+                    // AppKit NSWindow coordinates have bottom-left origin: top chips have larger midY.
+                    var countBefore = 0
+                    for tab in pane.tabs {
+                        let key = TabStackOverviewPaneTabKey(paneID: pane.paneID, windowID: tab.windowID)
+                        if let chipRect = tabChipRectsInWindow[key], chipRect.height > 0 {
+                            if chipRect.midY > point.y {
+                                countBefore += 1
+                            }
+                        } else {
+                            countBefore += 1
+                        }
+                    }
+                    insertionIndex = min(max(0, countBefore), pane.tabs.count)
+                }
+            }
+            return TabStackOverviewDropTarget(
+                paneID: pane.paneID,
+                insertionIndex: insertionIndex,
+                isDirectTabBarHit: true
+            )
+        }
+
+        // Pass 2: Forgiving fallback onto an upper pane card header/body docks at end of that pane's tab bar
+        for pane in panes {
+            guard let cardRect = paneCardRectsInWindow[pane.paneID],
+                  cardRect.width > 1, cardRect.height > 1,
+                  cardRect.contains(point) else {
+                continue
+            }
+            return TabStackOverviewDropTarget(
+                paneID: pane.paneID,
+                insertionIndex: pane.tabs.count,
+                isDirectTabBarHit: false
+            )
+        }
+
+        return nil
     }
 }
 

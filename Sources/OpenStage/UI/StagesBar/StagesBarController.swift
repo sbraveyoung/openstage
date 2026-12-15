@@ -912,6 +912,16 @@ public final class StagesBarController {
     }
 
     public func handleCursorMoved(toAppKitPoint point: CGPoint) {
+        let monitors = topologyProvider.connectedMonitors()
+        let targetMonitor = monitors.first { $0.appKitFrame.contains(point) }
+        let inHotEdge = targetMonitor.map {
+            Self.isPoint(point, inHotEdgeOf: $0.appKitFrame, configuration: configuration)
+        } ?? false
+
+        if case .hidden = visibilityState, !isDraggingWindow, !isDraggingStage, !inHotEdge {
+            return
+        }
+
         if desktopExposure.isExposureActive || (isNativeFullscreenActiveProvider?() ?? false) {
             endWindowDrag()
             endStageDrag()
@@ -939,13 +949,8 @@ public final class StagesBarController {
             }
         }
 
-        let monitors = topologyProvider.connectedMonitors()
-        let targetMonitor = monitors.first { $0.appKitFrame.contains(point) }
         let inChildWindow = activePanel?.childWindows?.contains(where: { $0.isVisible && $0.frame.contains(point) }) ?? false
         let inPanel = (activePanel?.frame.contains(point) ?? false) || inChildWindow
-        let inHotEdge = targetMonitor.map {
-            Self.isPoint(point, inHotEdgeOf: $0.appKitFrame, configuration: configuration)
-        } ?? false
 
         if inPanel || isDraggingWindow || isDraggingStage || isInlineRenameActive || hasActiveMarkedText {
             resources.setHideTask(nil)

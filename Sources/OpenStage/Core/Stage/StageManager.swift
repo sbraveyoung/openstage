@@ -373,6 +373,8 @@ public final class StageManager {
     @ObservationIgnored
     private var isReStashingLeakedWindows: Bool = false
     @ObservationIgnored
+    public var isSystemPoweringOff: Bool = false
+    @ObservationIgnored
     private var pendingSwitchFrameRestorationByWindowID: [WindowID: PendingSwitchFrameRestoration] = [:]
 
     public func hasPendingSwitchFrameRestoration(for windowID: WindowID) -> Bool {
@@ -586,7 +588,7 @@ public final class StageManager {
         eventsSubject.send(.stagesUpdated(stages))
     }
 
-    public func bootstrap() async throws {
+    public func bootstrap(clearStaleWindowMembershipsForReboot: Bool = false) async throws {
         let loadResult = try stageStore.load()
         var loadedStages = loadResult.materializedSnapshot.stages
             .sorted { $0.orderIndex < $1.orderIndex }
@@ -626,6 +628,33 @@ public final class StageManager {
 
         stages = loadedStages
         showInAllStagesWindowIDs = Set(loadResult.materializedSnapshot.showInAllStagesWindowIDs)
+        if clearStaleWindowMembershipsForReboot {
+            let timestamp = now()
+            var clearedCount = 0
+            for idx in stages.indices {
+                let staleIDs = stages[idx].windows
+                guard !staleIDs.isEmpty else { continue }
+                let sid = stages[idx].id
+                for wid in staleIDs {
+                    if stages[idx].removeWindow(wid, timestamp: timestamp) {
+                        try? stageStore.removeWindow(windowID: wid, fromStageID: sid)
+                        clearedCount += 1
+                    }
+                }
+                stages[idx].focusedWindowID = nil
+                stages[idx].focusedWindowByDisplay.removeAll()
+                stages[idx].zOrderWindowIDs.removeAll()
+                try? stageStore.updateFocusAndZOrder(
+                    stageID: sid,
+                    focusedWindowID: nil,
+                    zOrderWindowIDs: []
+                )
+            }
+            showInAllStagesWindowIDs.removeAll()
+            if clearedCount > 0 {
+                OpenStageLog.stage.info("Cleared \(clearedCount) pre-reboot WindowID membership(s) prior to launch remapping.")
+            }
+        }
         if let activeID = activeStageID {
             for monitor in activeNonMirroredMonitors() {
                 activeStageIDByDisplay[monitor.stableKey] = activeID
@@ -645,8 +674,10 @@ public final class StageManager {
                 }
             }
         }
-        seedInactiveStashedVisibilityEntries()
-        try recoverPendingStashedWindowsForActiveStage()
+        if !clearStaleWindowMembershipsForReboot {
+            seedInactiveStashedVisibilityEntries()
+            try recoverPendingStashedWindowsForActiveStage()
+        }
         try reconcileTrackedWindows(windowTracker.windows, focusedWindowID: windowTracker.focusedWindowID)
 
         isBootstrapped = true
@@ -2954,21 +2985,15 @@ public final class StageManager {
             if hasLiveWindowServerCheck,
                !selfHidingSuppressedPIDs.contains(pid),
                windowTracker.window(for: windowID)?.isMinimized != true {
-                var didFocus = false
                 try? await windowAccessibility.raiseWindow(windowID)
-                do {
-                    try await windowAccessibility.focusWindow(windowID)
-                    didFocus = true
-                } catch {
-                    didFocus = false
-                }
+                try? await windowAccessibility.focusWindow(windowID)
                 let appStillHidden = liveApp?.isHidden ?? false
                 var stillOffscreen = !isOnScreenNow()
                 if !appStillHidden && stillOffscreen {
                     try? await Task.sleep(for: .milliseconds(45))
                     stillOffscreen = !isOnScreenNow()
                 }
-                let needsReopen = appStillHidden || stillOffscreen || (wasHidden && !didFocus)
+                let needsReopen = appStillHidden || stillOffscreen
                 if needsReopen {
                     if let reopenOverride = openApplicationReopenOverride {
                         await reopenOverride(windowID, pid)
@@ -4104,7 +4129,7 @@ public final class StageManager {
     /// `liveWindowIDs` must include windows of hidden apps / other Spaces so stashed windows are never pruned.
     @discardableResult
     public func pruneWindows(notIn liveWindowIDs: Set<WindowID>) throws -> Int {
-        guard !liveWindowIDs.isEmpty else { return 0 }
+        guard !isSystemPoweringOff, !liveWindowIDs.isEmpty else { return 0 }
         let timestamp = now()
         var removed = 0
         var originCandidates: [(stageID: StageID, bundleID: String?, wasShared: Bool)] = []
@@ -4295,6 +4320,7 @@ public final class StageManager {
     }
 
     private func handleWindowClosed(_ windowID: WindowID) throws {
+        guard !isSystemPoweringOff else { return }
         let timestamp = now()
         let wasShared = showInAllStagesWindowIDs.contains(windowID)
         showInAllStagesWindowIDs.remove(windowID)
@@ -5430,7 +5456,7 @@ public final class StageManager {
                 && alpha >= 0.0
         )
         guard isOnscreen,
-              layer > 0,
+              layer >= 8,
               (alpha > 0.01 || isTransparentCaptureShield),
               bounds.width >= 16,
               bounds.height >= 16 else {

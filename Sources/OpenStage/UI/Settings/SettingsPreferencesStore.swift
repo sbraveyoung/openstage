@@ -60,6 +60,7 @@ public final class SettingsPreferencesStore {
         public var tabStackOverviewPreferThumbnails: Bool = true
         public var tabStackOverviewHotkey: ShortcutKeyCombo? = TabStackOverviewDefaults.defaultHotkey
         public var tabStackOverviewHotkeyConfigured: Bool = false
+        public var confirmCloseStageShortcut: Bool = true
 
         private enum CodingKeys: String, CodingKey {
             case menuBarIndicatorStyleRaw, stagesBarPreviewStyleRaw
@@ -72,6 +73,7 @@ public final class SettingsPreferencesStore {
             case menuBarConfiguration, aiEndpointRegionRaw
             case tabStackOverviewAutoShowOnMissionControl, tabStackOverviewPreferThumbnails
             case tabStackOverviewHotkey, tabStackOverviewHotkeyConfigured
+            case confirmCloseStageShortcut
         }
 
         private enum LegacyCodingKeys: String, CodingKey {
@@ -110,6 +112,7 @@ public final class SettingsPreferencesStore {
             } else {
                 self.tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
             }
+            self.confirmCloseStageShortcut = try c.decodeIfPresent(Bool.self, forKey: .confirmCloseStageShortcut) ?? true
         }
 
         public init() {}
@@ -454,6 +457,9 @@ public final class SettingsPreferencesStore {
     public var tabStackOverviewHotkey: ShortcutKeyCombo? {
         didSet { persist() }
     }
+    public var confirmCloseStageShortcut: Bool {
+        didSet { persist() }
+    }
 
     // MARK: - M1 TabStack & NativeStack Preferences (#1–#14)
     public var ghostFramePreviewEnabled: Bool {
@@ -724,6 +730,7 @@ public final class SettingsPreferencesStore {
         self.tabStackOverviewAutoShowOnMissionControl = ext.tabStackOverviewAutoShowOnMissionControl
         self.tabStackOverviewPreferThumbnails = ext.tabStackOverviewPreferThumbnails
         self.tabStackOverviewHotkey = ext.tabStackOverviewHotkey
+        self.confirmCloseStageShortcut = ext.confirmCloseStageShortcut
 
         let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
         if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
@@ -1040,6 +1047,7 @@ public final class SettingsPreferencesStore {
         tabStackOverviewAutoShowOnMissionControl = true
         tabStackOverviewPreferThumbnails = true
         tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
+        confirmCloseStageShortcut = true
         isApplyingBulkUpdate = false
         apply(GeneralPreferencesRecord())
     }
@@ -1076,6 +1084,7 @@ public final class SettingsPreferencesStore {
         ext.tabStackOverviewPreferThumbnails = tabStackOverviewPreferThumbnails
         ext.tabStackOverviewHotkey = tabStackOverviewHotkey
         ext.tabStackOverviewHotkeyConfigured = true
+        ext.confirmCloseStageShortcut = confirmCloseStageShortcut
         if let extData = try? JSONEncoder().encode(ext) {
             userDefaults.set(extData, forKey: Keys.extendedPreferencesData)
         }

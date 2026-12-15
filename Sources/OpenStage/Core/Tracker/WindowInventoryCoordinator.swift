@@ -3,6 +3,7 @@ import OpenStagePersistence
 import OpenStageSystem
 import CoreGraphics
 import Foundation
+import os
 
 /// Lightweight `Sendable` descriptor of a running application from `NSWorkspace`.
 public struct RunningApplicationDescriptor: Sendable, Equatable {
@@ -43,37 +44,79 @@ public protocol RunningApplicationProviding: Sendable {
 public struct LiveRunningApplicationProvider: RunningApplicationProviding, Sendable {
     public init() {}
 
+    private struct CachedStaticMetadata: Sendable {
+        let bundleIdentifier: String?
+        let localizedName: String?
+        let launchDate: Date?
+    }
+
+    private static let staticMetadataCache = OSAllocatedUnfairLock<[pid_t: CachedStaticMetadata]>(initialState: [:])
+
     public func runningApplications() -> [RunningApplicationDescriptor] {
-        NSWorkspace.shared.runningApplications.compactMap { app in
-            guard !Self.isSelfApplication(app) else { return nil }
-            return Self.describe(app)
+        let running = NSWorkspace.shared.runningApplications
+        var livePIDs = Set<pid_t>()
+        livePIDs.reserveCapacity(running.count)
+        var descriptors: [RunningApplicationDescriptor] = []
+        descriptors.reserveCapacity(running.count)
+        for app in running {
+            let pid = app.processIdentifier
+            livePIDs.insert(pid)
+            guard !Self.isSelfApplication(app) else { continue }
+            descriptors.append(Self.describe(app))
         }
+        let livePIDSet = livePIDs
+        Self.staticMetadataCache.withLock { cache in
+            cache = cache.filter { livePIDSet.contains($0.key) }
+        }
+        return descriptors
     }
 
     public func application(for pid: pid_t) -> RunningApplicationDescriptor? {
         guard let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated,
               !Self.isSelfApplication(app) else {
+            Self.staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
             return nil
         }
         return Self.describe(app)
+    }
+
+    private static func cachedMetadata(for app: NSRunningApplication) -> CachedStaticMetadata {
+        let pid = app.processIdentifier
+        if !app.isTerminated,
+           let cached = staticMetadataCache.withLock({ $0[pid] }) {
+            return cached
+        }
+        let fresh = CachedStaticMetadata(
+            bundleIdentifier: app.bundleIdentifier,
+            localizedName: app.localizedName,
+            launchDate: app.launchDate
+        )
+        if !app.isTerminated {
+            staticMetadataCache.withLock { $0[pid] = fresh }
+        } else {
+            staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
+        }
+        return fresh
     }
 
     private static func isSelfApplication(_ app: NSRunningApplication) -> Bool {
         if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
             return true
         }
-        return app.bundleIdentifier?.lowercased() == "com.openstage.macos"
+        return cachedMetadata(for: app).bundleIdentifier?.lowercased() == "com.openstage.macos"
     }
 
     private static func describe(_ app: NSRunningApplication) -> RunningApplicationDescriptor {
-        RunningApplicationDescriptor(
+        let metadata = cachedMetadata(for: app)
+        return RunningApplicationDescriptor(
             pid: app.processIdentifier,
-            bundleIdentifier: app.bundleIdentifier,
-            localizedName: app.localizedName,
+            bundleIdentifier: metadata.bundleIdentifier,
+            localizedName: metadata.localizedName,
             isRegularActivationPolicy: app.activationPolicy == .regular,
             isHidden: app.isHidden,
             isActive: app.isActive,
-            launchDate: app.launchDate
+            launchDate: metadata.launchDate
         )
     }
 }

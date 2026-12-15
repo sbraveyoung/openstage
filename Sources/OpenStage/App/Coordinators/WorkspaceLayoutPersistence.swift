@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import OpenStageCore
 import OpenStageLayout
@@ -171,6 +172,7 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
     public var showInAllStagesWindowIDs: [WindowID]
     public var recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]?
     public var recentClosedTabSlots: [PersistedRecentClosedTabSlot]?
+    public var bootSessionUUID: String?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -183,7 +185,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         savedNativeFrameEntries: [PersistedSavedNativeFramesEntry] = [],
         showInAllStagesWindowIDs: [WindowID] = [],
         recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]? = nil,
-        recentClosedTabSlots: [PersistedRecentClosedTabSlot]? = nil
+        recentClosedTabSlots: [PersistedRecentClosedTabSlot]? = nil,
+        bootSessionUUID: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -196,6 +199,7 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         self.showInAllStagesWindowIDs = showInAllStagesWindowIDs
         self.recentClosedStageOrigins = recentClosedStageOrigins
         self.recentClosedTabSlots = recentClosedTabSlots
+        self.bootSessionUUID = bootSessionUUID
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -210,6 +214,7 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         case showInAllStagesWindowIDs
         case recentClosedStageOrigins
         case recentClosedTabSlots
+        case bootSessionUUID
     }
 
     public init(from decoder: Decoder) throws {
@@ -225,10 +230,144 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         showInAllStagesWindowIDs = try container.decodeIfPresent([WindowID].self, forKey: .showInAllStagesWindowIDs) ?? []
         recentClosedStageOrigins = try container.decodeIfPresent([PersistedRecentClosedStageOrigin].self, forKey: .recentClosedStageOrigins)
         recentClosedTabSlots = try container.decodeIfPresent([PersistedRecentClosedTabSlot].self, forKey: .recentClosedTabSlots)
+        bootSessionUUID = try container.decodeIfPresent(String.self, forKey: .bootSessionUUID)
     }
 }
 
 extension AppContainer {
+    private static let preShutdownBaselineRetentionSeconds: TimeInterval = 180.0
+
+    public nonisolated static func currentSystemBootSessionUUID() -> String? {
+        var size: Int = 0
+        guard Darwin.sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0,
+              size > 1 else {
+            return nil
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard Darwin.sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
+            return nil
+        }
+        let trimmed = buffer.withUnsafeBufferPointer { ptr -> String in
+            guard let base = ptr.baseAddress else { return "" }
+            return String(cString: base).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    internal static func didSystemReboot(
+        savedBootSessionUUID: String?,
+        currentBootSessionUUID: String?
+    ) -> Bool {
+        guard let saved = savedBootSessionUUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !saved.isEmpty,
+              let current = currentBootSessionUUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !current.isEmpty else {
+            return false
+        }
+        return saved.caseInsensitiveCompare(current) != .orderedSame
+    }
+
+    internal static func isExactLiveWindowMatch(
+        record: WindowIdentityRecord,
+        liveWindow: TrackedWindow,
+        didSystemReboot: Bool
+    ) -> Bool {
+        guard !didSystemReboot, record.windowID == liveWindow.windowID else {
+            return false
+        }
+        let savedBundle = record.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let liveBundle = (liveWindow.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !savedBundle.isEmpty && !liveBundle.isEmpty && savedBundle != liveBundle {
+            return false
+        }
+        if record.pid > 0 && liveWindow.pid > 0 && record.pid != liveWindow.pid {
+            return false
+        }
+        return true
+    }
+
+    internal static func layoutRecordWindowCounts(
+        _ record: RuntimeWorkspaceLayoutRecord
+    ) -> (stageWindows: Int, tabbedWindows: Int) {
+        let stageWindows = Set(record.stageSnapshots.flatMap { $0.windowRecords.map(\.windowID) }).count
+        let tabbedWindows = record.bentoPaneEntries.reduce(0) { acc, entry in
+            if let blueprints = entry.tabBlueprints {
+                return acc + blueprints.reduce(0) { $0 + $1.slots.count }
+            }
+            return acc + entry.paneStates.reduce(0) { $0 + $1.windowIDs.count }
+        }
+        return (stageWindows, tabbedWindows)
+    }
+
+    func updatePreShutdownLayoutBaselineIfHealthy(
+        from record: RuntimeWorkspaceLayoutRecord? = nil,
+        force: Bool = false
+    ) {
+        guard !isSystemPoweringOff && !isShutDown else { return }
+        let snapshot = record ?? captureWorkspaceLayoutRecord(updateBaseline: false)
+        let counts = Self.layoutRecordWindowCounts(snapshot)
+        let nowDate = stageManager.currentTime()
+        if force || preShutdownLayoutBaseline == nil {
+            preShutdownLayoutBaseline = HealthyWorkspaceLayoutBaseline(
+                capturedAt: nowDate,
+                totalStageWindows: counts.stageWindows,
+                totalTabbedWindows: counts.tabbedWindows,
+                record: snapshot
+            )
+            return
+        }
+        guard let existing = preShutdownLayoutBaseline else { return }
+        let elapsed = max(0, nowDate.timeIntervalSince(existing.capturedAt))
+        let isSteadyOrGrowing = counts.stageWindows >= existing.totalStageWindows
+            && counts.tabbedWindows >= existing.totalTabbedWindows
+        if isSteadyOrGrowing || elapsed >= Self.preShutdownBaselineRetentionSeconds {
+            preShutdownLayoutBaseline = HealthyWorkspaceLayoutBaseline(
+                capturedAt: nowDate,
+                totalStageWindows: counts.stageWindows,
+                totalTabbedWindows: counts.tabbedWindows,
+                record: snapshot
+            )
+        }
+    }
+
+    func resolveWorkspaceLayoutRecordForShutdown() -> RuntimeWorkspaceLayoutRecord {
+        let current = captureWorkspaceLayoutRecord(updateBaseline: false)
+        let currentCounts = Self.layoutRecordWindowCounts(current)
+        if let baseline = preShutdownLayoutBaseline {
+            let elapsed = max(0, stageManager.currentTime().timeIntervalSince(baseline.capturedAt))
+            if elapsed <= Self.preShutdownBaselineRetentionSeconds,
+               (baseline.totalStageWindows > currentCounts.stageWindows
+                || baseline.totalTabbedWindows > currentCounts.tabbedWindows) {
+                var preserved = baseline.record
+                preserved.savedAt = Date()
+                preserved.bootSessionUUID = bootSessionUUIDProvider()
+                let mergedOrigins = current.recentClosedStageOrigins ?? baseline.record.recentClosedStageOrigins
+                let mergedSlots = current.recentClosedTabSlots ?? baseline.record.recentClosedTabSlots
+                preserved.recentClosedStageOrigins = mergedOrigins
+                preserved.recentClosedTabSlots = mergedSlots
+                return preserved
+            }
+        }
+        return current
+    }
+
+    public func handleSystemWillPowerOff(reason: String = "systemPowerOff") {
+        guard !isSystemPoweringOff else { return }
+        isSystemPoweringOff = true
+        stageManager.isSystemPoweringOff = true
+        workspaceLayoutSaveDebounceTask?.cancel()
+        workspaceLayoutSaveDebounceTask = nil
+        autoRetileTask?.cancel()
+        autoRetileTask = nil
+        guard isStarted && !isShutDown else { return }
+        let resolved = resolveWorkspaceLayoutRecordForShutdown()
+        let counts = Self.layoutRecordWindowCounts(resolved)
+        _ = persistWorkspaceLayoutRecordSynchronously(resolved, reason: .manual)
+        OpenStageLog.persistence.info(
+            "Froze workspace layout for system power-off (reason=\(reason), stageWindows=\(counts.stageWindows), tabbedWindows=\(counts.tabbedWindows))."
+        )
+    }
+
     private static func isUnmanageableCompactBubble(
         subrole: String?,
         bundleIdentifier: String?,
@@ -332,7 +471,7 @@ extension AppContainer {
         }
     }
 
-    public func captureWorkspaceLayoutRecord() -> RuntimeWorkspaceLayoutRecord {
+    public func captureWorkspaceLayoutRecord(updateBaseline: Bool = true) -> RuntimeWorkspaceLayoutRecord {
         pruneExpiredPendingRebootBlueprintsIfNeeded()
         let stashedIDs = stashJournal.cachedStashedWindowIDs()
         let stageSnapshots: [PersistedStageLayoutSnapshot] = stageManager.stages.map { stage in
@@ -473,7 +612,7 @@ extension AppContainer {
         let persistedOrigins = stageManager.snapshotRecentClosedOrigins()
         let persistedTabSlots = snapshotRecentClosedTabSlots()
 
-        return RuntimeWorkspaceLayoutRecord(
+        let record = RuntimeWorkspaceLayoutRecord(
             savedAt: Date(),
             activeStageID: stageManager.activeStageID,
             activeStageIDByDisplay: stageManager.activeStageIDByDisplay,
@@ -483,8 +622,13 @@ extension AppContainer {
             savedNativeFrameEntries: savedNativeEntries,
             showInAllStagesWindowIDs: Array(stageManager.showInAllStagesWindowIDs).sorted { $0.rawValue < $1.rawValue },
             recentClosedStageOrigins: persistedOrigins.isEmpty ? nil : persistedOrigins,
-            recentClosedTabSlots: persistedTabSlots.isEmpty ? nil : persistedTabSlots
+            recentClosedTabSlots: persistedTabSlots.isEmpty ? nil : persistedTabSlots,
+            bootSessionUUID: bootSessionUUIDProvider()
         )
+        if updateBaseline && !isSystemPoweringOff && !isShutDown {
+            updatePreShutdownLayoutBaselineIfHealthy(from: record)
+        }
+        return record
     }
 
     private static func workspaceLayoutSemanticDigest(for record: RuntimeWorkspaceLayoutRecord) -> Data? {
@@ -496,17 +640,12 @@ extension AppContainer {
     }
 
     @discardableResult
-    public func saveWorkspaceLayoutNow(reason: CheckpointReason = .periodic) -> Bool {
-        let record = captureWorkspaceLayoutRecord()
+    func persistWorkspaceLayoutRecordSynchronously(
+        _ record: RuntimeWorkspaceLayoutRecord,
+        reason: CheckpointReason
+    ) -> Bool {
         let digest = Self.workspaceLayoutSemanticDigest(for: record)
         let fileURL = paths.workspaceLayoutURL
-        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
-        if reason == .periodic,
-           fileExists,
-           let digest,
-           digest == lastPersistedWorkspaceLayoutDigest {
-            return true
-        }
         let file = durableFile
         var writeSucceeded = false
         workspaceSaveWriteQueue.sync {
@@ -528,8 +667,27 @@ extension AppContainer {
         return true
     }
 
+    @discardableResult
+    public func saveWorkspaceLayoutNow(reason: CheckpointReason = .periodic) -> Bool {
+        if isSystemPoweringOff {
+            let preserved = resolveWorkspaceLayoutRecordForShutdown()
+            return persistWorkspaceLayoutRecordSynchronously(preserved, reason: .manual)
+        }
+        let record = captureWorkspaceLayoutRecord()
+        let digest = Self.workspaceLayoutSemanticDigest(for: record)
+        let fileURL = paths.workspaceLayoutURL
+        let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
+        if reason == .periodic,
+           fileExists,
+           let digest,
+           digest == lastPersistedWorkspaceLayoutDigest {
+            return true
+        }
+        return persistWorkspaceLayoutRecordSynchronously(record, reason: reason)
+    }
+
     public func saveWorkspaceLayoutIfDirtyAsync(reason: CheckpointReason = .periodic) {
-        guard !isShutDown else { return }
+        guard !isShutDown, !isSystemPoweringOff else { return }
         let record = captureWorkspaceLayoutRecord()
         let digest = Self.workspaceLayoutSemanticDigest(for: record)
         let fileURL = paths.workspaceLayoutURL
@@ -556,7 +714,7 @@ extension AppContainer {
             }
             guard writeSucceeded else { return }
             Task { @MainActor [weak self] in
-                guard let self, !self.isShutDown else { return }
+                guard let self, !self.isShutDown, !self.isSystemPoweringOff else { return }
                 self.lastPersistedWorkspaceLayoutDigest = digest
                 self.workspaceLayoutDiskWriteCount &+= 1
                 _ = try? self.continuityCoordinator.captureCheckpoint(reason: reason)
@@ -570,7 +728,7 @@ extension AppContainer {
     ) {
         workspaceLayoutSaveDebounceTask?.cancel()
         workspaceLayoutSaveDebounceTask = nil
-        guard !isShutDown else { return }
+        guard !isShutDown, !isSystemPoweringOff else { return }
         if !runtimeConfiguration.orderPanelsOnScreen {
             _ = saveWorkspaceLayoutNow(reason: reason)
             return
@@ -579,7 +737,7 @@ extension AppContainer {
             if delayMilliseconds > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMilliseconds))
             }
-            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown, !self.isSystemPoweringOff else { return }
             self.workspaceLayoutSaveDebounceTask = nil
             let record = self.captureWorkspaceLayoutRecord()
             let digest = Self.workspaceLayoutSemanticDigest(for: record)
@@ -600,7 +758,7 @@ extension AppContainer {
                 }
                 if writeSucceeded {
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isShutDown else { return }
+                        guard let self, !self.isShutDown, !self.isSystemPoweringOff else { return }
                         self.lastPersistedWorkspaceLayoutDigest = digest
                         self.workspaceLayoutDiskWriteCount &+= 1
                     }
@@ -615,7 +773,11 @@ extension AppContainer {
     public func flushPendingWorkspaceLayoutSave() {
         workspaceLayoutSaveDebounceTask?.cancel()
         workspaceLayoutSaveDebounceTask = nil
-        _ = saveWorkspaceLayoutNow(reason: .manual)
+        if isSystemPoweringOff {
+            _ = persistWorkspaceLayoutRecordSynchronously(resolveWorkspaceLayoutRecordForShutdown(), reason: .manual)
+        } else {
+            _ = saveWorkspaceLayoutNow(reason: .manual)
+        }
     }
 
     public func loadWorkspaceLayoutRecord() -> RuntimeWorkspaceLayoutRecord? {
@@ -653,6 +815,10 @@ extension AppContainer {
         var remappedWindowIDs: [WindowID: WindowID] = [:]
 
         if let savedLayout {
+            let didSystemReboot = Self.didSystemReboot(
+                savedBootSessionUUID: savedLayout.bootSessionUUID,
+                currentBootSessionUUID: bootSessionUUIDProvider()
+            )
             // Re-apply saved global / per-display active Stage first when still valid.
             let validStageIDs = Set(stageManager.stages.map(\.id))
             let filteredDisplayMap = savedLayout.activeStageIDByDisplay.filter { validStageIDs.contains($0.value) }
@@ -688,7 +854,12 @@ extension AppContainer {
                     canvasBoundsOverrideByStage[snapshot.stageID] = BentoPreset.clampCanvasBounds(overrideBounds)
                 }
                 for rec in snapshot.windowRecords {
-                    if Self.isUnmanageablePersistedBubble(rec, liveWindow: liveByID[rec.windowID]) {
+                    let matchingLive = liveByID[rec.windowID].flatMap { liveWin in
+                        Self.isExactLiveWindowMatch(record: rec, liveWindow: liveWin, didSystemReboot: didSystemReboot)
+                            ? liveWin
+                            : nil
+                    }
+                    if Self.isUnmanageablePersistedBubble(rec, liveWindow: matchingLive) {
                         continue
                     }
                     var list = persistedStagesByOldID[rec.windowID] ?? []
@@ -700,11 +871,24 @@ extension AppContainer {
                 }
             }
 
-            // Ensure any live window whose exact WindowID was recorded in `savedLayout` retains all persisted Stages & per-stage frames.
+            // Ensure any live window whose exact WindowID was recorded in `savedLayout` (same boot session,
+            // matching bundle/PID) retains all persisted Stages & per-stage frames.
+            var exactMatchedOldIDs = Set<WindowID>()
             for liveWin in liveWindows {
                 guard let stageList = persistedStagesByOldID[liveWin.windowID] else { continue }
-                let validList = stageList.filter { stageManager.stage(for: $0) != nil }
+                let validList = stageList.filter { sid in
+                    guard stageManager.stage(for: sid) != nil,
+                          let savedRec = perStageSavedRecordByOldID[sid]?[liveWin.windowID] else {
+                        return false
+                    }
+                    return Self.isExactLiveWindowMatch(
+                        record: savedRec,
+                        liveWindow: liveWin,
+                        didSystemReboot: didSystemReboot
+                    )
+                }
                 guard !validList.isEmpty else { continue }
+                exactMatchedOldIDs.insert(liveWin.windowID)
                 claimedRebootLiveWindowIDs.insert(liveWin.windowID)
                 let showInAll = savedAllStagesOldIDs.contains(liveWin.windowID)
                 if showInAll || validList.count > 1 {
@@ -738,20 +922,17 @@ extension AppContainer {
 
             // Match unmatched dead old WindowIDs against live windows lacking an exact historical home,
             // reusing the matched live window across all Stages the dead WindowID belonged to.
-            let claimedLiveIDs = Set(
-                liveWindows.compactMap { win -> WindowID? in
-                    persistedStagesByOldID[win.windowID] != nil ? win.windowID : nil
-                }
-            )
-            var remainingLive = liveWindows.filter { !claimedLiveIDs.contains($0.windowID) }
+            var remainingLive = liveWindows.filter { !exactMatchedOldIDs.contains($0.windowID) }
             var matchedLiveByOldID: [WindowID: TrackedWindow] = [:]
             for snapshot in savedLayout.stageSnapshots {
                 guard stageManager.stage(for: snapshot.stageID) != nil else { continue }
-                for rec in snapshot.windowRecords where liveByID[rec.windowID] == nil {
+                for rec in snapshot.windowRecords where !exactMatchedOldIDs.contains(rec.windowID) {
                     guard !Self.isUnmanageablePersistedBubble(rec) else { continue }
                     guard matchedLiveByOldID[rec.windowID] == nil else { continue }
                     let targetBundle = rec.bundleIdentifier.lowercased()
-                    let stageStillTracksOldID = stageManager.stage(for: snapshot.stageID)?.windows.contains(rec.windowID) == true
+                    let stageStillTracksOldID = !didSystemReboot
+                        && exactMatchedOldIDs.contains(rec.windowID)
+                        && stageManager.stage(for: snapshot.stageID)?.windows.contains(rec.windowID) == true
                     let candidateIndices = remainingLive.indices.filter { idx in
                         let liveCandidate = remainingLive[idx]
                         guard (liveCandidate.bundleIdentifier?.lowercased() ?? "") == targetBundle else {
@@ -813,7 +994,7 @@ extension AppContainer {
             // reopening seconds after OpenStage starts are routed back to their exact Stage and pane (#1).
             for snapshot in savedLayout.stageSnapshots where stageManager.stage(for: snapshot.stageID) != nil {
                 let unmatchedRecords = snapshot.windowRecords.filter {
-                    liveByID[$0.windowID] == nil
+                    !exactMatchedOldIDs.contains($0.windowID)
                         && matchedLiveByOldID[$0.windowID] == nil
                         && !Self.isUnmanageablePersistedBubble($0)
                 }
@@ -841,11 +1022,23 @@ extension AppContainer {
                 guard let stage = stageManager.stage(for: entry.stageID) else { continue }
                 let stageWindows = Set(stage.windows)
                 let isStageVisible = stageManager.isStageVisibleOnAnyDisplay(entry.stageID)
+                func resolveRestoredWindowID(for oldWID: WindowID) -> (mappedID: WindowID, isLiveInStage: Bool) {
+                    if let remapped = remappedWindowIDs[oldWID] {
+                        return (remapped, liveByID[remapped] != nil && stageWindows.contains(remapped))
+                    }
+                    if exactMatchedOldIDs.contains(oldWID) {
+                        return (oldWID, liveByID[oldWID] != nil && stageWindows.contains(oldWID))
+                    }
+                    return (oldWID, false)
+                }
                 func shouldPreserveInactiveHiddenWindow(
                     mappedID: WindowID,
                     originalID: WindowID,
                     bundleID: String?
                 ) -> Bool {
+                    guard !didSystemReboot || remappedWindowIDs[originalID] != nil else {
+                        return false
+                    }
                     guard stageWindows.contains(mappedID) else {
                         return false
                     }
@@ -897,11 +1090,14 @@ extension AppContainer {
                         var restoredActiveWID: WindowID?
                         var unmatchedSlots: [PersistedPaneTabSlot] = []
                         for slot in blueprint.slots {
-                            let mapped = remappedWindowIDs[slot.windowID] ?? slot.windowID
-                            if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
+                            let resolved = resolveRestoredWindowID(for: slot.windowID)
+                            let mapped = resolved.mappedID
+                            let slotLiveWindow = remappedWindowIDs[slot.windowID].flatMap { liveByID[$0] }
+                                ?? (exactMatchedOldIDs.contains(slot.windowID) ? liveByID[slot.windowID] : nil)
+                            if Self.isUnmanageableBlueprintSlot(slot, liveWindow: slotLiveWindow) {
                                 continue
                             }
-                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let isLiveInStage = resolved.isLiveInStage
                             let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
                                 mappedID: mapped,
                                 originalID: slot.windowID,
@@ -922,8 +1118,9 @@ extension AppContainer {
                             }
                         }
                         for wid in originalIDs {
-                            let mapped = remappedWindowIDs[wid] ?? wid
-                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let resolved = resolveRestoredWindowID(for: wid)
+                            let mapped = resolved.mappedID
+                            let isLiveInStage = resolved.isLiveInStage
                             let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
                                 mappedID: mapped,
                                 originalID: wid,
@@ -948,8 +1145,9 @@ extension AppContainer {
                         var unmatchedSlots: [PersistedPaneTabSlot] = []
                         var restoredIDs: [WindowID] = []
                         for (oldIdx, wid) in originalIDs.enumerated() {
-                            let mapped = remappedWindowIDs[wid] ?? wid
-                            let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                            let resolved = resolveRestoredWindowID(for: wid)
+                            let mapped = resolved.mappedID
+                            let isLiveInStage = resolved.isLiveInStage
                             let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
                                 mappedID: mapped,
                                 originalID: wid,
@@ -994,11 +1192,14 @@ extension AppContainer {
                     var restoredActiveWID: WindowID?
                     var unmatchedSlots: [PersistedPaneTabSlot] = []
                     for slot in blueprint.slots {
-                        let mapped = remappedWindowIDs[slot.windowID] ?? slot.windowID
-                        if Self.isUnmanageableBlueprintSlot(slot, liveWindow: liveByID[mapped] ?? liveByID[slot.windowID]) {
+                        let resolved = resolveRestoredWindowID(for: slot.windowID)
+                        let mapped = resolved.mappedID
+                        let slotLiveWindow = remappedWindowIDs[slot.windowID].flatMap { liveByID[$0] }
+                            ?? (exactMatchedOldIDs.contains(slot.windowID) ? liveByID[slot.windowID] : nil)
+                        if Self.isUnmanageableBlueprintSlot(slot, liveWindow: slotLiveWindow) {
                             continue
                         }
-                        let isLiveInStage = liveByID[mapped] != nil && stageWindows.contains(mapped)
+                        let isLiveInStage = resolved.isLiveInStage
                         let preserveHidden = !isLiveInStage && shouldPreserveInactiveHiddenWindow(
                             mappedID: mapped,
                             originalID: slot.windowID,
@@ -1063,8 +1264,11 @@ extension AppContainer {
             for entry in savedLayout.savedNativeFrameEntries where stageManager.stage(for: entry.stageID) != nil {
                 var dict: [WindowID: CGRect] = [:]
                 for item in entry.frames {
-                    let mapped = remappedWindowIDs[item.windowID] ?? item.windowID
-                    dict[mapped] = item.rect.cgRect
+                    if let mapped = remappedWindowIDs[item.windowID] {
+                        dict[mapped] = item.rect.cgRect
+                    } else if exactMatchedOldIDs.contains(item.windowID) {
+                        dict[item.windowID] = item.rect.cgRect
+                    }
                 }
                 if !dict.isEmpty {
                     savedNativeFramesByStage[entry.stageID] = dict
@@ -1086,6 +1290,7 @@ extension AppContainer {
         } else if stageManager.activeStage != nil {
             refreshStagesBarThumbnailsAndState()
         }
+        updatePreShutdownLayoutBaselineIfHealthy(force: true)
     }
 
     @discardableResult

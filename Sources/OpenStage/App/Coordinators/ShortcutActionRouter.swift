@@ -37,7 +37,7 @@ extension AppContainer {
             )
         case .closeStage:
             if let targetID = focusedTargetStage()?.id ?? stageManager.activeStageID {
-                try? await stageManager.deleteStage(id: targetID)
+                _ = await deleteStageWithUndo(id: targetID, confirmIfNeeded: true)
             }
         case .renameStage:
             _ = settingsWindowController.show(panel: .stages)

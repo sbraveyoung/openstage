@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Darwin
 import OpenStageSystem
 import Foundation
@@ -105,11 +106,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !isExitingAsSecondaryInstance,
+           Self.isSystemPowerOffQuitEvent(NSAppleEventManager.shared().currentAppleEvent) {
+            container.handleSystemWillPowerOff(reason: "appleEventShouldTerminate")
+        }
+        return .terminateNow
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
         pendingActivationTask?.cancel()
         pendingActivationTask = nil
         guard !isExitingAsSecondaryInstance else { return }
+        if Self.isSystemPowerOffQuitEvent(NSAppleEventManager.shared().currentAppleEvent) {
+            container.handleSystemWillPowerOff(reason: "appleEventWillTerminate")
+        }
         container.shutdown()
+    }
+
+    internal nonisolated static func isSystemPowerOffQuitReasonCode(_ reasonCode: OSType) -> Bool {
+        switch reasonCode {
+        case OSType(kAEShutDown),
+             OSType(kAERestart),
+             OSType(kAELogOut),
+             OSType(kAEReallyLogOut),
+             OSType(kAEQuitAll):
+            return true
+        default:
+            return false
+        }
+    }
+
+    internal nonisolated static func isSystemPowerOffQuitEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let reasonDesc = event?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+            return false
+        }
+        let code = reasonDesc.enumCodeValue != 0 ? reasonDesc.enumCodeValue : reasonDesc.typeCodeValue
+        return isSystemPowerOffQuitReasonCode(code)
     }
 
     internal nonisolated static func processArguments(pid: pid_t) -> [String]? {

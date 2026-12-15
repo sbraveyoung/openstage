@@ -72,6 +72,13 @@ public final class TabStackOverviewViewModel {
     public internal(set) var keyboardFocusedWindowID: WindowID?
     public var language: AppLanguage = .system
     public internal(set) var openedByMissionControl: Bool = false
+    public internal(set) var activeFloatingDrag: TabStackOverviewFloatingDragState?
+    public internal(set) var selectedFloatingWindowIDs: Set<WindowID> = []
+    public internal(set) var rectReportGeneration: UInt64 = 0
+    @ObservationIgnored internal var lastSelectedFloatingAnchorID: WindowID?
+    @ObservationIgnored internal var paneCardRectsInWindow: [UUID: CGRect] = [:]
+    @ObservationIgnored internal var tabBarRectsInWindow: [UUID: CGRect] = [:]
+    @ObservationIgnored internal var tabChipRectsInWindow: [TabStackOverviewPaneTabKey: CGRect] = [:]
 
     public init() {}
 
@@ -97,6 +104,8 @@ public final class TabStackOverviewController {
     public var onWillShow: (@MainActor () -> Void)?
     public var onDidDismiss: (@MainActor () -> Void)?
     public var onSelectWindow: (@MainActor (_ windowID: WindowID, _ paneID: UUID, _ stageID: StageID, _ displayKey: String, _ wasMissionControl: Bool) -> Void)?
+    public var onDockFloatingWindow: (@MainActor (_ windowID: WindowID, _ targetPaneID: UUID, _ insertionIndex: Int?, _ stageID: StageID, _ displayKey: String, _ wasMissionControl: Bool) -> Void)?
+    public var onDockFloatingWindows: (@MainActor (_ windowIDs: [WindowID], _ targetPaneID: UUID, _ insertionIndex: Int?, _ stageID: StageID, _ displayKey: String, _ wasMissionControl: Bool) -> Void)?
     public var onTogglePreferThumbnails: (@MainActor (_ preferThumbnails: Bool) -> Void)?
     public var onRequestScreenRecordingPermission: (@MainActor () -> Void)?
     public var onSwitchCurrentStageToTabStack: (@MainActor () -> Void)?
@@ -108,6 +117,8 @@ public final class TabStackOverviewController {
     private let forceVisualEffectFallback: Bool
     private let resources = OverviewTeardownResources()
     private let isShowingMirror = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let isDraggingFloatingMirror = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let hasSelectedFloatingMirror = OSAllocatedUnfairLock<Bool>(initialState: false)
     private var presentationGeneration: UInt64 = 0
 
     public init(
@@ -182,6 +193,12 @@ public final class TabStackOverviewController {
         viewModel.hasScreenRecordingPermission = hasPermission
         viewModel.openedByMissionControl = openedByMissionControl
         viewModel.hoveredWindowIDByPaneID.removeAll()
+        clearFloatingDragState()
+        clearFloatingSelection()
+        viewModel.paneCardRectsInWindow.removeAll()
+        viewModel.tabBarRectsInWindow.removeAll()
+        viewModel.tabChipRectsInWindow.removeAll()
+        viewModel.rectReportGeneration &+= 1
 
         if let currentSnap = viewModel.selectedSnapshot {
             let preferredFocus = currentSnap.panes.compactMap { $0.activeWindowID ?? $0.tabs.first?.windowID }.first
@@ -203,6 +220,12 @@ public final class TabStackOverviewController {
         let activeGeneration = presentationGeneration
         viewModel.selectedDisplayKey = key
         viewModel.hoveredWindowIDByPaneID.removeAll()
+        clearFloatingDragState()
+        clearFloatingSelection()
+        viewModel.paneCardRectsInWindow.removeAll()
+        viewModel.tabBarRectsInWindow.removeAll()
+        viewModel.tabChipRectsInWindow.removeAll()
+        viewModel.rectReportGeneration &+= 1
         if let snap = viewModel.selectedSnapshot {
             viewModel.keyboardFocusedWindowID = snap.panes.compactMap { $0.activeWindowID ?? $0.tabs.first?.windowID }.first
                 ?? snap.floatingWindows.first?.windowID
@@ -244,12 +267,117 @@ public final class TabStackOverviewController {
         viewModel.snapshots = viewModel.snapshots.map { $0.updatingBadges(badgesByWindowID) }
     }
 
+    public func refreshSnapshots(
+        _ snapshots: [TabStackOverviewDisplaySnapshot],
+        focusWindowID: WindowID? = nil
+    ) {
+        guard isShowing else { return }
+        guard !snapshots.isEmpty else {
+            dismiss()
+            return
+        }
+        presentationGeneration &+= 1
+        let activeGeneration = presentationGeneration
+
+        let resolvedDisplayKey: String = {
+            if let existing = viewModel.selectedDisplayKey,
+               snapshots.contains(where: { $0.displayKey == existing }) {
+                return existing
+            }
+            return snapshots.first(where: { $0.isTabbedMode && $0.totalWindowCount > 0 })?.displayKey
+                ?? snapshots[0].displayKey
+        }()
+        let displayChanged = (viewModel.selectedDisplayKey != resolvedDisplayKey)
+        viewModel.snapshots = snapshots
+        viewModel.selectedDisplayKey = resolvedDisplayKey
+        viewModel.hoveredWindowIDByPaneID.removeAll()
+
+        if let currentSnap = viewModel.selectedSnapshot {
+            let validPaneIDs = Set(currentSnap.panes.map(\.paneID))
+            let validChipKeys = Set(
+                currentSnap.panes.flatMap { pane in
+                    pane.tabs.map { TabStackOverviewPaneTabKey(paneID: pane.paneID, windowID: $0.windowID) }
+                }
+            )
+            if displayChanged {
+                viewModel.paneCardRectsInWindow.removeAll()
+                viewModel.tabBarRectsInWindow.removeAll()
+                viewModel.tabChipRectsInWindow.removeAll()
+            } else {
+                viewModel.paneCardRectsInWindow = viewModel.paneCardRectsInWindow.filter { validPaneIDs.contains($0.key) }
+                viewModel.tabBarRectsInWindow = viewModel.tabBarRectsInWindow.filter { validPaneIDs.contains($0.key) }
+                viewModel.tabChipRectsInWindow = viewModel.tabChipRectsInWindow.filter { validChipKeys.contains($0.key) }
+            }
+
+            let validFloatingIDs = Set(currentSnap.floatingWindows.map(\.windowID))
+            if !viewModel.selectedFloatingWindowIDs.isEmpty {
+                viewModel.selectedFloatingWindowIDs = viewModel.selectedFloatingWindowIDs.intersection(validFloatingIDs)
+                if let anchor = viewModel.lastSelectedFloatingAnchorID, !validFloatingIDs.contains(anchor) {
+                    viewModel.lastSelectedFloatingAnchorID = nil
+                }
+                syncHasSelectedFloatingMirror()
+            }
+
+            // Preserve an active drag if the user already started dragging the next floating window
+            // while an earlier dock's async ownership transfer completed.
+            if var activeDrag = viewModel.activeFloatingDrag {
+                let remainingDragItems = activeDrag.items.filter { validFloatingIDs.contains($0.windowID) }
+                if remainingDragItems.isEmpty || displayChanged {
+                    clearFloatingDragState()
+                } else if remainingDragItems.count != activeDrag.items.count {
+                    activeDrag = TabStackOverviewFloatingDragState(
+                        items: remainingDragItems,
+                        currentWindowPoint: activeDrag.currentWindowPoint,
+                        dropTarget: activeDrag.dropTarget
+                    )
+                    viewModel.activeFloatingDrag = activeDrag
+                }
+            }
+
+            if let focusWindowID,
+               let owningPane = currentSnap.panes.first(where: { $0.tabs.contains(where: { $0.windowID == focusWindowID }) }) {
+                viewModel.keyboardFocusedWindowID = focusWindowID
+                viewModel.hoveredWindowIDByPaneID[owningPane.paneID] = focusWindowID
+            } else if let focusWindowID,
+                      currentSnap.floatingWindows.contains(where: { $0.windowID == focusWindowID }) {
+                viewModel.keyboardFocusedWindowID = focusWindowID
+                viewModel.hoveredWindowIDByPaneID[TabStackOverviewDefaults.floatingPaneID] = focusWindowID
+            } else {
+                viewModel.keyboardFocusedWindowID = currentSnap.panes.compactMap { $0.activeWindowID ?? $0.tabs.first?.windowID }.first
+                    ?? currentSnap.floatingWindows.first?.windowID
+            }
+            viewModel.rectReportGeneration &+= 1
+            seedThumbnailsFromMemoryCache(for: currentSnap)
+            loadThumbnailsAsync(
+                for: currentSnap,
+                generation: activeGeneration,
+                hasPermission: viewModel.hasScreenRecordingPermission
+            )
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.refreshLiveWindowRectsFromPanel()
+                }
+            }
+        } else {
+            clearFloatingDragState()
+            clearFloatingSelection()
+            viewModel.paneCardRectsInWindow.removeAll()
+            viewModel.tabBarRectsInWindow.removeAll()
+            viewModel.tabChipRectsInWindow.removeAll()
+        }
+    }
+
     public func dismiss() {
         let wasActive = isShowing || activePanel != nil
         presentationGeneration &+= 1
         isShowing = false
         openedByMissionControl = false
         isShowingMirror.withLock { $0 = false }
+        clearFloatingDragState()
+        clearFloatingSelection()
+        viewModel.paneCardRectsInWindow.removeAll()
+        viewModel.tabBarRectsInWindow.removeAll()
+        viewModel.tabChipRectsInWindow.removeAll()
         resources.setThumbnailTask(nil)
         resources.setLocalMonitor(nil)
 
@@ -282,6 +410,22 @@ public final class TabStackOverviewController {
 
         switch snapshot.keyCode {
         case 53: // Esc
+            if isDraggingFloatingMirror.withLock({ $0 }) {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.cancelFloatingDrag()
+                    }
+                }
+                return .consume
+            }
+            if hasSelectedFloatingMirror.withLock({ $0 }) {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.clearFloatingSelection()
+                    }
+                }
+                return .consume
+            }
             isShowingMirror.withLock { $0 = false }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
@@ -375,11 +519,204 @@ public final class TabStackOverviewController {
     }
 
     internal func activateTab(_ windowID: WindowID, inPane paneID: UUID, snapshot: TabStackOverviewDisplaySnapshot) {
+        clearFloatingDragState()
+        clearFloatingSelection()
         let wasMC = openedByMissionControl
         if let onSelectWindow {
             onSelectWindow(windowID, paneID, snapshot.stageID, snapshot.displayKey, wasMC)
         } else {
             dismiss()
+        }
+    }
+
+    internal func toggleFloatingSelection(_ windowID: WindowID, extendRange: Bool = false) {
+        guard isShowing, let snapshot = viewModel.selectedSnapshot, !snapshot.panes.isEmpty else {
+            return
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let dockableFloats = snapshot.floatingWindows.filter { $0.pid != selfPID }
+        guard let targetIdx = dockableFloats.firstIndex(where: { $0.windowID == windowID }) else {
+            return
+        }
+        if extendRange,
+           let anchorID = viewModel.lastSelectedFloatingAnchorID,
+           let anchorIdx = dockableFloats.firstIndex(where: { $0.windowID == anchorID }) {
+            let range = min(anchorIdx, targetIdx)...max(anchorIdx, targetIdx)
+            for idx in range {
+                viewModel.selectedFloatingWindowIDs.insert(dockableFloats[idx].windowID)
+            }
+        } else {
+            if viewModel.selectedFloatingWindowIDs.contains(windowID) {
+                viewModel.selectedFloatingWindowIDs.remove(windowID)
+            } else {
+                viewModel.selectedFloatingWindowIDs.insert(windowID)
+            }
+            viewModel.lastSelectedFloatingAnchorID = windowID
+        }
+        syncHasSelectedFloatingMirror()
+    }
+
+    internal func selectAllDockableFloatingWindows() {
+        guard isShowing, let snapshot = viewModel.selectedSnapshot, !snapshot.panes.isEmpty else {
+            return
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let dockableIDs = snapshot.floatingWindows.filter { $0.pid != selfPID }.map(\.windowID)
+        viewModel.selectedFloatingWindowIDs = Set(dockableIDs)
+        viewModel.lastSelectedFloatingAnchorID = dockableIDs.last
+        syncHasSelectedFloatingMirror()
+    }
+
+    internal func clearFloatingSelection() {
+        viewModel.selectedFloatingWindowIDs.removeAll()
+        viewModel.lastSelectedFloatingAnchorID = nil
+        syncHasSelectedFloatingMirror()
+    }
+
+    private func syncHasSelectedFloatingMirror() {
+        let hasSelection = !viewModel.selectedFloatingWindowIDs.isEmpty
+        hasSelectedFloatingMirror.withLock { $0 = hasSelection }
+    }
+
+    internal func refreshLiveWindowRectsFromPanel() {
+        guard isShowing, let root = activePanel?.contentView else { return }
+        root.layoutSubtreeIfNeeded()
+        Self.forceReportAllRectReaders(in: root)
+    }
+
+    private static func forceReportAllRectReaders(in view: NSView) {
+        if let reporter = view as? OverviewWindowRectReporterNSView {
+            reporter.forceReportCurrentRect()
+        }
+        for subview in view.subviews {
+            forceReportAllRectReaders(in: subview)
+        }
+    }
+
+    internal func beginFloatingDrag(item: TabStackOverviewTabItem, atWindowPoint windowPoint: CGPoint) {
+        guard isShowing, let snapshot = viewModel.selectedSnapshot, !snapshot.panes.isEmpty else {
+            return
+        }
+        refreshLiveWindowRectsFromPanel()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let draggedItems: [TabStackOverviewTabItem] = {
+            if viewModel.selectedFloatingWindowIDs.contains(item.windowID) {
+                let selectedOrdered = snapshot.floatingWindows.filter {
+                    $0.pid != selfPID && viewModel.selectedFloatingWindowIDs.contains($0.windowID)
+                }
+                if !selectedOrdered.isEmpty {
+                    return selectedOrdered
+                }
+            }
+            return [item]
+        }()
+        let target = TabStackOverviewGeometry.resolveFloatingDropTarget(
+            atWindowPoint: windowPoint,
+            panes: snapshot.panes,
+            paneCardRectsInWindow: viewModel.paneCardRectsInWindow,
+            tabBarRectsInWindow: viewModel.tabBarRectsInWindow,
+            tabChipRectsInWindow: viewModel.tabChipRectsInWindow
+        )
+        viewModel.activeFloatingDrag = TabStackOverviewFloatingDragState(
+            items: draggedItems,
+            currentWindowPoint: windowPoint,
+            dropTarget: target
+        )
+        isDraggingFloatingMirror.withLock { $0 = true }
+    }
+
+    internal func updateFloatingDrag(toWindowPoint windowPoint: CGPoint) {
+        guard isShowing,
+              var drag = viewModel.activeFloatingDrag,
+              let snapshot = viewModel.selectedSnapshot else {
+            return
+        }
+        if viewModel.paneCardRectsInWindow.isEmpty && viewModel.tabBarRectsInWindow.isEmpty {
+            refreshLiveWindowRectsFromPanel()
+        }
+        drag.currentWindowPoint = windowPoint
+        drag.dropTarget = TabStackOverviewGeometry.resolveFloatingDropTarget(
+            atWindowPoint: windowPoint,
+            panes: snapshot.panes,
+            paneCardRectsInWindow: viewModel.paneCardRectsInWindow,
+            tabBarRectsInWindow: viewModel.tabBarRectsInWindow,
+            tabChipRectsInWindow: viewModel.tabChipRectsInWindow
+        )
+        viewModel.activeFloatingDrag = drag
+    }
+
+    internal func endFloatingDrag(atWindowPoint windowPoint: CGPoint) {
+        guard let drag = viewModel.activeFloatingDrag else {
+            isDraggingFloatingMirror.withLock { $0 = false }
+            return
+        }
+        if viewModel.paneCardRectsInWindow.isEmpty && viewModel.tabBarRectsInWindow.isEmpty {
+            refreshLiveWindowRectsFromPanel()
+        }
+        let snapshot = viewModel.selectedSnapshot
+        let resolvedTarget = snapshot.flatMap { snap in
+            TabStackOverviewGeometry.resolveFloatingDropTarget(
+                atWindowPoint: windowPoint,
+                panes: snap.panes,
+                paneCardRectsInWindow: viewModel.paneCardRectsInWindow,
+                tabBarRectsInWindow: viewModel.tabBarRectsInWindow,
+                tabChipRectsInWindow: viewModel.tabChipRectsInWindow
+            )
+        } ?? drag.dropTarget
+        clearFloatingDragState()
+
+        guard isShowing, let snapshot, let target = resolvedTarget else {
+            return
+        }
+        dockFloatingWindows(
+            drag.windowIDs,
+            intoPane: target.paneID,
+            atIndex: target.insertionIndex,
+            snapshot: snapshot
+        )
+    }
+
+    internal func cancelFloatingDrag() {
+        clearFloatingDragState()
+    }
+
+    private func clearFloatingDragState() {
+        viewModel.activeFloatingDrag = nil
+        isDraggingFloatingMirror.withLock { $0 = false }
+    }
+
+    internal func dockFloatingWindow(
+        _ windowID: WindowID,
+        intoPane targetPaneID: UUID,
+        atIndex insertionIndex: Int?,
+        snapshot: TabStackOverviewDisplaySnapshot
+    ) {
+        dockFloatingWindows([windowID], intoPane: targetPaneID, atIndex: insertionIndex, snapshot: snapshot)
+    }
+
+    internal func dockFloatingWindows(
+        _ windowIDs: [WindowID],
+        intoPane targetPaneID: UUID,
+        atIndex insertionIndex: Int?,
+        snapshot: TabStackOverviewDisplaySnapshot
+    ) {
+        guard !windowIDs.isEmpty else { return }
+        clearFloatingDragState()
+        for wid in windowIDs {
+            viewModel.selectedFloatingWindowIDs.remove(wid)
+        }
+        if let anchor = viewModel.lastSelectedFloatingAnchorID, windowIDs.contains(anchor) {
+            viewModel.lastSelectedFloatingAnchorID = nil
+        }
+        syncHasSelectedFloatingMirror()
+        let wasMC = openedByMissionControl
+        if let onDockFloatingWindows {
+            onDockFloatingWindows(windowIDs, targetPaneID, insertionIndex, snapshot.stageID, snapshot.displayKey, wasMC)
+        } else if let onDockFloatingWindow {
+            for (offset, wid) in windowIDs.enumerated() {
+                let targetIndex = insertionIndex.map { $0 + offset }
+                onDockFloatingWindow(wid, targetPaneID, targetIndex, snapshot.stageID, snapshot.displayKey, wasMC)
+            }
         }
     }
 
@@ -525,6 +862,30 @@ public final class TabStackOverviewController {
             onHoverTab: { [weak self] windowID, paneID in
                 self?.setHoveredWindow(windowID, inPane: paneID)
             },
+            onBeginFloatingDrag: { [weak self] item, point in
+                self?.beginFloatingDrag(item: item, atWindowPoint: point)
+            },
+            onUpdateFloatingDrag: { [weak self] point in
+                self?.updateFloatingDrag(toWindowPoint: point)
+            },
+            onEndFloatingDrag: { [weak self] point in
+                self?.endFloatingDrag(atWindowPoint: point)
+            },
+            onCancelFloatingDrag: { [weak self] in
+                self?.cancelFloatingDrag()
+            },
+            onDockFloatingToPane: { [weak self] windowIDs, paneID, snap in
+                self?.dockFloatingWindows(windowIDs, intoPane: paneID, atIndex: nil, snapshot: snap)
+            },
+            onToggleFloatingSelection: { [weak self] windowID, extendRange in
+                self?.toggleFloatingSelection(windowID, extendRange: extendRange)
+            },
+            onSelectAllFloating: { [weak self] in
+                self?.selectAllDockableFloatingWindows()
+            },
+            onClearFloatingSelection: { [weak self] in
+                self?.clearFloatingSelection()
+            },
             onSelectDisplay: { [weak self] displayKey in
                 self?.selectDisplay(key: displayKey)
             },
@@ -557,7 +918,13 @@ public final class TabStackOverviewController {
             guard let self, self.isShowing else { return event }
             switch event.keyCode {
             case 53:
-                self.requestDismiss(exitMissionControlIfNeeded: self.openedByMissionControl)
+                if self.viewModel.activeFloatingDrag != nil {
+                    self.cancelFloatingDrag()
+                } else if !self.viewModel.selectedFloatingWindowIDs.isEmpty {
+                    self.clearFloatingSelection()
+                } else {
+                    self.requestDismiss(exitMissionControlIfNeeded: self.openedByMissionControl)
+                }
                 return nil
             case 36, 76:
                 self.activateFocusedTab()
@@ -586,6 +953,14 @@ private struct TabStackOverviewView: View {
     @Bindable var viewModel: TabStackOverviewViewModel
     let onSelectTab: (WindowID, UUID, TabStackOverviewDisplaySnapshot) -> Void
     let onHoverTab: (WindowID?, UUID) -> Void
+    let onBeginFloatingDrag: (TabStackOverviewTabItem, CGPoint) -> Void
+    let onUpdateFloatingDrag: (CGPoint) -> Void
+    let onEndFloatingDrag: (CGPoint) -> Void
+    let onCancelFloatingDrag: () -> Void
+    let onDockFloatingToPane: ([WindowID], UUID, TabStackOverviewDisplaySnapshot) -> Void
+    let onToggleFloatingSelection: (WindowID, Bool) -> Void
+    let onSelectAllFloating: () -> Void
+    let onClearFloatingSelection: () -> Void
     let onSelectDisplay: (String) -> Void
     let onTogglePreferThumbnails: (Bool) -> Void
     let onRequestScreenRecording: () -> Void
@@ -601,36 +976,52 @@ private struct TabStackOverviewView: View {
 
     var body: some View {
         let snapshot = viewModel.selectedSnapshot
-        ZStack {
-            ObsidianTheme.panelBackground(for: colorScheme, opacity: colorScheme == .dark ? 0.86 : 0.88)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    onDismiss()
-                }
-
-            VStack(spacing: 14) {
-                topBar(snapshot: snapshot)
-
-                if let snapshot, snapshot.isTabbedMode, snapshot.totalWindowCount > 0 {
-                    let hasPaneTabs = snapshot.panes.contains { !$0.tabs.isEmpty }
-                    if !snapshot.panes.isEmpty && (hasPaneTabs || snapshot.floatingWindows.isEmpty) {
-                        proportionalPaneCanvas(snapshot: snapshot)
+        GeometryReader { rootProxy in
+            ZStack {
+                ObsidianTheme.panelBackground(for: colorScheme, opacity: colorScheme == .dark ? 0.86 : 0.88)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        if viewModel.activeFloatingDrag != nil {
+                            onCancelFloatingDrag()
+                        } else if !viewModel.selectedFloatingWindowIDs.isEmpty {
+                            onClearFloatingSelection()
+                        } else {
+                            onDismiss()
+                        }
                     }
-                    if !snapshot.floatingWindows.isEmpty {
-                        floatingWindowsTray(
-                            snapshot: snapshot,
-                            expanded: !hasPaneTabs
-                        )
-                    }
-                } else {
-                    emptyStateCard(snapshot: snapshot)
-                }
 
-                footerHintsBar
+                VStack(spacing: 14) {
+                    topBar(snapshot: snapshot)
+
+                    if let snapshot, snapshot.isTabbedMode, snapshot.totalWindowCount > 0 {
+                        if !snapshot.panes.isEmpty {
+                            proportionalPaneCanvas(snapshot: snapshot)
+                        }
+                        if !snapshot.floatingWindows.isEmpty {
+                            floatingWindowsTray(
+                                snapshot: snapshot,
+                                expanded: snapshot.panes.isEmpty
+                            )
+                        }
+                    } else {
+                        emptyStateCard(snapshot: snapshot)
+                    }
+
+                    footerHintsBar(snapshot: snapshot)
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 28)
+                .padding(.bottom, 22)
+
+                if let drag = viewModel.activeFloatingDrag {
+                    floatingDragGhostOverlay(
+                        drag: drag,
+                        snapshot: snapshot,
+                        rootSize: rootProxy.size
+                    )
+                }
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 28)
-            .padding(.bottom, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -814,12 +1205,23 @@ private struct TabStackOverviewView: View {
                     let centerX = rect.minX * width + (rect.width * width) / 2.0
                     let centerY = rect.minY * height + (rect.height * height) / 2.0
 
+                    let activeDropTarget: TabStackOverviewDropTarget? = {
+                        guard let target = viewModel.activeFloatingDrag?.dropTarget,
+                              target.paneID == pane.paneID else {
+                            return nil
+                        }
+                        return target
+                    }()
+
                     OverviewPaneCardView(
                         pane: pane,
                         snapshot: snapshot,
                         cardWidth: cardW,
                         hoveredWindowID: viewModel.hoveredWindowIDByPaneID[pane.paneID],
                         keyboardFocusedWindowID: viewModel.keyboardFocusedWindowID,
+                        activeDropTarget: activeDropTarget,
+                        draggedFloatingItems: viewModel.activeFloatingDrag?.items ?? [],
+                        rectReportGeneration: viewModel.rectReportGeneration,
                         preferThumbnails: viewModel.preferThumbnails,
                         thumbnails: viewModel.thumbnails,
                         language: language,
@@ -829,6 +1231,28 @@ private struct TabStackOverviewView: View {
                         },
                         onHoverTab: { wid in
                             onHoverTab(wid, pane.paneID)
+                        },
+                        onReportCardRect: { rect in
+                            if let rect {
+                                viewModel.paneCardRectsInWindow[pane.paneID] = rect
+                            } else {
+                                viewModel.paneCardRectsInWindow.removeValue(forKey: pane.paneID)
+                            }
+                        },
+                        onReportTabBarRect: { rect in
+                            if let rect {
+                                viewModel.tabBarRectsInWindow[pane.paneID] = rect
+                            } else {
+                                viewModel.tabBarRectsInWindow.removeValue(forKey: pane.paneID)
+                            }
+                        },
+                        onReportTabChipRect: { wid, rect in
+                            let key = TabStackOverviewPaneTabKey(paneID: pane.paneID, windowID: wid)
+                            if let rect {
+                                viewModel.tabChipRectsInWindow[key] = rect
+                            } else {
+                                viewModel.tabChipRectsInWindow.removeValue(forKey: key)
+                            }
                         }
                     )
                     .frame(width: cardW, height: cardH)
@@ -850,6 +1274,11 @@ private struct TabStackOverviewView: View {
             || snapshot.floatingWindows.contains(where: { $0.windowID == viewModel.keyboardFocusedWindowID })
         let cardWidth: CGFloat = expanded ? 280 : 216
         let cardHeight: CGFloat = expanded ? 186 : 124
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let dockableFloatingIDs = snapshot.floatingWindows.filter { $0.pid != selfPID }.map(\.windowID)
+        let selectedCount = viewModel.selectedFloatingWindowIDs.intersection(Set(dockableFloatingIDs)).count
+        let canBatchSelect = !snapshot.panes.isEmpty && dockableFloatingIDs.count >= 2
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -869,15 +1298,90 @@ private struct TabStackOverviewView: View {
                 )
 
                 Spacer(minLength: 4)
+
+                if canBatchSelect {
+                    if selectedCount < dockableFloatingIDs.count {
+                        Button {
+                            onSelectAllFloating()
+                        } label: {
+                            Text(L10n.string("tabstack.overview.floating.select_all", language: language, fallback: "Select All"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(accent.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(accent.opacity(0.45), lineWidth: ObsidianTheme.borderWidth)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .overlay {
+                            OverviewFirstMouseClickOverlay(
+                                onClick: { onSelectAllFloating() },
+                                onHover: { _ in }
+                            )
+                        }
+                        .accessibilityLabel(L10n.string("tabstack.overview.floating.select_all", language: language, fallback: "Select All"))
+                    }
+
+                    if selectedCount > 0 {
+                        let clearTitle = String(
+                            format: L10n.string("tabstack.overview.floating.clear_selection_format", language: language, fallback: "Clear (%d)"),
+                            selectedCount
+                        )
+                        Button {
+                            onClearFloatingSelection()
+                        } label: {
+                            Text(clearTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .overlay {
+                            OverviewFirstMouseClickOverlay(
+                                onClick: { onClearFloatingSelection() },
+                                onHover: { _ in }
+                            )
+                        }
+                        .accessibilityLabel(clearTitle)
+                    }
+                }
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(snapshot.floatingWindows) { item in
-                        let isHighlighted = (hoveredFloatingID == item.windowID)
+                        let isSelectedForBatch = viewModel.selectedFloatingWindowIDs.contains(item.windowID)
+                        let isHighlighted = isSelectedForBatch
+                            || (hoveredFloatingID == item.windowID)
                             || (viewModel.keyboardFocusedWindowID == item.windowID)
-                        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+                        let isBeingDragged = (viewModel.activeFloatingDrag?.windowIDs.contains(item.windowID) == true)
+                        let isDockableToTabBar = !snapshot.panes.isEmpty && item.pid != selfPID
                         let displayLabel = TabStackOverviewController.floatingCardDisplayLabel(for: item)
+                        let batchDockIDs: [WindowID] = {
+                            if isSelectedForBatch && selectedCount > 1 {
+                                return snapshot.floatingWindows
+                                    .filter { $0.pid != selfPID && viewModel.selectedFloatingWindowIDs.contains($0.windowID) }
+                                    .map(\.windowID)
+                            }
+                            return [item.windowID]
+                        }()
                         Button {
                             onSelectTab(item.windowID, floatingPaneID, snapshot)
                         } label: {
@@ -887,10 +1391,12 @@ private struct TabStackOverviewView: View {
                                     .overlay(
                                         RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
                                             .strokeBorder(
-                                                isHighlighted
+                                                (isHighlighted || isBeingDragged)
                                                     ? accent.opacity(0.9)
                                                     : ObsidianTheme.border(for: colorScheme),
-                                                lineWidth: isHighlighted ? ObsidianTheme.activeBorderWidth : ObsidianTheme.borderWidth
+                                                style: isBeingDragged
+                                                    ? StrokeStyle(lineWidth: ObsidianTheme.activeBorderWidth, dash: [5, 3])
+                                                    : StrokeStyle(lineWidth: isHighlighted ? ObsidianTheme.activeBorderWidth : ObsidianTheme.borderWidth)
                                             )
                                     )
 
@@ -913,9 +1419,13 @@ private struct TabStackOverviewView: View {
                                         )
                                         Text(
                                             L10n.string(
-                                                item.isHidden ? "tabstack.overview.card.hidden_hint" : "tabstack.overview.floating.hint",
+                                                item.isHidden
+                                                    ? "tabstack.overview.card.hidden_hint"
+                                                    : (isDockableToTabBar ? "tabstack.overview.floating.drag_hint" : "tabstack.overview.floating.hint"),
                                                 language: language,
-                                                fallback: item.isHidden ? "Hidden" : "Floating · Click to focus"
+                                                fallback: item.isHidden
+                                                    ? "Hidden"
+                                                    : (isDockableToTabBar ? "Floating · Click to focus, drag to tab bar" : "Floating · Click to focus")
                                             )
                                         )
                                         .font(.caption2)
@@ -955,14 +1465,37 @@ private struct TabStackOverviewView: View {
                                 )
                                 .padding(6)
                             }
+                            .overlay(alignment: .topTrailing) {
+                                if isDockableToTabBar {
+                                    Image(systemName: isSelectedForBatch ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(
+                                            isSelectedForBatch
+                                                ? accent
+                                                : ObsidianTheme.secondaryText(for: colorScheme).opacity(isHighlighted ? 0.92 : 0.62)
+                                        )
+                                        .padding(4)
+                                        .background(
+                                            Circle()
+                                                .fill(ObsidianTheme.panelBackground(for: colorScheme, opacity: isSelectedForBatch ? 0.92 : 0.72))
+                                        )
+                                        .padding(6)
+                                        .allowsHitTesting(false)
+                                }
+                            }
                             .frame(width: cardWidth, height: cardHeight)
+                            .opacity(isBeingDragged ? 0.42 : 1.0)
                             .contentShape(RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .overlay {
                             OverviewFirstMouseClickOverlay(
                                 onClick: {
-                                    onSelectTab(item.windowID, floatingPaneID, snapshot)
+                                    if isDockableToTabBar && !viewModel.selectedFloatingWindowIDs.isEmpty {
+                                        onToggleFloatingSelection(item.windowID, false)
+                                    } else {
+                                        onSelectTab(item.windowID, floatingPaneID, snapshot)
+                                    }
                                 },
                                 onHover: { hovering in
                                     if hovering {
@@ -970,8 +1503,75 @@ private struct TabStackOverviewView: View {
                                     } else if hoveredFloatingID == item.windowID {
                                         onHoverTab(nil, floatingPaneID)
                                     }
-                                }
+                                },
+                                onToggleSelection: isDockableToTabBar ? { extendRange in
+                                    onToggleFloatingSelection(item.windowID, extendRange)
+                                } : nil,
+                                topTrailingToggleHitSize: isDockableToTabBar ? CGSize(width: 40, height: 40) : .zero,
+                                onDragBegan: isDockableToTabBar ? { point in
+                                    onBeginFloatingDrag(item, point)
+                                } : nil,
+                                onDragMoved: isDockableToTabBar ? { point in
+                                    onUpdateFloatingDrag(point)
+                                } : nil,
+                                onDragEnded: isDockableToTabBar ? { point in
+                                    onEndFloatingDrag(point)
+                                } : nil,
+                                onDragCancelled: isDockableToTabBar ? {
+                                    onCancelFloatingDrag()
+                                } : nil
                             )
+                        }
+                        .contextMenu {
+                            if isDockableToTabBar {
+                                if snapshot.panes.count == 1, let onlyPane = snapshot.panes.first {
+                                    Button {
+                                        onDockFloatingToPane(batchDockIDs, onlyPane.paneID, snapshot)
+                                    } label: {
+                                        let labelText = batchDockIDs.count > 1
+                                            ? String(
+                                                format: L10n.string(
+                                                    "tabstack.overview.floating.dock_multi_single_format",
+                                                    language: language,
+                                                    fallback: "Move %d Selected Windows to Tab Bar"
+                                                ),
+                                                batchDockIDs.count
+                                            )
+                                            : L10n.string(
+                                                "tabstack.overview.floating.dock_single",
+                                                language: language,
+                                                fallback: "Move to Tab Bar"
+                                            )
+                                        Label(labelText, systemImage: "arrow.up.to.line.compact")
+                                    }
+                                } else {
+                                    ForEach(snapshot.panes) { targetPane in
+                                        Button {
+                                            onDockFloatingToPane(batchDockIDs, targetPane.paneID, snapshot)
+                                        } label: {
+                                            let labelText = batchDockIDs.count > 1
+                                                ? String(
+                                                    format: L10n.string(
+                                                        "tabstack.overview.floating.dock_multi_pane_format",
+                                                        language: language,
+                                                        fallback: "Move %d Selected Windows to %@ Tab Bar"
+                                                    ),
+                                                    batchDockIDs.count,
+                                                    targetPane.title
+                                                )
+                                                : String(
+                                                    format: L10n.string(
+                                                        "tabstack.overview.floating.dock_pane_format",
+                                                        language: language,
+                                                        fallback: "Move to %@ Tab Bar"
+                                                    ),
+                                                    targetPane.title
+                                                )
+                                            Label(labelText, systemImage: "arrow.up.to.line.compact")
+                                        }
+                                    }
+                                }
+                            }
                         }
                         .accessibilityLabel(displayLabel)
                     }
@@ -1053,7 +1653,133 @@ private struct TabStackOverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var footerHintsBar: some View {
+    @ViewBuilder
+    private func floatingDragGhostOverlay(
+        drag: TabStackOverviewFloatingDragState,
+        snapshot: TabStackOverviewDisplaySnapshot?,
+        rootSize: CGSize
+    ) -> some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let displayLabel = TabStackOverviewController.floatingCardDisplayLabel(for: drag.item)
+        let targetPaneTitle = drag.dropTarget.flatMap { target in
+            snapshot?.panes.first(where: { $0.paneID == target.paneID })?.title
+        }
+        let statusText: String = {
+            if let targetPaneTitle {
+                if drag.count > 1 {
+                    return String(
+                        format: L10n.string(
+                            "tabstack.overview.drag.drop_multi_to_pane_format",
+                            language: language,
+                            fallback: "Drop %d windows into %@ Tab Bar"
+                        ),
+                        drag.count,
+                        targetPaneTitle
+                    )
+                }
+                return String(
+                    format: L10n.string(
+                        "tabstack.overview.drag.drop_to_pane_format",
+                        language: language,
+                        fallback: "Drop into %@ Tab Bar"
+                    ),
+                    targetPaneTitle
+                )
+            }
+            if drag.count > 1 {
+                return String(
+                    format: L10n.string(
+                        "tabstack.overview.drag.move_up_multi_format",
+                        language: language,
+                        fallback: "Drag %d windows up to a pane tab bar"
+                    ),
+                    drag.count
+                )
+            }
+            return L10n.string(
+                "tabstack.overview.drag.move_up_hint",
+                language: language,
+                fallback: "Drag up to a pane tab bar"
+            )
+        }()
+        let isTargeting = (drag.dropTarget != nil)
+        let ghostX = min(max(108, drag.currentWindowPoint.x), max(108, rootSize.width - 108))
+        let ghostY = min(max(48, rootSize.height - drag.currentWindowPoint.y), max(48, rootSize.height - 48))
+
+        ZStack {
+            if drag.count > 1 {
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                    .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .strokeBorder(ObsidianTheme.strongBorder(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
+                    )
+                    .offset(x: 6, y: 6)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    TabStackOverviewAppIconView(
+                        bundleIdentifier: drag.item.bundleIdentifier,
+                        pid: drag.item.pid,
+                        size: 18
+                    )
+                    Text(displayLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if drag.count > 1 {
+                        Text("\(drag.count)")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(accent, in: Capsule())
+                            .fixedSize()
+                    }
+                }
+
+                HStack(spacing: 5) {
+                    Image(systemName: isTargeting ? "plus.circle.fill" : "arrow.up.circle")
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                    Text(statusText)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(
+                    isTargeting
+                        ? ObsidianTheme.accentText(for: colorScheme)
+                        : ObsidianTheme.secondaryText(for: colorScheme)
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: 248, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                    .fill(ObsidianTheme.elevatedBackground(for: colorScheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                            .strokeBorder(
+                                isTargeting ? accent : ObsidianTheme.strongBorder(for: colorScheme),
+                                lineWidth: isTargeting ? ObsidianTheme.activeBorderWidth : ObsidianTheme.borderWidth
+                            )
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.18), radius: 12, x: 0, y: 6)
+            )
+        }
+        .fixedSize()
+        .position(x: ghostX, y: ghostY)
+        .allowsHitTesting(false)
+        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isTargeting)
+    }
+
+    @ViewBuilder
+    private func footerHintsBar(snapshot: TabStackOverviewDisplaySnapshot?) -> some View {
         HStack(spacing: 16) {
             HStack(spacing: 6) {
                 ObsidianKeycapBadge("← →")
@@ -1061,6 +1787,16 @@ private struct TabStackOverviewView: View {
                 Text(L10n.string("tabstack.overview.footer.navigate", language: language, fallback: "Preview Tab"))
                     .font(.caption)
                     .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+            }
+            if let snapshot, !snapshot.floatingWindows.isEmpty, !snapshot.panes.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.draw")
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold))
+                        .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+                    Text(L10n.string("tabstack.overview.footer.drag_float", language: language, fallback: "Dock Float to Tab"))
+                        .font(.caption)
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                }
             }
             HStack(spacing: 6) {
                 ObsidianKeycapBadge("↩")
@@ -1087,14 +1823,24 @@ private struct OverviewPaneCardView: View {
     let cardWidth: CGFloat
     let hoveredWindowID: WindowID?
     let keyboardFocusedWindowID: WindowID?
+    let activeDropTarget: TabStackOverviewDropTarget?
+    let draggedFloatingItems: [TabStackOverviewTabItem]
+    let rectReportGeneration: UInt64
     let preferThumbnails: Bool
     let thumbnails: [WindowID: CGImage]
     let language: AppLanguage
     let reduceMotion: Bool
     let onSelectTab: (WindowID) -> Void
     let onHoverTab: (WindowID?) -> Void
+    let onReportCardRect: (CGRect?) -> Void
+    let onReportTabBarRect: (CGRect?) -> Void
+    let onReportTabChipRect: (WindowID, CGRect?) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+
+    private var isDropTargeted: Bool {
+        activeDropTarget != nil
+    }
 
     private var displayedTab: TabStackOverviewTabItem? {
         if let hoveredWindowID,
@@ -1123,9 +1869,11 @@ private struct OverviewPaneCardView: View {
     var body: some View {
         let previewTab = displayedTab
         let isPreviewingHidden = (previewTab?.isHidden == true)
-        let cardTint: Color? = isPreviewingHidden
-            ? ObsidianTheme.secondaryAccent(for: colorScheme)
-            : (isPaneHighlighted ? ObsidianTheme.primaryAccent(for: colorScheme) : nil)
+        let cardTint: Color? = isDropTargeted
+            ? ObsidianTheme.primaryAccent(for: colorScheme)
+            : (isPreviewingHidden
+                ? ObsidianTheme.secondaryAccent(for: colorScheme)
+                : (isPaneHighlighted ? ObsidianTheme.primaryAccent(for: colorScheme) : nil))
 
         VStack(alignment: .leading, spacing: 8) {
             paneHeader(previewTab: previewTab, isPreviewingHidden: isPreviewingHidden)
@@ -1153,10 +1901,14 @@ private struct OverviewPaneCardView: View {
             cornerRadius: ObsidianTheme.panelCornerRadius,
             padding: 12,
             tint: cardTint,
-            isSelected: isPaneHighlighted || isPreviewingHidden,
+            isSelected: isDropTargeted || isPaneHighlighted || isPreviewingHidden,
             isInteractive: false
         )
+        .background {
+            OverviewWindowRectReader(generation: rectReportGeneration, onRectChanged: onReportCardRect)
+        }
         .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: previewTab?.windowID)
+        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: activeDropTarget)
     }
 
     @ViewBuilder
@@ -1175,7 +1927,29 @@ private struct OverviewPaneCardView: View {
 
             Spacer(minLength: 4)
 
-            if let previewTab {
+            if let dragged = draggedFloatingItems.first, isDropTargeted {
+                let displayName = draggedFloatingItems.count > 1
+                    ? String(
+                        format: L10n.string("tabstack.overview.drag.pane_badge_multi_format", language: language, fallback: "%d windows"),
+                        draggedFloatingItems.count
+                    )
+                    : TabStackOverviewController.floatingCardDisplayLabel(for: dragged)
+                HStack(spacing: 4) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                    Text(displayName)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    ObsidianTheme.primaryAccent(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
+                )
+            } else if let previewTab {
                 let badgeText = isPreviewingHidden
                     ? String(
                         format: L10n.string("tabstack.overview.preview.hidden_format", language: language, fallback: "Previewing hidden · %@"),
@@ -1301,6 +2075,33 @@ private struct OverviewPaneCardView: View {
                         )
                     }
                     .padding(12)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: isDropTargeted ? "plus.rectangle.on.rectangle" : "rectangle.dashed")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(
+                                isDropTargeted
+                                    ? ObsidianTheme.accentText(for: colorScheme)
+                                    : ObsidianTheme.secondaryText(for: colorScheme)
+                            )
+                        Text(
+                            L10n.string(
+                                "tabstack.overview.pane.empty_drop_hint",
+                                language: language,
+                                fallback: "Drag a floating window here to add tab"
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(
+                            isDropTargeted
+                                ? ObsidianTheme.primaryText(for: colorScheme)
+                                : ObsidianTheme.secondaryText(for: colorScheme)
+                        )
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                    }
+                    .padding(12)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1315,32 +2116,176 @@ private struct OverviewPaneCardView: View {
     }
 
     private var horizontalTabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let insertionIndex = activeDropTarget?.insertionIndex
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(pane.tabs) { tab in
-                    tabStripChip(tab, vertical: false)
+                if pane.tabs.isEmpty {
+                    if let dragged = draggedFloatingItems.first, isDropTargeted {
+                        dropPreviewChip(dragged, count: draggedFloatingItems.count, vertical: false)
+                    } else {
+                        emptyTabStripPlaceholder(vertical: false)
+                    }
+                } else {
+                    ForEach(Array(pane.tabs.enumerated()), id: \.element.id) { index, tab in
+                        tabStripChip(
+                            tab,
+                            vertical: false,
+                            showLeadingInsertionBar: insertionIndex == index,
+                            showTrailingInsertionBar: insertionIndex == pane.tabs.count && index == pane.tabs.count - 1
+                        )
+                    }
                 }
             }
+            .padding(.horizontal, isDropTargeted ? 4 : 1)
             .padding(.vertical, 1)
         }
         .frame(height: 34)
+        .background(
+            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius + 2, style: .continuous)
+                .fill(isDropTargeted ? accent.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius + 2, style: .continuous)
+                        .strokeBorder(
+                            isDropTargeted ? accent.opacity(0.90) : Color.clear,
+                            lineWidth: ObsidianTheme.activeBorderWidth
+                        )
+                )
+        )
+        .background {
+            OverviewWindowRectReader(generation: rectReportGeneration, onRectChanged: onReportTabBarRect)
+        }
     }
 
     private var verticalTabStrip: some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let insertionIndex = activeDropTarget?.insertionIndex
+        return ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(pane.tabs) { tab in
-                    tabStripChip(tab, vertical: true)
+                if pane.tabs.isEmpty {
+                    if let dragged = draggedFloatingItems.first, isDropTargeted {
+                        dropPreviewChip(dragged, count: draggedFloatingItems.count, vertical: true)
+                    } else {
+                        emptyTabStripPlaceholder(vertical: true)
+                    }
+                } else {
+                    ForEach(Array(pane.tabs.enumerated()), id: \.element.id) { index, tab in
+                        tabStripChip(
+                            tab,
+                            vertical: true,
+                            showLeadingInsertionBar: insertionIndex == index,
+                            showTrailingInsertionBar: insertionIndex == pane.tabs.count && index == pane.tabs.count - 1
+                        )
+                    }
                 }
             }
-            .padding(.horizontal, 1)
+            .padding(.horizontal, isDropTargeted ? 3 : 1)
+            .padding(.vertical, isDropTargeted ? 3 : 0)
         }
         .frame(width: verticalRailWidth)
         .frame(maxHeight: .infinity, alignment: .top)
+        .background(
+            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius + 2, style: .continuous)
+                .fill(isDropTargeted ? accent.opacity(colorScheme == .dark ? 0.14 : 0.09) : Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius + 2, style: .continuous)
+                        .strokeBorder(
+                            isDropTargeted ? accent.opacity(0.90) : Color.clear,
+                            lineWidth: ObsidianTheme.activeBorderWidth
+                        )
+                )
+        )
+        .background {
+            OverviewWindowRectReader(generation: rectReportGeneration, onRectChanged: onReportTabBarRect)
+        }
     }
 
     @ViewBuilder
-    private func tabStripChip(_ tab: TabStackOverviewTabItem, vertical: Bool) -> some View {
+    private func emptyTabStripPlaceholder(vertical: Bool) -> some View {
+        let isDraggingAny = !draggedFloatingItems.isEmpty
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        HStack(spacing: 5) {
+            Image(systemName: "plus.circle.dashed")
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
+            Text(
+                L10n.string(
+                    "tabstack.overview.pane.empty_drop_hint",
+                    language: language,
+                    fallback: "Drag a floating window here to add tab"
+                )
+            )
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+        .foregroundStyle(
+            isDraggingAny
+                ? ObsidianTheme.accentText(for: colorScheme)
+                : ObsidianTheme.secondaryText(for: colorScheme)
+        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: vertical ? .infinity : nil, minHeight: 30, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                .fill(ObsidianTheme.wellBackground(for: colorScheme).opacity(0.7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .strokeBorder(
+                            isDraggingAny ? accent.opacity(0.7) : ObsidianTheme.border(for: colorScheme),
+                            style: StrokeStyle(lineWidth: ObsidianTheme.borderWidth, dash: [4, 3])
+                        )
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func dropPreviewChip(_ item: TabStackOverviewTabItem, count: Int, vertical: Bool) -> some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let titleText = count > 1
+            ? String(
+                format: L10n.string("tabstack.overview.drag.pane_badge_multi_format", language: language, fallback: "%d windows"),
+                count
+            )
+            : TabStackOverviewController.floatingCardDisplayLabel(for: item)
+        HStack(spacing: 6) {
+            Image(systemName: "plus.circle.fill")
+                .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .semibold))
+                .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+            TabStackOverviewAppIconView(
+                bundleIdentifier: item.bundleIdentifier,
+                pid: item.pid,
+                size: 16
+            )
+            Text(titleText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if vertical {
+                Spacer(minLength: 2)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .frame(maxWidth: vertical ? .infinity : nil, minHeight: 30, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                .fill(accent.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .strokeBorder(accent, lineWidth: ObsidianTheme.activeBorderWidth)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func tabStripChip(
+        _ tab: TabStackOverviewTabItem,
+        vertical: Bool,
+        showLeadingInsertionBar: Bool = false,
+        showTrailingInsertionBar: Bool = false
+    ) -> some View {
         let isSelectedPreview = (displayedTab?.windowID == tab.windowID)
         let accent = ObsidianTheme.primaryAccent(for: colorScheme)
         Button {
@@ -1414,6 +2359,31 @@ private struct OverviewPaneCardView: View {
                 }
             )
         }
+        .overlay(alignment: vertical ? .top : .leading) {
+            if showLeadingInsertionBar {
+                Capsule()
+                    .fill(accent)
+                    .frame(width: vertical ? nil : 3, height: vertical ? 3 : 22)
+                    .frame(maxWidth: vertical ? .infinity : nil)
+                    .offset(x: vertical ? 0 : -4, y: vertical ? -4 : 0)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: vertical ? .bottom : .trailing) {
+            if showTrailingInsertionBar {
+                Capsule()
+                    .fill(accent)
+                    .frame(width: vertical ? nil : 3, height: vertical ? 3 : 22)
+                    .frame(maxWidth: vertical ? .infinity : nil)
+                    .offset(x: vertical ? 0 : 4, y: vertical ? 4 : 0)
+                    .allowsHitTesting(false)
+            }
+        }
+        .background {
+            OverviewWindowRectReader(generation: rectReportGeneration) { rect in
+                onReportTabChipRect(tab.windowID, rect)
+            }
+        }
         .fixedSize(horizontal: !vertical, vertical: false)
         .accessibilityLabel(tab.appName)
     }
@@ -1438,17 +2408,35 @@ extension TabStackOverviewController {
 private struct OverviewFirstMouseClickOverlay: NSViewRepresentable {
     let onClick: () -> Void
     let onHover: (Bool) -> Void
+    var onToggleSelection: ((_ extendRange: Bool) -> Void)? = nil
+    var topTrailingToggleHitSize: CGSize = .zero
+    var onDragBegan: ((NSPoint) -> Void)? = nil
+    var onDragMoved: ((NSPoint) -> Void)? = nil
+    var onDragEnded: ((NSPoint) -> Void)? = nil
+    var onDragCancelled: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> OverviewFirstMouseClickNSView {
         let view = OverviewFirstMouseClickNSView(frame: .zero)
         view.onClick = onClick
         view.onHover = onHover
+        view.onToggleSelection = onToggleSelection
+        view.topTrailingToggleHitSize = topTrailingToggleHitSize
+        view.onDragBegan = onDragBegan
+        view.onDragMoved = onDragMoved
+        view.onDragEnded = onDragEnded
+        view.onDragCancelled = onDragCancelled
         return view
     }
 
     func updateNSView(_ nsView: OverviewFirstMouseClickNSView, context: Context) {
         nsView.onClick = onClick
         nsView.onHover = onHover
+        nsView.onToggleSelection = onToggleSelection
+        nsView.topTrailingToggleHitSize = topTrailingToggleHitSize
+        nsView.onDragBegan = onDragBegan
+        nsView.onDragMoved = onDragMoved
+        nsView.onDragEnded = onDragEnded
+        nsView.onDragCancelled = onDragCancelled
     }
 }
 
@@ -1459,8 +2447,15 @@ internal final class OverviewFirstMouseClickNSView: NSView {
 
     var onClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
+    var onToggleSelection: ((_ extendRange: Bool) -> Void)?
+    var topTrailingToggleHitSize: CGSize = .zero
+    var onDragBegan: ((NSPoint) -> Void)?
+    var onDragMoved: ((NSPoint) -> Void)?
+    var onDragEnded: ((NSPoint) -> Void)?
+    var onDragCancelled: (() -> Void)?
 
     private var mouseDownLocation: NSPoint?
+    private var isDragging: Bool = false
     private var trackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
@@ -1518,6 +2513,10 @@ internal final class OverviewFirstMouseClickNSView: NSView {
         super.viewDidMoveToWindow()
         if window == nil {
             mouseDownLocation = nil
+            if isDragging {
+                isDragging = false
+                onDragCancelled?()
+            }
         }
     }
 
@@ -1534,18 +2533,32 @@ internal final class OverviewFirstMouseClickNSView: NSView {
             super.mouseDown(with: event)
             return
         }
+        isDragging = false
         mouseDownLocation = convert(event.locationInWindow, from: nil)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isDragging {
+            onDragMoved?(event.locationInWindow)
+            return
+        }
         guard let start = mouseDownLocation else { return }
         let current = convert(event.locationInWindow, from: nil)
         if hypot(current.x - start.x, current.y - start.y) >= Self.maxClickDragDistance {
             mouseDownLocation = nil
+            if let onDragBegan {
+                isDragging = true
+                onDragBegan(event.locationInWindow)
+            }
         }
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isDragging {
+            isDragging = false
+            onDragEnded?(event.locationInWindow)
+            return
+        }
         guard let start = mouseDownLocation else { return }
         mouseDownLocation = nil
         let end = convert(event.locationInWindow, from: nil)
@@ -1554,10 +2567,114 @@ internal final class OverviewFirstMouseClickNSView: NSView {
               hypot(end.x - start.x, end.y - start.y) < Self.maxClickDragDistance else {
             return
         }
+        if let onToggleSelection {
+            let flags = event.modifierFlags
+            let isCornerHit = topTrailingToggleHitSize.width > 0
+                && topTrailingToggleHitSize.height > 0
+                && end.x >= (bounds.maxX - topTrailingToggleHitSize.width)
+                && (isFlipped ? end.y <= topTrailingToggleHitSize.height : end.y >= (bounds.maxY - topTrailingToggleHitSize.height))
+            if isCornerHit || flags.contains(.command) || flags.contains(.shift) {
+                onToggleSelection(flags.contains(.shift))
+                return
+            }
+        }
         onClick?()
     }
 
     override func scrollWheel(with event: NSEvent) {
         super.scrollWheel(with: event)
+    }
+}
+
+/// Non-hit-testing AppKit view that reports its exact `NSWindow`-coordinate frame (`convert(bounds, to: nil)`)
+/// so first-mouse floating-card drags hit-test against upper pane tab bars with zero y-axis ambiguity.
+@MainActor
+private struct OverviewWindowRectReader: NSViewRepresentable {
+    let generation: UInt64
+    let onRectChanged: (CGRect?) -> Void
+
+    func makeNSView(context: Context) -> OverviewWindowRectReporterNSView {
+        let view = OverviewWindowRectReporterNSView(frame: .zero)
+        view.onRectChanged = onRectChanged
+        view.lastReportedGeneration = generation
+        return view
+    }
+
+    func updateNSView(_ nsView: OverviewWindowRectReporterNSView, context: Context) {
+        nsView.onRectChanged = onRectChanged
+        if nsView.lastReportedGeneration != generation {
+            nsView.lastReportedGeneration = generation
+            nsView.forceReportCurrentRect()
+        } else {
+            nsView.reportCurrentRect()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: OverviewWindowRectReporterNSView, coordinator: ()) {
+        nsView.clearReportedRect()
+    }
+}
+
+@MainActor
+private final class OverviewWindowRectReporterNSView: NSView {
+    var onRectChanged: ((CGRect?) -> Void)?
+    var lastReportedGeneration: UInt64 = 0
+    private var lastReportedRect: CGRect?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        reportCurrentRect()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            clearReportedRect()
+        } else {
+            forceReportCurrentRect()
+        }
+    }
+
+    func forceReportCurrentRect() {
+        lastReportedRect = nil
+        reportCurrentRect()
+    }
+
+    func reportCurrentRect() {
+        guard window != nil, bounds.width > 0.5, bounds.height > 0.5 else {
+            return
+        }
+        let rectInWindow = convert(bounds, to: nil)
+        if let prev = lastReportedRect,
+           abs(prev.minX - rectInWindow.minX) < 0.5,
+           abs(prev.minY - rectInWindow.minY) < 0.5,
+           abs(prev.width - rectInWindow.width) < 0.5,
+           abs(prev.height - rectInWindow.height) < 0.5 {
+            return
+        }
+        lastReportedRect = rectInWindow
+        onRectChanged?(rectInWindow)
+    }
+
+    func clearReportedRect() {
+        guard lastReportedRect != nil else { return }
+        lastReportedRect = nil
+        onRectChanged?(nil)
     }
 }

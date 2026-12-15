@@ -367,6 +367,13 @@ public struct StagesSettingsPanel: View {
                         set: { viewModel.preferencesStore.highlightSwitchedWindow = $0 }
                     )
                 )
+                Toggle(
+                    L10n.string("settings.stages.confirm_close_shortcut", language: language, fallback: "Confirm before closing a non-empty Stage with shortcut"),
+                    isOn: Binding(
+                        get: { viewModel.preferencesStore.confirmCloseStageShortcut },
+                        set: { viewModel.preferencesStore.confirmCloseStageShortcut = $0 }
+                    )
+                )
             }
         }
         .scrollContentBackground(.hidden)

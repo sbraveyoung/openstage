@@ -177,6 +177,8 @@ extension AppContainer {
         wasMissionControlActive: Bool
     ) async {
         tabStackOverviewController.dismiss()
+        hasPendingOverviewDockedTabFocus = false
+        clearRecentSystemChromeActivationClick()
         acknowledgeNotificationBadgeIfViewed(forWindowID: windowID, ignoreOverlayGuard: true)
 
         let isFloatingSelection = (paneID == TabStackOverviewDefaults.floatingPaneID)
@@ -260,7 +262,7 @@ extension AppContainer {
             } else {
                 let prep = prepareTabStackWindowForActivation(windowID)
                 if prep.wasTrackedMinimized, let ownerPID = prep.ownerPID, ownerPID > 0 {
-                    await windowAccessibility.unminimizeWindow(windowID, pid: ownerPID)
+                    await completeTabStackUnminimize(windowID, pid: ownerPID, expectedEpoch: prep.epoch)
                 }
                 var samePIDMinimized: [WindowID] = []
                 if prep.didUnhideApplication {
@@ -314,6 +316,209 @@ extension AppContainer {
         }
         stagesBarController.rebuildCards()
         refreshTabOverlayNotificationBadges()
+    }
+
+    /// Docks a floating window dragged from the bottom overview tray into a target pane's tab bar
+    /// while keeping the overview open for multi-window organization.
+    @MainActor
+    public func dockFloatingWindowFromTabStackOverview(
+        windowID: WindowID,
+        targetPaneID: UUID,
+        insertionIndex: Int?,
+        stageID: StageID,
+        displayKey: String,
+        wasMissionControlActive: Bool
+    ) async {
+        await dockFloatingWindowsFromTabStackOverview(
+            windowIDs: [windowID],
+            targetPaneID: targetPaneID,
+            insertionIndex: insertionIndex,
+            stageID: stageID,
+            displayKey: displayKey,
+            wasMissionControlActive: wasMissionControlActive
+        )
+    }
+
+    /// Docks one or more floating windows dragged from the bottom overview tray into a target pane's
+    /// tab bar in order, keeping the overview open for continuous multi-window organization.
+    @MainActor
+    public func dockFloatingWindowsFromTabStackOverview(
+        windowIDs: [WindowID],
+        targetPaneID: UUID,
+        insertionIndex: Int?,
+        stageID: StageID,
+        displayKey: String,
+        wasMissionControlActive: Bool
+    ) async {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let selfWindowNumbers: Set<Int> = runtimeConfiguration.orderPanelsOnScreen
+            ? Set((NSApp?.windows ?? []).map(\.windowNumber))
+            : []
+        var seenIDs = Set<WindowID>()
+        let validWindowIDs: [WindowID] = windowIDs.filter { wid in
+            guard wid.rawValue != 0, seenIDs.insert(wid).inserted else { return false }
+            if let tracked = windowTracker.window(for: wid), tracked.pid == selfPID {
+                return false
+            }
+            if !selfWindowNumbers.isEmpty && selfWindowNumbers.contains(Int(wid.rawValue)) {
+                return false
+            }
+            return true
+        }
+        guard !validWindowIDs.isEmpty else { return }
+
+        guard let targetStage = stageManager.stage(for: stageID) else { return }
+        let monitors = activeNonMirroredMonitors()
+        guard let targetMonitor = monitors.first(where: { $0.stableKey == displayKey })
+            ?? monitors.first(where: \.isMain)
+            ?? monitors.first else {
+            return
+        }
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(
+            for: targetMonitor.stableKey,
+            stageMode: targetStage.mode
+        )
+        guard effectiveMode == .tabbedLayout,
+              let config = resolvedPresetAndTabConfig(
+                  for: targetStage,
+                  displayKey: targetMonitor.stableKey,
+                  effectiveMode: .tabbedLayout
+              ),
+              config.preset.rootNode.allPaneIDs.contains(targetPaneID) else {
+            return
+        }
+
+        let sdKey = StageDisplayKey(stageID: targetStage.id, displayKey: targetMonitor.stableKey)
+        clearRecentSystemChromeActivationClick()
+        pushUndoSnapshot(reason: "overviewDockFloatingTab", for: targetStage)
+        for wid in validWindowIDs {
+            windowBehaviorRules.setWindowBehaviorOverride(.manageInLayout, for: wid)
+            if let pending = pendingOverviewFloatingSelection, pending.windowID == wid {
+                pendingOverviewFloatingSelection = nil
+            }
+        }
+        if let zoomedID = zoomedPaneIDByStageDisplay[sdKey], zoomedID != targetPaneID {
+            zoomedPaneIDByStageDisplay.removeValue(forKey: sdKey)
+        }
+        dismissedEmptyTabStageDisplays.remove(sdKey)
+
+        var paneStates = bentoPaneStatesByStageDisplay[sdKey] ?? bentoSolver.initialPaneStates(for: config.preset)
+        for descriptor in config.preset.rootNode.allPaneDescriptors() where paneStates[descriptor.id] == nil {
+            paneStates[descriptor.id] = BentoPaneRuntimeState(
+                id: descriptor.id,
+                title: descriptor.title,
+                windowIDs: [],
+                activeTabIndex: descriptor.activeTabIndex,
+                pinnedBundleIDs: descriptor.pinnedBundleIDs
+            )
+        }
+
+        let validSet = Set(validWindowIDs)
+        for paneKey in Array(paneStates.keys) {
+            guard var state = paneStates[paneKey],
+                  state.windowIDs.contains(where: { validSet.contains($0) }) else {
+                continue
+            }
+            state.removeWindowsWithMRUFallback(validSet)
+            paneStates[paneKey] = state
+        }
+
+        guard var targetPane = paneStates[targetPaneID] else { return }
+        let clampedIndex = min(max(0, insertionIndex ?? targetPane.windowIDs.count), targetPane.windowIDs.count)
+        for (offset, wid) in validWindowIDs.enumerated() {
+            targetPane.windowIDs.insert(wid, at: clampedIndex + offset)
+            targetPane.recordMRUFocus(wid)
+        }
+        let lastDockedID = validWindowIDs[validWindowIDs.count - 1]
+        targetPane.activeTabIndex = clampedIndex + validWindowIDs.count - 1
+        targetPane.syncLauncherState()
+        paneStates[targetPaneID] = targetPane
+        bentoPaneStatesByStageDisplay[sdKey] = paneStates
+        resetImplicitTabActivationOscillation(forPaneIDs: paneStates.keys)
+        lastTabStackHideActionUptime = ProcessInfo.processInfo.systemUptime
+
+        for wid in validWindowIDs {
+            if let tracked = windowTracker.window(for: wid) {
+                terminalPaneLineage.record(
+                    windowID: wid,
+                    bundleIdentifier: tracked.bundleIdentifier,
+                    stageID: targetStage.id,
+                    displayKey: targetMonitor.stableKey,
+                    paneID: targetPaneID
+                )
+            }
+        }
+
+        let idListSummary = validWindowIDs.map { String($0.rawValue) }.joined(separator: ",")
+        OpenStageLog.app.info(
+            "Docked \(validWindowIDs.count) floating window(s) [\(idListSummary)] into TabStack Overview pane \(targetPaneID.uuidString.prefix(8)) at index \(clampedIndex) (stage=\(targetStage.id.rawValue.uuidString.prefix(8)), missionControl=\(wasMissionControlActive))."
+        )
+
+        // Immediately refresh the overview UI in-place so the docked window(s) move from Floating Windows
+        // into the target pane's tab bar with 0ms visual lag.
+        if tabStackOverviewController.isShowing {
+            tabStackOverviewController.refreshSnapshots(
+                buildTabStackOverviewSnapshots(),
+                focusWindowID: lastDockedID
+            )
+        }
+
+        let (safeArea, gap) = effectiveLayoutSafeArea(for: targetMonitor)
+        let solved = bentoSolver.solve(
+            preset: config.preset,
+            in: safeArea,
+            gap: gap,
+            paneStates: paneStates,
+            tabBarConfig: currentTabBarLayoutConfig(
+                for: config.preset,
+                reserveOverride: config.reserveTabBarSpace,
+                heightOverride: config.tabBarHeight
+            )
+        )
+        let fallbackFrame = solved.pane(id: targetPaneID)?.contentFrame ?? safeArea
+        let isMissionControlSession = wasMissionControlActive || desktopExposureMonitor.isExposureActive
+        for wid in validWindowIDs {
+            let targetFrame = solved.windowMutations.first(where: { $0.windowID == wid })?.frame
+                ?? fallbackFrame
+            await transferDroppedWindowOwnershipIfNeeded(
+                wid,
+                to: targetStage,
+                on: targetMonitor,
+                targetFrame: targetFrame
+            )
+            let prep = prepareTabStackWindowForActivation(
+                wid,
+                activateApplication: !isMissionControlSession && wid == lastDockedID
+            )
+            if prep.wasTrackedMinimized, let ownerPID = prep.ownerPID, ownerPID > 0 {
+                await completeTabStackUnminimize(wid, pid: ownerPID, expectedEpoch: prep.epoch)
+            }
+        }
+
+        if isMissionControlSession {
+            hasPendingOverviewDockedTabFocus = true
+        } else {
+            let latestStates = bentoPaneStatesByStageDisplay[sdKey] ?? paneStates
+            await commitTabStackSelection(
+                sdKey: sdKey,
+                paneStates: latestStates,
+                activeWindowID: lastDockedID
+            )
+            await retileActiveStage(forceInNativeMode: false, recordUndo: false, activateFocusedTab: false)
+        }
+
+        if tabStackOverviewController.isShowing {
+            let updatedSnapshots = buildTabStackOverviewSnapshots()
+            if updatedSnapshots != tabStackOverviewController.viewModel.snapshots {
+                tabStackOverviewController.refreshSnapshots(
+                    updatedSnapshots,
+                    focusWindowID: lastDockedID
+                )
+            }
+        }
+        stagesBarController.rebuildCards()
+        refreshTabOverlayNotificationBadges()
+        scheduleWorkspaceLayoutSave(reason: .manual)
     }
 
     /// Pre-warms live thumbnails of currently visible active TabStack windows before any later hide

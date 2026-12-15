@@ -13,19 +13,47 @@ public struct DockBadgeRuntimeSnapshot: Sendable {
         self.runningAppsByLowerTitle = runningAppsByLowerTitle
     }
 
+    private struct CachedAppBadgeIdentity: Sendable {
+        let lowerTitle: String?
+        let bundleID: String?
+    }
+
+    @MainActor
+    private static var staticAppIdentityByPID: [pid_t: CachedAppBadgeIdentity] = [:]
+
     @MainActor
     public static func captureFromWorkspace() -> DockBadgeRuntimeSnapshot {
         let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
             .first(where: { !$0.isTerminated })?.processIdentifier
+        let runningApps = NSWorkspace.shared.runningApplications
+        var livePIDs = Set<pid_t>()
+        livePIDs.reserveCapacity(runningApps.count)
         var map: [String: String] = [:]
-        for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
-            if let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !name.isEmpty,
-               let bid = app.bundleIdentifier,
-               !bid.isEmpty,
+        for app in runningApps where !app.isTerminated {
+            let pid = app.processIdentifier
+            livePIDs.insert(pid)
+            guard app.activationPolicy != .prohibited else { continue }
+            let identity: CachedAppBadgeIdentity
+            if let cached = staticAppIdentityByPID[pid] {
+                identity = cached
+            } else {
+                let lowerTitle = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let bundleID = app.bundleIdentifier
+                let fresh = CachedAppBadgeIdentity(
+                    lowerTitle: (lowerTitle?.isEmpty == false) ? lowerTitle : nil,
+                    bundleID: (bundleID?.isEmpty == false) ? bundleID : nil
+                )
+                staticAppIdentityByPID[pid] = fresh
+                identity = fresh
+            }
+            if let name = identity.lowerTitle,
+               let bid = identity.bundleID,
                map[name] == nil {
                 map[name] = bid
             }
+        }
+        if staticAppIdentityByPID.count > livePIDs.count {
+            staticAppIdentityByPID = staticAppIdentityByPID.filter { livePIDs.contains($0.key) }
         }
         return DockBadgeRuntimeSnapshot(dockPID: dockPID, runningAppsByLowerTitle: map)
     }

@@ -367,6 +367,38 @@ extension AppContainer {
                 )
             }
         }
+        tabStackOverviewController.onDockFloatingWindow = { [weak self] windowID, targetPaneID, insertionIndex, stageID, displayKey, wasMissionControl in
+            guard let self else { return }
+            let previousTask = self.overviewFloatingDockTask
+            self.overviewFloatingDockTask = Task { @MainActor [weak self] in
+                await previousTask?.value
+                guard let self, !Task.isCancelled, !self.isShutDown else { return }
+                await self.dockFloatingWindowsFromTabStackOverview(
+                    windowIDs: [windowID],
+                    targetPaneID: targetPaneID,
+                    insertionIndex: insertionIndex,
+                    stageID: stageID,
+                    displayKey: displayKey,
+                    wasMissionControlActive: wasMissionControl
+                )
+            }
+        }
+        tabStackOverviewController.onDockFloatingWindows = { [weak self] windowIDs, targetPaneID, insertionIndex, stageID, displayKey, wasMissionControl in
+            guard let self else { return }
+            let previousTask = self.overviewFloatingDockTask
+            self.overviewFloatingDockTask = Task { @MainActor [weak self] in
+                await previousTask?.value
+                guard let self, !Task.isCancelled, !self.isShutDown else { return }
+                await self.dockFloatingWindowsFromTabStackOverview(
+                    windowIDs: windowIDs,
+                    targetPaneID: targetPaneID,
+                    insertionIndex: insertionIndex,
+                    stageID: stageID,
+                    displayKey: displayKey,
+                    wasMissionControlActive: wasMissionControl
+                )
+            }
+        }
         tabStackOverviewController.onTogglePreferThumbnails = { [weak self] prefer in
             self?.preferencesStore.tabStackOverviewPreferThumbnails = prefer
             self?.settingsViewModel.syncFromLiveStores()
@@ -937,6 +969,7 @@ extension AppContainer {
                 }
 
             case let .stageSwitched(summary):
+                self.hasPendingOverviewDockedTabFocus = false
                 self.autoRetileTask?.cancel()
                 self.autoRetileTask = nil
                 self.exposureRecoveryTask?.cancel()
@@ -944,6 +977,7 @@ extension AppContainer {
                 self.postAnimationRaiseTask?.cancel()
                 self.postAnimationRaiseTask = nil
                 self.postAnimationRaiseEpoch &+= 1
+                self.hasUnfinishedPostAnimationFocusActivation = false
                 self.snapOverlayController.dismiss()
                 self.bspInsertionOverlayController.dismiss()
                 self.bspResizeGhostOverlayController.dismiss()
@@ -1138,6 +1172,8 @@ extension AppContainer {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowClosed(window):
+            guard !isSystemPoweringOff else { return }
+            updatePreShutdownLayoutBaselineIfHealthy()
             recordRecentClosedTabSlotIfNeeded(for: window)
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
             _ = observedConstrainedFrameByWindowID.removeValue(forKey: window.windowID)
@@ -1256,8 +1292,13 @@ extension AppContainer {
                     || retainedMinimizedTabWindowIDs.contains(wid) else {
                 continue
             }
-            if let lastMin = lastTabStackMinimizeUptimeByWindowID[wid],
-               (nowUptime - lastMin) < tabStackDockUnminimizeCooldownSeconds {
+            if tabStackInFlightMinimizeWindowIDs.contains(wid)
+                || tabStackPendingUnminimizeWindowIDs.contains(wid) {
+                continue
+            }
+            if let lastStamp = lastTabStackMinimizeUptimeByWindowID[wid]
+                ?? lastTabStackHideUptimeByPID[win.pid],
+               (nowUptime - lastStamp) < tabStackDockUnminimizeCooldownSeconds {
                 continue
             }
             tabStackMinimizedWindowIDs.remove(wid)
@@ -1272,8 +1313,13 @@ extension AppContainer {
               !desktopExposureMonitor.isExposureActive else {
             return
         }
+        let isExplicitDockClick = hasRecentSystemChromeActivationClick()
         for wid in activatedWindowIDs {
-            activateTabbedPaneForWindowIfNeeded(windowID: wid, stageID: nil, isExplicitSelection: true)
+            activateTabbedPaneForWindowIfNeeded(
+                windowID: wid,
+                stageID: nil,
+                isExplicitSelection: isExplicitDockClick
+            )
         }
     }
 
@@ -1341,6 +1387,7 @@ extension AppContainer {
                     self.postAnimationRaiseTask?.cancel()
                     self.postAnimationRaiseTask = nil
                     self.postAnimationRaiseEpoch &+= 1
+                    self.hasUnfinishedPostAnimationFocusActivation = false
                     self.tileAnimator.cancelAll()
                     self.snapOverlayController.dismiss()
                     self.bspInsertionOverlayController.dismiss()
@@ -1363,6 +1410,7 @@ extension AppContainer {
                     self.postAnimationRaiseTask?.cancel()
                     self.postAnimationRaiseTask = nil
                     self.postAnimationRaiseEpoch &+= 1
+                    self.hasUnfinishedPostAnimationFocusActivation = false
                     self.tileAnimator.cancelAll()
                     self.snapOverlayController.dismiss()
                     self.bspInsertionOverlayController.dismiss()
@@ -1401,7 +1449,12 @@ extension AppContainer {
                             return
                         }
                         self.lastRequestedFrameByWindowID.removeAll()
-                        await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+                        let shouldActivateDockedTab = self.consumePendingOverviewDockedTabFocus()
+                        await self.retileActiveStage(
+                            forceInNativeMode: false,
+                            recordUndo: false,
+                            activateFocusedTab: shouldActivateDockedTab
+                        )
                         await self.performBoundedDriftRepairIfNeeded()
                         if let pendingFloat = self.consumePendingOverviewFloatingSelection() {
                             await self.activateAndFocusWindow(pendingFloat.windowID)

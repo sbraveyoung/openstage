@@ -887,11 +887,31 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             // Never perform AX IPC on a destroyed AXUIElement; resolve via CFEqual on our cache.
             resolvedWindowID = resolveAndEvictDestroyedElement(pid: pid, destroyedElement: element)
         } else if Self.isWindowLevelNotification(kind) {
-            let wid = resolveWindowID(for: element)
-            if let wid {
-                cacheWindowElement(pid: pid, windowID: wid, element: element)
+            let elementBox = AXElementBox(element: element)
+            let cacheLookup = lock.withLock { map -> (matchedWID: WindowID?, hasCachedWindows: Bool) in
+                guard let state = map[pid] else { return (nil, false) }
+                for (wid, box) in state.windowsByID where CFEqual(box.element, elementBox.element) {
+                    return (wid, true)
+                }
+                return (nil, !state.windowsByID.isEmpty)
             }
-            resolvedWindowID = wid
+            if let matchedWID = cacheLookup.matchedWID {
+                resolvedWindowID = matchedWID
+            } else if kind == .titleChanged && cacheLookup.hasCachedWindows {
+                // Drop noisy child-element title updates (e.g. Quick Look playback counters)
+                // without hitting `_AXUIElementGetWindow` or clobbering `windowsByID`.
+                return
+            } else {
+                let wid = resolveWindowID(for: element)
+                if let wid {
+                    let alreadyCached = lock.withLock { $0[pid]?.windowsByID[wid] != nil }
+                    if !alreadyCached,
+                       readStringAttribute(element, attribute: kAXRoleAttribute as CFString) == (kAXWindowRole as String) {
+                        cacheWindowElement(pid: pid, windowID: wid, element: element)
+                    }
+                }
+                resolvedWindowID = wid
+            }
         } else {
             resolvedWindowID = nil
         }

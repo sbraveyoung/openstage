@@ -2935,6 +2935,17 @@ extension AppContainer {
             }
         }
 
+        let guardsPostRetileFocusBounce = hasAnyTabbed && activateFocusedTab
+        if guardsPostRetileFocusBounce {
+            lastTabStackHideActionUptime = ProcessInfo.processInfo.systemUptime
+            tabStackSelectionInFlightCount += 1
+        }
+        defer {
+            if guardsPostRetileFocusBounce {
+                tabStackSelectionInFlightCount = max(0, tabStackSelectionInFlightCount - 1)
+            }
+        }
+
         let intendedSignature = currentLayoutSignature()
         await applyTargetFrames(allTargets)
         if let intendedSignature, currentLayoutSignature() == intendedSignature {
@@ -3751,14 +3762,18 @@ extension AppContainer {
 
     private func computeIsAnyDisplayOrFocusedWindowInNativeFullscreen() -> Bool {
         let now = Date()
+        if nativeFullscreenTransitionGraceUntil.values.contains(where: { $0 > now }) {
+            return true
+        }
         let knownFullscreenIDs = nativeFullscreenQuarantine.quarantinedWindowIDs
             .union(windowTracker.windows.filter(\.isFullscreen).map(\.windowID))
+        let spaceInFullscreen = nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen()
+        if knownFullscreenIDs.isEmpty && !spaceInFullscreen {
+            return false
+        }
         let onScreenIDs = cachedOnScreenWindowIDs()
         if let onScreenIDs {
             if !knownFullscreenIDs.isEmpty && !knownFullscreenIDs.isDisjoint(with: onScreenIDs) {
-                return true
-            }
-            if nativeFullscreenTransitionGraceUntil.values.contains(where: { $0 > now }) {
                 return true
             }
             // When WindowServer already shows an active Desktop Stage window on-screen (and no known
@@ -3768,14 +3783,11 @@ extension AppContainer {
             if !visibleDesktopIDs.isEmpty && !visibleDesktopIDs.isDisjoint(with: onScreenIDs) {
                 return false
             }
-            if !onScreenIDs.isEmpty && !nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() {
+            if !onScreenIDs.isEmpty && !spaceInFullscreen {
                 return false
             }
         }
-        if nativeSpaceCoordinator.isAnyDisplayInNativeFullScreen() {
-            return true
-        }
-        if nativeFullscreenTransitionGraceUntil.values.contains(where: { $0 > now }) {
+        if spaceInFullscreen {
             return true
         }
         if windowTracker.windows.contains(where: { $0.isFocused && $0.isFullscreen }) {
@@ -3823,6 +3835,7 @@ extension AppContainer {
             postAnimationRaiseTask?.cancel()
             postAnimationRaiseTask = nil
             postAnimationRaiseEpoch &+= 1
+            hasUnfinishedPostAnimationFocusActivation = false
             for wid in delta.entered {
                 driftRepairScheduler.removeExpectedFrame(for: wid)
             }
@@ -3834,11 +3847,13 @@ extension AppContainer {
         specs: [(stageID: StageID, orderedActiveWindows: [WindowID], focusedWindowID: WindowID?)],
         activateFocusedTab: Bool = false
     ) async {
+        let effectiveActivateFocusedTab = activateFocusedTab || hasUnfinishedPostAnimationFocusActivation
         postAnimationRaiseTask?.cancel()
         postAnimationRaiseTask = nil
         postAnimationRaiseEpoch &+= 1
         let epoch = postAnimationRaiseEpoch
         guard !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            hasUnfinishedPostAnimationFocusActivation = false
             return
         }
 
@@ -3851,15 +3866,19 @@ extension AppContainer {
             }
             return seq.map { (spec.stageID, $0) }
         }
-        guard !raiseItems.isEmpty else { return }
+        guard !raiseItems.isEmpty else {
+            hasUnfinishedPostAnimationFocusActivation = false
+            return
+        }
+        hasUnfinishedPostAnimationFocusActivation = effectiveActivateFocusedTab
 
         if !preferencesStore.springAnimationEnabled {
             await applyPostAnimationRaiseAndFocus(
                 raiseItems: raiseItems,
-                activateFocusedTab: activateFocusedTab,
+                activateFocusedTab: effectiveActivateFocusedTab,
                 expectedEpoch: epoch
             )
-            if activateFocusedTab && NSApp != nil && !isShutDown,
+            if effectiveActivateFocusedTab && NSApp != nil && !isShutDown,
                let finalTarget = raiseItems.last {
                 postAnimationRaiseTask = Task { @MainActor [weak self] in
                     await self?.performPostSwitchTabZOrderSettleCheck(
@@ -3889,10 +3908,10 @@ extension AppContainer {
             }
             await self.applyPostAnimationRaiseAndFocus(
                 raiseItems: raiseItems,
-                activateFocusedTab: activateFocusedTab,
+                activateFocusedTab: effectiveActivateFocusedTab,
                 expectedEpoch: epoch
             )
-            if activateFocusedTab && NSApp != nil && !self.isShutDown,
+            if effectiveActivateFocusedTab && NSApp != nil && !self.isShutDown,
                let finalTarget = raiseItems.last {
                 await self.performPostSwitchTabZOrderSettleCheck(
                     finalTarget: finalTarget,
@@ -3903,7 +3922,8 @@ extension AppContainer {
     }
 
     func hasActiveInteractiveOpenStageSurface() -> Bool {
-        foregroundCommandArbiter.activeSurface != nil || (NSApp?.keyWindow?.isVisible == true)
+        foregroundCommandArbiter.activeSurface != nil
+            || (runtimeConfiguration.orderPanelsOnScreen && NSApp?.keyWindow?.isVisible == true)
     }
 
     func activateAndFocusWindow(_ windowID: WindowID) async {
@@ -3930,10 +3950,15 @@ extension AppContainer {
         expectedEpoch: UInt64
     ) async {
         guard !Task.isCancelled,
-              postAnimationRaiseEpoch == expectedEpoch,
-              !desktopExposureMonitor.isExposureActive,
+              postAnimationRaiseEpoch == expectedEpoch else {
+            return
+        }
+        guard !desktopExposureMonitor.isExposureActive,
               !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
               !stageManager.isSwitching else {
+            if activateFocusedTab {
+                hasUnfinishedPostAnimationFocusActivation = false
+            }
             return
         }
         let activeDisplayStageIDs = Set(stageManager.activeStageIDByDisplay.values)
@@ -3950,9 +3975,17 @@ extension AppContainer {
         }
         guard !Task.isCancelled,
               !isShutDown,
-              postAnimationRaiseEpoch == expectedEpoch,
-              !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+              postAnimationRaiseEpoch == expectedEpoch else {
             return
+        }
+        guard !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+            if activateFocusedTab {
+                hasUnfinishedPostAnimationFocusActivation = false
+            }
+            return
+        }
+        if activateFocusedTab {
+            hasUnfinishedPostAnimationFocusActivation = false
         }
         if activateFocusedTab,
            !hasActiveInteractiveOpenStageSurface(),
@@ -4425,6 +4458,23 @@ extension AppContainer {
                 }
             }
         }
+        if willPowerOffObserver == nil {
+            willPowerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.willPowerOffNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleSystemWillPowerOff(reason: "workspaceWillPowerOff")
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleSystemWillPowerOff(reason: "workspaceWillPowerOff")
+                    }
+                }
+            }
+        }
     }
 
     func handleActiveSpaceChangedForOverlays() {
@@ -4437,6 +4487,7 @@ extension AppContainer {
             postAnimationRaiseTask?.cancel()
             postAnimationRaiseTask = nil
             postAnimationRaiseEpoch &+= 1
+            hasUnfinishedPostAnimationFocusActivation = false
             tileAnimator.cancelAll()
             CompactHoverTooltipController.shared.dismiss()
             if !stagesBarController.visibilityState.isPinned {
@@ -4607,6 +4658,9 @@ extension AppContainer {
         visibleStageIDs: Set<StageID>,
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
+        if isCommittingTabStackSelection || hasInFlightTabStackVisibilityTransition {
+            return false
+        }
         let normalized = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalized != "com.openstage.macos",
               normalized != "com.apple.finder" else {
@@ -4903,16 +4957,22 @@ extension AppContainer {
                 visibleStages.append(st)
             }
         }
+        let tabVis = collectActiveMonitorTabStackVisibilitySets()
         for visibleStage in visibleStages {
             let visibleStageWindows = Set(visibleStage.windows)
             if let visibleOwnedTracked = trackedAppWindows.first(where: {
                 visibleStageWindows.contains($0.windowID)
                     && stageManager.isWindowCurrentlyVisibleInStage($0.windowID, stageID: visibleStage.id)
             }) {
+                if !isExplicitSystemChromeClick,
+                   tabVis.inactive.contains(visibleOwnedTracked.windowID),
+                   !tabVis.active.contains(visibleOwnedTracked.windowID) {
+                    return
+                }
                 activateTabbedPaneForWindowIfNeeded(
                     windowID: visibleOwnedTracked.windowID,
                     stageID: visibleStage.id,
-                    isExplicitSelection: hasRecentSystemChromeActivationClick()
+                    isExplicitSelection: isExplicitSystemChromeClick
                 )
                 return
             }
@@ -4921,10 +4981,15 @@ extension AppContainer {
                       let rec = visibleStage.windowRecords[wid] else { return false }
                 return !rec.isNativeFullScreen && (rec.pid == pid || (activatedBundleID != nil && rec.bundleIdentifier.lowercased() == activatedBundleID))
             }) {
+                if !isExplicitSystemChromeClick,
+                   tabVis.inactive.contains(visibleOwnedRecordWID),
+                   !tabVis.active.contains(visibleOwnedRecordWID) {
+                    return
+                }
                 activateTabbedPaneForWindowIfNeeded(
                     windowID: visibleOwnedRecordWID,
                     stageID: visibleStage.id,
-                    isExplicitSelection: hasRecentSystemChromeActivationClick()
+                    isExplicitSelection: isExplicitSystemChromeClick
                 )
                 return
             }
@@ -5536,7 +5601,164 @@ extension AppContainer {
         return monitors.first(where: \.isMain) ?? monitors.first
     }
 
+    @discardableResult
+    func deleteStageWithUndo(id: StageID, confirmIfNeeded: Bool) async -> Bool {
+        guard stageManager.stages.count > 1,
+              let stageIndex = stageManager.stages.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let stage = stageManager.stages[stageIndex]
+        if confirmIfNeeded && preferencesStore.confirmCloseStageShortcut && !stage.windows.isEmpty {
+            if let handler = closeStageShortcutConfirmationHandler {
+                guard handler(stage) else { return false }
+            } else if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
+                let language = preferencesStore.languageOverride
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = String(
+                    format: L10n.string("stage.close_shortcut.confirm.title", language: language),
+                    stage.name
+                )
+                alert.informativeText = String(
+                    format: L10n.string("stage.close_shortcut.confirm.message", language: language),
+                    stage.windows.count
+                )
+                alert.addButton(withTitle: L10n.string("stage.close_shortcut.confirm.delete", language: language))
+                alert.addButton(withTitle: L10n.string("common.cancel", language: language))
+                if let deleteButton = alert.buttons.first {
+                    deleteButton.hasDestructiveAction = true
+                }
+                NSApp?.activate()
+                guard alert.runModal() == .alertFirstButtonReturn else {
+                    return false
+                }
+            }
+        }
+
+        let orderedWindows = stage.restorationZOrderBackToFront(forActiveDisplayKey: nil).ordered
+        let activeDisplayKeys = stageManager.activeStageIDByDisplay
+            .filter { $0.value == id }
+            .map(\.key)
+            .sorted()
+        let assignedPresetID = tabbedPresetStore.assignedPresetID(for: id)
+        var savedPaneStates: [String: [UUID: BentoPaneRuntimeState]] = [:]
+        for (sdKey, paneStates) in bentoPaneStatesByStageDisplay where sdKey.stageID == id {
+            savedPaneStates[sdKey.displayKey] = paneStates
+        }
+        var savedTileTrees: [String: TileTreeRoot] = [:]
+        for (sdKey, tree) in tileTreesByStageDisplay where sdKey.stageID == id {
+            savedTileTrees[sdKey.displayKey] = tree
+        }
+        var savedCanvasBounds: [String: PersistedRect] = [:]
+        for (sdKey, rect) in canvasBoundsOverrideByStageDisplay where sdKey.stageID == id {
+            savedCanvasBounds[sdKey.displayKey] = rect
+        }
+
+        let snapshot = DeletedStageUndoSnapshot(
+            name: stage.name,
+            mode: stage.mode,
+            primaryDisplayKey: stage.primaryDisplayKey,
+            isPinned: stage.isPinned,
+            originalIndex: stageIndex,
+            wasActive: stageManager.activeStageID == id,
+            activeDisplayKeys: activeDisplayKeys,
+            windowIDs: orderedWindows,
+            focusedWindowID: stage.focusedWindowID,
+            assignedPresetID: assignedPresetID,
+            bentoPaneStatesByDisplayKey: savedPaneStates,
+            tileTreesByDisplayKey: savedTileTrees,
+            canvasBoundsOverrideByDisplayKey: savedCanvasBounds
+        )
+
+        do {
+            try await stageManager.deleteStage(id: id)
+        } catch {
+            return false
+        }
+
+        deletedStageUndoStack.append(snapshot)
+        if deletedStageUndoStack.count > 12 {
+            deletedStageUndoStack.removeFirst(deletedStageUndoStack.count - 12)
+        }
+        scheduleWorkspaceLayoutSave(reason: .manual)
+        return true
+    }
+
+    private func restoreDeletedStageSnapshot(_ deleted: DeletedStageUndoSnapshot) async {
+        isPerformingLayoutUndo = true
+        defer { isPerformingLayoutUndo = false }
+
+        guard let restored = try? await stageManager.createStage(
+            name: deleted.name,
+            mode: deleted.mode,
+            primaryDisplayKey: deleted.primaryDisplayKey,
+            isPinned: deleted.isPinned,
+            switchToNewStage: false
+        ) else {
+            return
+        }
+
+        var orderedIDs = stageManager.stages.map(\.id).filter { $0 != restored.id }
+        let insertIndex = max(0, min(deleted.originalIndex, orderedIDs.count))
+        orderedIDs.insert(restored.id, at: insertIndex)
+        try? stageManager.reorderStages(orderedIDs)
+
+        if let presetID = deleted.assignedPresetID {
+            try? tabbedPresetStore.assignPreset(presetID, to: restored.id, persist: true)
+            lastKnownBentoPresetIDByStage[restored.id] = presetID
+            if let preset = tabbedPresetStore.preset(id: presetID) {
+                lastKnownBentoPresetByStage[restored.id] = preset
+            }
+        }
+
+        do {
+            isSuppressingAssignmentLayoutSync = true
+            defer { isSuppressingAssignmentLayoutSync = false }
+
+            let trackedIDs = Set(windowTracker.windows.map(\.windowID))
+            let stageKnownIDs = Set(stageManager.stages.flatMap(\.windows))
+            for wid in deleted.windowIDs where trackedIDs.contains(wid) || stageKnownIDs.contains(wid) {
+                try? await stageManager.moveWindow(
+                    wid,
+                    toStageID: restored.id,
+                    atZIndex: nil,
+                    performVisibilityTransition: false
+                )
+            }
+
+            for (displayKey, paneStates) in deleted.bentoPaneStatesByDisplayKey {
+                bentoPaneStatesByStageDisplay[StageDisplayKey(stageID: restored.id, displayKey: displayKey)] = paneStates
+            }
+            for (displayKey, tree) in deleted.tileTreesByDisplayKey {
+                tileTreesByStageDisplay[StageDisplayKey(stageID: restored.id, displayKey: displayKey)] = tree
+            }
+            for (displayKey, bounds) in deleted.canvasBoundsOverrideByDisplayKey {
+                canvasBoundsOverrideByStageDisplay[StageDisplayKey(stageID: restored.id, displayKey: displayKey)] = bounds
+            }
+        }
+
+        if deleted.wasActive {
+            _ = try? await stageManager.switchToStage(restored.id, reason: .userAction)
+        } else if !deleted.activeDisplayKeys.isEmpty {
+            for displayKey in deleted.activeDisplayKeys {
+                _ = try? await stageManager.switchToStage(
+                    restored.id,
+                    scope: .display(displayKey),
+                    reason: .userAction
+                )
+            }
+        }
+
+        lastRetileStructureSignature = nil
+        await retileActiveStage(forceInNativeMode: false, recordUndo: false)
+        scheduleWorkspaceLayoutSave(reason: .manual)
+    }
+
     func performLayoutUndo() async {
+        if let deleted = deletedStageUndoStack.popLast() {
+            await restoreDeletedStageSnapshot(deleted)
+            return
+        }
         guard let active = stageManager.activeStage else { return }
         isPerformingLayoutUndo = true
         defer { isPerformingLayoutUndo = false }
@@ -5988,6 +6210,7 @@ extension AppContainer {
         postAnimationRaiseTask?.cancel()
         postAnimationRaiseTask = nil
         postAnimationRaiseEpoch &+= 1
+        hasUnfinishedPostAnimationFocusActivation = false
         tileAnimator.cancelAll()
 
         guard let targetID = requestedWindowID ?? activeFocusedWindowID() else {

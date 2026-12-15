@@ -12,6 +12,12 @@ import os
 /// Domain coordinator managing coalesced live pointer monitors and fallback desktop window discovery (P3-5).
 extension AppContainer {
     func installLivePointerMonitors() {
+        @MainActor
+        final class DragPasteboardCheckCache {
+            var lastChangeCount: Int = Int.min
+            var hasFileURLs: Bool = false
+        }
+        let dragPasteboardCache = DragPasteboardCheckCache()
         var monitors: [Any] = []
         let moveDrainLock = OSAllocatedUnfairLock<Bool>(initialState: false)
         let pendingReleaseModifiersLock = OSAllocatedUnfairLock<ShortcutModifiers?>(initialState: nil)
@@ -51,11 +57,26 @@ extension AppContainer {
                     }
                     let isExposure = self.desktopExposureMonitor.isExposureActive
                     let isDraggingLeft = (NSEvent.pressedMouseButtons & 1) != 0
+                    let isInternalOpenStageDrag = self.dragCoordinator.isDragging
+                        || self.stagesBarController.isDraggingWindow
+                        || self.stagesBarController.isDraggingStage
+                        || self.tabStackOverviewController.isShowing
                     let hasTabPanels = !self.presetPaneTabOverlayController.activePanels.isEmpty
-                    let hasFileDrag = hasTabPanels && !isExposure && isDraggingLeft && NSPasteboard(name: .drag).canReadObject(
-                        forClasses: [NSURL.self],
-                        options: [.urlReadingFileURLsOnly: true]
-                    )
+                    let hasFileDrag: Bool
+                    if hasTabPanels && !isExposure && isDraggingLeft && !isInternalOpenStageDrag {
+                        let dragPasteboard = NSPasteboard(name: .drag)
+                        let changeCount = dragPasteboard.changeCount
+                        if changeCount != dragPasteboardCache.lastChangeCount {
+                            dragPasteboardCache.lastChangeCount = changeCount
+                            dragPasteboardCache.hasFileURLs = dragPasteboard.canReadObject(
+                                forClasses: [NSURL.self],
+                                options: [.urlReadingFileURLsOnly: true]
+                            )
+                        }
+                        hasFileDrag = dragPasteboardCache.hasFileURLs
+                    } else {
+                        hasFileDrag = false
+                    }
                     self.presetPaneTabOverlayController.handleFileDragHover(
                         atAppKitPoint: hasFileDrag ? pt : nil,
                         hasFileDragPayload: hasFileDrag
@@ -269,7 +290,7 @@ extension AppContainer {
     /// Removes Stage memberships and stale stash journal entries for windows WindowServer no longer knows about.
     /// Uses `.optionAll` so windows of hidden apps and other Spaces (including stashed ones) stay alive.
     func pruneDeadStageWindows() {
-        guard runtimeConfiguration.orderPanelsOnScreen else { return }
+        guard !isSystemPoweringOff, runtimeConfiguration.orderPanelsOnScreen else { return }
         guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return
         }
@@ -285,6 +306,7 @@ extension AppContainer {
         from list: [[String: Any]],
         liveAXWindowIDsByPID: [pid_t: Set<WindowID>] = [:]
     ) -> (removedFromStages: Int, removedFromStash: [WindowID]) {
+        guard !isSystemPoweringOff else { return (0, []) }
         var protectedIDs = protectedAlphaHiddenWindowIDs()
             .union(collectActiveMonitorTabStackVisibilitySets().inactive)
         // Protect windows belonging to currently visible Stages whose owning PID was recently unhidden
@@ -339,6 +361,9 @@ extension AppContainer {
             }
             tabStackOverviewController.thumbnailCache.prune(keeping: allCGIDs)
             pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
+        }
+        if stageManager.stages.contains(where: { stage in stage.windows.contains { !live.contains($0) } }) {
+            updatePreShutdownLayoutBaselineIfHealthy()
         }
         let unmanageable = (try? stageManager.pruneUnmanageablePersistedWindows())
             ?? (removedFromStages: 0, removedFromStash: [])
