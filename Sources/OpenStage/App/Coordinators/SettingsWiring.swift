@@ -1160,11 +1160,18 @@ extension AppContainer {
         case let .windowAdded(window):
             lastRetileStructureSignature = nil
             let claimedRecentSlot = claimRecentClosedTabSlotsIfNeeded(for: [window])
-            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+            let needsDeferredClaim = !claimedRecentSlot && stageManager.stageContaining(windowID: window.windowID) == nil
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty || needsDeferredClaim {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
-                    if (claimed || claimedRecentSlot || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
+                    if needsDeferredClaim {
+                        await self.stageManager.waitForPendingTrackerEvents()
+                    }
+                    let postSlot = needsDeferredClaim ? self.claimRecentClosedTabSlotsIfNeeded(for: [window]) : false
+                    let claimed = (!self.pendingPaneTabBlueprintsBySDKey.isEmpty || !self.pendingStageWindowBlueprintsByStageID.isEmpty)
+                        ? await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
+                        : false
+                    if (claimed || claimedRecentSlot || postSlot || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
                         self.scheduleAutoRetile(delayMilliseconds: 100)
                     }
                 }
@@ -1243,18 +1250,25 @@ extension AppContainer {
             refreshTabOverlaysIfTitlesChanged(for: windows)
             reconcileObservedConstrainedFramesIfNeeded(for: windows)
             handleTabStackDockUnminimizeIfNeeded(for: windows)
-            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
+            let claimedSnapshotSlots = claimRecentClosedTabSlotsIfNeeded(for: windows)
+            let hasUnassignedSnapshotWindow = windows.contains { stageManager.stageContaining(windowID: $0.windowID) == nil }
+            if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty || hasUnassignedSnapshotWindow {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let claimed = await self.claimPendingRebootBlueprintsIfNeeded(for: windows)
+                    if hasUnassignedSnapshotWindow {
+                        await self.stageManager.waitForPendingTrackerEvents()
+                    }
+                    let postSnapshotSlots = hasUnassignedSnapshotWindow ? self.claimRecentClosedTabSlotsIfNeeded(for: windows) : false
+                    let claimed = (!self.pendingPaneTabBlueprintsBySDKey.isEmpty || !self.pendingStageWindowBlueprintsByStageID.isEmpty)
+                        ? await self.claimPendingRebootBlueprintsIfNeeded(for: windows)
+                        : false
                     guard !self.isShutDown, self.shouldAutoRetileAnyActiveMonitor() else { return }
-                    if claimed || self.currentLayoutSignature() != self.lastRetileStructureSignature {
+                    if claimed || claimedSnapshotSlots || postSnapshotSlots || self.currentLayoutSignature() != self.lastRetileStructureSignature {
                         self.scheduleAutoRetile(delayMilliseconds: 100)
                     }
                 }
             } else if shouldAutoRetileAnyActiveMonitor(),
-                      let signature = currentLayoutSignature(),
-                      signature != lastRetileStructureSignature {
+                      (claimedSnapshotSlots || currentLayoutSignature() != lastRetileStructureSignature) {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .focusedWindowChanged(windowID):

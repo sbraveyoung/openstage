@@ -172,6 +172,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
     public var showInAllStagesWindowIDs: [WindowID]
     public var recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]?
     public var recentClosedTabSlots: [PersistedRecentClosedTabSlot]?
+    public var historicalStageOrigins: [PersistedHistoricalStageOrigin]?
+    public var historicalTabSlots: [PersistedRecentClosedTabSlot]?
     public var bootSessionUUID: String?
 
     public init(
@@ -186,6 +188,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         showInAllStagesWindowIDs: [WindowID] = [],
         recentClosedStageOrigins: [PersistedRecentClosedStageOrigin]? = nil,
         recentClosedTabSlots: [PersistedRecentClosedTabSlot]? = nil,
+        historicalStageOrigins: [PersistedHistoricalStageOrigin]? = nil,
+        historicalTabSlots: [PersistedRecentClosedTabSlot]? = nil,
         bootSessionUUID: String? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -199,6 +203,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         self.showInAllStagesWindowIDs = showInAllStagesWindowIDs
         self.recentClosedStageOrigins = recentClosedStageOrigins
         self.recentClosedTabSlots = recentClosedTabSlots
+        self.historicalStageOrigins = historicalStageOrigins
+        self.historicalTabSlots = historicalTabSlots
         self.bootSessionUUID = bootSessionUUID
     }
 
@@ -214,6 +220,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         case showInAllStagesWindowIDs
         case recentClosedStageOrigins
         case recentClosedTabSlots
+        case historicalStageOrigins
+        case historicalTabSlots
         case bootSessionUUID
     }
 
@@ -230,6 +238,8 @@ public struct RuntimeWorkspaceLayoutRecord: Codable, Sendable, Equatable {
         showInAllStagesWindowIDs = try container.decodeIfPresent([WindowID].self, forKey: .showInAllStagesWindowIDs) ?? []
         recentClosedStageOrigins = try container.decodeIfPresent([PersistedRecentClosedStageOrigin].self, forKey: .recentClosedStageOrigins)
         recentClosedTabSlots = try container.decodeIfPresent([PersistedRecentClosedTabSlot].self, forKey: .recentClosedTabSlots)
+        historicalStageOrigins = try container.decodeIfPresent([PersistedHistoricalStageOrigin].self, forKey: .historicalStageOrigins)
+        historicalTabSlots = try container.decodeIfPresent([PersistedRecentClosedTabSlot].self, forKey: .historicalTabSlots)
         bootSessionUUID = try container.decodeIfPresent(String.self, forKey: .bootSessionUUID)
     }
 }
@@ -343,8 +353,12 @@ extension AppContainer {
                 preserved.bootSessionUUID = bootSessionUUIDProvider()
                 let mergedOrigins = current.recentClosedStageOrigins ?? baseline.record.recentClosedStageOrigins
                 let mergedSlots = current.recentClosedTabSlots ?? baseline.record.recentClosedTabSlots
+                let mergedHistoricalOrigins = current.historicalStageOrigins ?? baseline.record.historicalStageOrigins
+                let mergedHistoricalSlots = current.historicalTabSlots ?? baseline.record.historicalTabSlots
                 preserved.recentClosedStageOrigins = mergedOrigins
                 preserved.recentClosedTabSlots = mergedSlots
+                preserved.historicalStageOrigins = mergedHistoricalOrigins
+                preserved.historicalTabSlots = mergedHistoricalSlots
                 return preserved
             }
         }
@@ -609,8 +623,11 @@ extension AppContainer {
             }
             .sorted { $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString }
 
+        refreshHistoricalTabSlotsFromLivePanes()
         let persistedOrigins = stageManager.snapshotRecentClosedOrigins()
         let persistedTabSlots = snapshotRecentClosedTabSlots()
+        let persistedHistoricalOrigins = stageManager.snapshotHistoricalStageOrigins()
+        let persistedHistoricalSlots = snapshotHistoricalTabSlots()
 
         let record = RuntimeWorkspaceLayoutRecord(
             savedAt: Date(),
@@ -623,6 +640,8 @@ extension AppContainer {
             showInAllStagesWindowIDs: Array(stageManager.showInAllStagesWindowIDs).sorted { $0.rawValue < $1.rawValue },
             recentClosedStageOrigins: persistedOrigins.isEmpty ? nil : persistedOrigins,
             recentClosedTabSlots: persistedTabSlots.isEmpty ? nil : persistedTabSlots,
+            historicalStageOrigins: persistedHistoricalOrigins.isEmpty ? nil : persistedHistoricalOrigins,
+            historicalTabSlots: persistedHistoricalSlots.isEmpty ? nil : persistedHistoricalSlots,
             bootSessionUUID: bootSessionUUIDProvider()
         )
         if updateBaseline && !isSystemPoweringOff && !isShutDown {

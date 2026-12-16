@@ -2534,7 +2534,7 @@ extension AppContainer {
                     : preferencesStore.tabStackNewWindowPlacement
                 // Restore recently quit/updated apps (within TTL) back into their exact original pane & tab index
                 // even when new windows stay floating (`keepFloating`), without absorbing truly brand-new apps.
-                if !recentClosedTabSlotsByBundleID.isEmpty {
+                if !recentClosedTabSlotsByBundleID.isEmpty || !historicalTabSlotByBundleStageKey.isEmpty {
                     let assignedBeforeRestore = Set(paneStates.values.flatMap(\.windowIDs))
                     for (wid, bid) in eligiblePairs where !assignedBeforeRestore.contains(wid) {
                         guard windowBehaviorRules.runtimeWindowBehaviorOverride(for: wid) != .keepFloating else {
@@ -2549,7 +2549,16 @@ extension AppContainer {
                             validPaneIDs: validPaneIDs,
                             processLaunchDate: trackedByID[wid]?.processLaunchDate,
                             nowDate: stageManager.currentTime()
-                        ) {
+                        ) ?? (stageManager.consumeHistoricalRestoreFlag(for: wid)
+                            ? lookupHistoricalTabSlot(
+                                forBundleID: bid,
+                                title: trackedByID[wid]?.title,
+                                stageID: stage.id,
+                                displayKey: mon.stableKey,
+                                validPaneIDs: validPaneIDs,
+                                nowDate: stageManager.currentTime()
+                            )
+                            : nil) {
                             Self.insertWindow(
                                 wid,
                                 into: &paneStates,
@@ -4551,6 +4560,30 @@ extension AppContainer {
             try? rawTrackpadGestureMonitor.start()
         }
         LiveUCKeyTranslator.warmKeyboardLayoutCache()
+        if isStarted, !isShutDown {
+            wakeUnlockWindowReconcileTask?.cancel()
+            wakeUnlockWindowReconcileTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.isDockDesktopExposureActive && !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() {
+                    await self.windowTracker.reconcileUnattachedRegularApplications()
+                    guard !Task.isCancelled, self.isStarted, !self.isShutDown else { return }
+                    self.stageManager.reconcileTrackedWindowsNow()
+                    _ = self.claimRecentClosedTabSlotsIfNeeded(for: self.windowTracker.windows)
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled,
+                      self.isStarted,
+                      !self.isShutDown,
+                      !self.isDockDesktopExposureActive,
+                      !self.isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+                    return
+                }
+                await self.windowTracker.reconcileUnattachedRegularApplications()
+                guard !Task.isCancelled, self.isStarted, !self.isShutDown else { return }
+                self.stageManager.reconcileTrackedWindowsNow()
+                _ = self.claimRecentClosedTabSlotsIfNeeded(for: self.windowTracker.windows)
+            }
+        }
     }
 
     private static let screenshotCapableBundleIDs: Set<String> = [

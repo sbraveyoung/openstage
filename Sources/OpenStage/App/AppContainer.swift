@@ -824,6 +824,7 @@ public final class AppContainer: URLRouteHandling {
     public let windowTracker: WindowTracker
     public let stageManager: StageManager
     public let preSleepGate: PreSleepTransitionGate
+    public let stageSleepWakeGate: PreSleepTransitionGate
     public let continuityTopologyResolver: ContinuityTopologyResolver
     public let displayHoldingStage: DisplayHoldingStage
     public let knownDisplayHistoryStore: KnownDisplayHistoryStore
@@ -964,6 +965,7 @@ public final class AppContainer: URLRouteHandling {
     }
 
     var focusedTabTitleSyncTask: Task<Void, Never>?
+    var wakeUnlockWindowReconcileTask: Task<Void, Never>?
     var tabStackThumbnailPrewarmTask: Task<Void, Never>?
     var pendingOverviewFloatingSelection: PendingOverviewFloatingSelection?
 
@@ -1089,6 +1091,17 @@ public final class AppContainer: URLRouteHandling {
     var recentClosedTabSlotDiscoveryRetentionSeconds: TimeInterval = 86_400.0
     private static let recentClosedTabSlotPreCloseLaunchSlackSeconds: TimeInterval = 10.0
     private static let recentClosedTabSlotMaxTotalCount = 256
+    var historicalTabSlotByBundleStageKey: [String: PersistedRecentClosedTabSlot] = [:]
+    private static let historicalTabSlotRetentionSeconds: TimeInterval = 90.0 * 86_400.0
+    private static let historicalTabSlotMaxTotalCount = 512
+
+    private static func historicalTabSlotKey(
+        bundleID: String,
+        stageID: StageID,
+        displayKey: String
+    ) -> String {
+        "\(bundleID)|\(stageID.rawValue.uuidString)|\(displayKey)"
+    }
 
     func recordRecentClosedTabSlotIfNeeded(
         for window: TrackedWindow,
@@ -1138,10 +1151,189 @@ public final class AppContainer: URLRouteHandling {
                     queue.removeFirst(queue.count - 8)
                 }
                 recentClosedTabSlotsByBundleID[bundleID] = queue
+                let histKey = Self.historicalTabSlotKey(
+                    bundleID: bundleID,
+                    stageID: sdKey.stageID,
+                    displayKey: sdKey.displayKey
+                )
+                historicalTabSlotByBundleStageKey[histKey] = PersistedRecentClosedTabSlot(
+                    closedWindowID: window.windowID,
+                    closedPID: window.pid,
+                    stageID: sdKey.stageID,
+                    displayKey: sdKey.displayKey,
+                    paneID: paneID,
+                    tabIndex: tabIndex,
+                    wasActiveTab: paneState.activeWindowID == window.windowID,
+                    bundleIdentifier: bundleID,
+                    normalizedTitle: normalizedTitle,
+                    closedAt: resolvedNowDate
+                )
                 break
             }
         }
         pruneExpiredRecentClosedTabSlots(relativeTo: resolvedNowDate)
+        pruneExpiredHistoricalTabSlots(relativeTo: resolvedNowDate)
+    }
+
+    func refreshHistoricalTabSlotsFromLivePanes(nowDate: Date? = nil) {
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        for (sdKey, paneMap) in bentoPaneStatesByStageDisplay {
+            guard let stage = stageManager.stage(for: sdKey.stageID) else { continue }
+            for (paneID, paneState) in paneMap {
+                for (tabIndex, wid) in paneState.windowIDs.enumerated() {
+                    guard !stageManager.showInAllStagesWindowIDs.contains(wid) else { continue }
+                    let tracked = windowTracker.window(for: wid)
+                    let record = stage.windowRecords[wid]
+                    let rawBundle = tracked?.bundleIdentifier ?? record?.bundleIdentifier
+                    guard let bundleID = rawBundle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                          !bundleID.isEmpty else {
+                        continue
+                    }
+                    let normalizedTitle = (tracked?.title ?? record?.title ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    let pid = tracked?.pid ?? record?.pid ?? 0
+                    let wasActive = paneState.activeWindowID == wid
+                    let key = Self.historicalTabSlotKey(
+                        bundleID: bundleID,
+                        stageID: sdKey.stageID,
+                        displayKey: sdKey.displayKey
+                    )
+                    if let existing = historicalTabSlotByBundleStageKey[key],
+                       existing.closedWindowID == wid,
+                       existing.paneID == paneID,
+                       existing.tabIndex == tabIndex,
+                       existing.wasActiveTab == wasActive,
+                       existing.normalizedTitle == normalizedTitle {
+                        continue
+                    }
+                    historicalTabSlotByBundleStageKey[key] = PersistedRecentClosedTabSlot(
+                        closedWindowID: wid,
+                        closedPID: pid,
+                        stageID: sdKey.stageID,
+                        displayKey: sdKey.displayKey,
+                        paneID: paneID,
+                        tabIndex: tabIndex,
+                        wasActiveTab: wasActive,
+                        bundleIdentifier: bundleID,
+                        normalizedTitle: normalizedTitle,
+                        closedAt: resolvedNowDate
+                    )
+                }
+            }
+        }
+        pruneExpiredHistoricalTabSlots(relativeTo: resolvedNowDate)
+    }
+
+    func snapshotHistoricalTabSlots(nowDate: Date? = nil) -> [PersistedRecentClosedTabSlot] {
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        pruneExpiredHistoricalTabSlots(relativeTo: resolvedNowDate)
+        return historicalTabSlotByBundleStageKey.values
+            .filter { stageManager.stages.isEmpty || stageManager.stage(for: $0.stageID) != nil }
+            .sorted {
+                if $0.bundleIdentifier != $1.bundleIdentifier {
+                    return $0.bundleIdentifier < $1.bundleIdentifier
+                }
+                if $0.stageID.rawValue.uuidString != $1.stageID.rawValue.uuidString {
+                    return $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString
+                }
+                return $0.displayKey < $1.displayKey
+            }
+    }
+
+    func restorePersistedHistoricalTabSlots(
+        _ slots: [PersistedRecentClosedTabSlot],
+        replaceExisting: Bool = false,
+        nowDate: Date? = nil
+    ) {
+        if replaceExisting {
+            historicalTabSlotByBundleStageKey.removeAll()
+        }
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        for entry in slots {
+            let normalizedBundle = entry.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedBundle.isEmpty else { continue }
+            let elapsed = max(0, resolvedNowDate.timeIntervalSince(entry.closedAt))
+            guard elapsed <= Self.historicalTabSlotRetentionSeconds else { continue }
+            let key = Self.historicalTabSlotKey(
+                bundleID: normalizedBundle,
+                stageID: entry.stageID,
+                displayKey: entry.displayKey
+            )
+            if !replaceExisting,
+               let existing = historicalTabSlotByBundleStageKey[key],
+               existing.closedAt > entry.closedAt {
+                continue
+            }
+            var sanitized = entry
+            sanitized.bundleIdentifier = normalizedBundle
+            historicalTabSlotByBundleStageKey[key] = sanitized
+        }
+        pruneExpiredHistoricalTabSlots(relativeTo: resolvedNowDate)
+    }
+
+    private func pruneExpiredHistoricalTabSlots(relativeTo currentDate: Date) {
+        historicalTabSlotByBundleStageKey = historicalTabSlotByBundleStageKey.filter { _, slot in
+            let elapsed = max(0, currentDate.timeIntervalSince(slot.closedAt))
+            guard elapsed <= Self.historicalTabSlotRetentionSeconds else { return false }
+            if !stageManager.stages.isEmpty {
+                return stageManager.stage(for: slot.stageID) != nil
+            }
+            return true
+        }
+        if historicalTabSlotByBundleStageKey.count > Self.historicalTabSlotMaxTotalCount {
+            let overflow = historicalTabSlotByBundleStageKey.count - Self.historicalTabSlotMaxTotalCount
+            let oldestKeys = historicalTabSlotByBundleStageKey
+                .sorted { $0.value.closedAt < $1.value.closedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                historicalTabSlotByBundleStageKey.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func lookupHistoricalTabSlot(
+        forBundleID bundleID: String?,
+        title _: String?,
+        stageID: StageID,
+        displayKey: String,
+        validPaneIDs: Set<UUID>,
+        nowDate: Date? = nil
+    ) -> RecentClosedTabSlot? {
+        guard let normalizedBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedBundle.isEmpty else {
+            return nil
+        }
+        let resolvedNowDate = nowDate ?? stageManager.currentTime()
+        let exactKey = Self.historicalTabSlotKey(
+            bundleID: normalizedBundle,
+            stageID: stageID,
+            displayKey: displayKey
+        )
+        let candidate = historicalTabSlotByBundleStageKey[exactKey] ?? historicalTabSlotByBundleStageKey.values.first {
+            $0.bundleIdentifier == normalizedBundle
+                && $0.stageID == stageID
+                && validPaneIDs.contains($0.paneID)
+        }
+        guard let slot = candidate,
+              validPaneIDs.contains(slot.paneID),
+              max(0, resolvedNowDate.timeIntervalSince(slot.closedAt)) <= Self.historicalTabSlotRetentionSeconds else {
+            return nil
+        }
+        return RecentClosedTabSlot(
+            closedWindowID: slot.closedWindowID,
+            closedPID: slot.closedPID,
+            stageID: slot.stageID,
+            displayKey: displayKey,
+            paneID: slot.paneID,
+            tabIndex: slot.tabIndex,
+            wasActiveTab: slot.wasActiveTab,
+            bundleIdentifier: normalizedBundle,
+            normalizedTitle: slot.normalizedTitle,
+            closedAtUptime: ProcessInfo.processInfo.systemUptime,
+            closedAtDate: slot.closedAt
+        )
     }
 
     func snapshotRecentClosedTabSlots(nowDate: Date? = nil) -> [PersistedRecentClosedTabSlot] {
@@ -1386,7 +1578,8 @@ public final class AppContainer: URLRouteHandling {
         for windows: [TrackedWindow],
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
-        guard !recentClosedTabSlotsByBundleID.isEmpty, !windows.isEmpty else {
+        guard (!recentClosedTabSlotsByBundleID.isEmpty || !historicalTabSlotByBundleStageKey.isEmpty),
+              !windows.isEmpty else {
             return false
         }
         let monitors = activeNonMirroredMonitors()
@@ -1411,7 +1604,8 @@ public final class AppContainer: URLRouteHandling {
             let alreadyAssigned = paneStates.values.contains { $0.windowIDs.contains(window.windowID) }
             guard !alreadyAssigned else { continue }
             let validPaneIDs = Set(config.preset.rootNode.allPaneIDs)
-            guard let slot = consumeRecentClosedTabSlot(
+            let wasHistRestored = stageManager.consumeHistoricalRestoreFlag(for: window.windowID)
+            let resolvedSlot = consumeRecentClosedTabSlot(
                 forBundleID: window.bundleIdentifier,
                 title: window.title,
                 pid: window.pid,
@@ -1421,7 +1615,17 @@ public final class AppContainer: URLRouteHandling {
                 processLaunchDate: window.processLaunchDate,
                 nowUptime: nowUptime,
                 nowDate: stageManager.currentTime()
-            ) else {
+            ) ?? ((wasHistRestored || !stageManager.isStageVisibleOnAnyDisplay(owningStage.id))
+                ? lookupHistoricalTabSlot(
+                    forBundleID: window.bundleIdentifier,
+                    title: window.title,
+                    stageID: owningStage.id,
+                    displayKey: displayKey,
+                    validPaneIDs: validPaneIDs,
+                    nowDate: stageManager.currentTime()
+                )
+                : nil)
+            guard let slot = resolvedSlot else {
                 continue
             }
             Self.insertWindow(
@@ -2426,6 +2630,12 @@ public final class AppContainer: URLRouteHandling {
 
         let sleepGate = PreSleepTransitionGate()
         self.preSleepGate = sleepGate
+        let stageSleepGate = PreSleepTransitionGate(
+            observer: runtimeConfiguration.observeSystemNotifications ? LiveWorkspaceNotificationObserver() : nil,
+            wakeSettleDuration: 0
+        )
+        self.stageSleepWakeGate = stageSleepGate
+        resolvedStageManager.sleepWakeGate = stageSleepGate
         let continuityResolver = ContinuityTopologyResolver()
         self.continuityTopologyResolver = continuityResolver
         let holdingStage = DisplayHoldingStage()
@@ -3387,6 +3597,11 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.hasRecentUserSystemChromeClickProvider = { [weakBox] in
             weakBox.container?.hasRecentSystemChromeActivationClick() ?? false
         }
+        self.stageManager.runningProcessLaunchInfoProvider = { [weakBox] in
+            (weakBox.container?.runningAppProvider.runningApplications() ?? []).map {
+                ($0.pid, $0.bundleIdentifier, $0.launchDate)
+            }
+        }
         self.stageManager.isNativeFullscreenActiveProvider = { [weakBox] in
             weakBox.container?.isAnyDisplayOrFocusedWindowInNativeFullscreen() ?? false
         }
@@ -3521,6 +3736,7 @@ public final class AppContainer: URLRouteHandling {
         if runtimeConfiguration.observeSystemNotifications {
             OpenStageMotionPreferences.startObserving()
             nativeSpaceCoordinator.startObserving()
+            stageSleepWakeGate.start()
             installWorkspaceAppObservers()
         }
         if runtimeConfiguration.enableLiveInputHooks {
@@ -3549,6 +3765,12 @@ public final class AppContainer: URLRouteHandling {
         }
         if let savedSlots = savedWorkspaceLayout?.recentClosedTabSlots, !savedSlots.isEmpty {
             restorePersistedRecentClosedTabSlots(savedSlots)
+        }
+        if let savedHistoricalOrigins = savedWorkspaceLayout?.historicalStageOrigins, !savedHistoricalOrigins.isEmpty {
+            stageManager.restorePersistedHistoricalStageOrigins(savedHistoricalOrigins)
+        }
+        if let savedHistoricalSlots = savedWorkspaceLayout?.historicalTabSlots, !savedHistoricalSlots.isEmpty {
+            restorePersistedHistoricalTabSlots(savedHistoricalSlots)
         }
 
         let didSystemReboot = Self.didSystemReboot(
@@ -3728,6 +3950,8 @@ public final class AppContainer: URLRouteHandling {
         windowStageAssignmentsTask = nil
         exposureRecoveryTask?.cancel()
         exposureRecoveryTask = nil
+        wakeUnlockWindowReconcileTask?.cancel()
+        wakeUnlockWindowReconcileTask = nil
         postAnimationRaiseTask?.cancel()
         postAnimationRaiseTask = nil
         postAnimationRaiseEpoch &+= 1
@@ -3799,6 +4023,7 @@ public final class AppContainer: URLRouteHandling {
         _ = dragCoordinator.cancelActiveDragIfNeeded()
 
         continuityCoordinator.stop()
+        stageSleepWakeGate.stop()
         tileAnimator.cancelAll()
         animationMailbox.close()
         for task in tabStackDeferredResyncTasksByPID.values {

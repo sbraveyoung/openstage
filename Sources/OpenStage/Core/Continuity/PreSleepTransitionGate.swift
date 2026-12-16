@@ -130,6 +130,13 @@ public protocol SleepWakeGating: Sendable {
     var hasPendingWakeRestore: Bool { get }
     func subscribeTransitions() -> AsyncStream<SleepWakeGateTransition>
     func handleEvent(_ event: SleepWakeLifecycleEvent)
+    func wasDateDuringOrBeforeRecentSleepOrLock(_ date: Date, postUnlockGraceSeconds: TimeInterval) -> Bool
+}
+
+public extension SleepWakeGating {
+    func wasDateDuringOrBeforeRecentSleepOrLock(_ date: Date, postUnlockGraceSeconds: TimeInterval = 1.5) -> Bool {
+        isRelayoutGated
+    }
 }
 
 /// Coordinates pre-sleep checkpoint triggers, screen-lock holding, and post-wake settle debouncing
@@ -138,6 +145,8 @@ public final class PreSleepTransitionGate: SleepWakeGating, @unchecked Sendable 
     private struct State: Sendable {
         var isSleeping: Bool = false
         var isScreenLocked: Bool = false
+        var lastSuspendedPeriodStart: Date?
+        var lastSuspendedPeriodEnd: Date?
         var settleUntil: Date = .distantPast
         var pendingWakeRestore: Bool = false
         var settleGeneration: UInt64 = 0
@@ -185,6 +194,28 @@ public final class PreSleepTransitionGate: SleepWakeGating, @unchecked Sendable 
 
     public var hasPendingWakeRestore: Bool {
         lock.withLock { $0.pendingWakeRestore }
+    }
+
+    /// Returns `true` when `date` falls inside an active or recently completed sleep/screen-lock interval,
+    /// allowing delayed Accessibility discovery after unlock to detect processes spawned while locked.
+    public func wasDateDuringOrBeforeRecentSleepOrLock(
+        _ date: Date,
+        postUnlockGraceSeconds: TimeInterval = 1.5
+    ) -> Bool {
+        let currentDate = now()
+        return lock.withLock { state in
+            if state.isSleeping || state.isScreenLocked || Self.deriveIsGated(from: state, at: currentDate) {
+                if let start = state.lastSuspendedPeriodStart {
+                    return date >= start.addingTimeInterval(-2.0)
+                }
+                return true
+            }
+            if let end = state.lastSuspendedPeriodEnd {
+                let lowerBound = (state.lastSuspendedPeriodStart ?? end.addingTimeInterval(-86_400)).addingTimeInterval(-2.0)
+                return date >= lowerBound && date <= end.addingTimeInterval(max(0, postUnlockGraceSeconds))
+            }
+            return false
+        }
     }
 
     public func setOnWillSleep(_ hook: (@Sendable (SleepWakeLifecycleEvent) -> Void)?) {
@@ -256,6 +287,7 @@ public final class PreSleepTransitionGate: SleepWakeGating, @unchecked Sendable 
         ) in
             var cancelTask: Task<Void, Never>?
             var postAction: PostLockAction = .none
+            let wasSuspended = state.isSleeping || state.isScreenLocked
 
             switch event {
             case .willSleep:
@@ -339,6 +371,13 @@ public final class PreSleepTransitionGate: SleepWakeGating, @unchecked Sendable 
                         postAction = .scheduleSettle(generation: state.settleGeneration, duration: wakeSettleDuration)
                     }
                 }
+            }
+
+            let isNowSuspended = state.isSleeping || state.isScreenLocked
+            if !wasSuspended && isNowSuspended {
+                state.lastSuspendedPeriodStart = currentDate
+            } else if wasSuspended && !isNowSuspended {
+                state.lastSuspendedPeriodEnd = currentDate
             }
 
             let phase = Self.derivePhase(from: state, at: currentDate)

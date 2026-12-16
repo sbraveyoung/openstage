@@ -263,6 +263,24 @@ public final class StageManager {
         var isBatchClose: Bool
     }
 
+    private struct HistoricalAppOrigin {
+        var stageID: StageID
+        var lastPID: pid_t
+        var updatedAt: Date
+    }
+
+    private struct RecentAutoAssignedProcessLaunch {
+        let windowID: WindowID
+        let pid: pid_t
+        let bundleID: String
+        let launchDate: Date
+        let observedAt: Date
+        var autoAssignedStageID: StageID?
+        let previousHistoricalStageID: StageID?
+        let previousHistoricalLastPID: pid_t
+        let previousHistoricalUpdatedAt: Date?
+    }
+
     private static let recentClosedRelaunchWindowSeconds: TimeInterval = 300.0
     private static let recentClosedFocusedRelaunchWindowSeconds: TimeInterval = 180.0
     private static let recentClosedBatchFocusedRelaunchWindowSeconds: TimeInterval = 60.0
@@ -270,9 +288,148 @@ public final class StageManager {
     private static let recentClosedBatchClusterWindowSeconds: TimeInterval = 5.0
     private static let recentClosedPreCloseLaunchSlackSeconds: TimeInterval = 10.0
     private static let recentClosedMaxOriginCount = 256
+    private static let historicalOriginRetentionSeconds: TimeInterval = 90.0 * 86_400.0
+    private static let historicalOriginMaxCount = 512
+    private static let unsolicitedBatchLaunchClusterWindowSeconds: TimeInterval = 15.0
+    private static let unsolicitedChromeHostRelaunchWindowSeconds: TimeInterval = 35.0
+    private static let unsolicitedPreStageSwitchSlackSeconds: TimeInterval = 1.5
+    private static let unsolicitedDelayedDiscoveryMinAgeSeconds: TimeInterval = 2.0
 
     public func currentTime() -> Date {
         now()
+    }
+
+    public func consumeHistoricalRestoreFlag(for windowID: WindowID) -> Bool {
+        historicalRestoredWindowIDs.remove(windowID) != nil
+    }
+
+    public func snapshotHistoricalStageOrigins() -> [PersistedHistoricalStageOrigin] {
+        let currentDate = now()
+        pruneExpiredHistoricalStageOrigins(relativeTo: currentDate)
+        return historicalStageByBundleID
+            .compactMap { bundleID, origin in
+                guard stages.isEmpty || stages.contains(where: { $0.id == origin.stageID }) else {
+                    return nil
+                }
+                return PersistedHistoricalStageOrigin(
+                    bundleIdentifier: bundleID,
+                    stageID: origin.stageID,
+                    lastPID: origin.lastPID > 0 ? origin.lastPID : nil,
+                    updatedAt: origin.updatedAt
+                )
+            }
+            .sorted {
+                if $0.bundleIdentifier != $1.bundleIdentifier {
+                    return $0.bundleIdentifier < $1.bundleIdentifier
+                }
+                return $0.stageID.rawValue.uuidString < $1.stageID.rawValue.uuidString
+            }
+    }
+
+    public func restorePersistedHistoricalStageOrigins(
+        _ origins: [PersistedHistoricalStageOrigin],
+        replaceExisting: Bool = false
+    ) {
+        if replaceExisting {
+            historicalStageByBundleID.removeAll()
+        }
+        let currentDate = now()
+        for entry in origins {
+            guard let normalized = normalizedOriginBundleID(entry.bundleIdentifier) else { continue }
+            let elapsed = max(0, currentDate.timeIntervalSince(entry.updatedAt))
+            guard elapsed <= Self.historicalOriginRetentionSeconds else { continue }
+            if !stages.isEmpty {
+                guard stages.contains(where: { $0.id == entry.stageID }) else { continue }
+            }
+            if !replaceExisting,
+               let existing = historicalStageByBundleID[normalized],
+               existing.updatedAt > entry.updatedAt {
+                continue
+            }
+            historicalStageByBundleID[normalized] = HistoricalAppOrigin(
+                stageID: entry.stageID,
+                lastPID: entry.lastPID ?? 0,
+                updatedAt: entry.updatedAt
+            )
+        }
+        pruneExpiredHistoricalStageOrigins(relativeTo: currentDate)
+    }
+
+    private func pruneExpiredHistoricalStageOrigins(relativeTo currentDate: Date) {
+        historicalStageByBundleID = historicalStageByBundleID.filter { _, origin in
+            let elapsed = max(0, currentDate.timeIntervalSince(origin.updatedAt))
+            guard elapsed <= Self.historicalOriginRetentionSeconds else { return false }
+            if !stages.isEmpty {
+                return stages.contains(where: { $0.id == origin.stageID })
+            }
+            return true
+        }
+        if historicalStageByBundleID.count > Self.historicalOriginMaxCount {
+            let overflow = historicalStageByBundleID.count - Self.historicalOriginMaxCount
+            let oldestKeys = historicalStageByBundleID
+                .sorted { $0.value.updatedAt < $1.value.updatedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                historicalStageByBundleID.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func syncHistoricalStageAffinitiesFromStages(
+        forBundleID targetBundleID: String? = nil,
+        at timestamp: Date,
+        overwriteExistingSameTarget: Bool
+    ) {
+        var stageIDsByBundle: [String: Set<StageID>] = [:]
+        var latestPIDByBundle: [String: pid_t] = [:]
+        var sharedBundles = Set<String>()
+
+        for stage in stages {
+            for wid in stage.windows {
+                let tracked = windowTracker.window(for: wid)
+                let record = stage.windowRecords[wid]
+                guard let bundleID = normalizedOriginBundleID(tracked?.bundleIdentifier ?? record?.bundleIdentifier) else {
+                    continue
+                }
+                if let targetBundleID, bundleID != targetBundleID {
+                    continue
+                }
+                if showInAllStagesWindowIDs.contains(wid)
+                    || (tracked.map { policy.isWindowSharedAcrossStages($0) } ?? false) {
+                    sharedBundles.insert(bundleID)
+                    continue
+                }
+                stageIDsByBundle[bundleID, default: []].insert(stage.id)
+                let pid = max(tracked?.pid ?? 0, record?.pid ?? 0)
+                if pid > latestPIDByBundle[bundleID, default: 0] {
+                    latestPIDByBundle[bundleID] = pid
+                }
+            }
+        }
+
+        for sharedBundle in sharedBundles {
+            historicalStageByBundleID.removeValue(forKey: sharedBundle)
+        }
+        for (bundleID, owningStageIDs) in stageIDsByBundle where !sharedBundles.contains(bundleID) {
+            if owningStageIDs.count == 1, let onlyStageID = owningStageIDs.first {
+                let resolvedPID = latestPIDByBundle[bundleID] ?? 0
+                if !overwriteExistingSameTarget,
+                   let existing = historicalStageByBundleID[bundleID],
+                   existing.stageID == onlyStageID,
+                   (existing.lastPID == resolvedPID || resolvedPID == 0) {
+                    continue
+                }
+                historicalStageByBundleID[bundleID] = HistoricalAppOrigin(
+                    stageID: onlyStageID,
+                    lastPID: resolvedPID > 0 ? resolvedPID : (historicalStageByBundleID[bundleID]?.lastPID ?? 0),
+                    updatedAt: timestamp
+                )
+            } else {
+                historicalStageByBundleID.removeValue(forKey: bundleID)
+            }
+        }
+        pruneExpiredHistoricalStageOrigins(relativeTo: timestamp)
     }
 
     public func snapshotRecentClosedOrigins() -> [PersistedRecentClosedStageOrigin] {
@@ -366,6 +523,18 @@ public final class StageManager {
     private var recentlyHiddenUptimeByPID: [pid_t: TimeInterval] = [:]
     @ObservationIgnored
     private var recentClosedStageByBundleID: [String: RecentClosedAppOrigin] = [:]
+    @ObservationIgnored
+    private var historicalStageByBundleID: [String: HistoricalAppOrigin] = [:]
+    @ObservationIgnored
+    private var stageLastSwitchedInAtByStageID: [StageID: Date] = [:]
+    @ObservationIgnored
+    private var recentAutoAssignedLaunches: [RecentAutoAssignedProcessLaunch] = []
+    @ObservationIgnored
+    private var historicalRestoredWindowIDs: Set<WindowID> = []
+    @ObservationIgnored
+    public var sleepWakeGate: (any SleepWakeGating)?
+    @ObservationIgnored
+    public var runningProcessLaunchInfoProvider: (@MainActor () -> [(pid: pid_t, bundleIdentifier: String?, launchDate: Date?)])?
     @ObservationIgnored
     private var switchRequestSequence: UInt64 = 0
     @ObservationIgnored
@@ -667,6 +836,7 @@ public final class StageManager {
         _ = try? pruneUnmanageablePersistedWindows()
         let bootstrapNow = now()
         pruneExpiredRecentClosedOrigins(relativeTo: bootstrapNow)
+        pruneExpiredHistoricalStageOrigins(relativeTo: bootstrapNow)
         recentClosedStageByBundleID = recentClosedStageByBundleID.filter { bundleID, _ in
             !stages.contains { stage in
                 stage.windows.contains { wid in
@@ -679,6 +849,7 @@ public final class StageManager {
             try recoverPendingStashedWindowsForActiveStage()
         }
         try reconcileTrackedWindows(windowTracker.windows, focusedWindowID: windowTracker.focusedWindowID)
+        syncHistoricalStageAffinitiesFromStages(at: bootstrapNow, overwriteExistingSameTarget: false)
 
         isBootstrapped = true
         eventsSubject.send(.stagesUpdated(stages))
@@ -735,6 +906,11 @@ public final class StageManager {
             stageID: targetStageID,
             focusedWindowID: stages[targetIdx].focusedWindowID,
             zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
+        )
+        syncHistoricalStageAffinitiesFromStages(
+            forBundleID: normalizedOriginBundleID(record.bundleIdentifier),
+            at: timestamp,
+            overwriteExistingSameTarget: true
         )
         eventsSubject.send(.stagesUpdated(stages))
     }
@@ -1264,6 +1440,9 @@ public final class StageManager {
         stagesNeedingDeferredRestore.remove(id)
         deferredRestoreDisplaysByStage.removeValue(forKey: id)
         recentClosedStageByBundleID = recentClosedStageByBundleID.filter { $0.value.stageID != id }
+        historicalStageByBundleID = historicalStageByBundleID.filter { $0.value.stageID != id }
+        stageLastSwitchedInAtByStageID.removeValue(forKey: id)
+        recentAutoAssignedLaunches.removeAll { $0.autoAssignedStageID == id || $0.previousHistoricalStageID == id }
         pruneDeletedStageFromDetachedOrigins(id)
 
         eventsSubject.send(.stagesUpdated(stages))
@@ -1390,6 +1569,11 @@ public final class StageManager {
                 addedToStageIDs: [targetStageID]
             ))
         }
+        syncHistoricalStageAffinitiesFromStages(
+            forBundleID: normalizedOriginBundleID(baseRecord.bundleIdentifier),
+            at: timestamp,
+            overwriteExistingSameTarget: true
+        )
         eventsSubject.send(.stagesUpdated(stages))
     }
 
@@ -1495,6 +1679,11 @@ public final class StageManager {
                 addedToStageIDs: addedStageIDs
             ))
         }
+        syncHistoricalStageAffinitiesFromStages(
+            forBundleID: normalizedOriginBundleID(baseRecord.bundleIdentifier),
+            at: timestamp,
+            overwriteExistingSameTarget: true
+        )
         eventsSubject.send(.stagesUpdated(stages))
     }
 
@@ -1624,6 +1813,11 @@ public final class StageManager {
                 focusedWindowID: stages[targetIdx].focusedWindowID,
                 zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
             )
+            syncHistoricalStageAffinitiesFromStages(
+                forBundleID: normalizedOriginBundleID(record.bundleIdentifier),
+                at: timestamp,
+                overwriteExistingSameTarget: true
+            )
             eventsSubject.send(.stagesUpdated(stages))
             return
         }
@@ -1731,6 +1925,11 @@ public final class StageManager {
             }
         }
 
+        syncHistoricalStageAffinitiesFromStages(
+            forBundleID: normalizedOriginBundleID(record.bundleIdentifier),
+            at: timestamp,
+            overwriteExistingSameTarget: true
+        )
         eventsSubject.send(.windowMoved(windowID: windowID, from: sourceStageID, to: targetStageID))
         eventsSubject.send(.stagesUpdated(stages))
     }
@@ -2404,6 +2603,7 @@ public final class StageManager {
         }
 
         if !isSameStageDeferredRestore {
+            stageLastSwitchedInAtByStageID[targetID] = timestamp
             if let scopedDisplayKey {
                 previousStageIDByDisplay[scopedDisplayKey] = outgoingID
                 activeStageIDByDisplay[scopedDisplayKey] = targetID
@@ -3473,7 +3673,8 @@ public final class StageManager {
             uniquingKeysWith: { first, _ in first }
         )
         let stashedIDs = Set(pendingEntriesByID.keys)
-        var leakedInactivePairs: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool)] = []
+        var leakedInactivePairs: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool, bypassSwitchGrace: Bool)] = []
+        let peerProcessInfos = collectPeerProcessLaunchInfos(candidateWindows: trackedWindows, nowDate: timestamp)
         var didMutate = false
 
         for tracked in trackedWindows where policy.shouldManageWindow(tracked) {
@@ -3557,7 +3758,7 @@ public final class StageManager {
                     stashedEntry: pendingEntriesByID[tracked.windowID]
                 )
                 if !ownerIsVisible && ((!tracked.isFocused && focusedWindowID != tracked.windowID) || canForceFocusedLeakRecapture) {
-                    leakedInactivePairs.append((tracked, stages[ownerIdx], pendingEntriesByID[tracked.windowID], false))
+                    leakedInactivePairs.append((tracked, stages[ownerIdx], pendingEntriesByID[tracked.windowID], false, false))
                 }
             } else {
                 let remembered = fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
@@ -3608,12 +3809,18 @@ public final class StageManager {
                 let recentClosedTargetID = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil && siblingTargetID == nil)
                     ? recentClosedOriginStageID(for: tracked, focusedWindowID: focusedWindowID)
                     : nil
+                let historicalResolution = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil && siblingTargetID == nil && recentClosedTargetID == nil)
+                    ? historicalUnsolicitedRelaunchStageID(for: tracked, peerProcessInfos: peerProcessInfos, nowDate: timestamp)
+                    : nil
+                let historicalTargetID = historicalResolution?.stageID
+                let priorHistoricalBeforeAssign = normalizedOriginBundleID(tracked.bundleIdentifier).flatMap { historicalStageByBundleID[$0] }
                 if let targetID = bypassTarget
                     ?? routedTarget
                     ?? validRememberedTarget
                     ?? validDetachedTarget
                     ?? siblingTargetID
                     ?? recentClosedTargetID
+                    ?? historicalTargetID
                     ?? displayActiveID,
                    let targetIdx = stages.firstIndex(where: { $0.id == targetID }) {
                     stages[targetIdx].upsertWindow(tracked.windowID, record: record, timestamp: timestamp)
@@ -3633,16 +3840,43 @@ public final class StageManager {
                         zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
                     )
                     didMutate = true
+                    if let historicalResolution, targetID == historicalTargetID {
+                        finalizeHistoricalUnsolicitedRoute(
+                            tracked: tracked,
+                            resolution: historicalResolution,
+                            targetIdx: targetIdx,
+                            pendingEntriesByID: pendingEntriesByID,
+                            nowDate: timestamp,
+                            leakedInactivePairs: &leakedInactivePairs,
+                            didMutate: &didMutate
+                        )
+                    } else if targetID == displayActiveID,
+                              bypassTarget == nil,
+                              routedTarget == nil,
+                              validRememberedTarget == nil,
+                              validDetachedTarget == nil,
+                              siblingTargetID == nil,
+                              recentClosedTargetID == nil {
+                        recordFallbackAutoAssignedLaunch(
+                            tracked: tracked,
+                            targetStageID: targetID,
+                            priorHistorical: priorHistoricalBeforeAssign,
+                            nowDate: timestamp
+                        )
+                    } else if let bid = normalizedOriginBundleID(tracked.bundleIdentifier) {
+                        syncHistoricalStageAffinitiesFromStages(forBundleID: bid, at: timestamp, overwriteExistingSameTarget: false)
+                    }
                     if targetID == validRememberedTarget || targetID == validDetachedTarget {
                         let source = (targetID == validRememberedTarget) ? "fullscreenOrigin" : "detachedWindowOrigin"
                         OpenStageLog.stage.info(
                             "Restored window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) to stage \(targetID.rawValue.uuidString.prefix(8)) via \(source) during reconcile."
                         )
                         if !targetIsVisible && (!isFocusedWindow || isInactiveFocusStealIsolationActive) {
-                            leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], false))
+                            leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], false, false))
                         }
-                    } else if !targetIsVisible && (siblingTargetID == targetID || recentClosedTargetID == targetID) {
-                        leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], recentClosedTargetID == targetID))
+                    } else if !targetIsVisible && (siblingTargetID == targetID || recentClosedTargetID == targetID || historicalTargetID == targetID) {
+                        let immediateRoute = (recentClosedTargetID == targetID || historicalTargetID == targetID)
+                        leakedInactivePairs.append((tracked, stages[targetIdx], pendingEntriesByID[tracked.windowID], immediateRoute, immediateRoute))
                     }
                 }
             }
@@ -3674,7 +3908,8 @@ public final class StageManager {
                 leaked.tracked,
                 owningStage: leaked.stage,
                 stashedEntry: leaked.stashedEntry,
-                forceAllowFocused: leaked.forceAllowFocused
+                forceAllowFocused: leaked.forceAllowFocused,
+                bypassSwitchGrace: leaked.bypassSwitchGrace
             )
         }
     }
@@ -3831,6 +4066,14 @@ public final class StageManager {
         let recentClosedTargetID = (bypassTargetID == nil && routedTargetID == nil && validRememberedTargetID == nil && validDetachedTargetID == nil && siblingTargetID == nil)
             ? recentClosedOriginStageID(for: tracked, focusedWindowID: windowTracker.focusedWindowID)
             : nil
+        let peerProcessInfos = (bypassTargetID == nil && routedTargetID == nil && validRememberedTargetID == nil && validDetachedTargetID == nil && siblingTargetID == nil && recentClosedTargetID == nil)
+            ? collectPeerProcessLaunchInfos(candidateWindows: windowTracker.windows + [tracked], nowDate: timestamp)
+            : []
+        let historicalResolution = (bypassTargetID == nil && routedTargetID == nil && validRememberedTargetID == nil && validDetachedTargetID == nil && siblingTargetID == nil && recentClosedTargetID == nil)
+            ? historicalUnsolicitedRelaunchStageID(for: tracked, peerProcessInfos: peerProcessInfos, nowDate: timestamp)
+            : nil
+        let historicalTargetID = historicalResolution?.stageID
+        let priorHistoricalBeforeAssign = normalizedOriginBundleID(tracked.bundleIdentifier).flatMap { historicalStageByBundleID[$0] }
         let displayActiveID = resolvedDisplayKey(for: tracked).flatMap { activeStageID(forDisplayKey: $0) } ?? activeStageID
         guard let targetID = bypassTargetID
                 ?? routedTargetID
@@ -3838,6 +4081,7 @@ public final class StageManager {
                 ?? validDetachedTargetID
                 ?? siblingTargetID
                 ?? recentClosedTargetID
+                ?? historicalTargetID
                 ?? displayActiveID,
               let targetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
             return
@@ -3855,6 +4099,34 @@ public final class StageManager {
             focusedWindowID: stages[targetIdx].focusedWindowID,
             zOrderWindowIDs: stages[targetIdx].zOrderWindowIDs
         )
+        var retroactiveLeaks: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool, bypassSwitchGrace: Bool)] = []
+        var retroactiveMoved = false
+        if let historicalResolution, targetID == historicalTargetID {
+            finalizeHistoricalUnsolicitedRoute(
+                tracked: tracked,
+                resolution: historicalResolution,
+                targetIdx: targetIdx,
+                pendingEntriesByID: pendingEntriesByID,
+                nowDate: timestamp,
+                leakedInactivePairs: &retroactiveLeaks,
+                didMutate: &retroactiveMoved
+            )
+        } else if targetID == displayActiveID,
+                  bypassTargetID == nil,
+                  routedTargetID == nil,
+                  validRememberedTargetID == nil,
+                  validDetachedTargetID == nil,
+                  siblingTargetID == nil,
+                  recentClosedTargetID == nil {
+            recordFallbackAutoAssignedLaunch(
+                tracked: tracked,
+                targetStageID: targetID,
+                priorHistorical: priorHistoricalBeforeAssign,
+                nowDate: timestamp
+            )
+        } else if let bid = normalizedOriginBundleID(tracked.bundleIdentifier) {
+            syncHistoricalStageAffinitiesFromStages(forBundleID: bid, at: timestamp, overwriteExistingSameTarget: false)
+        }
         eventsSubject.send(.stagesUpdated(stages))
 
         // Real App Routing execution (P1-6): when a routing rule directs a newly created window
@@ -3902,12 +4174,23 @@ public final class StageManager {
                     stashedEntry: pendingEntriesByID[tracked.windowID]
                 )
             }
-        } else if (siblingTargetID != nil || recentClosedTargetID != nil) && !isTargetVisibleOnWindowDisplay {
+        } else if (siblingTargetID != nil || recentClosedTargetID != nil || historicalTargetID != nil) && !isTargetVisibleOnWindowDisplay {
+            let immediateRoute = (recentClosedTargetID == targetID || historicalTargetID == targetID)
             stashLeakedInactiveWindowIfNeeded(
                 tracked,
                 owningStage: stages[targetIdx],
                 stashedEntry: pendingEntriesByID[tracked.windowID],
-                forceAllowFocused: recentClosedTargetID == targetID
+                forceAllowFocused: immediateRoute,
+                bypassSwitchGrace: immediateRoute
+            )
+        }
+        for leaked in retroactiveLeaks {
+            stashLeakedInactiveWindowIfNeeded(
+                leaked.tracked,
+                owningStage: leaked.stage,
+                stashedEntry: leaked.stashedEntry,
+                forceAllowFocused: leaked.forceAllowFocused,
+                bypassSwitchGrace: leaked.bypassSwitchGrace
             )
         }
     }
@@ -3995,7 +4278,8 @@ public final class StageManager {
     private func recordRecentClosedOriginIfLastInStage(
         bundleIdentifier: String?,
         removedFrom stageID: StageID,
-        wasSharedAcrossMultipleStages: Bool
+        wasSharedAcrossMultipleStages: Bool,
+        closedPID: pid_t = 0
     ) {
         guard !wasSharedAcrossMultipleStages,
               let normalized = normalizedOriginBundleID(bundleIdentifier) else {
@@ -4024,7 +4308,257 @@ public final class StageManager {
             closedAtDate: closedAt,
             isBatchClose: isBatchClose
         )
+        historicalStageByBundleID[normalized] = HistoricalAppOrigin(
+            stageID: stageID,
+            lastPID: closedPID > 0 ? closedPID : (historicalStageByBundleID[normalized]?.lastPID ?? 0),
+            updatedAt: closedAt
+        )
         pruneExpiredRecentClosedOrigins(relativeTo: closedAt)
+        pruneExpiredHistoricalStageOrigins(relativeTo: closedAt)
+    }
+
+    private func collectPeerProcessLaunchInfos(
+        candidateWindows: [TrackedWindow],
+        nowDate: Date
+    ) -> [(pid: pid_t, bundleID: String, launchDate: Date)] {
+        recentAutoAssignedLaunches.removeAll {
+            nowDate.timeIntervalSince($0.observedAt) > 60.0 || nowDate.timeIntervalSince($0.observedAt) < -5.0
+        }
+        var resultByKey: [String: (pid: pid_t, bundleID: String, launchDate: Date)] = [:]
+        func addPeer(pid: pid_t, bundleID: String, launchDate: Date) {
+            let key = "\(pid)|\(bundleID)"
+            if let existing = resultByKey[key], existing.launchDate >= launchDate {
+                return
+            }
+            resultByKey[key] = (pid, bundleID, launchDate)
+        }
+        for win in candidateWindows {
+            if let bid = normalizedOriginBundleID(win.bundleIdentifier), let launch = win.processLaunchDate {
+                addPeer(pid: win.pid, bundleID: bid, launchDate: launch)
+            }
+        }
+        if let procs = runningProcessLaunchInfoProvider?() {
+            for proc in procs {
+                if let bid = normalizedOriginBundleID(proc.bundleIdentifier), let launch = proc.launchDate {
+                    addPeer(pid: proc.pid, bundleID: bid, launchDate: launch)
+                }
+            }
+        }
+        for entry in recentAutoAssignedLaunches {
+            addPeer(pid: entry.pid, bundleID: entry.bundleID, launchDate: entry.launchDate)
+        }
+        return Array(resultByKey.values)
+    }
+
+    private func historicalUnsolicitedRelaunchStageID(
+        for tracked: TrackedWindow,
+        peerProcessInfos: [(pid: pid_t, bundleID: String, launchDate: Date)],
+        nowDate: Date
+    ) -> (stageID: StageID, signal: String, isBatchCluster: Bool)? {
+        guard let normalized = normalizedOriginBundleID(tracked.bundleIdentifier),
+              !policy.isWindowSharedAcrossStages(tracked),
+              let historical = historicalStageByBundleID[normalized] else {
+            return nil
+        }
+        let elapsed = max(0, nowDate.timeIntervalSince(historical.updatedAt))
+        guard elapsed <= Self.historicalOriginRetentionSeconds,
+              stages.contains(where: { $0.id == historical.stageID }) else {
+            historicalStageByBundleID.removeValue(forKey: normalized)
+            return nil
+        }
+        var activeIDs = Set(activeStageIDByDisplay.values)
+        if let activeStageID {
+            activeIDs.insert(activeStageID)
+        }
+        if activeIDs.contains(historical.stageID) {
+            return nil
+        }
+        let activeOwnsBundle = stages.contains { stage in
+            guard activeIDs.contains(stage.id) else { return false }
+            return stage.windows.contains { wid in
+                normalizedOriginBundleID(stage.windowRecords[wid]?.bundleIdentifier) == normalized
+            }
+        }
+        if activeOwnsBundle {
+            return nil
+        }
+        if (hasRecentUserSystemChromeClickProvider?() ?? false) || hasRecentUserInitiatedOpen(forPID: tracked.pid) {
+            return nil
+        }
+        guard let launchDate = tracked.processLaunchDate else {
+            return nil
+        }
+        // Resident pre-existing process opening another window (e.g. after Cmd+W + Stage switch)
+        // must never be misclassified as an unsolicited background relaunch.
+        if historical.lastPID > 0 && tracked.pid == historical.lastPID {
+            return nil
+        }
+        if historical.lastPID == 0 && launchDate <= historical.updatedAt.addingTimeInterval(0.5) {
+            return nil
+        }
+
+        let signalSleepLock = sleepWakeGate?.wasDateDuringOrBeforeRecentSleepOrLock(launchDate, postUnlockGraceSeconds: 1.5) == true
+        let displayActiveID = resolvedDisplayKey(for: tracked).flatMap { activeStageID(forDisplayKey: $0) } ?? activeStageID
+        let signalPreSwitchDelayedAX: Bool = {
+            guard let displayActiveID,
+                  let switchedInAt = stageLastSwitchedInAtByStageID[displayActiveID] else {
+                return false
+            }
+            let processAge = nowDate.timeIntervalSince(launchDate)
+            return launchDate <= switchedInAt.addingTimeInterval(-Self.unsolicitedPreStageSwitchSlackSeconds)
+                && processAge >= Self.unsolicitedDelayedDiscoveryMinAgeSeconds
+                && processAge <= 86_400.0
+        }()
+        let signalChromeHost = normalized.hasPrefix("com.google.chrome.app.")
+            && peerProcessInfos.contains { peer in
+                peer.bundleID == "com.google.chrome"
+                    && launchDate.timeIntervalSince(peer.launchDate) >= -2.0
+                    && launchDate.timeIntervalSince(peer.launchDate) <= Self.unsolicitedChromeHostRelaunchWindowSeconds
+            }
+        let signalBatchCluster = peerProcessInfos.contains { peer in
+            peer.pid != tracked.pid
+                && peer.bundleID != normalized
+                && peer.bundleID != "com.google.chrome"
+                && abs(peer.launchDate.timeIntervalSince(launchDate)) <= Self.unsolicitedBatchLaunchClusterWindowSeconds
+        }
+
+        var matchedSignals: [String] = []
+        if signalSleepLock { matchedSignals.append("sleepLock") }
+        if signalPreSwitchDelayedAX { matchedSignals.append("preSwitchDelayedAX") }
+        if signalChromeHost { matchedSignals.append("chromeHost") }
+        if signalBatchCluster { matchedSignals.append("batchCluster") }
+        guard !matchedSignals.isEmpty else {
+            return nil
+        }
+        return (historical.stageID, matchedSignals.joined(separator: "+"), signalBatchCluster)
+    }
+
+    private func recordFallbackAutoAssignedLaunch(
+        tracked: TrackedWindow,
+        targetStageID: StageID,
+        priorHistorical: HistoricalAppOrigin?,
+        nowDate: Date
+    ) {
+        guard let normalized = normalizedOriginBundleID(tracked.bundleIdentifier) else { return }
+        if let launchDate = tracked.processLaunchDate {
+            recentAutoAssignedLaunches.removeAll { $0.windowID == tracked.windowID }
+            recentAutoAssignedLaunches.append(
+                RecentAutoAssignedProcessLaunch(
+                    windowID: tracked.windowID,
+                    pid: tracked.pid,
+                    bundleID: normalized,
+                    launchDate: launchDate,
+                    observedAt: nowDate,
+                    autoAssignedStageID: targetStageID,
+                    previousHistoricalStageID: priorHistorical?.stageID,
+                    previousHistoricalLastPID: priorHistorical?.lastPID ?? 0,
+                    previousHistoricalUpdatedAt: priorHistorical?.updatedAt
+                )
+            )
+        }
+        syncHistoricalStageAffinitiesFromStages(forBundleID: normalized, at: nowDate, overwriteExistingSameTarget: false)
+    }
+
+    private func finalizeHistoricalUnsolicitedRoute(
+        tracked: TrackedWindow,
+        resolution: (stageID: StageID, signal: String, isBatchCluster: Bool),
+        targetIdx: Int,
+        pendingEntriesByID: [WindowID: StashedWindowRecord],
+        nowDate: Date,
+        leakedInactivePairs: inout [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool, bypassSwitchGrace: Bool)],
+        didMutate: inout Bool
+    ) {
+        let targetID = resolution.stageID
+        historicalRestoredWindowIDs.insert(tracked.windowID)
+        recentClosedStageByBundleID.removeValue(forKey: normalizedOriginBundleID(tracked.bundleIdentifier) ?? "")
+        if let normalized = normalizedOriginBundleID(tracked.bundleIdentifier) {
+            historicalStageByBundleID[normalized] = HistoricalAppOrigin(
+                stageID: targetID,
+                lastPID: tracked.pid,
+                updatedAt: nowDate
+            )
+            OpenStageLog.stage.info(
+                "Restored window \(tracked.windowID.rawValue) (pid=\(tracked.pid), bundle=\(tracked.bundleIdentifier ?? "")) to historical stage \(targetID.rawValue.uuidString.prefix(8)) via \(resolution.signal)."
+            )
+            if resolution.isBatchCluster, let launchDate = tracked.processLaunchDate {
+                pullBackRecentBurstPeers(
+                    matchingLaunchDate: launchDate,
+                    excludingBundleID: normalized,
+                    pendingEntriesByID: pendingEntriesByID,
+                    nowDate: nowDate,
+                    leakedInactivePairs: &leakedInactivePairs,
+                    didMutate: &didMutate
+                )
+            }
+        }
+        if tracked.windowID != WindowID(0) && stages.indices.contains(targetIdx) {
+            recentAutoAssignedLaunches.removeAll { $0.windowID == tracked.windowID }
+        }
+    }
+
+    private func pullBackRecentBurstPeers(
+        matchingLaunchDate: Date,
+        excludingBundleID: String,
+        pendingEntriesByID: [WindowID: StashedWindowRecord],
+        nowDate: Date,
+        leakedInactivePairs: inout [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool, bypassSwitchGrace: Bool)],
+        didMutate: inout Bool
+    ) {
+        var activeIDs = Set(activeStageIDByDisplay.values)
+        if let activeStageID {
+            activeIDs.insert(activeStageID)
+        }
+        for idx in recentAutoAssignedLaunches.indices {
+            let entry = recentAutoAssignedLaunches[idx]
+            guard let assignedStageID = entry.autoAssignedStageID,
+                  let priorStageID = entry.previousHistoricalStageID,
+                  priorStageID != assignedStageID,
+                  entry.bundleID != excludingBundleID,
+                  abs(entry.launchDate.timeIntervalSince(matchingLaunchDate)) <= Self.unsolicitedBatchLaunchClusterWindowSeconds,
+                  !activeIDs.contains(priorStageID),
+                  entry.previousHistoricalLastPID == 0 || entry.pid != entry.previousHistoricalLastPID,
+                  !showInAllStagesWindowIDs.contains(entry.windowID),
+                  let assignedIdx = stages.firstIndex(where: { $0.id == assignedStageID }),
+                  let priorIdx = stages.firstIndex(where: { $0.id == priorStageID }),
+                  stages[assignedIdx].windows.contains(entry.windowID) else {
+                continue
+            }
+            let peerTracked = windowTracker.window(for: entry.windowID)
+            let record = peerTracked.map(Stage.identityRecord(from:))
+                ?? stages[assignedIdx].windowRecords[entry.windowID]
+                ?? WindowIdentityRecord(windowID: entry.windowID, pid: entry.pid, bundleIdentifier: entry.bundleID)
+            if stages[assignedIdx].removeWindow(entry.windowID, timestamp: nowDate) {
+                try? stageStore.removeWindow(windowID: entry.windowID, fromStageID: assignedStageID)
+                try? stageStore.updateFocusAndZOrder(
+                    stageID: assignedStageID,
+                    focusedWindowID: stages[assignedIdx].focusedWindowID,
+                    zOrderWindowIDs: stages[assignedIdx].zOrderWindowIDs
+                )
+            }
+            stages[priorIdx].upsertWindow(entry.windowID, record: record, timestamp: nowDate)
+            try? stageStore.assignWindow(record, toStageID: priorStageID, zIndex: nil)
+            try? stageStore.updateFocusAndZOrder(
+                stageID: priorStageID,
+                focusedWindowID: stages[priorIdx].focusedWindowID,
+                zOrderWindowIDs: stages[priorIdx].zOrderWindowIDs
+            )
+            historicalRestoredWindowIDs.insert(entry.windowID)
+            historicalStageByBundleID[entry.bundleID] = HistoricalAppOrigin(
+                stageID: priorStageID,
+                lastPID: entry.pid,
+                updatedAt: nowDate
+            )
+            recentAutoAssignedLaunches[idx].autoAssignedStageID = nil
+            didMutate = true
+            eventsSubject.send(.windowMoved(windowID: entry.windowID, from: assignedStageID, to: priorStageID))
+            eventsSubject.send(.stagesUpdated(stages))
+            OpenStageLog.stage.info(
+                "Retroactively pulled burst-launched window \(entry.windowID.rawValue) (pid=\(entry.pid), bundle=\(entry.bundleID)) back to historical stage \(priorStageID.rawValue.uuidString.prefix(8))."
+            )
+            if let peerTracked {
+                leakedInactivePairs.append((peerTracked, stages[priorIdx], pendingEntriesByID[entry.windowID], true, true))
+            }
+        }
     }
 
     /// Remembers an app's home Stage across auto-update restarts or temporary window recreation
@@ -4132,7 +4666,7 @@ public final class StageManager {
         guard !isSystemPoweringOff, !liveWindowIDs.isEmpty else { return 0 }
         let timestamp = now()
         var removed = 0
-        var originCandidates: [(stageID: StageID, bundleID: String?, wasShared: Bool)] = []
+        var originCandidates: [(stageID: StageID, bundleID: String?, wasShared: Bool, pid: pid_t)] = []
         var detachedByWID: [WindowID: (stageIDs: [StageID], wasShared: Bool, pid: pid_t)] = [:]
         let sharedCountByWID: [WindowID: Int] = {
             var counts: [WindowID: Int] = [:]
@@ -4158,7 +4692,7 @@ public final class StageManager {
                     fullscreenDetachedOriginStageByWindowID.removeValue(forKey: wid)
                     pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
                     try stageStore.removeWindow(windowID: wid, fromStageID: sid)
-                    originCandidates.append((sid, recordBundleID, wasShared))
+                    originCandidates.append((sid, recordBundleID, wasShared, recordPID))
                     var entry = detachedByWID[wid] ?? (stageIDs: [], wasShared: wasAllStages, pid: 0)
                     entry.stageIDs.append(sid)
                     entry.wasShared = entry.wasShared || wasAllStages
@@ -4187,7 +4721,8 @@ public final class StageManager {
             recordRecentClosedOriginIfLastInStage(
                 bundleIdentifier: candidate.bundleID,
                 removedFrom: candidate.stageID,
-                wasSharedAcrossMultipleStages: candidate.wasShared
+                wasSharedAcrossMultipleStages: candidate.wasShared,
+                closedPID: candidate.pid
             )
         }
         if removed > 0 {
@@ -4366,7 +4901,8 @@ public final class StageManager {
             recordRecentClosedOriginIfLastInStage(
                 bundleIdentifier: removedFrom[0].bundleID,
                 removedFrom: removedFrom[0].stageID,
-                wasSharedAcrossMultipleStages: false
+                wasSharedAcrossMultipleStages: false,
+                closedPID: removedFrom[0].pid
             )
         }
 
@@ -4826,10 +5362,12 @@ public final class StageManager {
         _ tracked: TrackedWindow,
         owningStage: Stage,
         stashedEntry: StashedWindowRecord?,
-        forceAllowFocused: Bool = false
+        forceAllowFocused: Bool = false,
+        bypassSwitchGrace: Bool = false
     ) {
         let uptime = ProcessInfo.processInfo.systemUptime
-        if lastSwitchCompletedUptime > 0,
+        if !bypassSwitchGrace,
+           lastSwitchCompletedUptime > 0,
            (uptime - lastSwitchCompletedUptime) < inactiveLeakGuardGraceSeconds {
             let remaining = inactiveLeakGuardGraceSeconds - (uptime - lastSwitchCompletedUptime)
             let delayMs = max(40, Int((remaining * 1000).rounded(.up)) + 30)
@@ -5587,5 +6125,24 @@ public struct PersistedRecentClosedStageOrigin: Codable, Sendable, Equatable {
         self.stageID = stageID
         self.closedAt = closedAt
         self.isBatchClose = isBatchClose
+    }
+}
+
+public struct PersistedHistoricalStageOrigin: Codable, Sendable, Equatable {
+    public var bundleIdentifier: String
+    public var stageID: StageID
+    public var lastPID: pid_t?
+    public var updatedAt: Date
+
+    public init(
+        bundleIdentifier: String,
+        stageID: StageID,
+        lastPID: pid_t? = nil,
+        updatedAt: Date
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.stageID = stageID
+        self.lastPID = lastPID
+        self.updatedAt = updatedAt
     }
 }

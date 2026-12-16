@@ -3829,4 +3829,605 @@ struct TabStackMissionControlIsolationTests {
         #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))?.isMinimized == false)
         #expect(!container.retainedMinimizedTabWindowIDs.contains(wMini))
     }
+
+    private func makeTestTrackedWindow(
+        id: UInt32,
+        pid: pid_t,
+        bundleIdentifier: String,
+        appName: String,
+        title: String = "",
+        monitor: MonitorSnapshot,
+        isFocused: Bool = false,
+        lastSeenAt: Date,
+        processLaunchDate: Date? = nil
+    ) -> TrackedWindow {
+        let base = M2StageTestFixtures.makeTrackedWindow(
+            id: id,
+            pid: pid,
+            bundleIdentifier: bundleIdentifier,
+            appName: appName,
+            title: title,
+            frame: CGRect(x: 4, y: 64, width: 900, height: 700),
+            displayStableKey: monitor.stableKey,
+            displayID: monitor.displayID,
+            isFocused: isFocused
+        )
+        return TrackedWindow(
+            windowID: base.windowID,
+            pid: base.pid,
+            bundleIdentifier: base.bundleIdentifier,
+            appName: base.appName,
+            title: base.title,
+            frame: base.frame,
+            displayStableKey: base.displayStableKey,
+            displayID: base.displayID,
+            isMinimized: false,
+            isFocused: isFocused,
+            isMain: isFocused,
+            isFullscreen: false,
+            isHiddenByApp: false,
+            fingerprint: base.fingerprint,
+            lastSeenAt: lastSeenAt,
+            processLaunchDate: processLaunchDate
+        )
+    }
+
+    @Test("T47: Multi-day expired recentClosedOrigins + screen-locked Chrome update spawning 7 PWAs + post-unlock stage switch before AX discovery returns all 7 to Stage 3")
+    @MainActor
+    func multiDayExpiredOriginsLockedChromeUpdateReturnsAllSevenPWAsToStage3() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OpenStageT47-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = M2StageTestFixtures.makeMonitor()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let wWeChat = makeTestTrackedWindow(
+            id: 711,
+            pid: 1388,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            title: "微信",
+            monitor: monitor,
+            isFocused: false,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-3600)
+        )
+        let wKitty = makeTestTrackedWindow(
+            id: 69,
+            pid: 1373,
+            bundleIdentifier: "net.kovidgoyal.kitty",
+            appName: "kitty",
+            title: "tmux",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-3600)
+        )
+        let pwaSpecs: [(oldWID: UInt32, oldPID: pid_t, newWID: UInt32, newPID: pid_t, bundle: String, name: String)] = [
+            (201, 2001, 4332, 91056, "com.google.Chrome.app.albkokhkhiedcohobcdjmocgaomiogog", "芝士财富"),
+            (202, 2002, 4334, 91117, "com.google.Chrome.app.mfghjafobghogekdnkikloickpkbiboe", "AndaClaw"),
+            (203, 2003, 4336, 91127, "com.google.Chrome.app.ffiebogflbocfiddjlhocfegdmiedlif", "财联社"),
+            (204, 2004, 4338, 91132, "com.google.Chrome.app.bjcpbcmapbpkfippkpkodmhocpobhpdn", "A股看板"),
+            (205, 2005, 4340, 91136, "com.google.Chrome.app.mmalionclfilbbblncockcpagjklblpk", "Polymarket"),
+            (206, 2006, 4342, 91141, "com.google.Chrome.app.kmmfmggmbgicggekimghejadkoeidmaj", "Alpha派"),
+            (207, 2007, 4344, 91146, "com.google.Chrome.app.aeemokpfileefhiilmmdbgjlpkkmekmn", "樱桃年卡")
+        ]
+        let oldPWAs = pwaSpecs.map { spec in
+            makeTestTrackedWindow(
+                id: spec.oldWID,
+                pid: spec.oldPID,
+                bundleIdentifier: spec.bundle,
+                appName: spec.name,
+                monitor: monitor,
+                lastSeenAt: baseDate,
+                processLaunchDate: baseDate.addingTimeInterval(-1800)
+            )
+        }
+
+        let harness = M2StageTestFixtures.makeStageHarness(
+            tempDir: dir,
+            monitors: [monitor],
+            initialWindows: [wWeChat, wKitty] + oldPWAs,
+            focusedWindowID: wKitty.windowID
+        )
+        harness.manager.isolateInactiveAppFocusSteals = true
+        let testClock = harness.clock
+        let sleepGate = PreSleepTransitionGate(wakeSettleDuration: 0, now: { testClock.now })
+        harness.manager.sleepWakeGate = sleepGate
+
+        try await harness.manager.bootstrap()
+        let stage1ID = harness.manager.stages[0].id
+        try harness.manager.renameStage(id: stage1ID, name: "个人")
+        let stage2 = try await harness.manager.createStage(name: "工作", switchToNewStage: true)
+        let stage3 = try await harness.manager.createStage(name: "投资", switchToNewStage: false)
+
+        try await harness.manager.moveWindow(wWeChat.windowID, toStageID: stage1ID)
+        try await harness.manager.moveWindow(wKitty.windowID, toStageID: stage2.id)
+        for oldPWA in oldPWAs {
+            try await harness.manager.moveWindow(oldPWA.windowID, toStageID: stage3.id)
+        }
+
+        // All 7 PWAs close in Stage 3 at T=0; Stage 2 remains active.
+        for oldPWA in oldPWAs {
+            harness.windowTracker.emit(.windowClosed(oldPWA))
+        }
+        await harness.manager.waitForPendingTrackerEvents()
+        #expect(harness.manager.stage(for: stage3.id)?.windows.isEmpty == true)
+
+        // Advance 4.5 days (> 86,400s): short-term recentClosedOrigins expires, while historical origins remain.
+        harness.clock.advance(by: 388_800.0)
+        #expect(harness.manager.snapshotRecentClosedOrigins().isEmpty)
+        let historicalOrigins = harness.manager.snapshotHistoricalStageOrigins()
+        for spec in pwaSpecs {
+            #expect(historicalOrigins.contains { $0.bundleIdentifier == spec.bundle.lowercased() && $0.stageID == stage3.id })
+        }
+        harness.manager.restorePersistedHistoricalStageOrigins(historicalOrigins, replaceExisting: true)
+        #expect(harness.manager.snapshotHistoricalStageOrigins().count >= pwaSpecs.count)
+
+        // Screen locks on Stage 2; 10s later Chrome auto-updates while locked and spawns all 7 PWAs.
+        sleepGate.handleEvent(.screenLocked)
+        harness.clock.advance(by: 10.0)
+
+        let cheeseLaunchAt = harness.clock.now
+        let wCheeseNew = makeTestTrackedWindow(
+            id: pwaSpecs[0].newWID,
+            pid: pwaSpecs[0].newPID,
+            bundleIdentifier: pwaSpecs[0].bundle,
+            appName: pwaSpecs[0].name,
+            monitor: monitor,
+            lastSeenAt: cheeseLaunchAt,
+            processLaunchDate: cheeseLaunchAt
+        )
+        harness.windowTracker.setWindows([wWeChat, wKitty, wCheeseNew], focusedWindowID: wKitty.windowID)
+        harness.windowTracker.emit(.windowAdded(wCheeseNew))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        // Remaining 6 PWAs launch 3s later during lock, without AX windows discovered yet.
+        harness.clock.advance(by: 3.0)
+        let otherLaunchAt = harness.clock.now
+
+        // 2,600s later screen unlocks; 2s later user switches to Stage 1 before AX discovers the remaining 6 PWAs.
+        harness.clock.advance(by: 2600.0)
+        sleepGate.handleEvent(.screenUnlocked)
+        harness.clock.advance(by: 2.0)
+        _ = try await harness.manager.switchToStage(stage1ID)
+
+        // 8s later AX finally discovers all 6 PWAs (with AndaClaw focused) while Stage 1 is active.
+        harness.clock.advance(by: 8.0)
+        let otherNewPWAs = pwaSpecs.dropFirst().enumerated().map { idx, spec in
+            makeTestTrackedWindow(
+                id: spec.newWID,
+                pid: spec.newPID,
+                bundleIdentifier: spec.bundle,
+                appName: spec.name,
+                monitor: monitor,
+                isFocused: idx == 0,
+                lastSeenAt: harness.clock.now,
+                processLaunchDate: otherLaunchAt
+            )
+        }
+        let allNewPWAs = [wCheeseNew] + otherNewPWAs
+        harness.windowTracker.setWindows(
+            [wWeChat, wKitty] + allNewPWAs,
+            focusedWindowID: otherNewPWAs[0].windowID
+        )
+        harness.windowTracker.emit(.snapshotUpdated([wWeChat, wKitty] + allNewPWAs))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        let stage1Windows = Set(harness.manager.stage(for: stage1ID)?.windows ?? [])
+        let stage2Windows = Set(harness.manager.stage(for: stage2.id)?.windows ?? [])
+        let stage3Windows = Set(harness.manager.stage(for: stage3.id)?.windows ?? [])
+        let expectedNewIDs = Set(allNewPWAs.map(\.windowID))
+
+        #expect(stage1Windows == Set([wWeChat.windowID]))
+        #expect(stage2Windows == Set([wKitty.windowID]))
+        #expect(stage3Windows == expectedNewIDs)
+
+        let stashedIDs = Set(((try? harness.stashJournal.pendingRescueEntries()) ?? []).map(\.windowID))
+        #expect(expectedNewIDs.isSubset(of: stashedIDs))
+    }
+
+    @Test("T48: Awake >24h Chrome-host relaunch and sequential 2-app burst pull back to Stage 3, while intentional single manual reopen stays in active Stage 2")
+    @MainActor
+    func awakeMultiDayChromeHostAndSequentialBurstReturnWhileSingleManualStays() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OpenStageT48-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = M2StageTestFixtures.makeMonitor()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let wWork = makeTestTrackedWindow(
+            id: 69,
+            pid: 1373,
+            bundleIdentifier: "net.kovidgoyal.kitty",
+            appName: "kitty",
+            title: "tmux",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-3600)
+        )
+        let wPwaA = makeTestTrackedWindow(
+            id: 301,
+            pid: 3001,
+            bundleIdentifier: "com.google.Chrome.app.hostrelaunch",
+            appName: "HostPWA",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-1000)
+        )
+        let wBurst1Old = makeTestTrackedWindow(
+            id: 302,
+            pid: 3002,
+            bundleIdentifier: "com.google.Chrome.app.burstone",
+            appName: "BurstOne",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-1000)
+        )
+        let wBurst2Old = makeTestTrackedWindow(
+            id: 303,
+            pid: 3003,
+            bundleIdentifier: "com.google.Chrome.app.bursttwo",
+            appName: "BurstTwo",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-1000)
+        )
+        let wManualOld = makeTestTrackedWindow(
+            id: 304,
+            pid: 3004,
+            bundleIdentifier: "com.google.Chrome.app.manualsingle",
+            appName: "ManualSingle",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-1000)
+        )
+
+        let harness = M2StageTestFixtures.makeStageHarness(
+            tempDir: dir,
+            monitors: [monitor],
+            initialWindows: [wWork, wPwaA, wBurst1Old, wBurst2Old, wManualOld],
+            focusedWindowID: wWork.windowID
+        )
+        harness.manager.isolateInactiveAppFocusSteals = true
+        try await harness.manager.bootstrap()
+
+        let stage2ID = harness.manager.stages[0].id
+        let stage3 = try await harness.manager.createStage(name: "投资", switchToNewStage: false)
+        for wid in [wPwaA.windowID, wBurst1Old.windowID, wBurst2Old.windowID, wManualOld.windowID] {
+            try await harness.manager.moveWindow(wid, toStageID: stage3.id)
+        }
+
+        // All 4 close in Stage 3; advance 2 days (172,800s) while Stage 2 stays active and unlocked.
+        for win in [wPwaA, wBurst1Old, wBurst2Old, wManualOld] {
+            harness.windowTracker.emit(.windowClosed(win))
+        }
+        await harness.manager.waitForPendingTrackerEvents()
+        harness.clock.advance(by: 172_800.0)
+
+        // Subcase A: Chrome host restarted 5s ago -> HostPWA relaunches alone -> returns to Stage 3.
+        let chromeRestartAt = harness.clock.now.addingTimeInterval(-5.0)
+        harness.manager.runningProcessLaunchInfoProvider = {
+            [(pid: 90396, bundleIdentifier: "com.google.Chrome", launchDate: chromeRestartAt)]
+        }
+        let wPwaANew = makeTestTrackedWindow(
+            id: 1301,
+            pid: 13001,
+            bundleIdentifier: wPwaA.bundleIdentifier ?? "",
+            appName: wPwaA.appName ?? "",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: harness.clock.now,
+            processLaunchDate: harness.clock.now.addingTimeInterval(-1.0)
+        )
+        harness.windowTracker.setWindows([wWork, wPwaANew], focusedWindowID: wPwaANew.windowID)
+        harness.windowTracker.emit(.windowAdded(wPwaANew))
+        await harness.manager.waitForPendingTrackerEvents()
+        #expect(harness.manager.stage(for: stage3.id)?.windows.contains(wPwaANew.windowID) == true)
+        #expect(harness.manager.stage(for: stage2ID)?.windows.contains(wPwaANew.windowID) == false)
+
+        // Subcase B: Clear Chrome host signal, then 2 apps arrive sequentially 3s apart -> BOTH pull back to Stage 3.
+        harness.clock.advance(by: 60.0)
+        harness.manager.runningProcessLaunchInfoProvider = { [] }
+        let burstT = harness.clock.now
+        let wBurst1New = makeTestTrackedWindow(
+            id: 1302,
+            pid: 13002,
+            bundleIdentifier: wBurst1Old.bundleIdentifier ?? "",
+            appName: wBurst1Old.appName ?? "",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: burstT,
+            processLaunchDate: burstT
+        )
+        harness.windowTracker.setWindows([wWork, wPwaANew, wBurst1New], focusedWindowID: wBurst1New.windowID)
+        harness.windowTracker.emit(.windowAdded(wBurst1New))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        harness.clock.advance(by: 3.0)
+        let wBurst2New = makeTestTrackedWindow(
+            id: 1303,
+            pid: 13003,
+            bundleIdentifier: wBurst2Old.bundleIdentifier ?? "",
+            appName: wBurst2Old.appName ?? "",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: harness.clock.now,
+            processLaunchDate: burstT.addingTimeInterval(2.0)
+        )
+        harness.windowTracker.setWindows([wWork, wPwaANew, wBurst1New, wBurst2New], focusedWindowID: wBurst2New.windowID)
+        harness.windowTracker.emit(.windowAdded(wBurst2New))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        #expect(harness.manager.stage(for: stage3.id)?.windows.contains(wBurst1New.windowID) == true)
+        #expect(harness.manager.stage(for: stage3.id)?.windows.contains(wBurst2New.windowID) == true)
+        #expect(harness.manager.stage(for: stage2ID)?.windows.contains(wBurst1New.windowID) == false)
+        #expect(harness.manager.stage(for: stage2ID)?.windows.contains(wBurst2New.windowID) == false)
+
+        // Subcase C: 60s later, single intentional manual reopen of ManualSingle in active Stage 2 -> stays in Stage 2!
+        harness.clock.advance(by: 60.0)
+        let wManualNew = makeTestTrackedWindow(
+            id: 1304,
+            pid: 13004,
+            bundleIdentifier: wManualOld.bundleIdentifier ?? "",
+            appName: wManualOld.appName ?? "",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: harness.clock.now,
+            processLaunchDate: harness.clock.now
+        )
+        harness.windowTracker.setWindows(
+            [wWork, wPwaANew, wBurst1New, wBurst2New, wManualNew],
+            focusedWindowID: wManualNew.windowID
+        )
+        harness.windowTracker.emit(.windowAdded(wManualNew))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        #expect(harness.manager.stage(for: stage2ID)?.windows.contains(wManualNew.windowID) == true)
+        #expect(harness.manager.stage(for: stage3.id)?.windows.contains(wManualNew.windowID) == false)
+    }
+
+    @Test("T49: Explicit move updates historical affinity, stage deletion cleans closed-app affinity, and resident old-PID new window stays in active Stage")
+    @MainActor
+    func moveUpdatesAffinityDeleteCleansAndResidentPIDNotHijacked() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OpenStageT49-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = M2StageTestFixtures.makeMonitor()
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let wStage1Anchor = makeTestTrackedWindow(
+            id: 701,
+            pid: 7001,
+            bundleIdentifier: "com.tencent.xinWeChat",
+            appName: "微信",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate.addingTimeInterval(-3600)
+        )
+        let residentPID: pid_t = 4100
+        let residentLaunchAt = baseDate
+        let wAppXOld = makeTestTrackedWindow(
+            id: 702,
+            pid: residentPID,
+            bundleIdentifier: "com.example.residentapp",
+            appName: "ResidentApp",
+            title: "First Window",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: residentLaunchAt
+        )
+        let wToBeDeletedClosed = makeTestTrackedWindow(
+            id: 703,
+            pid: 4101,
+            bundleIdentifier: "com.example.tempstageapp",
+            appName: "TempApp",
+            monitor: monitor,
+            lastSeenAt: baseDate,
+            processLaunchDate: baseDate
+        )
+
+        let harness = M2StageTestFixtures.makeStageHarness(
+            tempDir: dir,
+            monitors: [monitor],
+            initialWindows: [wStage1Anchor, wAppXOld, wToBeDeletedClosed],
+            focusedWindowID: wStage1Anchor.windowID
+        )
+        harness.manager.isolateInactiveAppFocusSteals = true
+        try await harness.manager.bootstrap()
+
+        let stage1ID = harness.manager.stages[0].id
+        let stage3 = try await harness.manager.createStage(name: "投资", switchToNewStage: false)
+        let stage4 = try await harness.manager.createStage(name: "临时", switchToNewStage: false)
+
+        // Move AppX to Stage 3, then explicitly move to Stage 4 -> historical origin updates to Stage 4.
+        try await harness.manager.moveWindow(wAppXOld.windowID, toStageID: stage3.id)
+        try await harness.manager.moveWindow(wAppXOld.windowID, toStageID: stage4.id)
+        try await harness.manager.moveWindow(wToBeDeletedClosed.windowID, toStageID: stage4.id)
+        #expect(harness.manager.snapshotHistoricalStageOrigins().contains {
+            $0.bundleIdentifier == "com.example.residentapp" && $0.stageID == stage4.id
+        })
+
+        // Advance 60s and close AppX's window (Cmd+W while residentPID stays running).
+        harness.clock.advance(by: 60.0)
+        harness.windowTracker.emit(.windowClosed(wAppXOld))
+        harness.windowTracker.emit(.windowClosed(wToBeDeletedClosed))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        // Advance 2 days, switch to Stage 3 then Stage 1, and open a new window of the SAME residentPID.
+        harness.clock.advance(by: 172_800.0)
+        _ = try await harness.manager.switchToStage(stage3.id)
+        harness.clock.advance(by: 5.0)
+        _ = try await harness.manager.switchToStage(stage1ID)
+        harness.clock.advance(by: 5.0)
+
+        let wAppXNewSamePID = makeTestTrackedWindow(
+            id: 1702,
+            pid: residentPID,
+            bundleIdentifier: "com.example.residentapp",
+            appName: "ResidentApp",
+            title: "New Window",
+            monitor: monitor,
+            isFocused: true,
+            lastSeenAt: harness.clock.now,
+            processLaunchDate: residentLaunchAt
+        )
+        harness.windowTracker.setWindows([wStage1Anchor, wAppXNewSamePID], focusedWindowID: wAppXNewSamePID.windowID)
+        harness.windowTracker.emit(.windowAdded(wAppXNewSamePID))
+        await harness.manager.waitForPendingTrackerEvents()
+
+        // Resident pre-existing process opening a new window after stage switch must stay in Stage 1.
+        #expect(harness.manager.stage(for: stage1ID)?.windows.contains(wAppXNewSamePID.windowID) == true)
+        #expect(harness.manager.stage(for: stage4.id)?.windows.contains(wAppXNewSamePID.windowID) == false)
+
+        // Delete Stage 4 -> stale closed-app historical origin for TempApp must be removed.
+        try await harness.manager.deleteStage(id: stage4.id)
+        #expect(!harness.manager.snapshotHistoricalStageOrigins().contains {
+            $0.bundleIdentifier == "com.example.tempstageapp"
+        })
+    }
+
+    @Test("T50: Persisted historicalStageOrigins and historicalTabSlots survive >4d gap across workspace-layout round-trip and restore Stage 3 pane tab slot")
+    @MainActor
+    func persistedHistoricalOriginsAndTabSlotsRestoreStage3AndPaneAfterFourDays() async throws {
+        let harness = M8AppTestHarness()
+        defer { harness.cleanup() }
+        let container = harness.container
+        container.preferencesStore.springAnimationEnabled = false
+        container.preferencesStore.tabStackNewWindowPlacement = .keepFloating
+
+        let pidWork: pid_t = 9510
+        let pidAnchor: pid_t = 9511
+        let pidPWAOld: pid_t = 9512
+        let pidPWANew: pid_t = 9513
+        let wWork = WindowID(95101)
+        let wAnchor = WindowID(95111)
+        let wPWAOld = WindowID(95121)
+        let wPWANew = WindowID(95131)
+        let pwaBundle = "com.google.Chrome.app.mmalionclfilbbblncockcpagjklblpk"
+        let normalizedBundle = pwaBundle.lowercased()
+
+        harness.runningAppProvider.setApplications([
+            RunningApplicationDescriptor(pid: pidWork, bundleIdentifier: "net.kovidgoyal.kitty", localizedName: "kitty", isRegularActivationPolicy: true, isActive: true, launchDate: Date().addingTimeInterval(-3600)),
+            RunningApplicationDescriptor(pid: pidAnchor, bundleIdentifier: "cn.com.10jqka.macstockPro", localizedName: "同花顺", isRegularActivationPolicy: true, isActive: false, launchDate: Date().addingTimeInterval(-3600)),
+            RunningApplicationDescriptor(pid: pidPWAOld, bundleIdentifier: pwaBundle, localizedName: "Polymarket", isRegularActivationPolicy: true, isActive: false, launchDate: Date().addingTimeInterval(-3600))
+        ])
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wWork, pid: pidWork, title: "tmux", role: "AXWindow", subrole: "AXStandardWindow", frame: CGRect(x: 0, y: 30, width: 900, height: 700), isMain: true, isFocused: true)
+        ], for: pidWork)
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wAnchor, pid: pidAnchor, title: "同花顺", role: "AXWindow", subrole: "AXStandardWindow", frame: CGRect(x: 0, y: 30, width: 900, height: 700), isMain: true, isFocused: false)
+        ], for: pidAnchor)
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wPWAOld, pid: pidPWAOld, title: "Polymarket", role: "AXWindow", subrole: "AXStandardWindow", frame: CGRect(x: 0, y: 30, width: 900, height: 700), isMain: false, isFocused: false)
+        ], for: pidPWAOld)
+
+        await container.start()
+        defer { container.shutdown() }
+        await container.windowTracker.refreshAll()
+
+        let stage2ID = try #require(container.stageManager.activeStageID)
+        let stage3 = try await container.stageManager.createStage(name: "投资", switchToNewStage: false)
+        _ = try container.stageManager.setStageMode(id: stage3.id, mode: .tabbedLayout)
+        try await container.stageManager.moveWindow(wAnchor, toStageID: stage3.id)
+        try await container.stageManager.moveWindow(wPWAOld, toStageID: stage3.id)
+
+        let mon = try #require(container.activeNonMirroredMonitors().first)
+        let preset = try #require(container.tabbedPresetStore.allPresets().first)
+        try container.tabbedPresetStore.assignPreset(preset.id, to: stage3.id)
+        let paneID = try #require(preset.rootNode.allPaneIDs.first)
+        let sdKey = AppContainer.StageDisplayKey(stageID: stage3.id, displayKey: mon.stableKey)
+        var paneState = BentoPaneRuntimeState(id: paneID)
+        paneState.windowIDs = [wAnchor, wPWAOld]
+        paneState.activeTabIndex = 0
+        paneState.mruWindowIDs = [wAnchor, wPWAOld]
+        container.bentoPaneStatesByStageDisplay[sdKey] = [paneID: paneState]
+
+        // Close PWA in Stage 3 while Stage 2 is active and persist workspace-layout.json.
+        harness.axClient.setWindows([], for: pidPWAOld)
+        harness.runningAppProvider.setApplications([
+            RunningApplicationDescriptor(pid: pidWork, bundleIdentifier: "net.kovidgoyal.kitty", localizedName: "kitty", isRegularActivationPolicy: true, isActive: true, launchDate: Date().addingTimeInterval(-3600)),
+            RunningApplicationDescriptor(pid: pidAnchor, bundleIdentifier: "cn.com.10jqka.macstockPro", localizedName: "同花顺", isRegularActivationPolicy: true, isActive: false, launchDate: Date().addingTimeInterval(-3600))
+        ])
+        await container.windowTracker.refreshAll()
+        await waitUntil {
+            container.stageManager.stage(for: stage3.id)?.windows.contains(wPWAOld) == false
+                && !(container.recentClosedTabSlotsByBundleID[normalizedBundle] ?? []).isEmpty
+        }
+
+        #expect(container.saveWorkspaceLayoutNow(reason: .manual) == true)
+        let saved = try #require(container.loadWorkspaceLayoutRecord())
+        let savedHistoricalOrigins = try #require(saved.historicalStageOrigins)
+        let savedHistoricalSlots = try #require(saved.historicalTabSlots)
+        #expect(savedHistoricalOrigins.contains {
+            $0.bundleIdentifier == normalizedBundle && $0.stageID == stage3.id
+        })
+        #expect(savedHistoricalSlots.contains {
+            $0.bundleIdentifier == normalizedBundle && $0.stageID == stage3.id && $0.paneID == paneID && $0.tabIndex == 1
+        })
+
+        // Wipe short-term 24h caches and backdate historical origins/slots by 4.5 days (> 86,400s).
+        let fourAndAHalfDaysAgo = Date().addingTimeInterval(-388_800.0)
+        container.stageManager.restorePersistedRecentClosedOrigins([], replaceExisting: true)
+        container.restorePersistedRecentClosedTabSlots([], replaceExisting: true)
+        container.stageManager.restorePersistedHistoricalStageOrigins(
+            savedHistoricalOrigins.map {
+                PersistedHistoricalStageOrigin(
+                    bundleIdentifier: $0.bundleIdentifier,
+                    stageID: $0.stageID,
+                    lastPID: $0.lastPID,
+                    updatedAt: fourAndAHalfDaysAgo
+                )
+            },
+            replaceExisting: true
+        )
+        container.restorePersistedHistoricalTabSlots(
+            savedHistoricalSlots.map {
+                PersistedRecentClosedTabSlot(
+                    closedWindowID: $0.closedWindowID,
+                    closedPID: $0.closedPID,
+                    stageID: $0.stageID,
+                    displayKey: $0.displayKey,
+                    paneID: $0.paneID,
+                    tabIndex: $0.tabIndex,
+                    wasActiveTab: $0.wasActiveTab,
+                    bundleIdentifier: $0.bundleIdentifier,
+                    normalizedTitle: $0.normalizedTitle,
+                    closedAt: fourAndAHalfDaysAgo
+                )
+            },
+            replaceExisting: true
+        )
+
+        // Screen locks on Stage 2 and Chrome restarts & respawns the PWA during lock.
+        container.stageSleepWakeGate.handleEvent(.screenLocked)
+        let relaunchAt = Date()
+        harness.runningAppProvider.setApplications([
+            RunningApplicationDescriptor(pid: pidWork, bundleIdentifier: "net.kovidgoyal.kitty", localizedName: "kitty", isRegularActivationPolicy: true, isActive: false, launchDate: Date().addingTimeInterval(-3600)),
+            RunningApplicationDescriptor(pid: pidAnchor, bundleIdentifier: "cn.com.10jqka.macstockPro", localizedName: "同花顺", isRegularActivationPolicy: true, isActive: false, launchDate: Date().addingTimeInterval(-3600)),
+            RunningApplicationDescriptor(pid: pidPWANew, bundleIdentifier: pwaBundle, localizedName: "Polymarket", isRegularActivationPolicy: true, isActive: true, launchDate: relaunchAt)
+        ])
+        harness.axClient.setWindows([
+            AXWindowSnapshot(windowID: wPWANew, pid: pidPWANew, title: "Polymarket", role: "AXWindow", subrole: "AXStandardWindow", frame: CGRect(x: 4, y: 64, width: 900, height: 700), isMain: true, isFocused: true)
+        ], for: pidPWANew)
+        await container.windowTracker.refreshAll()
+        await waitUntil {
+            container.stageManager.stage(for: stage3.id)?.windows.contains(wPWANew) == true
+        }
+
+        #expect(container.stageManager.stage(for: stage3.id)?.windows.contains(wPWANew) == true)
+        #expect(container.stageManager.stage(for: stage2ID)?.windows.contains(wPWANew) == false)
+
+        _ = container.claimRecentClosedTabSlotsIfNeeded(for: container.windowTracker.windows)
+        let restoredPane = try #require(container.bentoPaneStatesByStageDisplay[sdKey]?[paneID])
+        #expect(restoredPane.windowIDs == [wAnchor, wPWANew])
+    }
 }
