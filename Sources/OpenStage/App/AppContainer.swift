@@ -1688,6 +1688,7 @@ public final class AppContainer: URLRouteHandling {
     var implicitTabActivationSuppressedUntilByPaneID: [UUID: TimeInterval] = [:]
     var tabStackVisibilityEpochByWindowID: [WindowID: UInt64] = [:]
     var tabStackDeferredResyncTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var tabStackDeferredResyncTokensByPID: [pid_t: UUID] = [:]
     var tabStackPendingUnminimizeWindowIDs: Set<WindowID> = []
     var tabStackInFlightMinimizeWindowIDs: Set<WindowID> = []
     var tabStackDeclinedHideRetryTasksByPID: [pid_t: Task<Void, Never>] = [:]
@@ -1863,7 +1864,8 @@ public final class AppContainer: URLRouteHandling {
             return true
         }
         if let pid = resolvePIDForTabWindow(windowID),
-           isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) {
+           stageManager.hasActiveOrRecentOverlayWindow(forPID: pid)
+            || isPIDInTabStackHideBounceWindow(pid, within: window, nowUptime: nowUptime) {
             return true
         }
         return false
@@ -2090,6 +2092,10 @@ public final class AppContainer: URLRouteHandling {
     var lastActivatedStageUptimeByID: [StageID: TimeInterval] = [:]
     var postSwitchLayoutSettleTask: Task<Void, Never>?
     var deferredReisolationTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var deferredReisolationTokensByPID: [pid_t: UUID] = [:]
+    var overlayConcealedOriginalFramesByWindowID: [WindowID: (pid: pid_t, frame: PersistedRect)] = [:]
+    var postUnhideOverlayConcealTasksByPID: [pid_t: Task<Void, Never>] = [:]
+    var postUnhideOverlayConcealTokensByPID: [pid_t: UUID] = [:]
     var lastObservedFrontmostPID: pid_t = 0
     var lastObservedFrontmostBundleID: String?
     var lastFinderActiveUptime: TimeInterval = 0
@@ -3328,9 +3334,7 @@ public final class AppContainer: URLRouteHandling {
         self.hotkeyRouter.setPreFilterHandler { snapshot in
             if snapshot.kind == .keyDown,
                AppContainer.isObservedScreenshotShortcut(keyCode: snapshot.keyCode, modifiers: snapshot.modifiers) {
-                Task { @MainActor in
-                    box.container?.prepareInactiveScreenshotAppsForShortcut()
-                }
+                AppContainer.handleObservedScreenshotShortcutFromEventTap(box: box)
             }
             if overviewRef.handleEventTapSnapshot(snapshot) == .consume {
                 return .consume
@@ -4070,6 +4074,13 @@ public final class AppContainer: URLRouteHandling {
             task.cancel()
         }
         deferredReisolationTasksByPID.removeAll()
+        deferredReisolationTokensByPID.removeAll()
+        for (_, task) in postUnhideOverlayConcealTasksByPID {
+            task.cancel()
+        }
+        postUnhideOverlayConcealTasksByPID.removeAll()
+        postUnhideOverlayConcealTokensByPID.removeAll()
+        overlayConcealedOriginalFramesByWindowID.removeAll()
         for (_, task) in tabStackDeclinedHideRetryTasksByPID {
             task.cancel()
         }
@@ -4170,6 +4181,7 @@ public final class AppContainer: URLRouteHandling {
             task.cancel()
         }
         tabStackDeferredResyncTasksByPID.removeAll()
+        tabStackDeferredResyncTokensByPID.removeAll()
         Task { [writer = animationWindowWriter] in
             await writer.stop()
         }

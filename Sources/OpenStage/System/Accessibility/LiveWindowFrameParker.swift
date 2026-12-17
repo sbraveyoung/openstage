@@ -131,6 +131,17 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
                     }
                     return
                 }
+                if applied.width <= 0 || applied.height <= 0 {
+                    // Hidden/background processes (e.g. Qt/WeChat during unhide transition) can return
+                    // `(0,0,0,0)` from AX read-back; treat this as unreadable rather than an onscreen clamp
+                    // so we never write `sourceRect` back or fire `onRejectedByClamp` -> `app.hide()`.
+                    self.lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                        }
+                    }
+                    return
+                }
                 if !self.isFrameCornerParked(applied, in: validDisplays) {
                     let stillCurrent = self.lock.withLock { state -> Bool in
                         guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
@@ -151,6 +162,14 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         }
         do {
             let applied = try axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID)
+            if applied.width <= 0 || applied.height <= 0 {
+                lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    }
+                }
+                return false
+            }
             if !isFrameCornerParked(applied, in: validDisplays) {
                 lock.withLock { state in
                     if state.actionEpochByWindowID[windowID] == expectedEpoch {
@@ -166,10 +185,13 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             }
             return true
         } catch {
-            lock.withLock { state in
-                if state.actionEpochByWindowID[windowID] == expectedEpoch {
-                    _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
-                }
+            let stillCurrent = lock.withLock { state -> Bool in
+                guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
+                _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                return true
+            }
+            if stillCurrent {
+                onRejectedByClamp?(windowID, pid)
             }
             return false
         }

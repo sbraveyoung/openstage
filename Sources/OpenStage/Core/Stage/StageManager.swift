@@ -3441,6 +3441,7 @@ public final class StageManager {
             isActiveOverlay = false
         }
         if isActiveOverlay {
+            overlaySessionGraceUntilByPID.removeValue(forKey: pid)
             lastObservedOverlayUptimeByPID[pid] = nowUptime
             return true
         }
@@ -4040,7 +4041,12 @@ public final class StageManager {
             let trackedFocused = trackedWindows.first(where: { $0.windowID == focusedWindowID })
                 ?? windowTracker.window(for: focusedWindowID)
             if let activeIdx = visibleActiveStageIndex(for: focusedWindowID, tracked: trackedFocused),
-               stages[activeIdx].focusedWindowID != focusedWindowID {
+               stages[activeIdx].focusedWindowID != focusedWindowID,
+               !shouldSuppressPassiveFocusRecord(
+                   for: focusedWindowID,
+                   inStageIndex: activeIdx,
+                   tracked: trackedFocused
+               ) {
                 let targetStageID = stages[activeIdx].id
                 let displayKey = trackedFocused?.displayStableKey
                     ?? stages[activeIdx].windowRecords[focusedWindowID]?.displayKey
@@ -4153,7 +4159,14 @@ public final class StageManager {
                     }
                 }
             }
-            if tracked.isFocused && ownerIsVisible && stages[ownerIdx].focusedWindowID != tracked.windowID {
+            if tracked.isFocused
+                && ownerIsVisible
+                && stages[ownerIdx].focusedWindowID != tracked.windowID
+                && !shouldSuppressPassiveFocusRecord(
+                    for: tracked.windowID,
+                    inStageIndex: ownerIdx,
+                    tracked: tracked
+                ) {
                 stages[ownerIdx].recordFocus(tracked.windowID, displayKey: tracked.displayStableKey, timestamp: timestamp)
                 try stageStore.updateFocusAndZOrder(
                     stageID: ownerID,
@@ -5156,10 +5169,39 @@ public final class StageManager {
         }
     }
 
+    private func shouldSuppressPassiveFocusRecord(
+        for windowID: WindowID,
+        inStageIndex stageIdx: Int,
+        tracked: TrackedWindow?
+    ) -> Bool {
+        if hasRecentUserSystemChromeClickProvider?() ?? false {
+            return false
+        }
+        let inactiveTabs = tabStackInactiveWindowIDsProvider?() ?? []
+        let ownerPID = tracked?.pid ?? stages[stageIdx].windowRecords[windowID]?.pid ?? 0
+        if ownerPID > 0, hasActiveOrRecentOverlayWindow(forPID: ownerPID) {
+            if inactiveTabs.contains(windowID)
+                || (stages[stageIdx].focusedWindowID != nil && stages[stageIdx].focusedWindowID != windowID) {
+                return true
+            }
+        }
+        if inactiveTabs.contains(windowID),
+           (tracked?.isHiddenByApp == true
+            || (ownerPID > 0 && (isPIDHiddenByOpenStageOverride?(ownerPID) ?? false))) {
+            return true
+        }
+        return false
+    }
+
     private func handleFocusedWindowChanged(_ windowID: WindowID?) throws {
         guard let windowID else { return }
         let tracked = windowTracker.window(for: windowID)
-        guard let activeIdx = visibleActiveStageIndex(for: windowID, tracked: tracked) else {
+        guard let activeIdx = visibleActiveStageIndex(for: windowID, tracked: tracked),
+              !shouldSuppressPassiveFocusRecord(
+                  for: windowID,
+                  inStageIndex: activeIdx,
+                  tracked: tracked
+              ) else {
             return
         }
 
@@ -5598,23 +5640,53 @@ public final class StageManager {
         }
     }
 
-    public func restoreActiveStageFocusAfterBackgroundInterruption(excludingWindowID excludedWID: WindowID? = nil) async {
-        guard let target = resolveActiveStageFocusTarget(excludingWindowID: excludedWID) else { return }
+    public func restoreActiveStageFocusAfterBackgroundInterruption(
+        excludingWindowID excludedWID: WindowID? = nil,
+        excludingPID excludedPID: pid_t? = nil
+    ) async {
+        guard let target = resolveActiveStageFocusTarget(
+            excludingWindowID: excludedWID,
+            excludingPID: excludedPID
+        ) else { return }
         await applyActiveStageFocusRestoration(windowID: target.windowID, pid: target.pid)
     }
 
-    private func resolveActiveStageFocusTarget(excludingWindowID excludedWID: WindowID?) -> (windowID: WindowID, pid: pid_t?)? {
-        let activeVisible = activeVisibleWindowIDsAcrossDisplays()
-        let preferred = activeStage?.focusedWindowID.flatMap { wid in
-            wid != excludedWID && activeVisible.contains(wid) ? wid : nil
+    private func resolveActiveStageFocusTarget(
+        excludingWindowID excludedWID: WindowID?,
+        excludingPID excludedPID: pid_t? = nil
+    ) -> (windowID: WindowID, pid: pid_t?)? {
+        let inactiveTabs = tabStackInactiveWindowIDsProvider?() ?? []
+        let activeVisible = activeVisibleWindowIDsAcrossDisplays().subtracting(inactiveTabs)
+        func resolvePID(_ wid: WindowID) -> pid_t? {
+            windowTracker.window(for: wid)?.pid ?? activeStage?.windowRecords[wid]?.pid
         }
-        let fallback = activeVisible.first { $0 != excludedWID }
-        guard let targetFocusWID = preferred ?? fallback else {
+        func isEligible(_ wid: WindowID) -> Bool {
+            guard wid != excludedWID, activeVisible.contains(wid) else { return false }
+            if let excludedPID, excludedPID > 0, resolvePID(wid) == excludedPID {
+                return false
+            }
+            return true
+        }
+        let targetFocusWID: WindowID? = {
+            if let focused = activeStage?.focusedWindowID, isEligible(focused) {
+                return focused
+            }
+            if let activeStage,
+               let preferredTab = tabStackPreferredFocusWindowIDProvider?(activeStage.id, activeStage.primaryDisplayKey),
+               isEligible(preferredTab) {
+                return preferredTab
+            }
+            if let activeStage {
+                for wid in activeStage.zOrderWindowIDs + activeStage.windows where isEligible(wid) {
+                    return wid
+                }
+            }
+            return activeVisible.sorted(by: { $0.rawValue < $1.rawValue }).first(where: isEligible)
+        }()
+        guard let targetFocusWID else {
             return nil
         }
-        let targetPID = windowTracker.window(for: targetFocusWID)?.pid
-            ?? activeStage?.windowRecords[targetFocusWID]?.pid
-        return (targetFocusWID, targetPID)
+        return (targetFocusWID, resolvePID(targetFocusWID))
     }
 
     private func applyActiveStageFocusRestoration(windowID targetFocusWID: WindowID, pid targetPID: pid_t?) async {
@@ -6148,14 +6220,23 @@ public final class StageManager {
         isOnscreen: Bool,
         monitors: [(frame: CGRect, safeArea: CGRect)]
     ) -> Bool {
+        // Qt 6 (`QCocoaWindow` with `WindowStaysOnTopHint`) uses `layer == 3` (`kCGFloatingWindowLevel`)
+        // for full-display screenshot capture canvases; recognize full-display layer >= 3 canvases while
+        // excluding smaller layer-3 panels (Finder Quick Look, floating VoIP/mini widgets).
+        let isFullDisplayCaptureCanvas: Bool = layer >= 3
+            && !monitors.isEmpty
+            && monitors.contains { mon in
+                bounds.minX <= mon.frame.minX + 4
+                    && bounds.minY <= mon.frame.minY + 4
+                    && bounds.width >= mon.frame.width - 8
+                    && bounds.height >= mon.frame.height - 8
+            }
         let isTransparentCaptureShield = (
-            layer >= 20
-                && bounds.width >= 400
-                && bounds.height >= 300
-                && alpha >= 0.0
-        )
+            (layer >= 20 && bounds.width >= 400 && bounds.height >= 300)
+                || isFullDisplayCaptureCanvas
+        ) && alpha >= 0.0
         guard isOnscreen,
-              layer >= 8,
+              (layer >= 8 || isFullDisplayCaptureCanvas),
               (alpha > 0.01 || isTransparentCaptureShield),
               bounds.width >= 16,
               bounds.height >= 16 else {

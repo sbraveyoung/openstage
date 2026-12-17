@@ -4325,21 +4325,23 @@ extension AppContainer {
                         return
                     }
                     let isScreenshotCapableApp = unhiddenBundleID.map { Self.screenshotCapableBundleIDs.contains($0) } ?? false
+                    let overlayVisibleIDs = self.currentVisibleStageIDSet()
                     if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
-                        self.concealAllInactiveStageWindows(
+                        self.concealAllNonActiveWindowsForOverlaySession(
                             forPID: unhiddenPID,
-                            visibleStageIDs: self.currentVisibleStageIDSet()
+                            visibleStageIDs: overlayVisibleIDs
                         )
-                        self.scheduleDeferredInactivePIDReisolation(for: unhiddenPID)
+                        self.scheduleOverlayCleanupTasksIfNeeded(forPID: unhiddenPID, visibleStageIDs: overlayVisibleIDs)
                     } else if isScreenshotCapableApp && !isExplicitSystemChromeClick {
                         try? await Task.sleep(for: .milliseconds(180))
                         guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                        let postSleepVisibleIDs = self.currentVisibleStageIDSet()
                         if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
-                            self.concealAllInactiveStageWindows(
+                            self.concealAllNonActiveWindowsForOverlaySession(
                                 forPID: unhiddenPID,
-                                visibleStageIDs: self.currentVisibleStageIDSet()
+                                visibleStageIDs: postSleepVisibleIDs
                             )
-                            self.scheduleDeferredInactivePIDReisolation(for: unhiddenPID)
+                            self.scheduleOverlayCleanupTasksIfNeeded(forPID: unhiddenPID, visibleStageIDs: postSleepVisibleIDs)
                         } else if !self.stageManager.wasPIDRecentlyUnhiddenByOpenStage(unhiddenPID, within: 1.5),
                                   (!self.preferencesStore.followActivatedWindowStage
                                     || NSWorkspace.shared.frontmostApplication?.processIdentifier != unhiddenPID) {
@@ -4354,12 +4356,13 @@ extension AppContainer {
                     } else {
                         try? await Task.sleep(for: .milliseconds(50))
                         guard !Task.isCancelled, self.isStarted, !self.stageManager.isSwitching else { return }
+                        let fallbackVisibleIDs = self.currentVisibleStageIDSet()
                         if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: unhiddenPID) {
-                            self.concealAllInactiveStageWindows(
+                            self.concealAllNonActiveWindowsForOverlaySession(
                                 forPID: unhiddenPID,
-                                visibleStageIDs: self.currentVisibleStageIDSet()
+                                visibleStageIDs: fallbackVisibleIDs
                             )
-                            self.scheduleDeferredInactivePIDReisolation(for: unhiddenPID)
+                            self.scheduleOverlayCleanupTasksIfNeeded(forPID: unhiddenPID, visibleStageIDs: fallbackVisibleIDs)
                         } else if NSWorkspace.shared.frontmostApplication?.processIdentifier != unhiddenPID {
                             self.stageManager.reisolateUninvitedInactivePIDIfNeeded(unhiddenPID)
                         }
@@ -4615,8 +4618,26 @@ extension AppContainer {
             return primary == [.control, .command]
                 || primary == [.command, .option]
                 || primary == [.control, .shift]
+                || primary == [.control, .option]
+                || primary == [.control, .option, .command]
+                || primary == [.control, .shift, .command]
         }
         return false
+    }
+
+    nonisolated static func handleObservedScreenshotShortcutFromEventTap(box: WeakAppContainerBox) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                box.container?.prepareInactiveScreenshotAppsForShortcut()
+            }
+            return
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        Task { @MainActor in
+            box.container?.prepareInactiveScreenshotAppsForShortcut()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + .milliseconds(15))
     }
 
     private func currentVisibleStageIDSet() -> Set<StageID> {
@@ -4632,33 +4653,45 @@ extension AppContainer {
         return visibleIDs
     }
 
+    private func resolveNonParkedOverlayOriginalFrame(for windowID: WindowID) -> PersistedRect? {
+        if let stored = overlayConcealedOriginalFramesByWindowID[windowID] {
+            return stored.frame
+        }
+        if let owningStage = stageManager.stageContaining(windowID: windowID),
+           owningStage.mode != .native,
+           let requested = lastRequestedFrameByWindowID[windowID],
+           requested.width > 0,
+           requested.height > 0,
+           !liveWindowFrameParker.isFrameCornerParked(requested) {
+            return PersistedRect(requested)
+        }
+        let recordCandidate = stageManager.stageContaining(windowID: windowID)?.windowRecords[windowID]?.lastKnownFrame
+        if let recordCandidate, !liveWindowFrameParker.isFrameCornerParked(recordCandidate.cgRect) {
+            return recordCandidate
+        }
+        if let tracked = windowTracker.window(for: windowID) {
+            let candidate = PersistedRect(tracked.frame)
+            if !liveWindowFrameParker.isFrameCornerParked(candidate.cgRect) {
+                return candidate
+            }
+        }
+        return recordCandidate
+    }
+
     func concealInactiveWindowDuringOverlaySession(windowID: WindowID, pid: pid_t) {
-        let didSetAlpha = windowSpaceBridge.setWindowAlpha(0.0, for: windowID)
-        if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
-            let originalFrame = stageManager.stageContaining(windowID: windowID)?.windowRecords[windowID]?.lastKnownFrame
-                ?? windowTracker.window(for: windowID).map { PersistedRect($0.frame) }
-            let spaceBridgeRef = windowSpaceBridge
-            let visibilityControllerRef = liveWindowVisibilityController
-            let parked = liveWindowFrameParker.parkOffscreen(
+        let originalFrame = resolveNonParkedOverlayOriginalFrame(for: windowID)
+        if let originalFrame, overlayConcealedOriginalFramesByWindowID[windowID] == nil {
+            overlayConcealedOriginalFramesByWindowID[windowID] = (pid, originalFrame)
+        }
+        _ = windowSpaceBridge.setWindowAlpha(0.0, for: windowID)
+        if isTabStackSIPFallbackEnabled {
+            _ = liveWindowFrameParker.parkOffscreen(
                 windowID: windowID,
                 pid: pid,
                 originalFrame: originalFrame,
                 avoidAdjacentDisplaySpill: true,
-                onRejectedByClamp: { rejectedWID, _ in
-                    _ = spaceBridgeRef.setWindowAlpha(1.0, for: rejectedWID)
-                    _ = visibilityControllerRef.miniaturize(
-                        windowID: rejectedWID,
-                        fallbackOriginalFrame: originalFrame
-                    )
-                }
+                onRejectedByClamp: nil
             )
-            if !parked && didSetAlpha {
-                _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
-                _ = liveWindowVisibilityController.miniaturize(
-                    windowID: windowID,
-                    fallbackOriginalFrame: originalFrame
-                )
-            }
         }
     }
 
@@ -4674,33 +4707,195 @@ extension AppContainer {
         }
     }
 
+    private func concealAllNonActiveWindowsForOverlaySession(forPID pid: pid_t, visibleStageIDs: Set<StageID>) {
+        guard pid > 0 else { return }
+        concealAllInactiveStageWindows(forPID: pid, visibleStageIDs: visibleStageIDs)
+        let tabVis = collectActiveMonitorTabStackVisibilitySets()
+        let pidOwnsActiveTab = tabVis.active.contains { resolvePIDForTabWindow($0) == pid }
+        if !pidOwnsActiveTab {
+            for wid in tabVis.inactive.subtracting(tabVis.active) where resolvePIDForTabWindow(wid) == pid {
+                concealInactiveWindowDuringOverlaySession(windowID: wid, pid: pid)
+            }
+        }
+    }
+
+    private func pidOwnsTrulyVisibleActiveWindow(
+        _ pid: pid_t,
+        in visibleStageIDs: Set<StageID>,
+        tabVis: (active: Set<WindowID>, inactive: Set<WindowID>)? = nil
+    ) -> Bool {
+        guard pid > 0, !tabStackAppHiddenPIDs.contains(pid) else { return false }
+        let vis = tabVis ?? collectActiveMonitorTabStackVisibilitySets()
+        let inactiveTabs = vis.inactive.subtracting(vis.active)
+        let visibleNonFullscreen = windowTracker.windows.contains { win in
+            guard win.pid == pid,
+                  !win.isFullscreen,
+                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: win.windowID),
+                  !inactiveTabs.contains(win.windowID),
+                  let owner = stageManager.stageContaining(windowID: win.windowID) else {
+                return false
+            }
+            return visibleStageIDs.contains(owner.id)
+                && stageManager.isWindowCurrentlyVisibleInStage(win.windowID, stageID: owner.id)
+        }
+        if visibleNonFullscreen {
+            return true
+        }
+        return stageManager.stages.contains { stage in
+            guard visibleStageIDs.contains(stage.id) else { return false }
+            return stage.windows.contains { wid in
+                guard !inactiveTabs.contains(wid),
+                      stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: stage.id),
+                      let rec = stage.windowRecords[wid] else {
+                    return false
+                }
+                return !rec.isNativeFullScreen && rec.pid == pid
+            }
+        }
+    }
+
+    private func scheduleOverlayCleanupTasksIfNeeded(forPID pid: pid_t, visibleStageIDs: Set<StageID>) {
+        let ownsInactiveStageWindow = stageManager.stages.contains { stage in
+            guard !visibleStageIDs.contains(stage.id) else { return false }
+            return stage.windows.contains { wid in
+                (windowTracker.window(for: wid)?.pid ?? stage.windowRecords[wid]?.pid ?? 0) == pid
+            }
+        }
+        let tabVis = collectActiveMonitorTabStackVisibilitySets()
+        let ownsInactiveTabStackWindow = tabVis.inactive.subtracting(tabVis.active).contains { wid in
+            resolvePIDForTabWindow(wid) == pid
+        }
+        let ownsVisibleWindow = pidOwnsTrulyVisibleActiveWindow(pid, in: visibleStageIDs, tabVis: tabVis)
+        if ownsInactiveStageWindow || (!ownsInactiveTabStackWindow && !ownsVisibleWindow) {
+            scheduleDeferredInactivePIDReisolation(for: pid)
+        }
+        if ownsInactiveTabStackWindow {
+            scheduleDeferredTabStackOverlayResync(for: pid)
+        }
+    }
+
+    private func schedulePostUnhideOverlayConcealment(forPID pid: pid_t) {
+        postUnhideOverlayConcealTasksByPID[pid]?.cancel()
+        let taskToken = UUID()
+        postUnhideOverlayConcealTokensByPID[pid] = taskToken
+        postUnhideOverlayConcealTasksByPID[pid] = Task { @MainActor [weak self] in
+            defer {
+                if self?.postUnhideOverlayConcealTokensByPID[pid] == taskToken {
+                    self?.postUnhideOverlayConcealTokensByPID.removeValue(forKey: pid)
+                    self?.postUnhideOverlayConcealTasksByPID.removeValue(forKey: pid)
+                }
+            }
+            for delayMs in [25, 65] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isStarted,
+                      !self.isShutDown,
+                      !self.stageManager.isSwitching,
+                      self.stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) else {
+                    return
+                }
+                self.concealAllNonActiveWindowsForOverlaySession(
+                    forPID: pid,
+                    visibleStageIDs: self.currentVisibleStageIDSet()
+                )
+            }
+        }
+    }
+
+    func cleanupOverlayConcealedWindowsAfterReisolation(forPID pid: pid_t, isPIDNowHidden: Bool) {
+        let concealedForPID = overlayConcealedOriginalFramesByWindowID.filter { $0.value.pid == pid }
+        guard !concealedForPID.isEmpty else { return }
+        let entries = (try? stashJournal.pendingRescueEntries()) ?? []
+        let stashMethodByWID = Dictionary(
+            entries.map { ($0.windowID, $0.stashMethod) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let tabVis = collectActiveMonitorTabStackVisibilitySets()
+        let inactiveTabs = tabVis.inactive.subtracting(tabVis.active)
+        let visibleStageIDs = currentVisibleStageIDSet()
+        for (wid, entry) in concealedForPID {
+            overlayConcealedOriginalFramesByWindowID.removeValue(forKey: wid)
+            guard stashMethodByWID[wid] != .alphaOffscreenHide else { continue }
+            let isAlphaHiddenInTabStack = retainedAlphaZeroTabWindowIDs.contains(wid)
+                || (tabStackHiddenWindowIDs.contains(wid)
+                    && !tabStackAppHiddenWindowIDs.contains(wid)
+                    && !tabStackMinimizedWindowIDs.contains(wid))
+            if isAlphaHiddenInTabStack {
+                _ = windowSpaceBridge.setWindowAlpha(0.0, for: wid)
+                if isTabStackSIPFallbackEnabled {
+                    _ = liveWindowFrameParker.restoreFrame(windowID: wid, pid: pid, originalFrame: entry.frame)
+                }
+                continue
+            }
+            _ = windowSpaceBridge.setWindowAlpha(1.0, for: wid)
+            let isStashedByStageStash = stashMethodByWID[wid] != nil
+                || liveWindowVisibilityController.isWindowHiddenParkedOrMinimized(wid)
+            let isActivelyVisibleNow = !isStashedByStageStash && (
+                tabVis.active.contains(wid)
+                || (!inactiveTabs.contains(wid)
+                    && (stageManager.stageContaining(windowID: wid).map {
+                        visibleStageIDs.contains($0.id)
+                            && stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: $0.id)
+                    } ?? false))
+            )
+            if isTabStackSIPFallbackEnabled
+                && (isPIDNowHidden || tabStackAppHiddenWindowIDs.contains(wid) || isActivelyVisibleNow) {
+                _ = liveWindowFrameParker.restoreFrame(windowID: wid, pid: pid, originalFrame: entry.frame)
+            }
+        }
+    }
+
     func prepareInactiveScreenshotAppsForShortcut() {
         guard isStarted, !isShutDown, !stageManager.isSwitching else { return }
         let visibleIDs = currentVisibleStageIDSet()
+        let tabVis = collectActiveMonitorTabStackVisibilitySets()
+        let inactiveTabs = tabVis.inactive.subtracting(tabVis.active)
+        let driver = resolvedTabStackVisibilityDriver()
+        let sipFallback = isTabStackSIPFallbackEnabled
         let runningApps = runningAppProvider.runningApplications()
         for app in runningApps where app.pid > 0 {
             guard let bid = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   Self.screenshotCapableBundleIDs.contains(bid) else {
                 continue
             }
-            guard !pidOwnsVisibleStageWindow(app.pid, in: visibleIDs) else {
+            guard !pidOwnsTrulyVisibleActiveWindow(app.pid, in: visibleIDs, tabVis: tabVis) else {
                 continue
             }
-            let ownsInactiveWindow = stageManager.stages.contains { stage in
+            let ownsInactiveStageWindow = stageManager.stages.contains { stage in
                 guard !visibleIDs.contains(stage.id) else { return false }
                 return stage.windows.contains { wid in
                     (windowTracker.window(for: wid)?.pid ?? stage.windowRecords[wid]?.pid ?? 0) == app.pid
                 }
             }
-            guard ownsInactiveWindow else { continue }
-            stageManager.recordRecentOverlaySession(forPID: app.pid, duration: 3.0)
-            if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil,
-               let running = NSRunningApplication(processIdentifier: app.pid),
-               !running.isTerminated,
-               running.isHidden {
-                concealAllInactiveStageWindows(forPID: app.pid, visibleStageIDs: visibleIDs)
-                _ = running.unhide()
+            let ownsInactiveTabStackWindow = inactiveTabs.contains { wid in
+                resolvePIDForTabWindow(wid) == app.pid
+            }
+            let isDriverHidden = sipFallback && driver.visibilityStatus(for: app.pid) == .hidden
+            guard ownsInactiveStageWindow
+                || ownsInactiveTabStackWindow
+                || tabStackAppHiddenPIDs.contains(app.pid)
+                || isDriverHidden else {
+                continue
+            }
+            stageManager.recordRecentOverlaySession(forPID: app.pid, duration: 4.0)
+            if ownsInactiveTabStackWindow || tabStackAppHiddenPIDs.contains(app.pid) {
+                tabStackAppHiddenPIDs.remove(app.pid)
+                lastTabStackHideUptimeByPID.removeValue(forKey: app.pid)
+                tabStackDeclinedHideRetryTasksByPID.removeValue(forKey: app.pid)?.cancel()
+                tabStackDeclinedHideRetryEpochByPID[app.pid] = (tabStackDeclinedHideRetryEpochByPID[app.pid] ?? 0) &+ 1
+            }
+            concealAllNonActiveWindowsForOverlaySession(forPID: app.pid, visibleStageIDs: visibleIDs)
+            if sipFallback && driver.visibilityStatus(for: app.pid) == .hidden {
+                _ = driver.unhideApplication(pid: app.pid)
+                windowTracker.markApplicationsUnhidden(pids: [app.pid])
+            }
+            schedulePostUnhideOverlayConcealment(forPID: app.pid)
+            if ownsInactiveStageWindow {
                 scheduleDeferredInactivePIDReisolation(for: app.pid)
+            }
+            if ownsInactiveTabStackWindow {
+                scheduleDeferredTabStackOverlayResync(for: app.pid)
             }
         }
     }
@@ -4712,6 +4907,9 @@ extension AppContainer {
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         if isCommittingTabStackSelection || hasInFlightTabStackVisibilityTransition {
+            return false
+        }
+        if stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
             return false
         }
         let normalized = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -4986,21 +5184,6 @@ extension AppContainer {
             return
         }
 
-        if let focusedWID = windowTracker.focusedWindowID,
-           let focusedTracked = nonFullscreenAppWindows.first(where: { $0.windowID == focusedWID }),
-           let visibleFocusedStage = stageManager.stages.first(where: {
-               $0.windows.contains(focusedTracked.windowID)
-                   && stageManager.isWindowCurrentlyVisibleInStage(focusedTracked.windowID, stageID: $0.id)
-           }) {
-            activateTabbedPaneForWindowIfNeeded(
-                windowID: focusedTracked.windowID,
-                stageID: visibleFocusedStage.id,
-                isExplicitSelection: hasRecentSystemChromeActivationClick()
-            )
-            return
-        }
-
-        // If an already-visible Stage owns a non-fullscreen window of this app, stay here (and select its tab if Tabbed).
         var visibleStages: [Stage] = [activeStage]
         var seenVisibleStageIDs: Set<StageID> = [activeStageID]
         for monitor in activeNonMirroredMonitors() {
@@ -5011,6 +5194,35 @@ extension AppContainer {
             }
         }
         let tabVis = collectActiveMonitorTabStackVisibilitySets()
+
+        if !isExplicitSystemChromeClick,
+           stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
+            concealAllNonActiveWindowsForOverlaySession(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
+            scheduleOverlayCleanupTasksIfNeeded(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
+            return
+        }
+
+        if let focusedWID = windowTracker.focusedWindowID,
+           let focusedTracked = nonFullscreenAppWindows.first(where: { $0.windowID == focusedWID }),
+           let visibleFocusedStage = stageManager.stages.first(where: {
+               $0.windows.contains(focusedTracked.windowID)
+                   && stageManager.isWindowCurrentlyVisibleInStage(focusedTracked.windowID, stageID: $0.id)
+           }) {
+            if !isExplicitSystemChromeClick,
+               stageManager.hasActiveOrRecentOverlayWindow(forPID: pid),
+               tabVis.inactive.contains(focusedTracked.windowID),
+               !tabVis.active.contains(focusedTracked.windowID) {
+                return
+            }
+            activateTabbedPaneForWindowIfNeeded(
+                windowID: focusedTracked.windowID,
+                stageID: visibleFocusedStage.id,
+                isExplicitSelection: hasRecentSystemChromeActivationClick()
+            )
+            return
+        }
+
+        // If an already-visible Stage owns a non-fullscreen window of this app, stay here (and select its tab if Tabbed).
         for visibleStage in visibleStages {
             let visibleStageWindows = Set(visibleStage.windows)
             if let visibleOwnedTracked = trackedAppWindows.first(where: {
@@ -5050,8 +5262,8 @@ extension AppContainer {
 
         if !isExplicitSystemChromeClick,
            stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
-            concealAllInactiveStageWindows(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
-            scheduleDeferredInactivePIDReisolation(for: pid)
+            concealAllNonActiveWindowsForOverlaySession(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
+            scheduleOverlayCleanupTasksIfNeeded(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
             return
         }
 
@@ -5252,8 +5464,8 @@ extension AppContainer {
             }
             if hasInactiveOwnedWindow, !stageManager.wasPIDRecentlyUnhiddenByOpenStage(pid, within: 1.5) {
                 if stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
-                    concealAllInactiveStageWindows(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
-                    scheduleDeferredInactivePIDReisolation(for: pid)
+                    concealAllNonActiveWindowsForOverlaySession(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
+                    scheduleOverlayCleanupTasksIfNeeded(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
                 } else {
                     _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
                     let excludedWID = windowTracker.focusedWindowID.flatMap { wid in
@@ -5268,8 +5480,8 @@ extension AppContainer {
                        !preferencesStore.followActivatedWindowStage,
                        !hasRecentSystemChromeActivationClick() {
                         if stageManager.hasActiveOrRecentOverlayWindow(forPID: pid) {
-                            concealAllInactiveStageWindows(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
-                            scheduleDeferredInactivePIDReisolation(for: pid)
+                            concealAllNonActiveWindowsForOverlaySession(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
+                            scheduleOverlayCleanupTasksIfNeeded(forPID: pid, visibleStageIDs: seenVisibleStageIDs)
                         } else {
                             _ = stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
                         }
@@ -5384,9 +5596,14 @@ extension AppContainer {
     ) {
         guard pid > 0, !isShutDown else { return }
         deferredReisolationTasksByPID[pid]?.cancel()
+        let taskToken = UUID()
+        deferredReisolationTokensByPID[pid] = taskToken
         deferredReisolationTasksByPID[pid] = Task { @MainActor [weak self] in
             defer {
-                self?.deferredReisolationTasksByPID.removeValue(forKey: pid)
+                if self?.deferredReisolationTokensByPID[pid] == taskToken {
+                    self?.deferredReisolationTokensByPID.removeValue(forKey: pid)
+                    self?.deferredReisolationTasksByPID.removeValue(forKey: pid)
+                }
             }
             var consecutiveClearChecks = 0
             for _ in 0..<maxAttempts {
@@ -5402,21 +5619,20 @@ extension AppContainer {
                     continue
                 }
                 if self.hasRecentSystemChromeActivationClick() {
+                    let isNowHidden = self.resolvedTabStackVisibilityDriver().visibilityStatus(for: pid) == .hidden
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(forPID: pid, isPIDNowHidden: isNowHidden)
                     return
                 }
-                let pidOwnsVisibleWindow = self.stageManager.stages.contains { stage in
-                    guard self.stageManager.isStageVisibleOnAnyDisplay(stage.id) else { return false }
+                let visibleIDs = self.currentVisibleStageIDSet()
+                let ownsInactiveStageWindow = self.stageManager.stages.contains { stage in
+                    guard !visibleIDs.contains(stage.id) else { return false }
                     return stage.windows.contains { wid in
-                        guard self.stageManager.isWindowCurrentlyVisibleInStage(wid, stageID: stage.id) else {
-                            return false
-                        }
-                        if self.windowTracker.window(for: wid)?.pid == pid {
-                            return true
-                        }
-                        return stage.windowRecords[wid]?.pid == pid
+                        (self.windowTracker.window(for: wid)?.pid ?? stage.windowRecords[wid]?.pid ?? 0) == pid
                     }
                 }
-                if pidOwnsVisibleWindow {
+                if !ownsInactiveStageWindow || self.pidOwnsTrulyVisibleActiveWindow(pid, in: visibleIDs) {
+                    let isNowHidden = self.resolvedTabStackVisibilityDriver().visibilityStatus(for: pid) == .hidden
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(forPID: pid, isPIDNowHidden: isNowHidden)
                     return
                 }
                 if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: pid)
@@ -5427,6 +5643,17 @@ extension AppContainer {
                 consecutiveClearChecks += 1
                 if consecutiveClearChecks >= 2 {
                     _ = self.stageManager.reisolateUninvitedInactivePIDIfNeeded(pid)
+                    let isNowHidden = self.resolvedTabStackVisibilityDriver().visibilityStatus(for: pid) == .hidden
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(
+                        forPID: pid,
+                        isPIDNowHidden: isNowHidden
+                    )
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                        await self.stageManager.restoreActiveStageFocusAfterBackgroundInterruption(
+                            excludingWindowID: nil,
+                            excludingPID: pid
+                        )
+                    }
                     return
                 }
             }
@@ -5440,9 +5667,14 @@ extension AppContainer {
     ) {
         guard pid > 0, !isShutDown else { return }
         tabStackDeferredResyncTasksByPID[pid]?.cancel()
+        let taskToken = UUID()
+        tabStackDeferredResyncTokensByPID[pid] = taskToken
         tabStackDeferredResyncTasksByPID[pid] = Task { @MainActor [weak self] in
             defer {
-                self?.tabStackDeferredResyncTasksByPID.removeValue(forKey: pid)
+                if self?.tabStackDeferredResyncTokensByPID[pid] == taskToken {
+                    self?.tabStackDeferredResyncTokensByPID.removeValue(forKey: pid)
+                    self?.tabStackDeferredResyncTasksByPID.removeValue(forKey: pid)
+                }
             }
             var consecutiveClearChecks = 0
             for _ in 0..<maxAttempts {
@@ -5457,25 +5689,37 @@ extension AppContainer {
                     consecutiveClearChecks = 0
                     continue
                 }
-                if self.hasRecentSystemChromeActivationClick()
-                    || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-                    return
-                }
-                let vis = self.collectActiveMonitorTabStackVisibilitySets()
-                if vis.active.contains(where: { self.resolvePIDForTabWindow($0) == pid }) {
-                    return
-                }
-                guard vis.inactive.contains(where: { self.resolvePIDForTabWindow($0) == pid }) else {
-                    return
-                }
                 if self.stageManager.hasActiveOrRecentOverlayWindow(forPID: pid)
                     || self.stageManager.hasRecentUserInitiatedOpen(forPID: pid) {
                     consecutiveClearChecks = 0
                     continue
                 }
+                if self.hasRecentSystemChromeActivationClick() {
+                    let isNowHidden = self.resolvedTabStackVisibilityDriver().visibilityStatus(for: pid) == .hidden
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(forPID: pid, isPIDNowHidden: isNowHidden)
+                    return
+                }
+                let vis = self.collectActiveMonitorTabStackVisibilitySets()
+                let inactiveOnly = vis.inactive.subtracting(vis.active)
+                let pidOwnsActiveTab = vis.active.contains(where: { self.resolvePIDForTabWindow($0) == pid })
+                guard inactiveOnly.contains(where: { self.resolvePIDForTabWindow($0) == pid }) else {
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(forPID: pid, isPIDNowHidden: false)
+                    return
+                }
                 consecutiveClearChecks += 1
                 if consecutiveClearChecks >= 2 {
                     self.syncTabStackInactiveVisibility(activeWindows: vis.active, inactiveWindows: vis.inactive)
+                    let isNowHidden = self.resolvedTabStackVisibilityDriver().visibilityStatus(for: pid) == .hidden
+                    self.cleanupOverlayConcealedWindowsAfterReisolation(
+                        forPID: pid,
+                        isPIDNowHidden: isNowHidden
+                    )
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                        await self.stageManager.restoreActiveStageFocusAfterBackgroundInterruption(
+                            excludingWindowID: nil,
+                            excludingPID: pidOwnsActiveTab ? nil : pid
+                        )
+                    }
                     return
                 }
             }

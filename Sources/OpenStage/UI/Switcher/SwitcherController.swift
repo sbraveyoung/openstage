@@ -197,9 +197,14 @@ public final class LiveSwitcherInputMonitor: SwitcherInputMonitoring, @unchecked
         if keyCode == 20 || keyCode == 21 || keyCode == 23 {
             return primary == [.command, .shift] || primary == [.command, .control, .shift]
         }
-        // WeChat / QQ screenshot shortcut (⌃⌘A)
+        // WeChat / WeCom / DingTalk / Lark / Snipaste / custom screenshot triggers on 'A'
         if keyCode == 0 {
             return primary == [.command, .control]
+                || primary == [.command, .option]
+                || primary == [.control, .shift]
+                || primary == [.control, .option]
+                || primary == [.command, .control, .option]
+                || primary == [.command, .control, .shift]
         }
         return false
     }
