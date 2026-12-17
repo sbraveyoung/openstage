@@ -13,16 +13,31 @@ public final class WindowSpaceBridge: @unchecked Sendable {
     private struct FreezeState {
         var freezeDepth: Int = 0
         var freezeConnectionID: CGSConnectionID?
+        var watchdogGeneration: UInt64 = 0
+        var watchdogTimer: DispatchSourceTimer?
     }
 
     public let bridge: any SkyLightBridging
+    private let maxFreezeDuration: TimeInterval
     private let stateLock = OSAllocatedUnfairLock<SpaceState>(initialState: SpaceState())
     private let stashSpaceLifecycleLock = NSLock()
     private let freezeLock = NSLock()
+    private let freezeWatchdogQueue = DispatchQueue(
+        label: "com.openstage.skylight.freeze-watchdog",
+        qos: .userInteractive
+    )
     private var freezeState = FreezeState()
 
-    public init(bridge: any SkyLightBridging = SkyLightBridge()) {
+    public init(
+        bridge: any SkyLightBridging = SkyLightBridge(),
+        maxFreezeDuration: TimeInterval = 0.08
+    ) {
         self.bridge = bridge
+        self.maxFreezeDuration = max(0, maxFreezeDuration)
+    }
+
+    deinit {
+        forceThawIfNeeded()
     }
 
     public var capabilities: SkyLightCapabilities {
@@ -53,6 +68,8 @@ public final class WindowSpaceBridge: @unchecked Sendable {
                 }
                 freezeState.freezeConnectionID = cid
                 freezeState.freezeDepth = 1
+                freezeState.watchdogGeneration &+= 1
+                armFreezeWatchdogLocked(generation: freezeState.watchdogGeneration)
                 return true
             }
             freezeState.freezeDepth += 1
@@ -66,6 +83,7 @@ public final class WindowSpaceBridge: @unchecked Sendable {
             guard freezeState.freezeDepth > 0 else { return true }
             freezeState.freezeDepth -= 1
             if freezeState.freezeDepth == 0 {
+                disarmFreezeWatchdogLocked()
                 let cid = freezeState.freezeConnectionID
                 freezeState.freezeConnectionID = nil
                 if let cid {
@@ -103,11 +121,56 @@ public final class WindowSpaceBridge: @unchecked Sendable {
 
     public func forceThawIfNeeded() {
         freezeLock.withLock {
+            disarmFreezeWatchdogLocked()
             guard freezeState.freezeDepth > 0 else { return }
             freezeState.freezeDepth = 0
             let cid = freezeState.freezeConnectionID
             freezeState.freezeConnectionID = nil
             if let cid {
+                _ = bridge.reenableUpdate(connectionID: cid)
+            }
+        }
+    }
+
+    private func armFreezeWatchdogLocked(generation: UInt64) {
+        freezeState.watchdogTimer?.cancel()
+        freezeState.watchdogTimer = nil
+        guard maxFreezeDuration > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: freezeWatchdogQueue)
+        timer.schedule(
+            deadline: .now() + maxFreezeDuration,
+            repeating: .never,
+            leeway: .milliseconds(5)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handleFreezeWatchdogTimeout(expectedGeneration: generation)
+        }
+        freezeState.watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func disarmFreezeWatchdogLocked() {
+        freezeState.watchdogGeneration &+= 1
+        freezeState.watchdogTimer?.cancel()
+        freezeState.watchdogTimer = nil
+    }
+
+    private func handleFreezeWatchdogTimeout(expectedGeneration: UInt64) {
+        freezeLock.withLock {
+            guard freezeState.freezeDepth > 0,
+                  freezeState.watchdogGeneration == expectedGeneration else {
+                return
+            }
+            freezeState.watchdogTimer?.cancel()
+            freezeState.watchdogTimer = nil
+            freezeState.watchdogGeneration &+= 1
+            freezeState.freezeDepth = 0
+            let cid = freezeState.freezeConnectionID
+            freezeState.freezeConnectionID = nil
+            if let cid {
+                OpenStageLog.skylight.warning(
+                    "Compositor freeze watchdog triggered after \(Int(self.maxFreezeDuration * 1000))ms; forcing CGSReenableUpdate."
+                )
                 _ = bridge.reenableUpdate(connectionID: cid)
             }
         }

@@ -180,7 +180,9 @@ struct Tier3Phase2PairwiseExpansionTests {
 
         let mainParked = try #require(axClient.setFrameHistory.last { $0.windowID == wMain }?.frame)
         let extParked = try #require(axClient.setFrameHistory.last { $0.windowID == wExt }?.frame)
-        #expect(mainParked.origin == CGPoint(x: mainMonitor.frame.maxX - 2, y: mainMonitor.frame.maxY - 2))
+        // 11-P1-2: avoidAdjacentDisplaySpill defaults to true, so main-display parking shifts to the outer
+        // edge of the multi-display bounding box rather than spilling into extMonitor.
+        #expect(mainParked.origin == CGPoint(x: extMonitor.frame.maxX - 2, y: mainMonitor.frame.maxY - 2))
         #expect(extParked.origin == CGPoint(x: extMonitor.frame.maxX - 2, y: extMonitor.frame.maxY - 2))
 
         _ = try await stageManager.switchToStage(stage1.id, reason: .userAction)

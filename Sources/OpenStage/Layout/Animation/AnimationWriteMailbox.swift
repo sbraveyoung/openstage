@@ -6,15 +6,18 @@ import os
 public struct AnimationFrameBatch: Sendable, Equatable {
     public let generation: UInt64
     public let mutations: [WindowFrameMutation]
+    public let isFinalBatch: Bool
     public let enqueuedAt: ContinuousClock.Instant
 
     public init(
         generation: UInt64,
         mutations: [WindowFrameMutation],
+        isFinalBatch: Bool = true,
         enqueuedAt: ContinuousClock.Instant = ContinuousClock.now
     ) {
         self.generation = generation
         self.mutations = mutations
+        self.isFinalBatch = isFinalBatch
         self.enqueuedAt = enqueuedAt
     }
 }
@@ -88,7 +91,7 @@ public final class AnimationWriteMailbox: @unchecked Sendable {
     /// Publishes `mutations` into the single pending slot, unconditionally overwriting any
     /// unconsumed previous batch so slow AX writes never build a backlog.
     @discardableResult
-    public func publish(_ mutations: [WindowFrameMutation]) -> UInt64? {
+    public func publish(_ mutations: [WindowFrameMutation], isFinalBatch: Bool = true) -> UInt64? {
         let now = ContinuousClock.now
 
         let delivery: (generation: UInt64, batch: AnimationFrameBatch, waiter: CheckedContinuation<AnimationFrameBatch?, Never>?)? =
@@ -101,6 +104,7 @@ public final class AnimationWriteMailbox: @unchecked Sendable {
                 let batch = AnimationFrameBatch(
                     generation: generation,
                     mutations: mutations,
+                    isFinalBatch: isFinalBatch,
                     enqueuedAt: now
                 )
 

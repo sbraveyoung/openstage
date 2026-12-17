@@ -62,6 +62,9 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
     public func readWindowSnapshot(windowID: WindowID, pid explicitPID: pid_t? = nil) async throws -> AXWindowSnapshot? {
         let pid = try explicitPID ?? resolvePID(for: windowID)
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        if case let .exhausted(retryAfter) = readBudget.tryConsume(pid: pid) {
+            throw AXClientError.readBudgetExhausted(pid: pid, retryAfter: retryAfter)
+        }
         registerWindow(windowID, pid: pid)
         let client = self.axClient
         return try await scheduler.schedule(for: pid) {
@@ -115,6 +118,13 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
     }
 
     public func applyBatchFrames(_ mutations: [WindowFrameMutation]) async throws -> [AXMutationResult] {
+        try await applyBatchFrames(mutations, freezeCompositor: true)
+    }
+
+    public func applyBatchFrames(
+        _ mutations: [WindowFrameMutation],
+        freezeCompositor: Bool
+    ) async throws -> [AXMutationResult] {
         guard !mutations.isEmpty else { return [] }
 
         var resolvedPIDs: [pid_t?] = Array(repeating: nil, count: mutations.count)
@@ -139,7 +149,7 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
 
         let perIndexResults: [Int: AXMutationResult] = try await enhancedUICoordinator.withBatchLease(
             for: affectedPIDs,
-            freezeCompositor: true
+            freezeCompositor: freezeCompositor
         ) {
             await withTaskGroup(of: [(Int, AXMutationResult)].self) { group in
                 for (pid, items) in groupedByPID {
@@ -228,6 +238,31 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
                 error: .invalidWindowID(mutation.windowID)
             )
         }
+    }
+
+    public func acquireAnimationSessionLeases(
+        for mutations: [WindowFrameMutation],
+        excludingPIDs: Set<pid_t>
+    ) async -> Set<pid_t> {
+        guard !mutations.isEmpty else { return [] }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        var pids = Set<pid_t>()
+        for mutation in mutations {
+            if let pid = mutation.pid ?? lookupPID(for: mutation.windowID),
+               pid > 0,
+               pid != selfPID,
+               !excludingPIDs.contains(pid) {
+                pids.insert(pid)
+                registerWindow(mutation.windowID, pid: pid)
+            }
+        }
+        guard !pids.isEmpty else { return [] }
+        return await enhancedUICoordinator.acquireSessionLease(for: pids)
+    }
+
+    public func releaseAnimationSessionLeases(for pids: Set<pid_t>) async {
+        guard !pids.isEmpty else { return }
+        await enhancedUICoordinator.releaseSessionLease(for: pids)
     }
 
     public func raiseWindow(_ windowID: WindowID) async throws {

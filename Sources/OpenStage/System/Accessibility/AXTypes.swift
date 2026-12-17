@@ -185,7 +185,22 @@ public struct AXObserverNotificationEvent: Sendable, Equatable {
 public protocol WindowFrameApplying: Sendable {
     func applyFrame(_ frame: CGRect, to windowID: WindowID, animated: Bool) async throws -> AXMutationResult
     func applyBatchFrames(_ mutations: [WindowFrameMutation]) async throws -> [AXMutationResult]
+    func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool) async throws -> [AXMutationResult]
+    func acquireAnimationSessionLeases(for mutations: [WindowFrameMutation], excludingPIDs: Set<pid_t>) async -> Set<pid_t>
+    func releaseAnimationSessionLeases(for pids: Set<pid_t>) async
     func raiseWindow(_ windowID: WindowID) async throws
     func focusWindow(_ windowID: WindowID) async throws
     func closeWindow(_ windowID: WindowID) async throws
+}
+
+public extension WindowFrameApplying {
+    func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool) async throws -> [AXMutationResult] {
+        try await applyBatchFrames(mutations)
+    }
+
+    func acquireAnimationSessionLeases(for mutations: [WindowFrameMutation], excludingPIDs: Set<pid_t>) async -> Set<pid_t> {
+        []
+    }
+
+    func releaseAnimationSessionLeases(for pids: Set<pid_t>) async {}
 }

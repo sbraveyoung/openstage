@@ -401,6 +401,14 @@ public final class StageStoreJournal: @unchecked Sendable {
             } else {
                 snapshot.displayModeOverrides.removeValue(forKey: displayKey)
             }
+
+        case let .setFullscreenDetachedOrigin(windowID, origin):
+            let key = String(windowID.rawValue)
+            if let origin {
+                snapshot.fullscreenDetachedOriginsByWindowID[key] = origin
+            } else {
+                snapshot.fullscreenDetachedOriginsByWindowID.removeValue(forKey: key)
+            }
         }
     }
 

@@ -166,7 +166,7 @@ public final class PreSleepTransitionGate: SleepWakeGating, @unchecked Sendable 
 
     public init(
         observer: (any WorkspaceNotificationObserving)? = nil,
-        wakeSettleDuration: TimeInterval = 0.75,
+        wakeSettleDuration: TimeInterval = 2.0,
         treatScreenSleepAsSleep: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }

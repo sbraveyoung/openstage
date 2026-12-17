@@ -17,45 +17,47 @@ public extension AppAXThreadScheduling {
     func cooldownRemaining(for pid: pid_t) -> TimeInterval? { nil }
 }
 
-private struct WorkspaceObserverToken: @unchecked Sendable {
-    let rawValue: NSObjectProtocol
-}
-
 /// Manages dedicated per-PID `AppAXThread` lifecycles, integrates unresponsive cooldown
-/// gating, and reaps threads automatically when target applications terminate.
+/// gating, and reaps threads deterministically when orchestrated by `AXObserverLifecycleAuthority`.
 public final class AppAXThreadRegistry: AppAXThreadScheduling, @unchecked Sendable {
     private struct State: Sendable {
         var threads: [pid_t: any AppAXThreadProtocol] = [:]
         var isShutdown = false
-        var terminationObserver: WorkspaceObserverToken?
     }
 
     public let cooldown: AXUnresponsiveProcessCooldown
     private let threadFactory: @Sendable (pid_t) -> any AppAXThreadProtocol
+    private let isProcessAlive: (@Sendable (pid_t) -> Bool)?
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     public init(
         cooldown: AXUnresponsiveProcessCooldown = AXUnresponsiveProcessCooldown(),
         observeWorkspaceNotifications: Bool = true,
+        isProcessAlive: (@Sendable (pid_t) -> Bool)? = nil,
         threadFactory: @escaping @Sendable (pid_t) -> any AppAXThreadProtocol = { AppAXThread(pid: $0) }
     ) {
         self.cooldown = cooldown
         self.threadFactory = threadFactory
-
-        if observeWorkspaceNotifications {
-            installTerminationObserver()
+        if let isProcessAlive {
+            self.isProcessAlive = isProcessAlive
+        } else if observeWorkspaceNotifications {
+            // In live production runtime, verify process liveness before spawning a new thread
+            // so in-flight queries after process termination cannot resurrect zombie AppAXThreads.
+            // Termination reaping is orchestrated strictly by WindowTracker -> AXObserverLifecycleAuthority
+            // (detach AXObserver on owning thread BEFORE stopping the thread) rather than a racing
+            // synchronous NSWorkspace observer here.
+            self.isProcessAlive = { pid in
+                guard pid > 0 else { return false }
+                let posixAlive = (kill(pid, 0) == 0 || errno == EPERM)
+                guard posixAlive else { return false }
+                return NSRunningApplication(processIdentifier: pid)?.isTerminated != true
+            }
+        } else {
+            self.isProcessAlive = nil
         }
     }
 
     deinit {
-        let observer = lock.withLock { state -> WorkspaceObserverToken? in
-            let token = state.terminationObserver
-            state.terminationObserver = nil
-            return token
-        }
-        if let observer {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer.rawValue)
-        }
         shutdownAll()
     }
 
@@ -152,6 +154,9 @@ public final class AppAXThreadRegistry: AppAXThreadScheduling, @unchecked Sendab
         if let thread = existing.1, thread.isRunning {
             return thread
         }
+        if let isProcessAlive, !isProcessAlive(pid) {
+            throw AXClientError.processNotFound(pid)
+        }
 
         // Create thread outside lock to avoid holding OSAllocatedUnfairLock during Thread startup wait.
         let created = threadFactory(pid)
@@ -174,20 +179,5 @@ public final class AppAXThreadRegistry: AppAXThreadScheduling, @unchecked Sendab
             created.stop()
         }
         return outcome.thread
-    }
-
-    private func installTerminationObserver() {
-        let token = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
-            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
-                return
-            }
-            self?.reapThread(for: app.processIdentifier)
-        }
-        let boxed = WorkspaceObserverToken(rawValue: token)
-        lock.withLock { $0.terminationObserver = boxed }
     }
 }

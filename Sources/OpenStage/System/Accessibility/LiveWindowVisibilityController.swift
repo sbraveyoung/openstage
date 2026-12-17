@@ -351,6 +351,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 state.parkedFramesByWindowID.removeValue(forKey: wid)
                 state.appHideImmuneWindowIDs.remove(wid)
                 state.recentlyUnminimizedUptimeByWindowID.removeValue(forKey: wid)
+                state.actionEpochByWindowID.removeValue(forKey: wid)
                 if let task = state.pendingRestoreTasksByWindowID.removeValue(forKey: wid) {
                     tasks.append(task)
                 }
@@ -975,21 +976,29 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         }
 
         var restoredParkRect: PersistedRect?
+        var parkRestoreSucceeded = true
         let fallbackRect = resolveFallbackOriginalFrame(
             windowID: windowID,
             explicitFallback: fallbackOriginalFrame
         )
         if let frameParker {
-            let restoreWithParker: (PersistedRect) -> Void = { rect in
+            let restoreWithParker: (PersistedRect) -> Bool = { rect in
                 if let liveParker = frameParker as? LiveWindowFrameParker {
-                    _ = liveParker.restoreFrame(windowID: windowID, pid: pid, originalFrame: rect)
+                    return liveParker.restoreFrame(windowID: windowID, pid: pid, originalFrame: rect)
                 } else {
-                    _ = frameParker.restoreFrame(windowID: windowID, originalFrame: rect)
+                    return frameParker.restoreFrame(windowID: windowID, originalFrame: rect)
                 }
             }
             if let parkedFrame {
                 restoredParkRect = parkedFrame
-                restoreWithParker(parkedFrame)
+                parkRestoreSucceeded = restoreWithParker(parkedFrame)
+                if !parkRestoreSucceeded && syncRestore {
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedFramesByWindowID[windowID] = parkedFrame
+                        }
+                    }
+                }
             } else if let liveParker = frameParker as? LiveWindowFrameParker,
                       let liveFrame = frameParker.readFrame(of: windowID)?.cgRect {
                 let needsBottomRightRescue = fallbackRect.map { recovery in
@@ -999,25 +1008,49 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 if (liveParker.isFrameCornerParked(liveFrame) || needsBottomRightRescue),
                    let recoveryFrame = fallbackRect {
                     restoredParkRect = recoveryFrame
-                    restoreWithParker(recoveryFrame)
+                    parkRestoreSucceeded = restoreWithParker(recoveryFrame)
                 }
             }
         }
 
-        if wasMinimized && axClient.isProcessTrusted() {
+        if wasMinimized {
+            guard axClient.isProcessTrusted() else {
+                lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        state.minimizedWindows.insert(windowID)
+                    }
+                }
+                return false
+            }
             if syncRestore, let registry = axThreadRegistry {
                 let semaphore = DispatchSemaphore(value: 0)
                 let stateLock = self.lock
+                let succeededBox = OSAllocatedUnfairLock(initialState: false)
                 Task.detached(priority: .userInitiated) { [axClient] in
-                    _ = try? await registry.schedule(for: pid) {
-                        guard stateLock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
-                            return
+                    do {
+                        let applied = try await registry.schedule(for: pid) { () throws -> Bool in
+                            guard stateLock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                                return false
+                            }
+                            try axClient.setMinimized(false, pid: pid, windowID: windowID)
+                            return true
                         }
-                        try? axClient.setMinimized(false, pid: pid, windowID: windowID)
+                        succeededBox.withLock { $0 = applied }
+                    } catch {
+                        succeededBox.withLock { $0 = false }
                     }
                     semaphore.signal()
                 }
-                _ = semaphore.wait(timeout: .now() + .milliseconds(450))
+                let waitResult = semaphore.wait(timeout: .now() + .milliseconds(450))
+                let unminimizedOK = (waitResult == .success) && succeededBox.withLock { $0 }
+                if !unminimizedOK {
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.minimizedWindows.insert(windowID)
+                        }
+                    }
+                    return false
+                }
             } else if shouldRouteAXAsynchronously {
                 dispatchAX(for: pid) { [weak self, axClient] in
                     guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
@@ -1026,7 +1059,51 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                     try? axClient.setMinimized(false, pid: pid, windowID: windowID)
                 }
             } else {
-                try? axClient.setMinimized(false, pid: pid, windowID: windowID)
+                do {
+                    try axClient.setMinimized(false, pid: pid, windowID: windowID)
+                } catch {
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.minimizedWindows.insert(windowID)
+                        }
+                    }
+                    return false
+                }
+            }
+        } else if syncRestore && axClient.isProcessTrusted() {
+            let probeAndUnminimize: @Sendable () throws -> Bool = { [axClient] in
+                guard let snapshot = try axClient.readWindowSnapshot(pid: pid, windowID: windowID) else {
+                    return true
+                }
+                if snapshot.isMinimized {
+                    try axClient.setMinimized(false, pid: pid, windowID: windowID)
+                }
+                return true
+            }
+            if let registry = axThreadRegistry {
+                let semaphore = DispatchSemaphore(value: 0)
+                let succeededBox = OSAllocatedUnfairLock(initialState: false)
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let ok = try await registry.schedule(for: pid) {
+                            try probeAndUnminimize()
+                        }
+                        succeededBox.withLock { $0 = ok }
+                    } catch {
+                        succeededBox.withLock { $0 = false }
+                    }
+                    semaphore.signal()
+                }
+                let waitResult = semaphore.wait(timeout: .now() + .milliseconds(450))
+                if waitResult != .success || !succeededBox.withLock({ $0 }) {
+                    return false
+                }
+            } else {
+                do {
+                    _ = try probeAndUnminimize()
+                } catch {
+                    return false
+                }
             }
         } else if axClient.isProcessTrusted() && shouldRouteAXAsynchronously {
             // Rescue windows left minimized on disk/Dock from earlier sessions, and re-apply parked-frame
@@ -1143,7 +1220,220 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
             prev?.cancel()
         }
-        return true
+        let succeeded = syncRestore ? parkRestoreSucceeded : true
+        if parkRestoreSucceeded, (syncRestore || restoredParkRect == nil),
+           let liveParker = frameParker as? LiveWindowFrameParker {
+            liveParker.clearTrackedParkState(for: windowID)
+        }
+        return succeeded
+    }
+
+    public var isSynchronousRestoreMode: Bool {
+        lock.withLock { $0.synchronousRestoreMode }
+    }
+
+    /// Restores multiple hidden/minimized/parked windows concurrently across PIDs under a single
+    /// bounded `totalTimeout` budget, executing AppKit unhides synchronously on the caller thread
+    /// before dispatching cross-process AX IPC in parallel per PID.
+    public func unminiaturizeBatchSynchronously(
+        _ items: [(windowID: WindowID, fallbackOriginalFrame: PersistedRect?)],
+        totalTimeout: DispatchTimeInterval = .milliseconds(600)
+    ) -> [WindowID: Bool] {
+        guard !items.isEmpty else { return [:] }
+        guard let registry = axThreadRegistry else {
+            var results: [WindowID: Bool] = [:]
+            for item in items {
+                results[item.windowID] = unminiaturize(
+                    windowID: item.windowID,
+                    fallbackOriginalFrame: item.fallbackOriginalFrame
+                )
+            }
+            return results
+        }
+
+        struct PendingAXRestore: Sendable {
+            let windowID: WindowID
+            let pid: pid_t
+            let expectedEpoch: UInt64
+            let wasMinimized: Bool
+            let parkedFrame: PersistedRect?
+            let targetFrameToRestore: PersistedRect?
+        }
+
+        var results: [WindowID: Bool] = [:]
+        var pendingAX: [PendingAXRestore] = []
+        var unhiddenPIDs = Set<pid_t>()
+        let driver = self.appVisibilityDriver
+        let isTrusted = axClient.isProcessTrusted()
+
+        for item in items {
+            let windowID = item.windowID
+            guard let pid = resolvePID(for: windowID), pid > 0 else {
+                results[windowID] = true
+                continue
+            }
+
+            let (wasMinimized, parkedFrame, siblingsToHide, expectedEpoch, priorRestoreTask, priorHideRetryTask) = lock.withLock {
+                state -> (Bool, PersistedRect?, [WindowID], UInt64, Task<Void, Never>?, Task<Void, Never>?) in
+                let nextEpoch = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+                state.actionEpochByWindowID[windowID] = nextEpoch
+                let prevTask = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
+                let prevHideRetryTask = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
+                state.pendingDeclinedHideByPID.removeValue(forKey: pid)
+                let wasMin = state.minimizedWindows.remove(windowID) != nil
+                if wasMin {
+                    state.recentlyUnminimizedUptimeByWindowID[windowID] = ProcessInfo.processInfo.systemUptime
+                }
+                let parked = state.parkedFramesByWindowID.removeValue(forKey: windowID)
+                state.hiddenWindowsByPID[pid]?.remove(windowID)
+                if state.hiddenWindowsByPID[pid]?.isEmpty == true {
+                    state.hiddenWindowsByPID.removeValue(forKey: pid)
+                }
+                let remainingHidden = state.hiddenWindowsByPID[pid] ?? []
+                let siblings = remainingHidden.subtracting(state.incomingWindowIDs)
+                if remainingHidden.isEmpty || siblings.isEmpty {
+                    state.hiddenPIDs.remove(pid)
+                }
+                return (wasMin, parked, siblings.sorted { $0.rawValue < $1.rawValue }, nextEpoch, prevTask, prevHideRetryTask)
+            }
+            priorRestoreTask?.cancel()
+            priorHideRetryTask?.cancel()
+
+            if !unhiddenPIDs.contains(pid) {
+                let didUnhide = Self.performOnMainSync { () -> Bool in
+                    if driver.visibilityStatus(for: pid) == .hidden {
+                        _ = driver.unhideApplication(pid: pid)
+                        return true
+                    }
+                    return false
+                }
+                if didUnhide {
+                    unhiddenPIDs.insert(pid)
+                }
+            }
+
+            let batchWindowIDs = Set(items.map(\.windowID))
+            for sibling in siblingsToHide where !batchWindowIDs.contains(sibling) {
+                let siblingFallback = resolveFallbackOriginalFrame(windowID: sibling, explicitFallback: nil)
+                _ = hideSingleWindowViaParkOrMinimize(
+                    windowID: sibling,
+                    pid: pid,
+                    fallbackOriginalFrame: siblingFallback
+                )
+            }
+
+            lock.withLock { state in
+                if state.hiddenWindowsByPID[pid]?.isEmpty ?? true {
+                    state.hiddenPIDs.remove(pid)
+                }
+            }
+
+            let fallbackRect = resolveFallbackOriginalFrame(
+                windowID: windowID,
+                explicitFallback: item.fallbackOriginalFrame
+            )
+            var targetFrameToRestore: PersistedRect? = parkedFrame
+            if targetFrameToRestore == nil,
+               let liveParker = frameParker as? LiveWindowFrameParker,
+               let liveFrame = frameParker?.readFrame(of: windowID)?.cgRect {
+                let needsBottomRightRescue = fallbackRect.map { recovery in
+                    liveParker.isFrameClampedToBottomRightCorner(liveFrame)
+                        && !liveParker.isFrameClampedToBottomRightCorner(recovery.cgRect)
+                } ?? false
+                if (liveParker.isFrameCornerParked(liveFrame) || needsBottomRightRescue),
+                   let recoveryFrame = fallbackRect {
+                    targetFrameToRestore = recoveryFrame
+                }
+            }
+
+            let needsAXWork = isTrusted
+            if needsAXWork {
+                results[windowID] = false
+                pendingAX.append(
+                    PendingAXRestore(
+                        windowID: windowID,
+                        pid: pid,
+                        expectedEpoch: expectedEpoch,
+                        wasMinimized: wasMinimized,
+                        parkedFrame: parkedFrame,
+                        targetFrameToRestore: targetFrameToRestore
+                    )
+                )
+            } else if wasMinimized || targetFrameToRestore != nil {
+                // Accessibility is untrusted, so we cannot unminimize or unpark this window.
+                // Report failure and restore tracking state so WindowSpaceStash keeps its rescue journal entry.
+                lock.withLock { state in
+                    guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return }
+                    if wasMinimized {
+                        state.minimizedWindows.insert(windowID)
+                    }
+                    if let parkedFrame {
+                        state.parkedFramesByWindowID[windowID] = parkedFrame
+                    }
+                }
+                results[windowID] = false
+            } else {
+                results[windowID] = true
+            }
+        }
+
+        guard !pendingAX.isEmpty else {
+            return results
+        }
+
+        let resultsLock = OSAllocatedUnfairLock(initialState: results)
+        let grouped = Dictionary(grouping: pendingAX, by: \.pid)
+        let group = DispatchGroup()
+        let stateLock = self.lock
+        let liveParker = frameParker as? LiveWindowFrameParker
+
+        for (pid, pidItems) in grouped {
+            group.enter()
+            Task.detached(priority: .userInitiated) { [axClient] in
+                defer { group.leave() }
+                for pending in pidItems {
+                    do {
+                        let applied = try await registry.schedule(for: pid) { () throws -> Bool in
+                            guard stateLock.withLock({ $0.actionEpochByWindowID[pending.windowID] }) == pending.expectedEpoch else {
+                                return false
+                            }
+                            if let rect = pending.targetFrameToRestore {
+                                _ = try axClient.setWindowFrame(rect.cgRect, pid: pid, windowID: pending.windowID)
+                                liveParker?.clearTrackedParkState(for: pending.windowID)
+                            }
+                            if pending.wasMinimized {
+                                try axClient.setMinimized(false, pid: pid, windowID: pending.windowID)
+                            } else if let snapshot = try? axClient.readWindowSnapshot(pid: pid, windowID: pending.windowID),
+                                      snapshot.isMinimized {
+                                try axClient.setMinimized(false, pid: pid, windowID: pending.windowID)
+                            }
+                            liveParker?.clearTrackedParkState(for: pending.windowID)
+                            return true
+                        }
+                        if applied {
+                            resultsLock.withLock { $0[pending.windowID] = true }
+                        }
+                    } catch {
+                        // Leave false so caller preserves rescue journal entry.
+                    }
+                }
+            }
+        }
+
+        _ = group.wait(timeout: .now() + totalTimeout)
+        let finalResults = resultsLock.withLock { $0 }
+        for pending in pendingAX where finalResults[pending.windowID] != true {
+            lock.withLock { state in
+                guard state.actionEpochByWindowID[pending.windowID] == pending.expectedEpoch else { return }
+                if pending.wasMinimized {
+                    state.minimizedWindows.insert(pending.windowID)
+                }
+                if let parkedFrame = pending.parkedFrame {
+                    state.parkedFramesByWindowID[pending.windowID] = parkedFrame
+                }
+            }
+        }
+        return finalResults
     }
 
     private func resolveFallbackOriginalFrame(

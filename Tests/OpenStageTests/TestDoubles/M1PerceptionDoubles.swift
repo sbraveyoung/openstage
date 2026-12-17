@@ -164,6 +164,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         var unsupportedEnhancedUIPIDs: Set<pid_t> = []
         var injectedEnumerateErrorByPID: [pid_t: AXClientError] = [:]
         var injectedSetFrameErrorByWindow: [WindowID: AXClientError] = [:]
+        var setFrameOverride: (@Sendable (CGRect, pid_t, WindowID) throws -> CGRect)?
         var maxSizeByWindow: [WindowID: CGSize] = [:]
         var injectedEnhancedUIReadErrorByPID: [pid_t: AXClientError] = [:]
         var observerHandlers: [pid_t: @Sendable (AXObserverNotificationEvent) -> Void] = [:]
@@ -192,6 +193,10 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
 
     public func setTrusted(_ trusted: Bool) {
         lock.withLock { $0.trusted = trusted }
+    }
+
+    public func setFrameOverride(_ handler: (@Sendable (CGRect, pid_t, WindowID) throws -> CGRect)?) {
+        lock.withLock { $0.setFrameOverride = handler }
     }
 
     public func setWindows(_ windows: [AXWindowSnapshot], for pid: pid_t) {
@@ -331,6 +336,13 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
 
     public func setWindowFrame(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect {
         recordThreadContext()
+        let overrideHandler = lock.withLock { $0.setFrameOverride }
+        let overriddenFrame: CGRect?
+        if let overrideHandler {
+            overriddenFrame = try overrideHandler(frame, pid, windowID)
+        } else {
+            overriddenFrame = nil
+        }
         return try lock.withLock { state in
             guard state.trusted else { throw AXClientError.accessibilityNotTrusted }
             if let error = state.injectedSetFrameErrorByWindow[windowID] {
@@ -342,7 +354,9 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
             }
             let old = windows[idx]
             let appliedFrame: CGRect
-            if let maxSize = state.maxSizeByWindow[windowID] {
+            if let overriddenFrame {
+                appliedFrame = overriddenFrame
+            } else if let maxSize = state.maxSizeByWindow[windowID] {
                 appliedFrame = CGRect(
                     x: frame.origin.x,
                     y: frame.origin.y,

@@ -46,6 +46,7 @@ public protocol StageStoring: Sendable {
     func updateWindowFrame(windowID: WindowID, inStageID stageID: StageID, frame: PersistedRect, displayKey: String?) throws
     func updateFocusAndZOrder(stageID: StageID, focusedWindowID: WindowID?, zOrderWindowIDs: [WindowID]) throws
     func setDisplayModeOverride(displayKey: String, mode: DefaultWindowMode?) throws
+    func setFullscreenDetachedOrigin(windowID: WindowID, origin: FullscreenDetachedOriginRecord?) throws
     func commitAtomicSnapshot(_ snapshot: StageStoreSnapshot) throws
     func compact() throws
 }
@@ -69,6 +70,8 @@ public extension StageStoring {
     ) throws {
         try updateWindowFrame(windowID: windowID, frame: frame, displayKey: displayKey)
     }
+
+    func setFullscreenDetachedOrigin(windowID _: WindowID, origin _: FullscreenDetachedOriginRecord?) throws {}
 }
 
 /// Linearized, crash-safe Stage store backed by `StageStoreJournal` and `OSAllocatedUnfairLock`.
@@ -343,6 +346,15 @@ public final class StageStore: StageStoring, @unchecked Sendable {
         try stateLock.withLock { state in
             try applyOperation(
                 .setDisplayModeOverride(displayKey: displayKey, mode: mode),
+                to: &state
+            )
+        }
+    }
+
+    public func setFullscreenDetachedOrigin(windowID: WindowID, origin: FullscreenDetachedOriginRecord?) throws {
+        try stateLock.withLock { state in
+            try applyOperation(
+                .setFullscreenDetachedOrigin(windowID: windowID, origin: origin),
                 to: &state
             )
         }

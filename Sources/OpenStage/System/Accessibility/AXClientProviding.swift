@@ -21,6 +21,7 @@ public protocol AXClientProviding: Sendable {
     func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws
     func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws
     func setApplicationFrontmost(pid: pid_t) throws
+    func readWindowTitle(pid: pid_t, windowID: WindowID) throws -> String?
     func isEnhancedUserInterfaceEnabled(pid: pid_t) throws -> Bool
     func setEnhancedUserInterfaceEnabled(_ enabled: Bool, pid: pid_t) throws
     func attachObserver(pid: pid_t, onEvent: @escaping @Sendable (AXObserverNotificationEvent) -> Void) throws
@@ -33,6 +34,9 @@ public extension AXClientProviding {
     func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws {}
     func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws {}
     func setApplicationFrontmost(pid: pid_t) throws {}
+    func readWindowTitle(pid: pid_t, windowID: WindowID) throws -> String? {
+        try readWindowSnapshot(pid: pid, windowID: windowID)?.title
+    }
 }
 
 private struct AXElementBox: @unchecked Sendable {
@@ -170,6 +174,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         kAXWindowDeminiaturizedNotification,
         kAXTitleChangedNotification,
         kAXFocusedWindowChangedNotification,
+        kAXFocusedUIElementChangedNotification,
         kAXMainWindowChangedNotification,
         kAXApplicationActivatedNotification,
         kAXApplicationDeactivatedNotification,
@@ -243,6 +248,16 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     }
 
     public func enumerateWindows(pid: pid_t) throws -> [AXWindowSnapshot] {
+        try enumerateWindows(pid: pid, precomputedCGMetadata: nil)
+    }
+
+    /// Enumerates manageable AX windows for `pid`, optionally reusing a pre-captured per-PID
+    /// slice of `CGWindowListCopyWindowInfo(.optionAll)` so full-inventory refreshes avoid
+    /// `O(P * W_system)` repeated WindowServer copies.
+    public func enumerateWindows(
+        pid: pid_t,
+        precomputedCGMetadata: [UInt32: CGWindowMeta]?
+    ) throws -> [AXWindowSnapshot] {
         guard !Self.isSelfPID(pid) else { return [] }
         guard isProcessTrusted() else {
             throw AXClientError.accessibilityNotTrusted
@@ -266,7 +281,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
 
         let focusedWindowElement = readElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as CFString)
         let focusedWindowID = focusedWindowElement.flatMap(resolveWindowID(for:))
-        let cgWindowInfoByID = Self.captureCGWindowMetadata(forPID: pid)
+        let cgWindowInfoByID = precomputedCGMetadata ?? Self.captureCGWindowMetadata(forPID: pid)
         let stashedProvider = stashedIDsProviderLock.withLock { $0.provider }
         let stashedWindowIDs = stashedProvider?() ?? []
         let runningApp = NSRunningApplication(processIdentifier: pid)
@@ -370,29 +385,56 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return accepted
     }
 
-    private struct CGWindowMeta {
-        let layer: Int
-        let alpha: Double
-        let isOnscreen: Bool
+    public struct CGWindowMeta: Sendable {
+        public let layer: Int
+        public let alpha: Double
+        public let isOnscreen: Bool
+
+        public init(layer: Int, alpha: Double, isOnscreen: Bool) {
+            self.layer = layer
+            self.alpha = alpha
+            self.isOnscreen = isOnscreen
+        }
     }
 
-    private static func captureCGWindowMetadata(forPID pid: pid_t) -> [UInt32: CGWindowMeta] {
+    /// Captures `CGWindowListCopyWindowInfo(.optionAll)` ONCE and buckets entries by owning PID
+    /// for batch `WindowInventoryCoordinator.refreshAll()` scans.
+    public static func captureCGWindowMetadataByPID() -> [pid_t: [UInt32: CGWindowMeta]] {
         guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
             return [:]
         }
-        var result: [UInt32: CGWindowMeta] = [:]
+        var grouped: [pid_t: [UInt32: CGWindowMeta]] = [:]
         for info in list {
             guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID == pid,
+                  ownerPID > 0,
                   let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
                 continue
             }
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
             let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             let isOnscreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
-            result[wid] = CGWindowMeta(layer: layer, alpha: alpha, isOnscreen: isOnscreen)
+            grouped[pid_t(ownerPID), default: [:]][wid] = CGWindowMeta(
+                layer: layer,
+                alpha: alpha,
+                isOnscreen: isOnscreen
+            )
         }
-        return result
+        return grouped
+    }
+
+    private static func captureCGWindowMetadata(forPID pid: pid_t) -> [UInt32: CGWindowMeta] {
+        captureCGWindowMetadataByPID()[pid] ?? [:]
+    }
+
+    /// Reads ONLY `kAXTitleAttribute` for a single cached window element (1 AX RPC),
+    /// avoiding full-PID re-enumeration for focused tab title fallback checks.
+    public func readWindowTitle(pid: pid_t, windowID: WindowID) throws -> String? {
+        guard !Self.isSelfPID(pid) else { return nil }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let element = try resolveWindowElement(pid: pid, windowID: windowID)
+        return readStringAttribute(element, attribute: kAXTitleAttribute as CFString)
     }
 
     private static let transientWebAppBundlePrefixes: [String] = [
@@ -858,6 +900,19 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
 
     // MARK: - Error Mapping & Helpers
 
+    private static let apiDisabledHandlerLock = OSAllocatedUnfairLock<
+        (handler: (@Sendable () -> Void)?, lastFiredUptime: TimeInterval)
+    >(initialState: (nil, -.infinity))
+
+    /// Registers a throttled process-wide callback invoked whenever any live Accessibility IPC
+    /// returns `AXError.apiDisabled`, allowing `PermissionsManager` to detect background TCC revocation immediately.
+    public static func setAPIDisabledObserver(_ handler: (@Sendable () -> Void)?) {
+        apiDisabledHandlerLock.withLock { state in
+            state.handler = handler
+            state.lastFiredUptime = -.infinity
+        }
+    }
+
     public static func mapAXError(_ error: AXError, context: String, pid: pid_t = 0) -> AXClientError {
         switch error {
         case .invalidUIElement:
@@ -869,6 +924,16 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         case .actionUnsupported:
             return .actionUnsupported(context)
         case .apiDisabled:
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let handlerToInvoke: (@Sendable () -> Void)? = apiDisabledHandlerLock.withLock { state in
+                guard let handler = state.handler,
+                      nowUptime - state.lastFiredUptime >= 0.5 else {
+                    return nil
+                }
+                state.lastFiredUptime = nowUptime
+                return handler
+            }
+            handlerToInvoke?()
             return .apiDisabled
         case .notImplemented:
             return .symbolUnavailable(context)
@@ -878,6 +943,14 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     }
 
     fileprivate func handleObserverNotification(pid: pid_t, element: AXUIElement, notification: String) {
+        if notification == kAXFocusedUIElementChangedNotification {
+            let isText = FocusedElementRoleCache.isTextInputAXElement(element)
+            FocusedElementRoleCache.shared.update(pid: pid, isTextInput: isText)
+            return
+        }
+        if notification == kAXApplicationActivatedNotification {
+            FocusedElementRoleCache.shared.refreshOnCurrentAXThread(pid: pid, markAsFrontmost: true)
+        }
         guard let kind = Self.mapNotificationKind(notification) else {
             return
         }
@@ -980,23 +1053,107 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return WindowID(rawValue: rawWindowID)
     }
 
+    private static let snapshotBatchAttributes: [String] = [
+        kAXTitleAttribute,
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXIdentifierAttribute,
+        kAXDocumentAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXMinimizedAttribute,
+        kAXMainAttribute,
+        fullScreenAttribute,
+        kAXFocusedAttribute
+    ]
+
     private func readSnapshot(
         for element: AXUIElement,
         windowID: WindowID,
         pid: pid_t,
         focusedWindowID: WindowID?
     ) -> AXWindowSnapshot {
-        let title = readStringAttribute(element, attribute: kAXTitleAttribute as CFString)
-        let role = readStringAttribute(element, attribute: kAXRoleAttribute as CFString)
-        let subrole = readStringAttribute(element, attribute: kAXSubroleAttribute as CFString)
-        let identifier = readStringAttribute(element, attribute: kAXIdentifierAttribute as CFString)
-        let documentURL = readDocumentURLAttribute(element)
-        let frame = readFrame(for: element)
-        let isMinimized = readBoolAttribute(element, attribute: kAXMinimizedAttribute as CFString) ?? false
-        let isMain = readBoolAttribute(element, attribute: kAXMainAttribute as CFString) ?? false
-        let isFullscreen = readBoolAttribute(element, attribute: Self.fullScreenAttribute as CFString) ?? false
-        let isFocused = (focusedWindowID == windowID)
-            || (readBoolAttribute(element, attribute: kAXFocusedAttribute as CFString) ?? false)
+        var title: String?
+        var role: String?
+        var subrole: String?
+        var identifier: String?
+        var documentURL: String?
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        var isMinimized = false
+        var isMain = false
+        var isFullscreen = false
+        var isFocusedAttr = false
+
+        var valuesRef: CFArray?
+        let batchErr = AXUIElementCopyMultipleAttributeValues(
+            element,
+            Self.snapshotBatchAttributes as CFArray,
+            [],
+            &valuesRef
+        )
+        if batchErr == .success, let rawValues = valuesRef as? [Any], rawValues.count >= 11 {
+            func validValue(at index: Int) -> Any? {
+                let candidate = rawValues[index]
+                let cfObj = candidate as AnyObject
+                if CFGetTypeID(cfObj) == AXValueGetTypeID() {
+                    let axVal = unsafeDowncast(cfObj, to: AXValue.self)
+                    if AXValueGetType(axVal) == .axError {
+                        return nil
+                    }
+                }
+                return candidate
+            }
+            func boolValue(at index: Int) -> Bool {
+                guard let val = validValue(at: index) else { return false }
+                if let b = val as? Bool { return b }
+                if let n = val as? NSNumber { return n.boolValue }
+                return false
+            }
+
+            title = validValue(at: 0) as? String
+            role = validValue(at: 1) as? String
+            subrole = validValue(at: 2) as? String
+            identifier = validValue(at: 3) as? String
+            documentURL = Self.normalizeDocumentAttributeValue(validValue(at: 4))
+            if let posVal = validValue(at: 5) {
+                let cfObj = posVal as AnyObject
+                if CFGetTypeID(cfObj) == AXValueGetTypeID() {
+                    let axVal = unsafeDowncast(cfObj, to: AXValue.self)
+                    AXValueGetValue(axVal, .cgPoint, &origin)
+                }
+            }
+            if let sizeVal = validValue(at: 6) {
+                let cfObj = sizeVal as AnyObject
+                if CFGetTypeID(cfObj) == AXValueGetTypeID() {
+                    let axVal = unsafeDowncast(cfObj, to: AXValue.self)
+                    AXValueGetValue(axVal, .cgSize, &size)
+                }
+            }
+            isMinimized = boolValue(at: 7)
+            isMain = boolValue(at: 8)
+            isFullscreen = boolValue(at: 9)
+            isFocusedAttr = boolValue(at: 10)
+        } else {
+            if batchErr == .apiDisabled {
+                _ = Self.mapAXError(batchErr, context: "readSnapshot(\(pid))", pid: pid)
+            }
+            title = readStringAttribute(element, attribute: kAXTitleAttribute as CFString)
+            role = readStringAttribute(element, attribute: kAXRoleAttribute as CFString)
+            subrole = readStringAttribute(element, attribute: kAXSubroleAttribute as CFString)
+            identifier = readStringAttribute(element, attribute: kAXIdentifierAttribute as CFString)
+            documentURL = readDocumentURLAttribute(element)
+            let fallbackFrame = readFrame(for: element)
+            origin = fallbackFrame.origin
+            size = fallbackFrame.size
+            isMinimized = readBoolAttribute(element, attribute: kAXMinimizedAttribute as CFString) ?? false
+            isMain = readBoolAttribute(element, attribute: kAXMainAttribute as CFString) ?? false
+            isFullscreen = readBoolAttribute(element, attribute: Self.fullScreenAttribute as CFString) ?? false
+            isFocusedAttr = readBoolAttribute(element, attribute: kAXFocusedAttribute as CFString) ?? false
+        }
+
+        let frame = CGRect(origin: origin, size: size)
+        let isFocused = (focusedWindowID == windowID) || isFocusedAttr
 
         var sizeSettable = DarwinBoolean(false)
         AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettable)

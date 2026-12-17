@@ -1045,32 +1045,68 @@ public final class AppContainer: URLRouteHandling {
             }
         }
     }
-    let alphaHiddenTabWindowIDsLock = OSAllocatedUnfairLock<Set<WindowID>>(initialState: [])
-    var tabStackHiddenWindowIDs: Set<WindowID> = [] {
-        didSet {
-            syncAlphaHiddenTabWindowIDsLock()
+    /// Encapsulated state machine managing the five TabStack visibility window sets and
+    /// process-hidden PIDs while automatically keeping the lock-protected cross-thread
+    /// mirror (`hiddenWindowIDsSnapshot()`) synchronized on every mutation.
+    final class TabStackVisibilityLedger: @unchecked Sendable {
+        private let mirrorLock = OSAllocatedUnfairLock<Set<WindowID>>(initialState: [])
+
+        var hiddenWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var retainedAlphaZeroWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var appHiddenWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var appHiddenPIDs: Set<pid_t> = []
+        var minimizedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var retainedMinimizedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+
+        func allHiddenWindowIDsSnapshot() -> Set<WindowID> {
+            mirrorLock.withLock { $0 }
+        }
+
+        func removeAllHiddenSets() {
+            hiddenWindowIDs.removeAll()
+            retainedAlphaZeroWindowIDs.removeAll()
+            appHiddenWindowIDs.removeAll()
+            appHiddenPIDs.removeAll()
+            minimizedWindowIDs.removeAll()
+            retainedMinimizedWindowIDs.removeAll()
+        }
+
+        private func syncMirror() {
+            let union = hiddenWindowIDs
+                .union(retainedAlphaZeroWindowIDs)
+                .union(appHiddenWindowIDs)
+                .union(minimizedWindowIDs)
+                .union(retainedMinimizedWindowIDs)
+            mirrorLock.withLock { $0 = union }
         }
     }
-    var retainedAlphaZeroTabWindowIDs: Set<WindowID> = [] {
-        didSet {
-            syncAlphaHiddenTabWindowIDsLock()
-        }
+
+    let tabStackVisibilityLedger = TabStackVisibilityLedger()
+    var lastHotCornerExposurePollUptime: TimeInterval = -.infinity
+    var nativeFullscreenExitGraceDurationOverride: TimeInterval?
+    var tabStackHiddenWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.hiddenWindowIDs }
+        set { tabStackVisibilityLedger.hiddenWindowIDs = newValue }
     }
-    var tabStackAppHiddenWindowIDs: Set<WindowID> = [] {
-        didSet {
-            syncAlphaHiddenTabWindowIDsLock()
-        }
+    var retainedAlphaZeroTabWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.retainedAlphaZeroWindowIDs }
+        set { tabStackVisibilityLedger.retainedAlphaZeroWindowIDs = newValue }
     }
-    var tabStackAppHiddenPIDs: Set<pid_t> = []
-    var tabStackMinimizedWindowIDs: Set<WindowID> = [] {
-        didSet {
-            syncAlphaHiddenTabWindowIDsLock()
-        }
+    var tabStackAppHiddenWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.appHiddenWindowIDs }
+        set { tabStackVisibilityLedger.appHiddenWindowIDs = newValue }
     }
-    var retainedMinimizedTabWindowIDs: Set<WindowID> = [] {
-        didSet {
-            syncAlphaHiddenTabWindowIDsLock()
-        }
+    var tabStackAppHiddenPIDs: Set<pid_t> {
+        get { tabStackVisibilityLedger.appHiddenPIDs }
+        set { tabStackVisibilityLedger.appHiddenPIDs = newValue }
+    }
+    var tabStackMinimizedWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.minimizedWindowIDs }
+        set { tabStackVisibilityLedger.minimizedWindowIDs = newValue }
+    }
+    var retainedMinimizedTabWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.retainedMinimizedWindowIDs }
+        set { tabStackVisibilityLedger.retainedMinimizedWindowIDs = newValue }
     }
     struct RecentClosedTabSlot: Sendable, Equatable {
         let closedWindowID: WindowID
@@ -1849,14 +1885,7 @@ public final class AppContainer: URLRouteHandling {
         return false
     }
 
-    private func syncAlphaHiddenTabWindowIDsLock() {
-        let snapshot = tabStackHiddenWindowIDs
-            .union(retainedAlphaZeroTabWindowIDs)
-            .union(tabStackAppHiddenWindowIDs)
-            .union(tabStackMinimizedWindowIDs)
-            .union(retainedMinimizedTabWindowIDs)
-        alphaHiddenTabWindowIDsLock.withLock { $0 = snapshot }
-    }
+    // `TabStackVisibilityLedger` automatically maintains its lock-protected mirror on mutation.
     var lastKnownBentoPresetIDByStage: [StageID: UUID] = [:]
     var lastKnownBentoPresetByStage: [StageID: BentoPreset] = [:]
     var overlayToRealPaneID: [UUID: (displayKey: String, realPaneID: UUID)] = [:]
@@ -1947,7 +1976,8 @@ public final class AppContainer: URLRouteHandling {
             lastDirectConstrainedWriteUptimeByWindowID[windowID] = ProcessInfo.processInfo.systemUptime
         }
         let displayBounds = monitorManager.connectedMonitors().map(\.frame)
-        if !displayBounds.isEmpty && liveWindowFrameParker.isFrameCornerParked(actualFrame, in: displayBounds) {
+        if !displayBounds.isEmpty
+            && liveWindowFrameParker.isWindowCornerParked(windowID: windowID, frame: actualFrame, in: displayBounds) {
             return false
         }
         guard actualFrame.width >= 60.0, actualFrame.height >= 40.0 else {
@@ -2066,7 +2096,7 @@ public final class AppContainer: URLRouteHandling {
 
     nonisolated func protectedAlphaHiddenWindowIDs() -> Set<WindowID> {
         let stashed = stashJournal.cachedStashedWindowIDs()
-        let tabHidden = alphaHiddenTabWindowIDsLock.withLock { $0 }
+        let tabHidden = tabStackVisibilityLedger.allHiddenWindowIDsSnapshot()
         return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
     }
 
@@ -2196,20 +2226,68 @@ public final class AppContainer: URLRouteHandling {
         pruneOrphanedTabStackAppHiddenPIDs(unhideEligible: false)
     }
 
-    func unminimizeTabStackWindowSynchronouslyIfNeeded(_ windowID: WindowID, pid: pid_t) -> Bool {
+    func unminimizeTabStackWindowSynchronouslyIfNeeded(
+        _ windowID: WindowID,
+        pid: pid_t,
+        timeout: DispatchTimeInterval = .milliseconds(450)
+    ) -> Bool {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return false }
         guard axClient.isProcessTrusted() else { return false }
         let semaphore = DispatchSemaphore(value: 0)
         let registry = axThreadRegistry
         let client = axClient
+        let succeededBox = OSAllocatedUnfairLock(initialState: false)
         Task.detached(priority: .userInitiated) {
-            _ = try? await registry.schedule(for: pid) {
-                try? client.setMinimized(false, pid: pid, windowID: windowID)
+            do {
+                try await registry.schedule(for: pid) {
+                    try client.setMinimized(false, pid: pid, windowID: windowID)
+                }
+                succeededBox.withLock { $0 = true }
+            } catch {
+                succeededBox.withLock { $0 = false }
             }
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(450))
-        return true
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        return waitResult == .success && succeededBox.withLock { $0 }
+    }
+
+    /// Unminimizes multiple TabStack windows in parallel grouped by PID under a single
+    /// bounded wall-clock deadline (`totalTimeout`), returning only windows that actually succeeded.
+    func unminimizeTabStackWindowsBatchSynchronously(
+        _ items: [(windowID: WindowID, pid: pid_t)],
+        totalTimeout: DispatchTimeInterval = .milliseconds(600)
+    ) -> Set<WindowID> {
+        guard !items.isEmpty, axClient.isProcessTrusted() else { return [] }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let validItems = items.filter { $0.pid > 0 && $0.pid != selfPID }
+        guard !validItems.isEmpty else { return [] }
+
+        let registry = axThreadRegistry
+        let client = axClient
+        let succeededLock = OSAllocatedUnfairLock(initialState: Set<WindowID>())
+        let grouped = Dictionary(grouping: validItems, by: \.pid)
+        let group = DispatchGroup()
+
+        for (pid, pidItems) in grouped {
+            group.enter()
+            Task.detached(priority: .userInitiated) {
+                defer { group.leave() }
+                for item in pidItems {
+                    do {
+                        try await registry.schedule(for: pid) {
+                            try client.setMinimized(false, pid: pid, windowID: item.windowID)
+                        }
+                        succeededLock.withLock { _ = $0.insert(item.windowID) }
+                    } catch {
+                        // Leave out of succeeded set so tracking is preserved for retry/rescue.
+                    }
+                }
+            }
+        }
+
+        _ = group.wait(timeout: .now() + totalTimeout)
+        return succeededLock.withLock { $0 }
     }
     var appTerminationCancellable: AnyCancellable?
     var permissionHooksInstalled = false
@@ -2336,15 +2414,20 @@ public final class AppContainer: URLRouteHandling {
         )
         self.axThreadRegistry = resolvedAXRegistry
         let journalRef = self.stashJournal
-        let tabHiddenLockRef = self.alphaHiddenTabWindowIDsLock
+        let ledgerRef = self.tabStackVisibilityLedger
         let stashedProvider: @Sendable () -> Set<WindowID> = {
             let stashed = journalRef.cachedStashedWindowIDs()
-            let tabHidden = tabHiddenLockRef.withLock { $0 }
+            let tabHidden = ledgerRef.allHiddenWindowIDsSnapshot()
             return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
         }
         let resolvedAXClient = axClient ?? LiveAXClient(stashedWindowIDsProvider: stashedProvider)
         if let liveAX = resolvedAXClient as? LiveAXClient {
             liveAX.setStashedWindowIDsProvider(stashedProvider)
+            LiveAXClient.setAPIDisabledObserver { [weakBox] in
+                Task { @MainActor in
+                    weakBox.container?.permissionsManager.refreshSyncAccessibilityAndScreenRecording()
+                }
+            }
         }
         self.axClient = resolvedAXClient
         let resolvedFrameParker = LiveWindowFrameParker(
@@ -2420,10 +2503,12 @@ public final class AppContainer: URLRouteHandling {
             compositorFreezer: resolvedCompositorFreezer
         )
         self.enhancedUICoordinator = resolvedEnhancedUI
+        let sharedAXReadBudget = AXReadBudget()
         let resolvedWindowAccessibility = WindowAccessibility(
             axClient: resolvedAXClient,
             scheduler: resolvedAXRegistry,
-            enhancedUICoordinator: resolvedEnhancedUI
+            enhancedUICoordinator: resolvedEnhancedUI,
+            readBudget: sharedAXReadBudget
         )
         self.windowAccessibility = resolvedWindowAccessibility
         let resolvedObserverAuthority = AXObserverLifecycleAuthority(
@@ -2560,12 +2645,19 @@ public final class AppContainer: URLRouteHandling {
             exposureProvider: resolvedExposureMonitor,
             enableDisplayLink: runtimeConfiguration.enableDisplayLink
         )
-        self.animationWindowWriter = AnimationWindowWriter(
+        let resolvedAnimationWriter = AnimationWindowWriter(
             mailbox: mailbox,
             windowApplier: resolvedWindowAccessibility,
             nativeSpaceCoordinator: resolvedNativeSpace,
             exposureProvider: resolvedExposureMonitor
         )
+        self.animationWindowWriter = resolvedAnimationWriter
+        self.tileAnimator.setOnAnimationSessionEnded { [weak resolvedAnimationWriter] in
+            guard let resolvedAnimationWriter else { return }
+            Task {
+                await resolvedAnimationWriter.releaseSessionLeases()
+            }
+        }
 
         // 5. Core Layer
         let behaviorRules = WindowBehaviorRules(
@@ -2599,6 +2691,7 @@ public final class AppContainer: URLRouteHandling {
         let inventoryCoord = WindowInventoryCoordinator(
             axClient: resolvedAXClient,
             scheduler: resolvedAXRegistry,
+            readBudget: sharedAXReadBudget,
             topologyProvider: resolvedMonitorManager,
             appProvider: resolvedAppProvider,
             closeVerifier: LiveWindowCloseVerifier(stashedWindowIDsProvider: stashedProvider)
@@ -2628,7 +2721,9 @@ public final class AppContainer: URLRouteHandling {
         )
         self.stageManager = resolvedStageManager
 
-        let sleepGate = PreSleepTransitionGate()
+        let sleepGate = PreSleepTransitionGate(
+            observer: runtimeConfiguration.observeSystemNotifications ? LiveWorkspaceNotificationObserver() : nil
+        )
         self.preSleepGate = sleepGate
         let stageSleepGate = PreSleepTransitionGate(
             observer: runtimeConfiguration.observeSystemNotifications ? LiveWorkspaceNotificationObserver() : nil,
@@ -2636,6 +2731,9 @@ public final class AppContainer: URLRouteHandling {
         )
         self.stageSleepWakeGate = stageSleepGate
         resolvedStageManager.sleepWakeGate = stageSleepGate
+        tracker.onProcessTerminated = { [weakBox] pid in
+            weakBox.container?.stageManager.purgeTerminatedPID(pid)
+        }
         let continuityResolver = ContinuityTopologyResolver()
         self.continuityTopologyResolver = continuityResolver
         let holdingStage = DisplayHoldingStage()
@@ -2713,6 +2811,17 @@ public final class AppContainer: URLRouteHandling {
             if modeOverridesChanged {
                 container.preferencesStore.displayModeOverrides = modeOverrides
             }
+            container.nativeSpaceCoordinator.pruneDisplays(keys: Set(keys))
+        }
+        self.continuityCoordinator.onDisplayReconfiguredRetile = { [weakBox] displayKey in
+            guard let container = weakBox.container else { return }
+            guard container.monitorManager.connectedMonitors().contains(where: { $0.stableKey == displayKey }),
+                  let stageID = container.stageManager.activeStageID(forDisplayKey: displayKey) ?? container.stageManager.activeStageID,
+                  let stage = container.stageManager.stage(for: stageID),
+                  stage.mode != .native else {
+                return
+            }
+            await container.retileActiveStage(recordUndo: false)
         }
 
         let resolvedBrowserScripting = browserScripting ?? BrowserTabScripting()
@@ -3736,6 +3845,7 @@ public final class AppContainer: URLRouteHandling {
         if runtimeConfiguration.observeSystemNotifications {
             OpenStageMotionPreferences.startObserving()
             nativeSpaceCoordinator.startObserving()
+            preSleepGate.start()
             stageSleepWakeGate.start()
             installWorkspaceAppObservers()
         }
@@ -3862,7 +3972,11 @@ public final class AppContainer: URLRouteHandling {
                         model.windowIDs.contains(focusedWID)
                     }
                     if isDisplayedInTabs {
-                        await self.windowTracker.refresh(pid: tracked.pid)
+                        await self.windowTracker.refreshFocusedWindowTitleIfStale(
+                            windowID: focusedWID,
+                            pid: tracked.pid,
+                            staleThresholdSeconds: 3.0
+                        )
                     }
                 }
             }
@@ -3958,6 +4072,7 @@ public final class AppContainer: URLRouteHandling {
         postSamePIDMinimizeFocusTask?.cancel()
         postSamePIDMinimizeFocusTask = nil
         postSamePIDMinimizeFocusEpoch &+= 1
+        lastRequestedFrameByWindowID.removeAll()
         observedConstrainedFrameByWindowID.removeAll()
         lastDirectConstrainedWriteUptimeByWindowID.removeAll()
         unclampedTabContentFrameByWindowID.removeAll()
@@ -4023,7 +4138,9 @@ public final class AppContainer: URLRouteHandling {
         _ = dragCoordinator.cancelActiveDragIfNeeded()
 
         continuityCoordinator.stop()
+        preSleepGate.stop()
         stageSleepWakeGate.stop()
+        FocusedElementRoleCache.shared.reset()
         tileAnimator.cancelAll()
         animationMailbox.close()
         for task in tabStackDeferredResyncTasksByPID.values {
@@ -4138,6 +4255,7 @@ public final class AppContainer: URLRouteHandling {
         }
 
         var unhiddenPIDs: Set<pid_t> = []
+        var failedMinimizedTabWindowIDs = Set<WindowID>()
         if isTabStackSIPFallbackEnabled {
             let driver = resolvedTabStackVisibilityDriver()
             for pid in tabStackAppHiddenPIDs where pid > 0 {
@@ -4154,12 +4272,20 @@ public final class AppContainer: URLRouteHandling {
                     .union(retainedMinimizedTabWindowIDs)
                     .union(tabStackPendingUnminimizeWindowIDs)
             )
+            var batchToUnminimize: [(windowID: WindowID, pid: pid_t)] = []
             for wid in minimizedIDs {
                 _ = nextTabStackVisibilityEpoch(for: wid)
-                guard let pid = resolvePIDForTabWindow(wid), pid > 0 else { continue }
-                if unminimizeTabStackWindowSynchronouslyIfNeeded(wid, pid: pid) {
-                    restoredTabStackCount += 1
+                if let pid = resolvePIDForTabWindow(wid), pid > 0 {
+                    batchToUnminimize.append((windowID: wid, pid: pid))
                 }
+            }
+            let succeededMinimizedIDs = unminimizeTabStackWindowsBatchSynchronously(
+                batchToUnminimize,
+                totalTimeout: .milliseconds(600)
+            )
+            restoredTabStackCount += succeededMinimizedIDs.count
+            for item in batchToUnminimize where !succeededMinimizedIDs.contains(item.windowID) {
+                failedMinimizedTabWindowIDs.insert(item.windowID)
             }
         }
 
@@ -4172,9 +4298,15 @@ public final class AppContainer: URLRouteHandling {
         retainedAlphaZeroTabWindowIDs.removeAll()
         tabStackAppHiddenWindowIDs.removeAll()
         tabStackAppHiddenPIDs.removeAll()
-        tabStackMinimizedWindowIDs.removeAll()
-        retainedMinimizedTabWindowIDs.removeAll()
-        tabStackPendingUnminimizeWindowIDs.removeAll()
+        if failedMinimizedTabWindowIDs.isEmpty {
+            tabStackMinimizedWindowIDs.removeAll()
+            retainedMinimizedTabWindowIDs.removeAll()
+            tabStackPendingUnminimizeWindowIDs.removeAll()
+        } else {
+            tabStackMinimizedWindowIDs.formIntersection(failedMinimizedTabWindowIDs)
+            retainedMinimizedTabWindowIDs.formIntersection(failedMinimizedTabWindowIDs)
+            tabStackPendingUnminimizeWindowIDs.formIntersection(failedMinimizedTabWindowIDs)
+        }
         tabStackInFlightMinimizeWindowIDs.removeAll()
         lastTabStackMinimizeUptimeByWindowID.removeAll()
         lastTabStackUnminimizeUptimeByWindowID.removeAll()
@@ -4191,7 +4323,8 @@ public final class AppContainer: URLRouteHandling {
         let primaryVisible = (monitors.first(where: \.isMain) ?? monitors.first)?.visibleFrame
             ?? CGRect(x: 80, y: 80, width: 1000, height: 700)
 
-        var unparkedFrameCount = 0
+        var unminiaturizeBatch: [(windowID: WindowID, fallbackOriginalFrame: PersistedRect?)] = []
+        var unparkBatch: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect)] = []
         for tracked in windowTracker.windows {
             if let bid = tracked.bundleIdentifier?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4206,10 +4339,7 @@ public final class AppContainer: URLRouteHandling {
                     _ = NSRunningApplication(processIdentifier: tracked.pid)?.unhide()
                     unhiddenPIDs.insert(tracked.pid)
                 }
-                _ = liveWindowVisibilityController.unminiaturize(
-                    windowID: tracked.windowID,
-                    fallbackOriginalFrame: nil
-                )
+                unminiaturizeBatch.append((windowID: tracked.windowID, fallbackOriginalFrame: nil))
             }
             if tracked.isFullscreen { continue }
             let isCornerParked = !displayBounds.isEmpty
@@ -4225,10 +4355,23 @@ public final class AppContainer: URLRouteHandling {
                     width: width,
                     height: height
                 )
-                if liveWindowFrameParker.restoreFrame(windowID: tracked.windowID, pid: tracked.pid, originalFrame: safeRect) {
-                    unparkedFrameCount += 1
-                }
+                unparkBatch.append((windowID: tracked.windowID, pid: tracked.pid, originalFrame: safeRect))
             }
+        }
+
+        if !unminiaturizeBatch.isEmpty {
+            _ = liveWindowVisibilityController.unminiaturizeBatchSynchronously(
+                unminiaturizeBatch,
+                totalTimeout: .milliseconds(600)
+            )
+        }
+        var unparkedFrameCount = 0
+        if !unparkBatch.isEmpty {
+            let unparkResults = liveWindowFrameParker.restoreFramesBatchSynchronously(
+                unparkBatch,
+                totalTimeout: .milliseconds(600)
+            )
+            unparkedFrameCount = unparkResults.values.filter { $0 }.count
         }
 
         menuBarManager.refresh()

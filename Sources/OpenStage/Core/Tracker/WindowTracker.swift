@@ -152,6 +152,8 @@ public final class WindowTracker {
     public private(set) var focusedWindowID: WindowID?
     public private(set) var isTracking: Bool = false
     public private(set) var isPausedForPermissionLoss: Bool = false
+    @ObservationIgnored
+    public var onProcessTerminated: (@MainActor (pid_t) -> Void)?
 
     @ObservationIgnored
     public let coordinator: WindowInventoryCoordinator
@@ -325,6 +327,24 @@ public final class WindowTracker {
         guard !isPausedForPermissionLoss else { return }
         let result = await coordinator.refreshWithSequence(pid: pid)
         applySnapshot(result.windows, sequence: result.sequence)
+    }
+
+    public func refreshFocusedWindowTitleIfStale(
+        windowID: WindowID,
+        pid: pid_t,
+        staleThresholdSeconds: TimeInterval = 3.0
+    ) async {
+        guard !isPausedForPermissionLoss else { return }
+        if let updated = await coordinator.refreshFocusedWindowTitleIfStale(
+            windowID: windowID,
+            pid: pid,
+            staleThresholdSeconds: staleThresholdSeconds
+        ) {
+            windowsByID[updated.windowID] = updated
+            if let idx = windows.firstIndex(where: { $0.windowID == updated.windowID }) {
+                windows[idx] = updated
+            }
+        }
     }
 
     public func window(for id: WindowID) -> TrackedWindow? {
@@ -614,6 +634,7 @@ public final class WindowTracker {
                 running.remove(pid)
                 await self.observerAuthority.reapTerminatedPIDs(runningPIDs: running)
                 await self.coordinator.refresh(pid: pid)
+                self.onProcessTerminated?(pid)
             }
         }
 

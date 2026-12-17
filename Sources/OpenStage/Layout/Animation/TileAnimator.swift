@@ -173,6 +173,7 @@ public final class TileAnimator: @unchecked Sendable {
     private let nativeSpaceCoordinator: NativeSpaceCoordinator?
     private let exposureProvider: (any DesktopExposureProviding)?
     private let enableDisplayLink: Bool
+    private let onAnimationSessionEndedLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
     // Lock hierarchy (strictly ordered to prevent ABBA deadlocks):
     // 1. `displayLinkLifecycleLock` -> `lock` (never acquires `publishLock`, never calls `CVDisplayLinkStop` under lock).
     // 2. `publishLock` -> `lock` -> `mailbox.lock` (never acquires `displayLinkLifecycleLock` or calls `stopDisplayLink()`).
@@ -301,18 +302,28 @@ public final class TileAnimator: @unchecked Sendable {
         return true
     }
 
+    public func setOnAnimationSessionEnded(_ handler: (@Sendable () -> Void)?) {
+        onAnimationSessionEndedLock.withLock { $0 = handler }
+    }
+
     /// Cancels all active spring animations and stops `CVDisplayLink`.
     public func cancelAll() {
-        lock.withLock { state in
+        let hadActive = lock.withLock { state -> Bool in
+            let wasActive = !state.animations.isEmpty || !state.pendingConverged.isEmpty
             state.animations.removeAll()
             state.pendingConverged.removeAll()
             state.epoch &+= 1
             state.lastDisplayLinkTimestamp = nil
+            return wasActive
         }
         stopDisplayLink(onlyIfIdle: true)
         // Serialization barrier: wait for any in-flight `step(dt:)` that already passed
         // its epoch check to finish `mailbox.publish` before `cancelAll()` returns.
         publishLock.withLock {}
+        if hadActive {
+            let handler = onAnimationSessionEndedLock.withLock { $0 }
+            handler?()
+        }
     }
 
     /// Advances all active springs by `dt` (clamped to `configuration.maxDeltaTime`),
@@ -454,7 +465,10 @@ public final class TileAnimator: @unchecked Sendable {
 
             let publishedGeneration: UInt64?
             if !stepPlan.mutations.isEmpty {
-                publishedGeneration = mailbox.publish(stepPlan.mutations)
+                publishedGeneration = mailbox.publish(
+                    stepPlan.mutations,
+                    isFinalBatch: !stepPlan.hasRemaining
+                )
             } else {
                 publishedGeneration = nil
             }

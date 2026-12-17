@@ -12,18 +12,26 @@ public struct LiveDisplayScreenReader: DisplayScreenReading, Sendable {
     public func readDisplays() async -> [RawDisplayInfo] {
         await MainActor.run {
             let screens = NSScreen.screens
-            let primaryHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            let screenPairs: [(screen: NSScreen, displayID: CGDirectDisplayID)] = screens.compactMap { screen in
+                guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                    return nil
+                }
+                return (screen, CGDirectDisplayID(number.uint32Value))
+            }
+            let cgMainID = CGMainDisplayID()
+            let resolvedMainDisplayID: CGDirectDisplayID? =
+                screenPairs.first(where: { $0.displayID == cgMainID })?.displayID
+                ?? screenPairs.first(where: { $0.screen.frame.origin == .zero })?.displayID
+                ?? screenPairs.first?.displayID
+            let primaryHeight = screenPairs.first(where: { $0.displayID == resolvedMainDisplayID })?.screen.frame.height
+                ?? screens.first(where: { $0.frame.origin == .zero })?.frame.height
                 ?? screens.first?.frame.height
                 ?? 0
 
             var results: [RawDisplayInfo] = []
             var seenDisplayIDs = Set<CGDirectDisplayID>()
 
-            for screen in screens {
-                guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-                    continue
-                }
-                let displayID = CGDirectDisplayID(number.uint32Value)
+            for (screen, displayID) in screenPairs {
                 seenDisplayIDs.insert(displayID)
 
                 let mirrorMasterRaw = CGDisplayMirrorsDisplay(displayID)
@@ -40,7 +48,7 @@ public struct LiveDisplayScreenReader: DisplayScreenReading, Sendable {
                         appKitVisibleFrame: screen.visibleFrame,
                         primaryDisplayHeight: primaryHeight,
                         backingScaleFactor: screen.backingScaleFactor,
-                        isMain: CGDisplayIsMain(displayID) != 0 || screen.frame.origin == .zero,
+                        isMain: displayID == resolvedMainDisplayID,
                         isBuiltIn: CGDisplayIsBuiltin(displayID) != 0,
                         mirroredMasterDisplayID: mirroredMaster
                     )
@@ -467,6 +475,32 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
                 return containingCenter
             }
             return pool.first(where: { $0.isMain }) ?? pool.first
+        }
+    }
+
+    public func monitorStrictlyIntersecting(_ rect: CGRect) -> MonitorSnapshot? {
+        lock.withLock { state in
+            let active = state.monitors.filter { !$0.isMirrored }
+            let pool = active.isEmpty ? state.monitors : active
+            guard !pool.isEmpty else { return nil }
+
+            var bestMonitor: MonitorSnapshot?
+            var bestArea: CGFloat = 0
+            for monitor in pool {
+                let intersection = monitor.frame.intersection(rect)
+                if !intersection.isNull && !intersection.isEmpty {
+                    let area = intersection.width * intersection.height
+                    if area > bestArea {
+                        bestArea = area
+                        bestMonitor = monitor
+                    }
+                }
+            }
+            if let bestMonitor {
+                return bestMonitor
+            }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            return pool.first(where: { $0.frame.contains(center) })
         }
     }
 

@@ -573,7 +573,10 @@ extension AppContainer {
                   permissionChecker.checkAccessibility(prompt: false) else {
                 return false
             }
-            return Self.isSystemFocusedElementTextInputSync()
+            // Lock-free cache read updated asynchronously by AppAXThread on
+            // kAXFocusedUIElementChangedNotification / kAXApplicationActivatedNotification.
+            // Zero cross-process AX IPC on EventTapThread.
+            return FocusedElementRoleCache.shared.isFocusedElementTextInput()
         }
         workspaceRestoreHUDController.onUndo = { [weak self] in
             await self?.undoLastSavedWorkspaceRestore()
@@ -1184,8 +1187,12 @@ extension AppContainer {
             recordRecentClosedTabSlotIfNeeded(for: window)
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
             _ = observedConstrainedFrameByWindowID.removeValue(forKey: window.windowID)
+            _ = lastDirectConstrainedWriteUptimeByWindowID.removeValue(forKey: window.windowID)
             _ = unclampedTabContentFrameByWindowID.removeValue(forKey: window.windowID)
             _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
+            liveWindowFrameParker.clearTrackedParkState(for: window.windowID)
+            liveWindowVisibilityController.pruneTrackedWindows([window.windowID])
+            nativeSpaceCoordinator.clearConvergenceCache(for: window.windowID)
             _ = tabStackHiddenWindowIDs.remove(window.windowID)
             _ = retainedAlphaZeroTabWindowIDs.remove(window.windowID)
             _ = tabStackAppHiddenWindowIDs.remove(window.windowID)
@@ -1389,6 +1396,26 @@ extension AppContainer {
         }
         rawTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
         systemTrackpadGestureMonitor.setGestureObserver(handleSwipeExposurePoll)
+        let liveTap = (eventTapManager as? EventTapThread)
+            ?? (eventTapManager as? DragForwardingEventTapManager)?.wrapped as? EventTapThread
+        if let liveTap {
+            let monitorManagerRef = self.monitorManager
+            liveTap.setExposureTriggerHintHandler(
+                displayBoundsProvider: {
+                    monitorManagerRef.connectedMonitors().map(\.frame)
+                }
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isShutDown, self.isStarted else { return }
+                    self.desktopExposureMonitor.requestOnDemandPoll()
+                    for delayMs in [60, 80] {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                        self.desktopExposureMonitor.requestOnDemandPoll()
+                    }
+                }
+            }
+        }
 
         let exposureToken = desktopExposureMonitor.addStateObserver { [weak self] exposureState in
             Task { @MainActor [weak self] in
@@ -1717,9 +1744,26 @@ extension AppContainer {
         presetPaneTabOverlayController.onMinimizeWindow = { [weak self] windowID in
             guard let self else { return }
             Task { @MainActor [weak self] in
+                guard let self else { return }
                 CompactHoverTooltipController.shared.dismiss()
-                self?.clearTabStackTrackingForUserMinimize(windowID)
-                await self?.minimizeWindowViaAXThread(windowID)
+                self.clearTabStackTrackingForUserMinimize(windowID)
+                // Immediately advance active tab in any Bento/Tabbed pane containing this window
+                // so the pane switches to the next MRU tab without a blank gap before AX notifications arrive.
+                for (sdKey, var paneMap) in self.bentoPaneStatesByStageDisplay {
+                    var mutated = false
+                    for (paneID, var paneState) in paneMap {
+                        if paneState.removeWindowsWithMRUFallback([windowID]) {
+                            paneMap[paneID] = paneState
+                            mutated = true
+                        }
+                    }
+                    if mutated {
+                        self.bentoPaneStatesByStageDisplay[sdKey] = paneMap
+                    }
+                }
+                await self.minimizeWindowViaAXThread(windowID)
+                await self.windowTracker.refreshNow()
+                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
             }
         }
 
@@ -2694,41 +2738,7 @@ extension AppContainer {
     }
 
     private nonisolated static func isSystemFocusedElementTextInputSync() -> Bool {
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.025)
-        var focusedRef: CFTypeRef?
-        let copyErr = AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        )
-        guard copyErr == .success, let focused = focusedRef else {
-            return false
-        }
-        let axElement = unsafeDowncast(focused, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(axElement, 0.025)
-
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axElement, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String {
-            let textRoles: Set<String> = [
-                kAXTextFieldRole as String,
-                kAXTextAreaRole as String,
-                kAXComboBoxRole as String,
-                "AXSearchField",
-                "AXSecureTextField"
-            ]
-            if textRoles.contains(role) {
-                return true
-            }
-        }
-        var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axElement, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let subrole = subroleRef as? String,
-           subrole == (kAXSearchFieldSubrole as String) || subrole == (kAXSecureTextFieldSubrole as String) {
-            return true
-        }
-        return false
+        FocusedElementRoleCache.shared.isFocusedElementTextInput()
     }
 }
 

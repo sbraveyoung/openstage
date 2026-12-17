@@ -137,6 +137,31 @@ public indirect enum TileNode: Codable, Sendable, Equatable, Hashable {
             return split.first.findSplit(id: id) ?? split.second.findSplit(id: id)
         }
     }
+
+    /// Computes the true minimum pixel span required by this subtree along `axis`,
+    /// summing coaxial child spans plus inter-tile gaps and taking the max across orthogonal splits.
+    public func requiredMinSpan(
+        along axis: TileSplitAxis,
+        minLeafSize: CGFloat,
+        gap: CGFloat
+    ) -> CGFloat {
+        let safeLeaf = max(0, minLeafSize)
+        let safeGap = max(0, gap)
+        switch self {
+        case .leaf:
+            return safeLeaf
+        case let .split(split):
+            let firstMin = split.first.requiredMinSpan(along: axis, minLeafSize: safeLeaf, gap: safeGap)
+            let secondMin = split.second.requiredMinSpan(along: axis, minLeafSize: safeLeaf, gap: safeGap)
+            if split.axis == axis {
+                let clampedRatio = TileTreeRoot.clampRatio(split.ratio)
+                let requiredByFirst = firstMin / clampedRatio
+                let requiredBySecond = secondMin / (1.0 - clampedRatio)
+                return max(firstMin + secondMin, max(requiredByFirst, requiredBySecond)) + safeGap
+            }
+            return max(firstMin, secondMin)
+        }
+    }
 }
 
 /// Root BSP container scoped to a `(stageID, displayStableKey)` pair.

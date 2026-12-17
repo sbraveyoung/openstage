@@ -146,6 +146,13 @@ public final class AXObserverLifecycleAuthority: @unchecked Sendable {
             await detachObserverSafely(pid: pid)
         }
         scheduler.reapTerminatedProcesses(runningPIDs: runningPIDs)
+        // Reclaim pidEpochs entries for terminated PIDs once detached and no longer attaching
+        // to prevent unbounded map growth across long sessions and PID reuse.
+        lock.withLock { state in
+            for pid in deadPIDs where !state.attachedPIDs.contains(pid) && !state.attachingPIDs.contains(pid) {
+                state.pidEpochs.removeValue(forKey: pid)
+            }
+        }
     }
 
     /// Detaches and re-attaches all tracked PIDs (e.g. after Accessibility permission hot-recovery).

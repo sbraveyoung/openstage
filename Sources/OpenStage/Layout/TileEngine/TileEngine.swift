@@ -306,18 +306,37 @@ public struct TileEngine: Sendable, Equatable {
            let handle = resolveSplits(tree: tree, in: safeArea, gap: gap)
             .first(where: { $0.splitID == splitID }) {
             let span = handle.axis == .horizontal ? handle.containerFrame.width : handle.containerFrame.height
-            let usable = max(0, span - max(0, gap))
+            let safeGap = max(0, gap)
+            let usable = max(0, span - safeGap)
             if usable > 0 && effectiveMinLeaf > 0 {
-                if usable >= effectiveMinLeaf * 2.0 {
-                    let minAllowed = effectiveMinLeaf / usable
-                    let maxAllowed = 1.0 - minAllowed
+                let firstMinSpan = existingSplit.first.requiredMinSpan(
+                    along: handle.axis,
+                    minLeafSize: effectiveMinLeaf,
+                    gap: safeGap
+                )
+                let secondMinSpan = existingSplit.second.requiredMinSpan(
+                    along: handle.axis,
+                    minLeafSize: effectiveMinLeaf,
+                    gap: safeGap
+                )
+                let totalRequired = firstMinSpan + secondMinSpan
+                if usable >= totalRequired {
+                    let minAllowed = firstMinSpan / usable
+                    let maxAllowed = 1.0 - (secondMinSpan / usable)
                     let combinedMin = max(TileTreeRoot.minRatio, minAllowed)
                     let combinedMax = min(TileTreeRoot.maxRatio, maxAllowed)
                     if combinedMin <= combinedMax {
                         effectiveBounds = (combinedMin, combinedMax)
+                    } else {
+                        let proportional = TileTreeRoot.clampRatio(firstMinSpan / totalRequired)
+                        effectiveBounds = (proportional, proportional)
                     }
+                } else if totalRequired > 0 {
+                    // Container is narrower than the nested leaves' combined minimum span;
+                    // allocate proportionally to each branch's required minimum span.
+                    let proportional = TileTreeRoot.clampRatio(firstMinSpan / totalRequired)
+                    effectiveBounds = (proportional, proportional)
                 } else {
-                    // Container is already narrower than 2 * minLeafSize; keep balanced 50/50 split.
                     effectiveBounds = (0.5, 0.5)
                 }
             }

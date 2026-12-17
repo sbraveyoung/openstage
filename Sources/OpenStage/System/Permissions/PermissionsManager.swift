@@ -342,8 +342,24 @@ public final class PermissionsManager {
         return await refreshAll(includeAutomation: true)
     }
 
+    private var accessibilityNotificationRecheckTask: Task<Void, Never>?
+
     public func handleAccessibilityNotification() async {
         await refreshAll(includeAutomation: false)
+        // macOS occasionally delivers `com.apple.accessibility.api` 100-250ms before
+        // `AXIsProcessTrusted()` flips in the kernel; schedule a single delayed secondary recheck
+        // using Task.sleep so we never hijack the monitoring polling loop's injected sleep clock.
+        guard observeSystemNotifications else { return }
+        accessibilityNotificationRecheckTask?.cancel()
+        accessibilityNotificationRecheckTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            _ = await self?.refreshAll(includeAutomation: false)
+        }
     }
 
     public func startMonitoring() {
@@ -428,6 +444,8 @@ public final class PermissionsManager {
         appActiveBurstDeadline = nil
         lastAppActiveRefresh = nil
         inFlightAppActiveTaskToken = nil
+        accessibilityNotificationRecheckTask?.cancel()
+        accessibilityNotificationRecheckTask = nil
         inFlightAppActiveTask?.cancel()
         inFlightAppActiveTask = nil
         monitoringResources.cancelAndCleanup()

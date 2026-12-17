@@ -15,12 +15,19 @@ private struct ExposureProviderBox: @unchecked Sendable {
     let provider: any DesktopExposureProviding
 }
 
+private struct NativeSpaceCoordinatorBox: @unchecked Sendable {
+    let coordinator: any NativeSpaceCoordinating
+}
+
 private final class StageManagerResources: @unchecked Sendable {
     private struct State: Sendable {
         var trackerCancellable: StageCancellableBox?
         var exposureObserverToken: UUID?
         var exposureProvider: ExposureProviderBox?
+        var nativeSpaceObserverToken: UUID?
+        var nativeSpaceCoordinator: NativeSpaceCoordinatorBox?
         var exposureObserverTask: Task<Void, Never>?
+        var nativeSpaceObserverTask: Task<Void, Never>?
         var exposureResumeTask: Task<Void, Never>?
         var trackerEventTask: Task<Void, Never>?
         var postSwitchVerificationTask: Task<Void, Never>?
@@ -51,10 +58,32 @@ private final class StageManagerResources: @unchecked Sendable {
         }
     }
 
+    func setNativeSpaceSubscription(token: UUID?, coordinator: (any NativeSpaceCoordinating)?) {
+        let wrapped = coordinator.map(NativeSpaceCoordinatorBox.init(coordinator:))
+        let old = lock.withLock { state -> (UUID?, NativeSpaceCoordinatorBox?) in
+            let prev = (state.nativeSpaceObserverToken, state.nativeSpaceCoordinator)
+            state.nativeSpaceObserverToken = token
+            state.nativeSpaceCoordinator = wrapped
+            return prev
+        }
+        if let oldToken = old.0 {
+            old.1?.coordinator.removeTransitionStateObserver(oldToken)
+        }
+    }
+
     func setExposureObserverTask(_ task: Task<Void, Never>?) {
         let old = lock.withLock { state -> Task<Void, Never>? in
             let prev = state.exposureObserverTask
             state.exposureObserverTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func setNativeSpaceObserverTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.nativeSpaceObserverTask
+            state.nativeSpaceObserverTask = task
             return prev
         }
         old?.cancel()
@@ -104,11 +133,15 @@ private final class StageManagerResources: @unchecked Sendable {
         }
         snapshot.trackerCancellable?.rawValue.cancel()
         snapshot.exposureObserverTask?.cancel()
+        snapshot.nativeSpaceObserverTask?.cancel()
         snapshot.exposureResumeTask?.cancel()
         snapshot.trackerEventTask?.cancel()
         snapshot.postSwitchVerificationTask?.cancel()
         if let token = snapshot.exposureObserverToken {
             snapshot.exposureProvider?.provider.removeObserver(token)
+        }
+        if let token = snapshot.nativeSpaceObserverToken {
+            snapshot.nativeSpaceCoordinator?.coordinator.removeTransitionStateObserver(token)
         }
     }
 }
@@ -125,6 +158,12 @@ public final class StageManager {
     public private(set) var activeStageIDByDisplay: [String: StageID] = [:]
     public private(set) var previousStageIDByDisplay: [String: StageID] = [:]
     public private(set) var isSwitching: Bool = false
+    /// Structured deferred stage switches preserving original `scope` (global vs per-display).
+    @ObservationIgnored
+    private var pendingGlobalDeferredRequest: StageSwitchRequest?
+    @ObservationIgnored
+    private var pendingDisplayDeferredRequests: [String: StageSwitchRequest] = [:]
+    /// Compatibility summary exposing a currently pending deferred target Stage ID (global or per-display).
     public private(set) var pendingDeferredStageID: StageID?
     public private(set) var lastDegradationMode: StashMethod?
     public private(set) var lastDegradationReason: StashDegradationReason?
@@ -668,7 +707,7 @@ public final class StageManager {
         if let tracked = windowTracker.window(for: windowID),
            let parker = concreteStash?.frameParker as? LiveWindowFrameParker {
             let bounds = topologyProvider.connectedMonitors().map(\.frame)
-            if !bounds.isEmpty && parker.isFrameCornerParked(tracked.frame, in: bounds) {
+            if !bounds.isEmpty && parker.isWindowCornerParked(windowID: windowID, frame: tracked.frame, in: bounds) {
                 return true
             }
         }
@@ -797,6 +836,12 @@ public final class StageManager {
 
         stages = loadedStages
         showInAllStagesWindowIDs = Set(loadResult.materializedSnapshot.showInAllStagesWindowIDs)
+        fullscreenDetachedOriginStageByWindowID = Dictionary(
+            uniqueKeysWithValues: loadResult.materializedSnapshot.fullscreenDetachedOriginsByWindowID.compactMap { rawKey, origin -> (WindowID, (stageIDs: [StageID], showInAllStages: Bool))? in
+                guard let rawID = UInt32(rawKey) else { return nil }
+                return (WindowID(rawID), (stageIDs: origin.stageIDs, showInAllStages: origin.showInAllStages))
+            }
+        )
         if clearStaleWindowMembershipsForReboot {
             let timestamp = now()
             var clearedCount = 0
@@ -1434,9 +1479,7 @@ public final class StageManager {
         for (displayKey, sid) in previousStageIDByDisplay where sid == id {
             previousStageIDByDisplay.removeValue(forKey: displayKey)
         }
-        if pendingDeferredStageID == id {
-            pendingDeferredStageID = nil
-        }
+        clearDeferredRequests(forStageID: id)
         stagesNeedingDeferredRestore.remove(id)
         deferredRestoreDisplaysByStage.removeValue(forKey: id)
         recentClosedStageByBundleID = recentClosedStageByBundleID.filter { $0.value.stageID != id }
@@ -1935,17 +1978,85 @@ public final class StageManager {
     }
 
     public func handleExposureChanged(isActive: Bool) {
-        guard !isActive,
-              let deferredID = pendingDeferredStageID,
-              !nativeSpaceCoordinator.isSpaceTransitionActive,
-              stages.contains(where: { $0.id == deferredID }) else {
+        guard !isActive else { return }
+        drainDeferredStageSwitchesIfReady()
+    }
+
+    public func handleNativeSpaceTransitionChanged(isActive: Bool) {
+        guard !isActive else { return }
+        drainDeferredStageSwitchesIfReady()
+    }
+
+    private func recordDeferredSwitchRequest(_ request: StageSwitchRequest) {
+        switch request.scope {
+        case .global:
+            pendingGlobalDeferredRequest = request
+        case let .display(displayKey):
+            pendingDisplayDeferredRequests[displayKey] = request
+        }
+        syncPendingDeferredStageIDSummary()
+    }
+
+    private func clearDeferredRequest(for scope: StageSwitchScope) {
+        switch scope {
+        case .global:
+            pendingGlobalDeferredRequest = nil
+        case let .display(displayKey):
+            pendingDisplayDeferredRequests.removeValue(forKey: displayKey)
+        }
+        syncPendingDeferredStageIDSummary()
+    }
+
+    private func clearDeferredRequests(forStageID stageID: StageID) {
+        if pendingGlobalDeferredRequest?.targetStageID == stageID {
+            pendingGlobalDeferredRequest = nil
+        }
+        pendingDisplayDeferredRequests = pendingDisplayDeferredRequests.filter { $0.value.targetStageID != stageID }
+        syncPendingDeferredStageIDSummary()
+    }
+
+    private func syncPendingDeferredStageIDSummary() {
+        pendingDeferredStageID = pendingGlobalDeferredRequest?.targetStageID
+            ?? pendingDisplayDeferredRequests
+                .sorted(by: { $0.key < $1.key })
+                .first?.value.targetStageID
+    }
+
+    public func drainDeferredStageSwitchesIfReady() {
+        guard !desktopExposure.isExposureActive,
+              !nativeSpaceCoordinator.isSpaceTransitionActive else {
             return
         }
 
-        pendingDeferredStageID = nil
+        var requestsToReplay: [StageSwitchRequest] = []
+        if let globalReq = pendingGlobalDeferredRequest {
+            pendingGlobalDeferredRequest = nil
+            if stages.contains(where: { $0.id == globalReq.targetStageID }) {
+                requestsToReplay.append(globalReq)
+            }
+        }
+        if !pendingDisplayDeferredRequests.isEmpty {
+            let sortedDisplayReqs = pendingDisplayDeferredRequests
+                .sorted(by: { $0.key < $1.key })
+                .map(\.value)
+            pendingDisplayDeferredRequests.removeAll()
+            for req in sortedDisplayReqs where stages.contains(where: { $0.id == req.targetStageID }) {
+                requestsToReplay.append(req)
+            }
+        }
+        syncPendingDeferredStageIDSummary()
+
+        guard !requestsToReplay.isEmpty else { return }
         let task = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            _ = try? await self.switchToStage(deferredID, reason: .deferredExposureResume)
+            guard let self else { return }
+            for req in requestsToReplay {
+                guard !Task.isCancelled else { break }
+                _ = try? await self.switchToStage(
+                    req.targetStageID,
+                    scope: req.scope,
+                    reason: .deferredExposureResume
+                )
+            }
         }
         resources.setExposureResumeTask(task)
     }
@@ -1992,7 +2103,7 @@ public final class StageManager {
         }
         if outgoingID == targetID && allNonPinnedDisplaysMatchTarget && !needsDeferredRestore {
             if stagesNeedingDeferredRestore.isEmpty && deferredRestoreDisplaysByStage.isEmpty {
-                pendingDeferredStageID = nil
+                clearDeferredRequest(for: request.scope)
             }
             return .alreadyActive(targetID)
         }
@@ -2000,18 +2111,18 @@ public final class StageManager {
         // Red Line 4 Gate: Mission Control / Show Desktop / native Space transition.
         if desktopExposure.isExposureActive {
             let reason = StageSwitchDeferralReason.desktopExposureActive(desktopExposure.activeState)
-            pendingDeferredStageID = targetID
+            recordDeferredSwitchRequest(request)
             eventsSubject.send(.switchDeferred(targetStageID: targetID, reason: reason))
             return .deferred(reason)
         }
         if nativeSpaceCoordinator.isSpaceTransitionActive {
             let reason = StageSwitchDeferralReason.nativeSpaceTransition
-            pendingDeferredStageID = targetID
+            recordDeferredSwitchRequest(request)
             eventsSubject.send(.switchDeferred(targetStageID: targetID, reason: reason))
             return .deferred(reason)
         }
 
-        pendingDeferredStageID = nil
+        clearDeferredRequest(for: request.scope)
         resources.setPostSwitchVerificationTask(nil)
         activeSwitchCount += 1
         isSwitching = true
@@ -3425,6 +3536,19 @@ public final class StageManager {
         recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
     }
 
+    /// Purges all per-PID transient suppression and grace-period state when a host process terminates,
+    /// preventing unbounded map growth and state pollution if the kernel reuses `pid` for a new process.
+    public func purgeTerminatedPID(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        selfHidingSuppressedPIDs.remove(pid)
+        lastOpenStageUnhideUptimeByPID.removeValue(forKey: pid)
+        recentlyHiddenUptimeByPID.removeValue(forKey: pid)
+        consecutiveSelfHideCountByPID.removeValue(forKey: pid)
+        lastObservedOverlayUptimeByPID.removeValue(forKey: pid)
+        overlaySessionGraceUntilByPID.removeValue(forKey: pid)
+        recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
+    }
+
     // MARK: - WindowTracker & Exposure Reconciliation
 
     private func installSubscriptions() {
@@ -3441,6 +3565,27 @@ public final class StageManager {
             manager: self
         )
         resources.setExposureSubscription(token: token, provider: desktopExposure)
+
+        let spaceToken = Self.subscribeNativeSpace(
+            coordinator: nativeSpaceCoordinator,
+            resources: resources,
+            manager: self
+        )
+        resources.setNativeSpaceSubscription(token: spaceToken, coordinator: nativeSpaceCoordinator)
+    }
+
+    private nonisolated static func subscribeNativeSpace(
+        coordinator: any NativeSpaceCoordinating,
+        resources: StageManagerResources,
+        manager: StageManager
+    ) -> UUID {
+        coordinator.addTransitionStateObserver { [weak manager, resources] isActive in
+            let task = Task { @MainActor [weak manager] in
+                guard !Task.isCancelled else { return }
+                manager?.handleNativeSpaceTransitionChanged(isActive: isActive)
+            }
+            resources.setNativeSpaceObserverTask(task)
+        }
     }
 
     private nonisolated static func subscribeTracker(
@@ -3683,6 +3828,10 @@ public final class StageManager {
                 if !containingIDs.isEmpty {
                     let wasAllStages = showInAllStagesWindowIDs.contains(tracked.windowID)
                     fullscreenDetachedOriginStageByWindowID[tracked.windowID] = (containingIDs, wasAllStages)
+                    try? stageStore.setFullscreenDetachedOrigin(
+                        windowID: tracked.windowID,
+                        origin: FullscreenDetachedOriginRecord(stageIDs: containingIDs, showInAllStages: wasAllStages)
+                    )
                     detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                     showInAllStagesWindowIDs.remove(tracked.windowID)
                     for idx in stages.indices where stages[idx].windows.contains(tracked.windowID) {
@@ -3705,7 +3854,9 @@ public final class StageManager {
             }
             var record = Stage.identityRecord(from: tracked)
             if let ownerIdx = activeOwnerStageIndex(for: tracked) {
-                fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
+                if fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID) != nil {
+                    try? stageStore.setFullscreenDetachedOrigin(windowID: tracked.windowID, origin: nil)
+                }
                 detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                 let ownerIsVisible = isStageVisibleForWindow(stages[ownerIdx], tracked: tracked)
                 let oldOwnerRecord = stages[ownerIdx].windowRecords[tracked.windowID]
@@ -3762,6 +3913,9 @@ public final class StageManager {
                 }
             } else {
                 let remembered = fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
+                if remembered != nil {
+                    try? stageStore.setFullscreenDetachedOrigin(windowID: tracked.windowID, origin: nil)
+                }
                 let bypassTarget = consumeAppRoutingBypassStageID(for: tracked, at: timestamp)
                 let routedTarget = (bypassTarget == nil) ? policy.preferredStageTarget(for: tracked, stages: stages) : nil
                 let detachedOrigin = consumeDetachedWindowOrigin(
@@ -3924,6 +4078,10 @@ public final class StageManager {
             if !containingIDs.isEmpty {
                 let wasAllStages = showInAllStagesWindowIDs.contains(tracked.windowID)
                 fullscreenDetachedOriginStageByWindowID[tracked.windowID] = (containingIDs, wasAllStages)
+                try? stageStore.setFullscreenDetachedOrigin(
+                    windowID: tracked.windowID,
+                    origin: FullscreenDetachedOriginRecord(stageIDs: containingIDs, showInAllStages: wasAllStages)
+                )
                 detachedWindowOriginByID.removeValue(forKey: tracked.windowID)
                 showInAllStagesWindowIDs.remove(tracked.windowID)
                 var didDetach = false
@@ -3949,6 +4107,9 @@ public final class StageManager {
             return
         }
         let remembered = fullscreenDetachedOriginStageByWindowID.removeValue(forKey: tracked.windowID)
+        if remembered != nil {
+            try? stageStore.setFullscreenDetachedOrigin(windowID: tracked.windowID, origin: nil)
+        }
         let pendingEntries = (try? stashJournal?.pendingRescueEntries()) ?? []
         let pendingEntriesByID = Dictionary(
             pendingEntries.map { ($0.windowID, $0) },

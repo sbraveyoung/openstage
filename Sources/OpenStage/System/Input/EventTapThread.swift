@@ -239,6 +239,10 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
         var timeoutRecoveryCount: Int = 0
         var handler: EventTapCallback?
         var livenessCheck: (@Sendable () -> Bool)?
+        var exposureTriggerHintHandler: (@Sendable () -> Void)?
+        var displayCornerBoundsProvider: (@Sendable () -> [CGRect])?
+        var wasPointerInHotCorner: Bool = false
+        var lastExposureHintUptime: TimeInterval = -.infinity
         var handles = EventTapHandleBox()
     }
 
@@ -280,6 +284,49 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
 
     public func setLivenessCheck(_ check: (@Sendable () -> Bool)?) {
         lock.withLock { $0.livenessCheck = check }
+    }
+
+    /// Registers a read-only bypass callback invoked when Mission Control / Exposé shortcut keys
+    /// (`F3`, `F11`, `Ctrl+Up`, `Ctrl+Down`) or 4pt display hot-corner entries occur.
+    public func setExposureTriggerHintHandler(
+        displayBoundsProvider: (@Sendable () -> [CGRect])? = nil,
+        _ handler: (@Sendable () -> Void)?
+    ) {
+        lock.withLock { state in
+            state.exposureTriggerHintHandler = handler
+            state.displayCornerBoundsProvider = displayBoundsProvider
+            state.wasPointerInHotCorner = false
+        }
+    }
+
+    /// Pure classifier for Mission Control / Exposé key triggers (`F3`=160, `F11`=103, `Ctrl+Up`=126, `Ctrl+Down`=125)
+    /// and 4pt display hot-corner entries, exposed for deterministic testing.
+    public static func isMissionControlTriggerKey(keyCode: UInt16, modifiers: ShortcutModifiers) -> Bool {
+        if keyCode == 160 || keyCode == 103 {
+            return true
+        }
+        if modifiers.contains(.control) && (keyCode == 126 || keyCode == 125) {
+            return true
+        }
+        return false
+    }
+
+    public static func isPointInDisplayHotCorner(
+        _ point: CGPoint,
+        displays: [CGRect],
+        cornerSize: CGFloat = 4.0
+    ) -> Bool {
+        let threshold = max(1.0, cornerSize)
+        for display in displays where !display.isNull && !display.isEmpty {
+            let nearLeft = point.x >= display.minX && point.x <= display.minX + threshold
+            let nearRight = point.x <= display.maxX && point.x >= display.maxX - threshold
+            let nearTop = point.y >= display.minY && point.y <= display.minY + threshold
+            let nearBottom = point.y <= display.maxY && point.y >= display.maxY - threshold
+            if (nearLeft || nearRight) && (nearTop || nearBottom) {
+                return true
+            }
+        }
+        return false
     }
 
     public func start(
@@ -459,15 +506,41 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let (handler, livenessCheck) = lock.withLock { ($0.handler, $0.livenessCheck) }
-        if let livenessCheck, !livenessCheck() {
-            return Unmanaged.passUnretained(event)
+        let (handler, livenessCheck, exposureHintHandler, boundsProvider) = lock.withLock {
+            ($0.handler, $0.livenessCheck, $0.exposureTriggerHintHandler, $0.displayCornerBoundsProvider)
         }
-        guard let handler else {
+        if let livenessCheck, !livenessCheck() {
             return Unmanaged.passUnretained(event)
         }
 
         let snapshot = Self.makeSnapshot(type: type, event: event)
+        if let exposureHintHandler {
+            var shouldFireExposureHint = false
+            if snapshot.kind == .keyDown,
+               Self.isMissionControlTriggerKey(keyCode: snapshot.keyCode, modifiers: snapshot.modifiers) {
+                shouldFireExposureHint = true
+            } else if snapshot.kind == .mouseMoved, let displays = boundsProvider?(), !displays.isEmpty {
+                let inCorner = Self.isPointInDisplayHotCorner(snapshot.mouseLocation, displays: displays)
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                shouldFireExposureHint = lock.withLock { state -> Bool in
+                    let enteredCorner = inCorner && !state.wasPointerInHotCorner
+                    state.wasPointerInHotCorner = inCorner
+                    guard enteredCorner, nowUptime - state.lastExposureHintUptime >= 0.2 else {
+                        return false
+                    }
+                    state.lastExposureHintUptime = nowUptime
+                    return true
+                }
+            }
+            if shouldFireExposureHint {
+                exposureHintHandler()
+            }
+        }
+
+        guard let handler else {
+            return Unmanaged.passUnretained(event)
+        }
+
         let disposition = handler(snapshot)
         switch disposition {
         case .passThrough:

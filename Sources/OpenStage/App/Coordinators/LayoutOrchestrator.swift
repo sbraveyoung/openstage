@@ -982,14 +982,15 @@ extension AppContainer {
         return equalSplitTileNode(rows, axis: .vertical)
     }
 
-    private static func equalSplitTileNode(_ nodes: [TileNode], axis: TileSplitAxis) -> TileNode {
+    internal static func equalSplitTileNode(_ nodes: [TileNode], axis: TileSplitAxis) -> TileNode {
         if nodes.count == 1 {
             return nodes[0]
         }
-        let ratio = 1.0 / CGFloat(nodes.count)
-        let rest = Array(nodes.dropFirst())
-        let second = equalSplitTileNode(rest, axis: axis)
-        return .split(SplitNode(axis: axis, ratio: ratio, first: nodes[0], second: second))
+        let mid = nodes.count / 2
+        let first = equalSplitTileNode(Array(nodes[..<mid]), axis: axis)
+        let second = equalSplitTileNode(Array(nodes[mid...]), axis: axis)
+        let ratio = CGFloat(mid) / CGFloat(nodes.count)
+        return .split(SplitNode(axis: axis, ratio: ratio, first: first, second: second))
     }
 
     func performRaiseFloats() async {
@@ -4400,33 +4401,36 @@ extension AppContainer {
                     return
                 }
                 let activatedPID = app.processIdentifier
+                if activatedPID > 0 && activatedPID != ProcessInfo.processInfo.processIdentifier {
+                    FocusedElementRoleCache.shared.noteFrontmostApplicationActivated(pid: activatedPID)
+                    if let registry = self?.axThreadRegistry {
+                        Task.detached(priority: .userInitiated) {
+                            _ = try? await registry.schedule(for: activatedPID) {
+                                FocusedElementRoleCache.shared.refreshOnCurrentAXThread(
+                                    pid: activatedPID,
+                                    markAsFrontmost: true
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    FocusedElementRoleCache.shared.reset()
+                }
                 Task { @MainActor [weak self] in
                     await self?.handleApplicationActivated(pid: activatedPID)
                 }
             }
         }
-        if workspaceSystemWakeObservers.isEmpty {
-            let wakeNames: [Notification.Name] = [
-                NSWorkspace.didWakeNotification,
-                NSWorkspace.screensDidWakeNotification,
-                NSWorkspace.sessionDidBecomeActiveNotification
-            ]
-            for name in wakeNames {
-                let observer = NSWorkspace.shared.notificationCenter.addObserver(
-                    forName: name,
-                    object: nil,
-                    queue: .main
-                ) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        self?.handleSystemWakeOrUnlockMultitouchRefresh()
-                    }
-                }
-                workspaceSystemWakeObservers.append(observer)
+        // Consolidate didWake / screensDidWake / screenUnlocked through PreSleepTransitionGate
+        // instead of duplicating NSWorkspace & DistributedNotificationCenter wake observers.
+        stageSleepWakeGate.setOnWakeSettled { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWakeOrUnlockMultitouchRefresh()
             }
         }
-        if distributedWakeObservers.isEmpty {
-            let unlockObserver = DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name("com.apple.screenIsUnlocked"),
+        if workspaceSystemWakeObservers.isEmpty {
+            let observer = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.sessionDidBecomeActiveNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
@@ -4434,7 +4438,7 @@ extension AppContainer {
                     self?.handleSystemWakeOrUnlockMultitouchRefresh()
                 }
             }
-            distributedWakeObservers.append(unlockObserver)
+            workspaceSystemWakeObservers.append(observer)
         }
         if symbolicHotKeyCacheObservers.isEmpty {
             let cacheInvalidationNames: [Notification.Name] = [
@@ -4629,16 +4633,32 @@ extension AppContainer {
     }
 
     func concealInactiveWindowDuringOverlaySession(windowID: WindowID, pid: pid_t) {
-        _ = windowSpaceBridge.setWindowAlpha(0.0, for: windowID)
+        let didSetAlpha = windowSpaceBridge.setWindowAlpha(0.0, for: windowID)
         if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
             let originalFrame = stageManager.stageContaining(windowID: windowID)?.windowRecords[windowID]?.lastKnownFrame
                 ?? windowTracker.window(for: windowID).map { PersistedRect($0.frame) }
-            _ = liveWindowFrameParker.parkOffscreen(
+            let spaceBridgeRef = windowSpaceBridge
+            let visibilityControllerRef = liveWindowVisibilityController
+            let parked = liveWindowFrameParker.parkOffscreen(
                 windowID: windowID,
                 pid: pid,
                 originalFrame: originalFrame,
-                avoidAdjacentDisplaySpill: true
+                avoidAdjacentDisplaySpill: true,
+                onRejectedByClamp: { rejectedWID, _ in
+                    _ = spaceBridgeRef.setWindowAlpha(1.0, for: rejectedWID)
+                    _ = visibilityControllerRef.miniaturize(
+                        windowID: rejectedWID,
+                        fallbackOriginalFrame: originalFrame
+                    )
+                }
             )
+            if !parked && didSetAlpha {
+                _ = windowSpaceBridge.setWindowAlpha(1.0, for: windowID)
+                _ = liveWindowVisibilityController.miniaturize(
+                    windowID: windowID,
+                    fallbackOriginalFrame: originalFrame
+                )
+            }
         }
     }
 
@@ -5492,18 +5512,48 @@ extension AppContainer {
         }
     }
 
+    /// Shared single-source BSP tiling eligibility filter used by both `retileActiveStage`
+    /// and `ensuredTileTree(for:monitor:)`, excluding minimized/fullscreen/app-hidden windows,
+    /// native fullscreen quarantine entries, and `.keepFloating`/`.ignoreTile`/`.exclude` rules.
+    func tileEligibleWindowIDs(for stage: Stage, on monitor: MonitorSnapshot) -> [WindowID] {
+        let monitors = activeNonMirroredMonitors()
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: stage.mode)
+        let evalMode: DefaultWindowMode = (effectiveMode == .native) ? .bentoBox : effectiveMode
+        return stage.windows.filter { wid in
+            if nativeFullscreenQuarantine.isQuarantined(wid) {
+                return false
+            }
+            guard let tracked = windowTracker.window(for: wid) else {
+                if let rec = stage.windowRecords[wid] {
+                    guard !rec.isNativeFullScreen, !rec.isMinimized else { return false }
+                    let onMonitor = rec.displayKey == monitor.stableKey || monitors.count <= 1
+                    return onMonitor
+                }
+                return monitors.count <= 1
+            }
+            guard !tracked.isMinimized,
+                  !tracked.isFullscreen,
+                  !tracked.isHiddenByApp else {
+                return false
+            }
+            guard resolvedMonitor(for: tracked, in: monitors)?.stableKey == monitor.stableKey else {
+                return false
+            }
+            let decision = windowBehaviorRules.evaluate(
+                WindowLayoutCandidate(trackedWindow: tracked),
+                stageMode: evalMode,
+                displayStableKey: monitor.stableKey
+            )
+            return decision.isTileEligible
+        }
+    }
+
     func ensuredTileTree(for stage: Stage, monitor: MonitorSnapshot) -> TileTreeRoot {
         let sdKey = StageDisplayKey(stageID: stage.id, displayKey: monitor.stableKey)
         if let existing = tileTreesByStageDisplay[sdKey] {
             return existing
         }
-        let monitors = activeNonMirroredMonitors()
-        let monitorWindowIDs = stage.windows.filter { wid in
-            guard let tracked = windowTracker.window(for: wid) else {
-                return stage.windowRecords[wid]?.displayKey == monitor.stableKey || monitors.count <= 1
-            }
-            return resolvedMonitor(for: tracked, in: monitors)?.stableKey == monitor.stableKey
-        }
+        let monitorWindowIDs = tileEligibleWindowIDs(for: stage, on: monitor)
         let (safeArea, gap) = effectiveLayoutSafeArea(for: monitor)
         let tree = autoBSPPlanner.buildBalanced(
             windowIDs: monitorWindowIDs,
@@ -6277,8 +6327,32 @@ extension AppContainer {
                 bspResizeGhostOverlayController.dismiss()
                 nativeTabGroupStripOverlayController.dismiss()
             } else {
-                nativeFullscreenTransitionGraceUntil.removeValue(forKey: targetID)
-                nativeFullscreenQuarantine.release(targetID)
+                // Protect the ~0.6s macOS exit-fullscreen zoom animation with a 0.75s transition grace
+                // in live desktop runtime before releasing quarantine and triggering a single settle retile.
+                let exitGrace = nativeFullscreenExitGraceDurationOverride
+                    ?? (runtimeConfiguration.orderPanelsOnScreen ? 0.75 : 0.0)
+                if exitGrace > 0 {
+                    let graceDeadline = Date().addingTimeInterval(exitGrace)
+                    nativeFullscreenTransitionGraceUntil[targetID] = graceDeadline
+                    let sleepMs = max(1, Int((exitGrace * 1000).rounded()))
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(sleepMs))
+                        guard let self else { return }
+                        if let currentDeadline = self.nativeFullscreenTransitionGraceUntil[targetID],
+                           currentDeadline <= graceDeadline {
+                            self.nativeFullscreenTransitionGraceUntil.removeValue(forKey: targetID)
+                        }
+                        self.nativeFullscreenQuarantine.release(targetID)
+                        guard !self.nativeSpaceCoordinator.isSpaceTransitionActive,
+                              !self.desktopExposureMonitor.isExposureActive else {
+                            return
+                        }
+                        await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
+                    }
+                } else {
+                    nativeFullscreenTransitionGraceUntil.removeValue(forKey: targetID)
+                    nativeFullscreenQuarantine.release(targetID)
+                }
             }
             return true
         } catch {

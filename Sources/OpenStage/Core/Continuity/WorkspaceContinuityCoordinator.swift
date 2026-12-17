@@ -264,6 +264,8 @@ public final class WorkspaceContinuityCoordinator {
     @ObservationIgnored
     public var onForgetDisplayKeys: (@MainActor ([String]) -> Void)?
     @ObservationIgnored
+    public var onDisplayReconfiguredRetile: (@MainActor (String) async -> Void)?
+    @ObservationIgnored
     private let now: @Sendable () -> Date
     @ObservationIgnored
     private let resources = ContinuityResources()
@@ -271,6 +273,10 @@ public final class WorkspaceContinuityCoordinator {
     private var pendingDeferredCheckpoint: WorkspaceCheckpointRecord?
     @ObservationIgnored
     private var pendingReclaimedEntries: [DisplayHoldingEntry] = []
+    @ObservationIgnored
+    private var pendingDisconnectedRelocations: [(tracked: TrackedWindow, stageMode: DefaultWindowMode, sourceSafeArea: CGRect?)] = []
+    @ObservationIgnored
+    private var lastKnownMonitorsByDisplayID: [CGDirectDisplayID: MonitorSnapshot] = [:]
     @ObservationIgnored
     private var gateCountWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
     @ObservationIgnored
@@ -312,6 +318,9 @@ public final class WorkspaceContinuityCoordinator {
         self.layoutUndoStack = layoutUndoStack
         self.knownDisplayHistoryStore = knownDisplayHistoryStore
         self.now = now
+        for monitor in topologyProvider.connectedMonitors() where !monitor.isMirrored {
+            self.lastKnownMonitorsByDisplayID[monitor.displayID] = monitor
+        }
     }
 
     deinit {
@@ -403,6 +412,9 @@ public final class WorkspaceContinuityCoordinator {
         let monitors = topologyProvider.connectedMonitors()
         let displayBounds = monitors.map(\.frame)
         let topologies = ContinuityTopologyResolver.makeTopologyRecords(from: monitors)
+        for monitor in monitors where !monitor.isMirrored {
+            lastKnownMonitorsByDisplayID[monitor.displayID] = monitor
+        }
         let liveByID = Dictionary(uniqueKeysWithValues: windowTracker.windows.map { ($0.windowID, $0) })
 
         let stageSnapshots: [StageSnapshotRecord] = stageCoordinator.stages.map { stage in
@@ -548,7 +560,13 @@ public final class WorkspaceContinuityCoordinator {
         )
 
         var skippedExcluded: [WindowID] = []
-        var frameTargetStageAndDisplay: [(windowID: WindowID, pid: pid_t, frame: CGRect, displayKey: String?, targetStageID: StageID)] = []
+        var frameTargetStageAndDisplay: [(windowID: WindowID, pid: pid_t, frame: CGRect, displayKey: String?, targetStageID: StageID, isWritableLive: Bool)] = []
+        struct FallbackHeldDisplayBucket {
+            let topology: DisplayTopologyRecord
+            var stagesByID: [StageID: StageSnapshotRecord] = [:]
+            var pairs: [(window: WindowIdentityRecord, stageID: StageID)] = []
+        }
+        var fallbackHeldByDisplayKey: [String: FallbackHeldDisplayBucket] = [:]
         var activeStageIDsOnConnectedDisplays = Set<StageID>()
         if let activeID = stageCoordinator.activeStageID {
             activeStageIDsOnConnectedDisplays.insert(activeID)
@@ -597,11 +615,26 @@ public final class WorkspaceContinuityCoordinator {
                 )
                 guard let targetMonitor = displayResolution.matchedMonitor else { continue }
 
-                if !isWindowEligibleForRelayout(liveWindow, stageMode: stageRecord.mode, displayKey: targetMonitor.stableKey) {
+                if !isWindowEligibleForContinuityRecord(liveWindow, stageMode: stageRecord.mode, displayKey: targetMonitor.stableKey) {
                     if !skippedExcluded.contains(liveWindow.windowID) {
                         skippedExcluded.append(liveWindow.windowID)
                     }
                     continue
+                }
+
+                if displayResolution.confidence == .fallbackPrimary,
+                   let missingKey = candidateDisplayKey,
+                   !missingKey.isEmpty,
+                   missingKey != targetMonitor.stableKey,
+                   let sourceTopo = displayResolution.sourceTopology
+                    ?? ContinuityTopologyResolver.findTopologyRecord(
+                        forKey: missingKey,
+                        in: resolvedCheckpoint.connectedDisplays
+                    ) {
+                    var bucket = fallbackHeldByDisplayKey[missingKey] ?? FallbackHeldDisplayBucket(topology: sourceTopo)
+                    bucket.stagesByID[stageRecord.id] = stageRecord
+                    bucket.pairs.append((window: windowRecord, stageID: stageRecord.id))
+                    fallbackHeldByDisplayKey[missingKey] = bucket
                 }
 
                 let originalFrame = windowRecord.lastKnownFrame?.cgRect ?? liveWindow.frame
@@ -619,10 +652,24 @@ public final class WorkspaceContinuityCoordinator {
                         pid: liveWindow.pid,
                         frame: resolvedGeometry.frame,
                         displayKey: targetMonitor.stableKey,
-                        targetStageID: stageRecord.id
+                        targetStageID: stageRecord.id,
+                        isWritableLive: isWindowWritableForLiveRelayout(liveWindow)
                     )
                 )
             }
+        }
+
+        if !fallbackHeldByDisplayKey.isEmpty {
+            let holdTimestamp = now()
+            for (_, bucket) in fallbackHeldByDisplayKey.sorted(by: { $0.key < $1.key }) {
+                _ = holdingStage.holdDisplay(
+                    topology: bucket.topology,
+                    stages: Array(bucket.stagesByID.values),
+                    windows: bucket.pairs,
+                    at: holdTimestamp
+                )
+            }
+            heldEntries = holdingStage.entries
         }
 
         // 1. Restore stage memberships BEFORE switching stages, preserving existing sharing & showInAllStages.
@@ -676,23 +723,43 @@ public final class WorkspaceContinuityCoordinator {
         var inactiveEntries: [(windowID: WindowID, pid: pid_t, frame: CGRect, displayKey: String?, targetStageID: StageID)] = []
 
         for entry in frameTargetStageAndDisplay where postSwitchActiveStageIDs.contains(entry.targetStageID) {
-            liveEntries.append(entry)
-            if claimedLiveIDs.insert(entry.windowID).inserted {
-                mutations.append(
-                    WindowFrameMutation(
-                        windowID: entry.windowID,
-                        pid: entry.pid,
-                        frame: entry.frame,
-                        animated: false
+            let recordTuple = (
+                windowID: entry.windowID,
+                pid: entry.pid,
+                frame: entry.frame,
+                displayKey: entry.displayKey,
+                targetStageID: entry.targetStageID
+            )
+            if entry.isWritableLive && !stageCoordinator.isWindowStashedOrHidden(entry.windowID) {
+                liveEntries.append(recordTuple)
+                if claimedLiveIDs.insert(entry.windowID).inserted {
+                    mutations.append(
+                        WindowFrameMutation(
+                            windowID: entry.windowID,
+                            pid: entry.pid,
+                            frame: entry.frame,
+                            animated: false
+                        )
                     )
-                )
+                }
+            } else {
+                inactiveEntries.append(recordTuple)
             }
         }
-        let hiddenLiveIDs = Set(liveWindows.filter(\.isHiddenByApp).map(\.windowID))
+        let hiddenLiveIDs = Set(liveWindows.filter { $0.isHiddenByApp || $0.isMinimized }.map(\.windowID))
         for entry in frameTargetStageAndDisplay where !postSwitchActiveStageIDs.contains(entry.targetStageID) {
-            let isStashed = stageCoordinator.isWindowStashedOrHidden(entry.windowID) || hiddenLiveIDs.contains(entry.windowID)
+            let recordTuple = (
+                windowID: entry.windowID,
+                pid: entry.pid,
+                frame: entry.frame,
+                displayKey: entry.displayKey,
+                targetStageID: entry.targetStageID
+            )
+            let isStashed = !entry.isWritableLive
+                || stageCoordinator.isWindowStashedOrHidden(entry.windowID)
+                || hiddenLiveIDs.contains(entry.windowID)
             if !isStashed && claimedLiveIDs.insert(entry.windowID).inserted {
-                liveEntries.append(entry)
+                liveEntries.append(recordTuple)
                 mutations.append(
                     WindowFrameMutation(
                         windowID: entry.windowID,
@@ -702,7 +769,7 @@ public final class WorkspaceContinuityCoordinator {
                     )
                 )
             } else {
-                inactiveEntries.append(entry)
+                inactiveEntries.append(recordTuple)
             }
         }
 
@@ -749,7 +816,7 @@ public final class WorkspaceContinuityCoordinator {
         transaction.markCommitted()
         lastUndoTransaction = transaction
 
-        let status: ContinuityRestoreStatus = (restoredCount > 0 || switchedStageID != nil) ? .restored : .nothingToRestore
+        let status: ContinuityRestoreStatus = (restoredCount > 0 || !inactiveEntries.isEmpty || switchedStageID != nil) ? .restored : .nothingToRestore
         let summary = ContinuityRestoreSummary(
             status: status,
             reason: reason,
@@ -767,28 +834,50 @@ public final class WorkspaceContinuityCoordinator {
     public func handleTopologyChange(_ change: DisplayTopologyChange) async {
         var disconnectedMonitors: [MonitorSnapshot] = []
         var connectedMonitors: [MonitorSnapshot] = []
+        var reconfiguredMonitors: [MonitorSnapshot] = []
+        var seenDisconnectedKeys = Set<String>()
 
         for event in change.events {
             switch event {
             case let .disconnected(monitor):
-                disconnectedMonitors.append(monitor)
+                if seenDisconnectedKeys.insert(monitor.stableKey).inserted {
+                    disconnectedMonitors.append(monitor)
+                }
+            case let .mirrored(displayID, _):
+                if let priorMonitor = resolvePriorMonitorSnapshot(for: displayID, currentMonitors: change.monitors),
+                   seenDisconnectedKeys.insert(priorMonitor.stableKey).inserted {
+                    disconnectedMonitors.append(priorMonitor)
+                }
             case let .connected(monitor), let .unmirrored(monitor):
                 connectedMonitors.append(monitor)
-            case .reconfigured, .mirrored:
-                break
+            case let .reconfigured(monitor):
+                if !monitor.isMirrored {
+                    reconfiguredMonitors.append(monitor)
+                }
             }
         }
 
+        let remainingActiveMonitors = change.monitors.filter { !$0.isMirrored }
+        let effectiveRemainingMonitors = remainingActiveMonitors.isEmpty ? change.monitors : remainingActiveMonitors
+
         if !disconnectedMonitors.isEmpty {
-            await handleDisconnectedMonitors(disconnectedMonitors, remainingMonitors: change.monitors)
+            await handleDisconnectedMonitors(disconnectedMonitors, remainingMonitors: effectiveRemainingMonitors)
         }
 
         if !connectedMonitors.isEmpty {
             await handleConnectedMonitors(connectedMonitors, allMonitors: change.monitors)
         }
 
-        if disconnectedMonitors.isEmpty && connectedMonitors.isEmpty && !change.monitors.isEmpty {
+        if !reconfiguredMonitors.isEmpty {
+            await handleReconfiguredMonitors(reconfiguredMonitors, allMonitors: change.monitors)
+        }
+
+        if disconnectedMonitors.isEmpty && connectedMonitors.isEmpty && reconfiguredMonitors.isEmpty && !change.monitors.isEmpty {
             _ = try? captureCheckpoint(reason: .topologyChange)
+        }
+
+        for monitor in change.monitors where !monitor.isMirrored {
+            lastKnownMonitorsByDisplayID[monitor.displayID] = monitor
         }
 
         syncKnownDisplayHistory(monitors: change.monitors)
@@ -941,6 +1030,25 @@ public final class WorkspaceContinuityCoordinator {
             return try await applyReclaimedEntries(entriesToRestore, monitors: topologyProvider.connectedMonitors())
         }
 
+        if !pendingDisconnectedRelocations.isEmpty {
+            let pending = pendingDisconnectedRelocations
+            pendingDisconnectedRelocations = []
+            let monitors = topologyProvider.connectedMonitors().filter { !$0.isMirrored }
+            let remaining = monitors.isEmpty ? topologyProvider.connectedMonitors() : monitors
+            let relocatedCount = await applyDisconnectedRelocations(pending, remainingMonitors: remaining)
+            if pendingDeferredRestoreReason == .topologyChange && pendingDeferredCheckpoint == nil {
+                pendingDeferredRestoreReason = nil
+                let summary = ContinuityRestoreSummary(
+                    status: relocatedCount > 0 ? .restored : .nothingToRestore,
+                    reason: .topologyChange,
+                    restoredWindowCount: relocatedCount,
+                    completedAt: now()
+                )
+                lastRestoreSummary = summary
+                return summary
+            }
+        }
+
         if let reason = pendingDeferredRestoreReason {
             return try await restoreFromCheckpoint(pendingDeferredCheckpoint, reason: reason)
         }
@@ -977,7 +1085,7 @@ public final class WorkspaceContinuityCoordinator {
             }
         case .didWake, .screensDidWake, .screenUnlocked, nil:
             if !transition.isRelayoutGated, case .awake = transition.phase {
-                if pendingDeferredRestoreReason != nil || !pendingReclaimedEntries.isEmpty {
+                if pendingDeferredRestoreReason != nil || !pendingReclaimedEntries.isEmpty || !pendingDisconnectedRelocations.isEmpty {
                     _ = try? await resumeDeferredRestoreIfReady()
                 } else if transition.didCompleteWakeSettle {
                     _ = try? await restoreFromCheckpoint(nil, reason: .preSleep)
@@ -1065,9 +1173,15 @@ public final class WorkspaceContinuityCoordinator {
                     if isLiveAndOwnedOnRemainingDisplay {
                         belongsToMissingDisplay = false
                     } else if let tracked {
+                        // Use strict non-fallback intersection so even if WindowTracker's concurrent
+                        // topology refresh already reassigned an offscreen window's displayID to main,
+                        // a frame still sitting inside the disconnected monitor's bounds is recognized.
+                        let strictlyOnDisconnectedBounds = topologyProvider.monitorStrictlyIntersecting(tracked.frame) == nil
+                            && monitor.frame.intersects(tracked.frame)
                         belongsToMissingDisplay = tracked.displayStableKey == key
                             || tracked.displayID == monitor.displayID
                             || existingRecord?.displayKey == key
+                            || strictlyOnDisconnectedBounds
                             || (existingRecord == nil && stage.primaryDisplayKey == key)
                     } else {
                         belongsToMissingDisplay = existingRecord?.displayKey == key
@@ -1078,13 +1192,29 @@ public final class WorkspaceContinuityCoordinator {
 
                     let identityRecord: WindowIdentityRecord
                     if let tracked {
+                        let windowShovedOffMissingDisplay: Bool = {
+                            guard let existingRecord,
+                                  existingRecord.displayKey == key,
+                                  let prevFrame = existingRecord.lastKnownFrame?.cgRect else {
+                                return false
+                            }
+                            return monitor.frame.intersects(prevFrame) && !monitor.frame.intersects(tracked.frame)
+                        }()
                         if relocatedWindowIDs.insert(wid).inserted {
                             windowsToRelocate.append(
                                 (tracked: tracked, stageMode: stage.mode, sourceSafeArea: topoRecord.safeArea.cgRect)
                             )
                         }
-                        if existingRecord == nil || stage.id == activeDisplayStageID {
-                            identityRecord = Stage.identityRecord(from: tracked)
+                        if windowShovedOffMissingDisplay, let existingRecord {
+                            // WindowServer already pushed the window onto a remaining monitor during the
+                            // hot-unplug debounce window; preserve its pre-disconnect external-display frame.
+                            identityRecord = existingRecord
+                        } else if existingRecord == nil || stage.id == activeDisplayStageID {
+                            var captured = Stage.identityRecord(from: tracked)
+                            if captured.displayKey != key {
+                                captured.displayKey = key
+                            }
+                            identityRecord = captured
                         } else if let existingRecord {
                             identityRecord = existingRecord
                         } else {
@@ -1137,38 +1267,224 @@ public final class WorkspaceContinuityCoordinator {
         heldEntries = holdingStage.entries
 
         // Temporarily relocate live windows from disconnected monitors to a connected fallback monitor if not Red-Line-4 gated.
-        if !windowsToRelocate.isEmpty && !remainingMonitors.isEmpty && !isRelayoutGated() {
-            if let fallback = remainingMonitors.first(where: { !$0.isMirrored && $0.isMain })
-                ?? remainingMonitors.first(where: { !$0.isMirrored })
-                ?? remainingMonitors.first {
-                var mutations: [WindowFrameMutation] = []
-                for item in windowsToRelocate {
-                    guard isWindowEligibleForRelayout(
-                        item.tracked,
-                        stageMode: item.stageMode,
-                        displayKey: fallback.stableKey
-                    ) else {
-                        continue
-                    }
-                    let resolved = topologyResolver.resolveWindowFrame(
-                        originalFrame: item.tracked.frame,
-                        sourceSafeArea: item.sourceSafeArea,
-                        targetMonitor: fallback,
-                        confidence: .fallbackPrimary
-                    )
-                    mutations.append(
-                        WindowFrameMutation(
-                            windowID: item.tracked.windowID,
-                            pid: item.tracked.pid,
-                            frame: resolved.frame,
-                            animated: false
-                        )
-                    )
+        if !windowsToRelocate.isEmpty && !remainingMonitors.isEmpty {
+            if isRelayoutGated() {
+                pendingDisconnectedRelocations = windowsToRelocate
+                if pendingDeferredRestoreReason == nil {
+                    pendingDeferredRestoreReason = .topologyChange
                 }
-                if !mutations.isEmpty {
-                    _ = try? await frameApplier.applyBatchFrames(mutations)
+            } else {
+                _ = await applyDisconnectedRelocations(windowsToRelocate, remainingMonitors: remainingMonitors)
+            }
+        }
+
+        _ = try? captureCheckpoint(reason: .topologyChange)
+    }
+
+    @discardableResult
+    private func applyDisconnectedRelocations(
+        _ items: [(tracked: TrackedWindow, stageMode: DefaultWindowMode, sourceSafeArea: CGRect?)],
+        remainingMonitors: [MonitorSnapshot]
+    ) async -> Int {
+        guard let fallback = remainingMonitors.first(where: { !$0.isMirrored && $0.isMain })
+            ?? remainingMonitors.first(where: { !$0.isMirrored })
+            ?? remainingMonitors.first else {
+            return 0
+        }
+        var mutations: [WindowFrameMutation] = []
+        for item in items {
+            guard isWindowEligibleForRelayout(
+                item.tracked,
+                stageMode: item.stageMode,
+                displayKey: fallback.stableKey
+            ) else {
+                continue
+            }
+            let resolved = topologyResolver.resolveWindowFrame(
+                originalFrame: item.tracked.frame,
+                sourceSafeArea: item.sourceSafeArea,
+                targetMonitor: fallback,
+                confidence: .fallbackPrimary
+            )
+            mutations.append(
+                WindowFrameMutation(
+                    windowID: item.tracked.windowID,
+                    pid: item.tracked.pid,
+                    frame: resolved.frame,
+                    animated: false
+                )
+            )
+        }
+        guard !mutations.isEmpty else { return 0 }
+        let results = (try? await frameApplier.applyBatchFrames(mutations)) ?? []
+        return results.filter(\.succeeded).count
+    }
+
+    private func resolvePriorMonitorSnapshot(
+        for displayID: CGDirectDisplayID,
+        currentMonitors: [MonitorSnapshot]
+    ) -> MonitorSnapshot? {
+        if let cached = lastKnownMonitorsByDisplayID[displayID], !cached.isMirrored {
+            return cached
+        }
+        let currentMatch = currentMonitors.first(where: { $0.displayID == displayID })
+        if let topo = lastCheckpoint?.connectedDisplays.first(where: {
+            if let currentMatch {
+                return $0.fingerprint.stableKey == currentMatch.stableKey
+            }
+            return false
+        }) ?? lastCheckpoint?.connectedDisplays.first(where: { !$0.isPrimary }) {
+            let bounds = topo.bounds.cgRect
+            let safeArea = topo.safeArea.cgRect
+            return MonitorSnapshot(
+                displayID: displayID,
+                fingerprint: topo.fingerprint,
+                index: currentMatch?.index ?? 1,
+                localizedName: currentMatch?.localizedName ?? topo.nickname ?? "Display \(displayID)",
+                nickname: topo.nickname ?? currentMatch?.nickname,
+                frame: bounds,
+                visibleFrame: safeArea,
+                safeAreaFrame: safeArea,
+                appKitFrame: currentMatch?.appKitFrame ?? bounds,
+                appKitVisibleFrame: currentMatch?.appKitVisibleFrame ?? safeArea,
+                appKitSafeAreaFrame: currentMatch?.appKitSafeAreaFrame ?? safeArea,
+                spacingRule: currentMatch?.spacingRule ?? .zero,
+                backingScaleFactor: currentMatch?.backingScaleFactor ?? 1.0,
+                isMain: topo.isPrimary,
+                isBuiltIn: currentMatch?.isBuiltIn ?? false,
+                mirroredMasterDisplayID: nil,
+                isExcluded: currentMatch?.isExcluded ?? false,
+                isPinned: currentMatch?.isPinned ?? false
+            )
+        }
+        return currentMatch
+    }
+
+    private func handleReconfiguredMonitors(
+        _ reconfigured: [MonitorSnapshot],
+        allMonitors: [MonitorSnapshot]
+    ) async {
+        let liveWindows = windowTracker.windows
+        let liveByID = Dictionary(uniqueKeysWithValues: liveWindows.map { ($0.windowID, $0) })
+        let previousTopologies = lastCheckpoint?.connectedDisplays ?? []
+
+        var activeStageIDs = Set<StageID>()
+        if let activeID = stageCoordinator.activeStageID {
+            activeStageIDs.insert(activeID)
+        }
+        for mon in allMonitors {
+            if let dispActive = stageCoordinator.activeStageID(forDisplayKey: mon.stableKey) {
+                activeStageIDs.insert(dispActive)
+            }
+        }
+
+        var mutations: [WindowFrameMutation] = []
+        var liveUpdates: [(windowID: WindowID, frame: CGRect, displayKey: String, stageID: StageID)] = []
+        var inactiveUpdates: [(windowID: WindowID, frame: CGRect, displayKey: String, stageID: StageID)] = []
+        var claimedLiveIDs = Set<WindowID>()
+        var displaysToRetile: [String] = []
+
+        for monitor in reconfigured {
+            let previousSafeArea: CGRect? = {
+                if let cached = lastKnownMonitorsByDisplayID[monitor.displayID] {
+                    return ContinuityTopologyResolver.effectiveTargetSafeArea(for: cached)
+                }
+                return ContinuityTopologyResolver.findTopologyRecord(
+                    forKey: monitor.stableKey,
+                    in: previousTopologies
+                )?.safeArea.cgRect
+            }()
+            let newSafeArea = ContinuityTopologyResolver.effectiveTargetSafeArea(for: monitor)
+
+            let safeAreaChanged: Bool = {
+                guard let previousSafeArea else { return true }
+                return abs(previousSafeArea.origin.x - newSafeArea.origin.x) > 2.0
+                    || abs(previousSafeArea.origin.y - newSafeArea.origin.y) > 2.0
+                    || abs(previousSafeArea.width - newSafeArea.width) > 2.0
+                    || abs(previousSafeArea.height - newSafeArea.height) > 2.0
+            }()
+            guard safeAreaChanged else { continue }
+            displaysToRetile.append(monitor.stableKey)
+
+            for stage in stageCoordinator.stages {
+                let isStageActive = activeStageIDs.contains(stage.id)
+                for wid in stage.windows {
+                    let existingRecord = stage.windowRecords[wid]
+                    let liveWindow = liveByID[wid]
+                    let belongsToMonitor = existingRecord?.displayKey == monitor.stableKey
+                        || liveWindow?.displayStableKey == monitor.stableKey
+                        || (existingRecord == nil && stage.primaryDisplayKey == monitor.stableKey)
+                    guard belongsToMonitor, let liveWindow else { continue }
+                    guard isWindowEligibleForContinuityRecord(
+                        liveWindow,
+                        stageMode: stage.mode,
+                        displayKey: monitor.stableKey
+                    ) else { continue }
+
+                    let sourceFrame = existingRecord?.lastKnownFrame?.cgRect ?? liveWindow.frame
+                    let resolved = topologyResolver.resolveWindowFrame(
+                        originalFrame: sourceFrame,
+                        sourceSafeArea: previousSafeArea,
+                        targetMonitor: monitor,
+                        confidence: .exactStableKey
+                    )
+
+                    let isWritable = isStageActive && isWindowWritableForLiveRelayout(liveWindow)
+                    if isWritable && !isRelayoutGated() && claimedLiveIDs.insert(wid).inserted {
+                        mutations.append(
+                            WindowFrameMutation(
+                                windowID: wid,
+                                pid: liveWindow.pid,
+                                frame: resolved.frame,
+                                animated: false
+                            )
+                        )
+                        liveUpdates.append((wid, resolved.frame, monitor.stableKey, stage.id))
+                    } else {
+                        inactiveUpdates.append((wid, resolved.frame, monitor.stableKey, stage.id))
+                    }
                 }
             }
+        }
+
+        if !mutations.isEmpty {
+            let results = (try? await frameApplier.applyBatchFrames(mutations)) ?? []
+            let succeededIDs = Set(results.filter(\.succeeded).map(\.windowID))
+            for update in liveUpdates where succeededIDs.contains(update.windowID) {
+                let persisted = PersistedRect(update.frame)
+                stageCoordinator.updateWindowFrameRecord(
+                    update.windowID,
+                    inStageID: update.stageID,
+                    frame: persisted,
+                    displayKey: update.displayKey
+                )
+                try? stageStore.updateWindowFrame(
+                    windowID: update.windowID,
+                    inStageID: update.stageID,
+                    frame: persisted,
+                    displayKey: update.displayKey
+                )
+            }
+        }
+
+        for update in inactiveUpdates {
+            let persisted = PersistedRect(update.frame)
+            stageCoordinator.updateWindowFrameRecord(
+                update.windowID,
+                inStageID: update.stageID,
+                frame: persisted,
+                displayKey: update.displayKey
+            )
+            try? stageStore.updateWindowFrame(
+                windowID: update.windowID,
+                inStageID: update.stageID,
+                frame: persisted,
+                displayKey: update.displayKey
+            )
+        }
+
+        for displayKey in displaysToRetile where !isRelayoutGated() {
+            await onDisplayReconfiguredRetile?(displayKey)
         }
 
         _ = try? captureCheckpoint(reason: .topologyChange)
@@ -1266,7 +1582,7 @@ public final class WorkspaceContinuityCoordinator {
                 claimedIDs.insert(liveWindow.windowID)
 
                 let stageMode = stageCoordinator.stage(for: heldWindow.originalStageID)?.mode ?? .native
-                if !isWindowEligibleForRelayout(liveWindow, stageMode: stageMode, displayKey: targetMonitor.stableKey) {
+                if !isWindowEligibleForContinuityRecord(liveWindow, stageMode: stageMode, displayKey: targetMonitor.stableKey) {
                     skippedExcluded.append(liveWindow.windowID)
                     continue
                 }
@@ -1278,10 +1594,12 @@ public final class WorkspaceContinuityCoordinator {
                     targetMonitor: targetMonitor,
                     confidence: displayResolution.confidence
                 )
-                let isStashedInactive = !isOriginalStageActive && (
-                    stageCoordinator.isWindowStashedOrHidden(liveWindow.windowID)
-                        || liveWindow.isHiddenByApp
-                )
+                let isStashedInactive = !isWindowWritableForLiveRelayout(liveWindow)
+                    || (!isOriginalStageActive && (
+                        stageCoordinator.isWindowStashedOrHidden(liveWindow.windowID)
+                            || liveWindow.isHiddenByApp
+                            || liveWindow.isMinimized
+                    ))
                 if isStashedInactive {
                     inactiveRecordUpdates.append(
                         (
@@ -1381,7 +1699,7 @@ public final class WorkspaceContinuityCoordinator {
         _ = try? captureCheckpoint(reason: .topologyChange)
 
         let summary = ContinuityRestoreSummary(
-            status: restoredCount > 0 ? .restored : .nothingToRestore,
+            status: (restoredCount > 0 || !inactiveRecordUpdates.isEmpty) ? .restored : .nothingToRestore,
             reason: .topologyChange,
             restoredWindowCount: restoredCount,
             reclaimedDisplayKeys: reclaimedKeys,
@@ -1400,12 +1718,15 @@ public final class WorkspaceContinuityCoordinator {
             || nativeSpaceCoordinator.shouldPauseRelayout(forDisplayIdentifier: nil)
     }
 
-    private func isWindowEligibleForRelayout(
+    /// Layout-rule eligibility check (excludes fullscreen & explicit WindowBehaviorRules `.exclude`,
+    /// while intentionally allowing SIP-hidden (`isHiddenByApp`) and minimized background windows
+    /// so their Stage/StageStore `displayKey` and projected `lastKnownFrame` stay updated).
+    private func isWindowEligibleForContinuityRecord(
         _ tracked: TrackedWindow,
         stageMode: DefaultWindowMode,
         displayKey: String?
     ) -> Bool {
-        if tracked.isFullscreen || tracked.isMinimized || tracked.isHiddenByApp {
+        if tracked.isFullscreen {
             return false
         }
         if nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID) {
@@ -1417,6 +1738,23 @@ public final class WorkspaceContinuityCoordinator {
             displayStableKey: displayKey
         )
         return decision.disposition != .exclude
+    }
+
+    /// Live AX frame writability check: minimized, app-hidden, or stashed windows must not receive
+    /// live AX `setWindowFrame` writes and are instead routed to `inactiveEntries` / `inactiveRecordUpdates`.
+    private func isWindowWritableForLiveRelayout(_ tracked: TrackedWindow) -> Bool {
+        !tracked.isMinimized
+            && !tracked.isHiddenByApp
+            && !stageCoordinator.isWindowStashedOrHidden(tracked.windowID)
+    }
+
+    private func isWindowEligibleForRelayout(
+        _ tracked: TrackedWindow,
+        stageMode: DefaultWindowMode,
+        displayKey: String?
+    ) -> Bool {
+        isWindowEligibleForContinuityRecord(tracked, stageMode: stageMode, displayKey: displayKey)
+            && isWindowWritableForLiveRelayout(tracked)
     }
 
     private nonisolated static func subscribeTopology(

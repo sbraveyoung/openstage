@@ -144,6 +144,9 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         var convergedFramesByWindowID: [WindowID: ConvergencePair] = [:]
         /// Per-Stage multi-macOS-Space membership map (`stageID -> displayKey -> ordered CGSSpaceIDs`) (P3-3).
         var spacesByStageDisplay: [StageID: [String: [CGSSpaceID]]] = [:]
+        var transitionObservers: [UUID: @Sendable (Bool) -> Void] = [:]
+        var cooldownTimer: DispatchSourceTimer?
+        var cooldownGeneration: UInt64 = 0
     }
 
     public let spaceBridge: WindowSpaceBridge
@@ -152,6 +155,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     private let observer: (any NativeSpaceObserving)?
     private let now: @Sendable () -> Date
     private let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let cooldownQueue = DispatchQueue(label: "com.openstage.skylight.space-cooldown", qos: .utility)
 
     public init(
         spaceBridge: WindowSpaceBridge,
@@ -167,6 +171,21 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         self.now = now
     }
 
+    deinit {
+        cancelCooldownTimer()
+    }
+
+    @discardableResult
+    public func addTransitionStateObserver(_ observer: @escaping @Sendable (Bool) -> Void) -> UUID {
+        let token = UUID()
+        stateLock.withLock { $0.transitionObservers[token] = observer }
+        return token
+    }
+
+    public func removeTransitionStateObserver(_ token: UUID) {
+        stateLock.withLock { _ = $0.transitionObservers.removeValue(forKey: token) }
+    }
+
     public func startObserving() {
         observer?.startObserving { [weak self] in
             self?.handleActiveSpaceDidChange()
@@ -175,27 +194,133 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
 
     public func stopObserving() {
         observer?.stopObserving()
+        cancelCooldownTimer()
     }
 
     public func beginNativeSpaceTransition() {
-        stateLock.withLock { state in
+        let observers = stateLock.withLock { state -> [@Sendable (Bool) -> Void] in
             state.explicitTransitionDepth += 1
             state.lastSpaceChangeAt = now()
+            state.cooldownGeneration &+= 1
+            state.cooldownTimer?.cancel()
+            state.cooldownTimer = nil
+            return Array(state.transitionObservers.values)
+        }
+        for cb in observers {
+            cb(true)
         }
     }
 
     public func endNativeSpaceTransition() {
-        stateLock.withLock { state in
+        let (observers, isNowActive, shouldScheduleCooldown) = stateLock.withLock {
+            state -> ([@Sendable (Bool) -> Void], Bool, Bool) in
             if state.explicitTransitionDepth > 0 {
                 state.explicitTransitionDepth -= 1
             }
-            state.lastSpaceChangeAt = now()
+            let current = now()
+            state.lastSpaceChangeAt = current
+            let activeNow = state.explicitTransitionDepth > 0 || transitionCooldownSeconds > 0
+            return (Array(state.transitionObservers.values), activeNow, state.explicitTransitionDepth == 0)
+        }
+        if shouldScheduleCooldown {
+            if transitionCooldownSeconds > 0 {
+                scheduleCooldownExpiryTimer()
+            } else {
+                for cb in observers {
+                    cb(false)
+                }
+            }
+        } else if !isNowActive {
+            for cb in observers {
+                cb(false)
+            }
         }
     }
 
     public func handleActiveSpaceDidChange() {
-        stateLock.withLock { state in
+        let displays = spaceBridge.managedDisplaySpaces()
+        if !displays.isEmpty {
+            let liveSpaceIDs = Set(displays.flatMap { $0.spaces.map(\.spaceID) })
+            if !liveSpaceIDs.isEmpty {
+                pruneDestroyedSpaces(keeping: liveSpaceIDs)
+            }
+        }
+        let (observers, shouldScheduleCooldown) = stateLock.withLock {
+            state -> ([@Sendable (Bool) -> Void], Bool) in
             state.lastSpaceChangeAt = now()
+            return (Array(state.transitionObservers.values), state.explicitTransitionDepth == 0)
+        }
+        if transitionCooldownSeconds > 0 {
+            for cb in observers {
+                cb(true)
+            }
+            if shouldScheduleCooldown {
+                scheduleCooldownExpiryTimer()
+            }
+        } else if shouldScheduleCooldown {
+            for cb in observers {
+                cb(false)
+            }
+        }
+    }
+
+    /// Manually notifies transition observers when a virtual test clock advances past `transitionCooldownSeconds`.
+    public func evaluateTransitionCooldownNow() {
+        guard !isSpaceTransitionActive else { return }
+        let observers = stateLock.withLock { state -> [@Sendable (Bool) -> Void] in
+            state.cooldownTimer?.cancel()
+            state.cooldownTimer = nil
+            return Array(state.transitionObservers.values)
+        }
+        for cb in observers {
+            cb(false)
+        }
+    }
+
+    private func cancelCooldownTimer() {
+        stateLock.withLock { state in
+            state.cooldownGeneration &+= 1
+            state.cooldownTimer?.cancel()
+            state.cooldownTimer = nil
+        }
+    }
+
+    private func scheduleCooldownExpiryTimer() {
+        guard transitionCooldownSeconds > 0 else { return }
+        let generation = stateLock.withLock { state -> UInt64 in
+            state.cooldownGeneration &+= 1
+            state.cooldownTimer?.cancel()
+            state.cooldownTimer = nil
+            return state.cooldownGeneration
+        }
+        let timer = DispatchSource.makeTimerSource(queue: cooldownQueue)
+        // Schedule slightly past transitionCooldownSeconds so `isSpaceTransitionActive` is guaranteed false.
+        timer.schedule(
+            deadline: .now() + transitionCooldownSeconds + 0.015,
+            repeating: .never,
+            leeway: .milliseconds(10)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let observers = self.stateLock.withLock { state -> [@Sendable (Bool) -> Void]? in
+                guard state.cooldownGeneration == generation else { return nil }
+                state.cooldownTimer?.cancel()
+                state.cooldownTimer = nil
+                guard state.explicitTransitionDepth == 0 else { return nil }
+                return Array(state.transitionObservers.values)
+            }
+            guard let observers, !self.isSpaceTransitionActive else { return }
+            for cb in observers {
+                cb(false)
+            }
+        }
+        stateLock.withLock { state in
+            if state.cooldownGeneration == generation {
+                state.cooldownTimer = timer
+                timer.resume()
+            } else {
+                timer.cancel()
+            }
         }
     }
 
@@ -419,6 +544,46 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     public func clearSpaces(forStage stageID: StageID) {
         stateLock.withLock { state in
             _ = state.spacesByStageDisplay.removeValue(forKey: stageID)
+        }
+    }
+
+    /// Removes forgotten display keys from `spacesByStageDisplay` and prunes empty stage buckets.
+    public func pruneDisplays(keys: Set<String>) {
+        guard !keys.isEmpty else { return }
+        stateLock.withLock { state in
+            for stageID in Array(state.spacesByStageDisplay.keys) {
+                guard var perDisplay = state.spacesByStageDisplay[stageID] else { continue }
+                for key in keys {
+                    perDisplay.removeValue(forKey: key)
+                }
+                if perDisplay.isEmpty {
+                    state.spacesByStageDisplay.removeValue(forKey: stageID)
+                } else {
+                    state.spacesByStageDisplay[stageID] = perDisplay
+                }
+            }
+        }
+    }
+
+    /// Prunes destroyed macOS Space IDs from `spacesByStageDisplay`.
+    public func pruneDestroyedSpaces(keeping validSpaceIDs: Set<CGSSpaceID>) {
+        stateLock.withLock { state in
+            for stageID in Array(state.spacesByStageDisplay.keys) {
+                guard var perDisplay = state.spacesByStageDisplay[stageID] else { continue }
+                for displayKey in Array(perDisplay.keys) {
+                    let filtered = (perDisplay[displayKey] ?? []).filter { validSpaceIDs.contains($0) }
+                    if filtered.isEmpty {
+                        perDisplay.removeValue(forKey: displayKey)
+                    } else {
+                        perDisplay[displayKey] = filtered
+                    }
+                }
+                if perDisplay.isEmpty {
+                    state.spacesByStageDisplay.removeValue(forKey: stageID)
+                } else {
+                    state.spacesByStageDisplay[stageID] = perDisplay
+                }
+            }
         }
     }
 

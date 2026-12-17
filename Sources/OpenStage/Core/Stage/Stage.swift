@@ -329,6 +329,18 @@ public protocol NativeSpaceCoordinating: Sendable {
     func isDisplayInNativeFullScreen(displayIdentifier: String) -> Bool
     func shouldPauseRelayout(forDisplayIdentifier displayIdentifier: String?) -> Bool
     func isWindowEligibleForStageStash(_ window: WindowIdentityRecord) -> Bool
+    @discardableResult
+    func addTransitionStateObserver(_ observer: @escaping @Sendable (Bool) -> Void) -> UUID
+    func removeTransitionStateObserver(_ token: UUID)
+}
+
+public extension NativeSpaceCoordinating {
+    @discardableResult
+    func addTransitionStateObserver(_ observer: @escaping @Sendable (Bool) -> Void) -> UUID {
+        UUID()
+    }
+
+    func removeTransitionStateObserver(_ token: UUID) {}
 }
 
 extension NativeSpaceCoordinator: NativeSpaceCoordinating {}

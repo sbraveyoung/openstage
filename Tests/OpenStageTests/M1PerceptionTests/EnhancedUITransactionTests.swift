@@ -194,6 +194,11 @@ struct EnhancedUITransactionTests {
             }
         }
 
+        // Wait until task2 has acquired its PID lease (which intentionally runs BEFORE
+        // compositor freeze per 03-P0-1) and is queued behind task1's in-flight disableUpdates().
+        for _ in 0..<200 where coordinator.activeLeaseDepth(for: 20) == 0 {
+            try await Task.sleep(for: .milliseconds(1))
+        }
         for _ in 0..<20 {
             await Task.yield()
         }

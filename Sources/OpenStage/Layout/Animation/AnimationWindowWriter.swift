@@ -1,3 +1,4 @@
+import OpenStagePersistence
 import OpenStageSystem
 import Foundation
 
@@ -39,6 +40,8 @@ public actor AnimationWindowWriter {
     private var retiringTaskToken: UUID?
     private var statsValue = AnimationWriterStats()
     private var batchWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeSessionLeasedPIDs: Set<pid_t> = []
+    private var activeSessionWindowIDs: Set<WindowID> = []
 
     public init(
         mailbox: AnimationWriteMailbox,
@@ -102,9 +105,19 @@ public actor AnimationWindowWriter {
             retiringTask = nil
             retiringTaskToken = nil
         }
+        await releaseSessionLeases()
         if consumerTask == nil {
             resumeAllWaiters()
         }
+    }
+
+    /// Releases any session-level `AXEnhancedUserInterface` leases held across active animation frames.
+    public func releaseSessionLeases() async {
+        activeSessionWindowIDs.removeAll()
+        guard !activeSessionLeasedPIDs.isEmpty else { return }
+        let pidsToRelease = activeSessionLeasedPIDs
+        activeSessionLeasedPIDs.removeAll()
+        await windowApplier.releaseAnimationSessionLeases(for: pidsToRelease)
     }
 
     /// Suspends until at least one additional batch has been processed (or dropped while paused).
@@ -132,20 +145,49 @@ public actor AnimationWindowWriter {
             }
 
             if exposureProvider?.isExposureActive == true || nativeSpaceCoordinator?.isRelayoutPaused == true {
+                await releaseSessionLeases()
                 statsValue.batchesDroppedForPause &+= 1
                 resumeAllWaiters()
                 continue
             }
 
             if batch.mutations.isEmpty {
+                if batch.isFinalBatch {
+                    await releaseSessionLeases()
+                }
                 statsValue.batchesProcessed &+= 1
                 statsValue.lastAppliedGeneration = batch.generation
                 resumeAllWaiters()
                 continue
             }
 
+            // Hold session-level AXEnhancedUserInterface leases across consecutive spring frames so
+            // 60-120Hz intermediate frames never toggle AXEnhancedUserInterface or freeze the compositor.
+            let shouldHoldSession = !batch.isFinalBatch && batch.mutations.contains(where: \.animated)
+            if shouldHoldSession {
+                let candidateMutations = batch.mutations.filter { mutation in
+                    if let pid = mutation.pid {
+                        return !activeSessionLeasedPIDs.contains(pid)
+                    }
+                    return !activeSessionWindowIDs.contains(mutation.windowID)
+                }
+                if !candidateMutations.isEmpty {
+                    let newlyAcquired = await windowApplier.acquireAnimationSessionLeases(
+                        for: candidateMutations,
+                        excludingPIDs: activeSessionLeasedPIDs
+                    )
+                    activeSessionLeasedPIDs.formUnion(newlyAcquired)
+                    for mutation in candidateMutations {
+                        activeSessionWindowIDs.insert(mutation.windowID)
+                    }
+                }
+            }
+
             do {
-                let results = try await windowApplier.applyBatchFrames(batch.mutations)
+                let results = try await windowApplier.applyBatchFrames(
+                    batch.mutations,
+                    freezeCompositor: false
+                )
                 statsValue.batchesProcessed &+= 1
                 statsValue.framesApplied &+= UInt64(results.filter(\.succeeded).count)
                 statsValue.lastAppliedGeneration = batch.generation
@@ -153,8 +195,13 @@ public actor AnimationWindowWriter {
                 statsValue.writeErrors &+= 1
                 OpenStageLog.layout.debug("AnimationWindowWriter batch \(batch.generation) error: \(error.localizedDescription)")
             }
+
+            if batch.isFinalBatch {
+                await releaseSessionLeases()
+            }
             resumeAllWaiters()
         }
+        await releaseSessionLeases()
         clearConsumerIfMatching(token: token)
         resumeAllWaiters()
     }

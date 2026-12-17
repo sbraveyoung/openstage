@@ -228,12 +228,23 @@ public struct StashedWindowRecord: Codable, Sendable, Hashable {
 
 // MARK: - 1. StageStoreJournalRecord (`stage-store.journal.json`)
 
+public struct FullscreenDetachedOriginRecord: Codable, Sendable, Equatable {
+    public var stageIDs: [StageID]
+    public var showInAllStages: Bool
+
+    public init(stageIDs: [StageID], showInAllStages: Bool = false) {
+        self.stageIDs = stageIDs
+        self.showInAllStages = showInAllStages
+    }
+}
+
 public struct StageStoreSnapshot: Codable, Sendable, Equatable {
     public var activeStageID: StageID?
     public var previousStageID: StageID?
     public var stages: [StageSnapshotRecord]
     public var displayModeOverrides: [String: DefaultWindowMode]
     public var showInAllStagesWindowIDs: [WindowID]
+    public var fullscreenDetachedOriginsByWindowID: [String: FullscreenDetachedOriginRecord]
 
     private enum CodingKeys: String, CodingKey {
         case activeStageID
@@ -241,6 +252,7 @@ public struct StageStoreSnapshot: Codable, Sendable, Equatable {
         case stages
         case displayModeOverrides
         case showInAllStagesWindowIDs
+        case fullscreenDetachedOriginsByWindowID
     }
 
     public init(from decoder: Decoder) throws {
@@ -250,6 +262,10 @@ public struct StageStoreSnapshot: Codable, Sendable, Equatable {
         self.stages = try c.decodeIfPresent([StageSnapshotRecord].self, forKey: .stages) ?? []
         self.displayModeOverrides = try c.decodeIfPresent([String: DefaultWindowMode].self, forKey: .displayModeOverrides) ?? [:]
         self.showInAllStagesWindowIDs = try c.decodeIfPresent([WindowID].self, forKey: .showInAllStagesWindowIDs) ?? []
+        self.fullscreenDetachedOriginsByWindowID = try c.decodeIfPresent(
+            [String: FullscreenDetachedOriginRecord].self,
+            forKey: .fullscreenDetachedOriginsByWindowID
+        ) ?? [:]
     }
 
     public init(
@@ -257,13 +273,15 @@ public struct StageStoreSnapshot: Codable, Sendable, Equatable {
         previousStageID: StageID? = nil,
         stages: [StageSnapshotRecord] = [],
         displayModeOverrides: [String: DefaultWindowMode] = [:],
-        showInAllStagesWindowIDs: [WindowID] = []
+        showInAllStagesWindowIDs: [WindowID] = [],
+        fullscreenDetachedOriginsByWindowID: [String: FullscreenDetachedOriginRecord] = [:]
     ) {
         self.activeStageID = activeStageID
         self.previousStageID = previousStageID
         self.stages = stages
         self.displayModeOverrides = displayModeOverrides
         self.showInAllStagesWindowIDs = showInAllStagesWindowIDs
+        self.fullscreenDetachedOriginsByWindowID = fullscreenDetachedOriginsByWindowID
     }
 }
 
@@ -282,6 +300,7 @@ public enum StageJournalOperation: Codable, Sendable, Equatable {
     case updateWindowFrameInStage(windowID: WindowID, stageID: StageID, frame: PersistedRect, displayKey: String?)
     case updateFocusAndZOrder(stageID: StageID, focusedWindowID: WindowID?, zOrderWindowIDs: [WindowID])
     case setDisplayModeOverride(displayKey: String, mode: DefaultWindowMode?)
+    case setFullscreenDetachedOrigin(windowID: WindowID, origin: FullscreenDetachedOriginRecord?)
 }
 
 public struct StageJournalEntry: Codable, Sendable, Equatable {

@@ -98,6 +98,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
         miniaturizer as? any WindowVisibilityContextUpdating
     }
     private let now: @Sendable () -> Date
+    private let isPIDAlive: @Sendable (pid_t) -> Bool
     private let stateLock: OSAllocatedUnfairLock<State>
 
     public init(
@@ -106,7 +107,11 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
         watchdog: WindowStashWatchdog? = nil,
         miniaturizer: (any WindowMiniaturizing)? = nil,
         frameParker: (any WindowFrameParking)? = nil,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        isPIDAlive: @escaping @Sendable (pid_t) -> Bool = { pid in
+            guard pid > 0 else { return false }
+            return kill(pid, 0) == 0 || errno == EPERM
+        }
     ) {
         self.spaceBridge = spaceBridge
         self.journal = journal
@@ -114,6 +119,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
         self.miniaturizer = miniaturizer
         self.frameParker = frameParker
         self.now = now
+        self.isPIDAlive = isPIDAlive
 
         let initialPlan = StashDegradationPolicy.plan(for: spaceBridge.capabilities)
         self.stateLock = OSAllocatedUnfairLock(
@@ -287,27 +293,102 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             var handedOffHiddenWindowIDs = Set<WindowID>()
             var handedOffHiddenPIDs = Set<pid_t>()
 
-            spaceBridge.withCompositorFrozen {
-                let displays = spaceBridge.managedDisplaySpaces()
-                for entry in targetEntries {
-                    if keepHiddenInactiveTabWindowIDs.contains(entry.windowID),
-                       entry.stashMethod == .miniaturizeHide,
-                       let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
-                       let releasedPID = liveVisibility.releaseAppHiddenWindowWithoutUnhiding(windowID: entry.windowID) {
-                        restored.append(entry.windowID)
-                        handedOffHiddenWindowIDs.insert(entry.windowID)
-                        handedOffHiddenPIDs.insert(releasedPID)
-                        continue
+            let displays = spaceBridge.managedDisplaySpaces()
+            var privateSpaceEntries: [StashedWindowRecord] = []
+            var alphaOffscreenEntries: [StashedWindowRecord] = []
+            var miniaturizeEntries: [StashedWindowRecord] = []
+
+            for entry in targetEntries {
+                if keepHiddenInactiveTabWindowIDs.contains(entry.windowID),
+                   entry.stashMethod == .miniaturizeHide,
+                   let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
+                   let releasedPID = liveVisibility.releaseAppHiddenWindowWithoutUnhiding(windowID: entry.windowID) {
+                    restored.append(entry.windowID)
+                    handedOffHiddenWindowIDs.insert(entry.windowID)
+                    handedOffHiddenPIDs.insert(releasedPID)
+                    continue
+                }
+                switch entry.stashMethod {
+                case .privateSpace:
+                    privateSpaceEntries.append(entry)
+                case .alphaOffscreenHide:
+                    alphaOffscreenEntries.append(entry)
+                case .miniaturizeHide:
+                    miniaturizeEntries.append(entry)
+                }
+            }
+
+            if !privateSpaceEntries.isEmpty {
+                spaceBridge.withCompositorFrozen {
+                    for entry in privateSpaceEntries {
+                        let targetSpace = Self.resolveTargetUserSpace(
+                            for: entry,
+                            displays: displays,
+                            fallbackTargetSpaceID: fallbackTargetSpaceID
+                        )
+                        if restoreSingleEntry(entry, targetSpaceID: targetSpace) {
+                            restored.append(entry.windowID)
+                        } else {
+                            failed.append(entry.windowID)
+                        }
                     }
-                    let targetSpace = Self.resolveTargetUserSpace(
-                        for: entry,
-                        displays: displays,
-                        fallbackTargetSpaceID: fallbackTargetSpaceID
-                    )
-                    if restoreSingleEntry(entry, targetSpaceID: targetSpace) {
-                        restored.append(entry.windowID)
-                    } else {
-                        failed.append(entry.windowID)
+                }
+            }
+
+            if !alphaOffscreenEntries.isEmpty {
+                if let liveParker = frameParker as? LiveWindowFrameParker,
+                   liveParker.isSynchronousRestoreMode,
+                   alphaOffscreenEntries.count > 1 {
+                    let batchItems: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect)] = alphaOffscreenEntries.compactMap { entry in
+                        guard let frame = entry.originalFrame, entry.pid > 0 else { return nil }
+                        return (windowID: entry.windowID, pid: entry.pid, originalFrame: frame)
+                    }
+                    let frameResults = liveParker.restoreFramesBatchSynchronously(batchItems, totalTimeout: .milliseconds(600))
+                    for entry in alphaOffscreenEntries {
+                        let safeAlpha: Float = entry.originalAlpha > 0.01 ? entry.originalAlpha : 1.0
+                        let frameOK = entry.originalFrame == nil ? true : (frameResults[entry.windowID] ?? false)
+                        let alphaOK = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+                        if frameOK && alphaOK {
+                            restored.append(entry.windowID)
+                        } else {
+                            failed.append(entry.windowID)
+                        }
+                    }
+                } else {
+                    for entry in alphaOffscreenEntries {
+                        if restoreSingleEntry(entry, targetSpaceID: nil) {
+                            restored.append(entry.windowID)
+                        } else {
+                            failed.append(entry.windowID)
+                        }
+                    }
+                }
+            }
+
+            if !miniaturizeEntries.isEmpty {
+                if let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
+                   liveVisibility.isSynchronousRestoreMode,
+                   miniaturizeEntries.count > 1 {
+                    let batchItems = miniaturizeEntries.map { (windowID: $0.windowID, fallbackOriginalFrame: $0.originalFrame) }
+                    let unminResults = liveVisibility.unminiaturizeBatchSynchronously(batchItems, totalTimeout: .milliseconds(600))
+                    for entry in miniaturizeEntries {
+                        let safeAlpha: Float = entry.originalAlpha > 0.01 ? entry.originalAlpha : 1.0
+                        if spaceBridge.capabilities.windowAlpha {
+                            _ = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+                        }
+                        if unminResults[entry.windowID] == true {
+                            restored.append(entry.windowID)
+                        } else {
+                            failed.append(entry.windowID)
+                        }
+                    }
+                } else {
+                    for entry in miniaturizeEntries {
+                        if restoreSingleEntry(entry, targetSpaceID: nil) {
+                            restored.append(entry.windowID)
+                        } else {
+                            failed.append(entry.windowID)
+                        }
                     }
                 }
             }
@@ -337,14 +418,27 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
 
     @discardableResult
     public func pruneDeadStashedWindows(notIn liveWindowIDs: Set<WindowID>) throws -> [WindowID] {
-        guard !liveWindowIDs.isEmpty else { return [] }
         let journalRecord = try journal.readJournal()
         let entries = journalRecord?.entries ?? []
-        let deadIDs = entries.map(\.windowID).filter { !liveWindowIDs.contains($0) }
+        guard !entries.isEmpty else { return [] }
+        let deadIDs: [WindowID]
+        if liveWindowIDs.isEmpty {
+            // When all tracked windows disappear (e.g. last host process crashed), verify process
+            // liveness per entry so genuinely terminated hosts are pruned and private stash spaces
+            // are destroyed, while live processes stay protected against transient empty scans.
+            deadIDs = entries.filter { !isPIDAlive($0.pid) }.map(\.windowID)
+        } else {
+            deadIDs = entries.map(\.windowID).filter { !liveWindowIDs.contains($0) }
+        }
         guard !deadIDs.isEmpty else { return [] }
 
         try journal.removeRestoredWindows(deadIDs)
         visibilityContextUpdater?.pruneTrackedWindows(deadIDs)
+        if let liveParker = frameParker as? LiveWindowFrameParker {
+            for wid in deadIDs {
+                liveParker.clearTrackedParkState(for: wid)
+            }
+        }
 
         let remaining = try journal.pendingRescueEntries()
         if remaining.isEmpty,
@@ -365,6 +459,11 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
 
         try journal.removeRestoredWindows(matchedIDs)
         visibilityContextUpdater?.pruneTrackedWindows(matchedIDs)
+        if let liveParker = frameParker as? LiveWindowFrameParker {
+            for wid in matchedIDs {
+                liveParker.clearTrackedParkState(for: wid)
+            }
+        }
 
         let remaining = try journal.pendingRescueEntries()
         if remaining.isEmpty,
@@ -431,34 +530,101 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 )
 
             case .alphaOffscreenHide:
+                // When a miniaturizer fallback is configured, .alphaOffscreenHide requires a working
+                // frameParker so we never leave an alpha=0.0 click-absorbing ghost window on screen.
+                if frameParker == nil, miniaturizer != nil {
+                    degradationReason = .parkOffscreenUnavailable
+                    currentPlan = StashDegradationPolicy.nextFallback(
+                        after: .alphaOffscreenHide,
+                        capabilities: spaceBridge.capabilities,
+                        reason: .parkOffscreenUnavailable
+                    )
+                    continue
+                }
                 var hiddenRecords: [StashedWindowRecord] = []
                 var parkedEntries: [(windowID: WindowID, originalFrame: PersistedRect)] = []
                 var alphaFailed = false
+                var parkFailed = false
+                var parkFailedHadKnownFrame = false
                 for record in records {
                     if spaceBridge.setWindowAlpha(0.0, for: record.windowID) {
                         hiddenRecords.append(record)
-                        if let frameParker,
-                           frameParker.parkOffscreen(windowID: record.windowID, originalFrame: record.originalFrame),
-                           let originalFrame = record.originalFrame {
-                            parkedEntries.append((record.windowID, originalFrame))
+                        if let frameParker {
+                            let parked: Bool
+                            if let liveParker = frameParker as? LiveWindowFrameParker, record.pid > 0 {
+                                let safeAlpha: Float = record.originalAlpha > 0.01 ? record.originalAlpha : 1.0
+                                let spaceBridgeRef = self.spaceBridge
+                                let miniaturizerRef = self.miniaturizer
+                                let journalRef = self.journal
+                                let originalFrameRef = record.originalFrame
+                                let recordCopy = record
+                                parked = liveParker.parkOffscreen(
+                                    windowID: record.windowID,
+                                    pid: record.pid,
+                                    originalFrame: record.originalFrame,
+                                    avoidAdjacentDisplaySpill: true,
+                                    onRejectedByClamp: { rejectedWID, _ in
+                                        // Clamp rolled the window back on-screen: immediately restore alpha
+                                        // and escalate to process-level hide / AX minimize so no invisible
+                                        // ghost window stays behind swallowing clicks.
+                                        _ = spaceBridgeRef.setWindowAlpha(safeAlpha, for: rejectedWID)
+                                        if let liveVisibility = miniaturizerRef as? LiveWindowVisibilityController {
+                                            _ = liveVisibility.miniaturize(
+                                                windowID: rejectedWID,
+                                                fallbackOriginalFrame: originalFrameRef
+                                            )
+                                        } else {
+                                            _ = miniaturizerRef?.miniaturize(windowID: rejectedWID)
+                                        }
+                                        var updatedRecord = recordCopy
+                                        updatedRecord.stashMethod = .miniaturizeHide
+                                        updatedRecord.stashSpaceID = nil
+                                        updatedRecord.wasMiniaturized = true
+                                        try? journalRef.recordStashedWindows(
+                                            [updatedRecord],
+                                            stashSpaceID: nil,
+                                            method: .miniaturizeHide
+                                        )
+                                    }
+                                )
+                            } else {
+                                parked = frameParker.parkOffscreen(
+                                    windowID: record.windowID,
+                                    originalFrame: record.originalFrame
+                                )
+                            }
+                            if parked {
+                                if let originalFrame = record.originalFrame {
+                                    parkedEntries.append((record.windowID, originalFrame))
+                                }
+                            } else {
+                                parkFailed = true
+                                if record.originalFrame != nil {
+                                    parkFailedHadKnownFrame = true
+                                }
+                                if miniaturizer != nil || parkFailedHadKnownFrame {
+                                    break
+                                }
+                            }
                         }
                     } else {
                         alphaFailed = true
                         break
                     }
                 }
-                if alphaFailed {
+                if alphaFailed || (parkFailed && (miniaturizer != nil || parkFailedHadKnownFrame)) {
                     for (wid, originalFrame) in parkedEntries.reversed() {
                         _ = frameParker?.restoreFrame(windowID: wid, originalFrame: originalFrame)
                     }
                     for rec in hiddenRecords {
-                        _ = spaceBridge.setWindowAlpha(rec.originalAlpha, for: rec.windowID)
+                        let safeAlpha: Float = rec.originalAlpha > 0.01 ? rec.originalAlpha : 1.0
+                        _ = spaceBridge.setWindowAlpha(safeAlpha, for: rec.windowID)
                     }
-                    degradationReason = .alphaSetFailed
+                    degradationReason = parkFailed ? .parkOffscreenUnavailable : .alphaSetFailed
                     currentPlan = StashDegradationPolicy.nextFallback(
                         after: .alphaOffscreenHide,
                         capabilities: spaceBridge.capabilities,
-                        reason: .alphaSetFailed
+                        reason: degradationReason ?? .alphaSetFailed
                     )
                     continue
                 }
@@ -544,10 +710,20 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             return moved
 
         case .alphaOffscreenHide:
-            if let originalFrame = entry.originalFrame {
-                _ = frameParker?.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
+            var frameRestored = true
+            if let originalFrame = entry.originalFrame, let frameParker {
+                if let liveParker = frameParker as? LiveWindowFrameParker, entry.pid > 0 {
+                    frameRestored = liveParker.restoreFrame(
+                        windowID: entry.windowID,
+                        pid: entry.pid,
+                        originalFrame: originalFrame
+                    )
+                } else {
+                    frameRestored = frameParker.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
+                }
             }
-            return spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+            let alphaRestored = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
+            return frameRestored && alphaRestored
 
         case .miniaturizeHide:
             let restored: Bool
@@ -568,6 +744,34 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
         displays: [ManagedDisplaySpacesSnapshot],
         fallbackTargetSpaceID: CGSSpaceID?
     ) -> CGSSpaceID? {
+        // 1. Prefer the target display's CURRENT active .user Space so windows unstashed after
+        //    switching macOS desktop Spaces appear on the visible Space rather than a background Space.
+        if let displayUUID = entry.displayUUID,
+           let matchedDisplay = displays.first(where: { $0.displayIdentifier == displayUUID }) {
+            if let current = matchedDisplay.currentSpaceID,
+               matchedDisplay.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+            // Target display is currently on a native fullscreen Space: fall back to originalSpaceID
+            // on that display if it's still a .user Space, else its first .user Space.
+            if let originalSpaceID = entry.originalSpaceID,
+               matchedDisplay.spaces.first(where: { $0.spaceID == originalSpaceID })?.type == .user {
+                return originalSpaceID
+            }
+            if let firstUser = matchedDisplay.spaces.first(where: { $0.type == .user }) {
+                return firstUser.spaceID
+            }
+        }
+
+        // 2. Display missing or unspecified: prefer primary/first display's active .user Space.
+        for display in displays {
+            if let current = display.currentSpaceID,
+               display.spaces.first(where: { $0.spaceID == current })?.type == .user {
+                return current
+            }
+        }
+
+        // 3. All displays are currently in fullscreen/non-user Spaces: fall back to originalSpaceID if .user.
         if let originalSpaceID = entry.originalSpaceID {
             for display in displays {
                 if let space = display.spaces.first(where: { $0.spaceID == originalSpaceID }),
@@ -577,22 +781,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             }
         }
 
-        if let displayUUID = entry.displayUUID,
-           let matchedDisplay = displays.first(where: { $0.displayIdentifier == displayUUID }) {
-            if let current = matchedDisplay.currentSpaceID,
-               matchedDisplay.spaces.first(where: { $0.spaceID == current })?.type == .user {
-                return current
-            }
-            if let firstUser = matchedDisplay.spaces.first(where: { $0.type == .user }) {
-                return firstUser.spaceID
-            }
-        }
-
         for display in displays {
-            if let current = display.currentSpaceID,
-               display.spaces.first(where: { $0.spaceID == current })?.type == .user {
-                return current
-            }
             if let firstUser = display.spaces.first(where: { $0.type == .user }) {
                 return firstUser.spaceID
             }

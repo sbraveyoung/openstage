@@ -1183,7 +1183,17 @@ extension AppContainer {
         return nil
     }
 
+    internal func shouldPostSyntheticEscapeForMissionControlExit() -> Bool {
+        _ = desktopExposureMonitor.evaluateNow()
+        return desktopExposureMonitor.activeState == .missionControl
+    }
+
     private func postSyntheticEscapeKeyPress() {
+        // Real-time Dock exposure verification: never inject a physical Escape key press
+        // into the frontmost app if Mission Control has already exited in the polling window.
+        guard shouldPostSyntheticEscapeForMissionControlExit() else {
+            return
+        }
         guard let source = CGEventSource(stateID: .hidSystemState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false) else {

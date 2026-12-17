@@ -56,6 +56,25 @@ extension AppContainer {
                         )
                     }
                     let isExposure = self.desktopExposureMonitor.isExposureActive
+                    if !isExposure {
+                        let monitors = self.monitorManager.connectedMonitors()
+                        let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitors)
+                        let cgPt = CGPoint(x: pt.x, y: primaryHeight - pt.y)
+                        if EventTapThread.isPointInDisplayHotCorner(cgPt, displays: monitors.map(\.frame)) {
+                            let nowUptime = ProcessInfo.processInfo.systemUptime
+                            if nowUptime - self.lastHotCornerExposurePollUptime >= 0.35 {
+                                self.lastHotCornerExposurePollUptime = nowUptime
+                                self.desktopExposureMonitor.requestOnDemandPoll()
+                                Task { @MainActor [weak self] in
+                                    for delayMs in [60, 80] {
+                                        try? await Task.sleep(for: .milliseconds(delayMs))
+                                        guard let self, !Task.isCancelled, !self.isShutDown, self.isStarted else { return }
+                                        self.desktopExposureMonitor.requestOnDemandPoll()
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let isDraggingLeft = (NSEvent.pressedMouseButtons & 1) != 0
                     let isInternalOpenStageDrag = self.dragCoordinator.isDragging
                         || self.stagesBarController.isDraggingWindow

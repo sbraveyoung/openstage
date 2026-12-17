@@ -148,7 +148,35 @@ public protocol DisplayTopologyProviding: Sendable {
     func monitor(for fingerprint: DisplayFingerprint) -> MonitorSnapshot?
     func monitor(containingCGPoint point: CGPoint) -> MonitorSnapshot?
     func monitor(containingCGRect rect: CGRect) -> MonitorSnapshot?
+    func monitorStrictlyIntersecting(_ rect: CGRect) -> MonitorSnapshot?
     func safeArea(for displayID: CGDirectDisplayID) -> CGRect?
     func subscribeTopologyChanges() -> AsyncStream<DisplayTopologyChange>
     var topologyPublisher: AnyPublisher<DisplayTopologyChange, Never> { get }
+}
+
+public extension DisplayTopologyProviding {
+    func monitorStrictlyIntersecting(_ rect: CGRect) -> MonitorSnapshot? {
+        let monitors = connectedMonitors()
+        let active = monitors.filter { !$0.isMirrored }
+        let pool = active.isEmpty ? monitors : active
+        guard !pool.isEmpty else { return nil }
+
+        var bestMonitor: MonitorSnapshot?
+        var bestArea: CGFloat = 0
+        for monitor in pool {
+            let intersection = monitor.frame.intersection(rect)
+            if !intersection.isNull && !intersection.isEmpty {
+                let area = intersection.width * intersection.height
+                if area > bestArea {
+                    bestArea = area
+                    bestMonitor = monitor
+                }
+            }
+        }
+        if let bestMonitor {
+            return bestMonitor
+        }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        return pool.first(where: { $0.frame.contains(center) })
+    }
 }

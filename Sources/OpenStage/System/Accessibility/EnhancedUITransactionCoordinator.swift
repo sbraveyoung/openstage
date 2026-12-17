@@ -43,6 +43,14 @@ public protocol EnhancedUILeasing: Sendable {
         freezeCompositor: Bool,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T
+
+    func acquireSessionLease(for pids: Set<pid_t>) async -> Set<pid_t>
+    func releaseSessionLease(for pids: Set<pid_t>) async
+}
+
+public extension EnhancedUILeasing {
+    func acquireSessionLease(for pids: Set<pid_t>) async -> Set<pid_t> { [] }
+    func releaseSessionLease(for pids: Set<pid_t>) async {}
 }
 
 /// Coordinates ref-counted, PID-scoped `AXEnhancedUserInterface` leases and optional
@@ -86,31 +94,26 @@ public final class EnhancedUITransactionCoordinator: EnhancedUILeasing, @uncheck
     ) async throws -> T {
         try Task.checkCancellation()
 
+        // Acquire PID AXEnhancedUserInterface lease BEFORE freezing the global WindowServer
+        // compositor so cross-process AX IPC never runs inside a CGSDisableUpdate window.
+        try await acquirePIDLease(pid: pid)
+
         if freezeCompositor {
             await acquireCompositorFreeze()
         }
 
         do {
-            try await acquirePIDLease(pid: pid)
-        } catch {
-            if freezeCompositor {
-                await releaseCompositorFreeze()
-            }
-            throw error
-        }
-
-        do {
             let result = try await operation()
-            await releasePIDLease(pid: pid)
             if freezeCompositor {
                 await releaseCompositorFreeze()
             }
+            await releasePIDLease(pid: pid)
             return result
         } catch {
-            await releasePIDLease(pid: pid)
             if freezeCompositor {
                 await releaseCompositorFreeze()
             }
+            await releasePIDLease(pid: pid)
             throw error
         }
     }
@@ -123,10 +126,6 @@ public final class EnhancedUITransactionCoordinator: EnhancedUILeasing, @uncheck
         try Task.checkCancellation()
 
         let orderedPIDs = pids.sorted()
-        if freezeCompositor {
-            await acquireCompositorFreeze()
-        }
-
         var acquiredPIDs: [pid_t] = []
         do {
             for pid in orderedPIDs {
@@ -137,29 +136,51 @@ public final class EnhancedUITransactionCoordinator: EnhancedUILeasing, @uncheck
             for pid in acquiredPIDs.reversed() {
                 await releasePIDLease(pid: pid)
             }
-            if freezeCompositor {
-                await releaseCompositorFreeze()
-            }
             throw error
+        }
+
+        // Only freeze compositor after all per-PID AXEnhancedUserInterface leases are held,
+        // and always thaw compositor before releasing PID leases.
+        if freezeCompositor {
+            await acquireCompositorFreeze()
         }
 
         do {
             let result = try await operation()
-            for pid in acquiredPIDs.reversed() {
-                await releasePIDLease(pid: pid)
-            }
             if freezeCompositor {
                 await releaseCompositorFreeze()
+            }
+            for pid in acquiredPIDs.reversed() {
+                await releasePIDLease(pid: pid)
             }
             return result
         } catch {
-            for pid in acquiredPIDs.reversed() {
-                await releasePIDLease(pid: pid)
-            }
             if freezeCompositor {
                 await releaseCompositorFreeze()
             }
+            for pid in acquiredPIDs.reversed() {
+                await releasePIDLease(pid: pid)
+            }
             throw error
+        }
+    }
+
+    public func acquireSessionLease(for pids: Set<pid_t>) async -> Set<pid_t> {
+        guard !pids.isEmpty else { return [] }
+        var acquired = Set<pid_t>()
+        for pid in pids.sorted() {
+            guard !Task.isCancelled else { break }
+            if (try? await acquirePIDLease(pid: pid)) != nil {
+                acquired.insert(pid)
+            }
+        }
+        return acquired
+    }
+
+    public func releaseSessionLease(for pids: Set<pid_t>) async {
+        guard !pids.isEmpty else { return }
+        for pid in pids.sorted().reversed() {
+            await releasePIDLease(pid: pid)
         }
     }
 

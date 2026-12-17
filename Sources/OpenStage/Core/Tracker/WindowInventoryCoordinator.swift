@@ -292,6 +292,7 @@ public actor WindowInventoryCoordinator {
     private var dirtyPIDs: Set<pid_t> = []
     private var pendingCloses: [WindowID: TrackedWindow] = [:]
     private var recentlyUnhiddenUptimeByPID: [pid_t: TimeInterval] = [:]
+    private var lastTitleNotificationUptimeByWindowID: [WindowID: TimeInterval] = [:]
     private let postUnhideCloseGraceSeconds: TimeInterval = 2.5
     private var coalesceTask: Task<Void, Never>?
     private var closeConfirmationTask: Task<Void, Never>?
@@ -391,14 +392,22 @@ public actor WindowInventoryCoordinator {
         for window in terminatedWindows {
             pendingCloses.removeValue(forKey: window.windowID)
             windowsByID.removeValue(forKey: window.windowID)
+            lastTitleNotificationUptimeByWindowID.removeValue(forKey: window.windowID)
             OpenStageLog.accessibility.info(
                 "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=refreshAllNotRegularOrExited."
             )
             emit(.windowClosed(window))
         }
 
+        let cgMetadataByPID: [pid_t: [UInt32: LiveAXClient.CGWindowMeta]]? =
+            (axClient is LiveAXClient) ? LiveAXClient.captureCGWindowMetadataByPID() : nil
+
         for app in apps {
-            await refreshPIDInternal(app: app, enforceBudget: false)
+            await refreshPIDInternal(
+                app: app,
+                enforceBudget: false,
+                precomputedCGMetadata: cgMetadataByPID?[app.pid]
+            )
         }
 
         recomputeFocusedWindow()
@@ -414,6 +423,7 @@ public actor WindowInventoryCoordinator {
             for window in stale {
                 pendingCloses.removeValue(forKey: window.windowID)
                 windowsByID.removeValue(forKey: window.windowID)
+                lastTitleNotificationUptimeByWindowID.removeValue(forKey: window.windowID)
                 OpenStageLog.accessibility.info(
                     "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=refreshPIDNotRegularOrExited."
                 )
@@ -484,6 +494,9 @@ public actor WindowInventoryCoordinator {
             scheduleCoalesceFlush(delay: coalesceInterval)
 
         case .titleChanged:
+            if let windowID = event.windowID {
+                lastTitleNotificationUptimeByWindowID[windowID] = ProcessInfo.processInfo.systemUptime
+            }
             dirtyPIDs.insert(event.pid)
             scheduleCoalesceFlush(delay: min(coalesceInterval, .milliseconds(40)))
 
@@ -511,6 +524,7 @@ public actor WindowInventoryCoordinator {
                 for window in stale {
                     pendingCloses.removeValue(forKey: window.windowID)
                     windowsByID.removeValue(forKey: window.windowID)
+                    lastTitleNotificationUptimeByWindowID.removeValue(forKey: window.windowID)
                     OpenStageLog.accessibility.info(
                         "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=flushNotRegularOrExited."
                     )
@@ -553,6 +567,7 @@ public actor WindowInventoryCoordinator {
         closeConfirmationTask = nil
         dirtyPIDs.removeAll()
         pendingCloses.removeAll()
+        lastTitleNotificationUptimeByWindowID.removeAll()
     }
 
     private func scheduleCoalesceFlush(delay: Duration) {
@@ -586,6 +601,7 @@ public actor WindowInventoryCoordinator {
         if appProvider.application(for: window.pid) == nil {
             pendingCloses.removeValue(forKey: window.windowID)
             windowsByID.removeValue(forKey: window.windowID)
+            lastTitleNotificationUptimeByWindowID.removeValue(forKey: window.windowID)
             recomputeFocusedWindow()
             OpenStageLog.accessibility.info(
                 "Emitting windowClosed for wid=\(window.windowID.rawValue) pid=\(window.pid) bundle=\(window.bundleIdentifier ?? "") reason=scheduleProcessMissing."
@@ -638,6 +654,7 @@ public actor WindowInventoryCoordinator {
             guard let app = appProvider.application(for: candidate.pid),
                   app.isRegularActivationPolicy else {
                 windowsByID.removeValue(forKey: windowID)
+                lastTitleNotificationUptimeByWindowID.removeValue(forKey: windowID)
                 OpenStageLog.accessibility.info(
                     "Emitting windowClosed for wid=\(windowID.rawValue) pid=\(candidate.pid) bundle=\(candidate.bundleIdentifier ?? "") reason=confirmNotRegularOrExited."
                 )
@@ -708,6 +725,7 @@ public actor WindowInventoryCoordinator {
             }
 
             windowsByID.removeValue(forKey: windowID)
+            lastTitleNotificationUptimeByWindowID.removeValue(forKey: windowID)
             OpenStageLog.accessibility.info(
                 "Emitting windowClosed for wid=\(windowID.rawValue) pid=\(candidate.pid) bundle=\(candidate.bundleIdentifier ?? "") reason=confirmedAbsentAXAndWindowServer."
             )
@@ -721,7 +739,65 @@ public actor WindowInventoryCoordinator {
         }
     }
 
-    private func refreshPIDInternal(app: RunningApplicationDescriptor, enforceBudget: Bool) async {
+    /// Lightweight focused-tab title fallback: performs a single-attribute `kAXTitleAttribute`
+    /// read ONLY if `staleThresholdSeconds` have elapsed since the last AX title notification,
+    /// avoiding periodic full-PID window re-enumeration.
+    public func refreshFocusedWindowTitleIfStale(
+        windowID: WindowID,
+        pid: pid_t,
+        staleThresholdSeconds: TimeInterval = 3.0
+    ) async -> TrackedWindow? {
+        guard let existing = windowsByID[windowID], existing.pid == pid else {
+            return nil
+        }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if let lastNotice = lastTitleNotificationUptimeByWindowID[windowID],
+           nowUptime - lastNotice < staleThresholdSeconds {
+            return nil
+        }
+        if case .exhausted = readBudget.tryConsume(pid: pid) {
+            return nil
+        }
+        let client = self.axClient
+        guard let latestTitle = try? await scheduler.schedule(for: pid, operation: {
+            try client.readWindowTitle(pid: pid, windowID: windowID)
+        }) else {
+            return nil
+        }
+        lastTitleNotificationUptimeByWindowID[windowID] = nowUptime
+        let normalizedTitle = latestTitle
+        guard normalizedTitle != existing.title else {
+            return nil
+        }
+        let updated = TrackedWindow(
+            windowID: existing.windowID,
+            pid: existing.pid,
+            bundleIdentifier: existing.bundleIdentifier,
+            appName: existing.appName,
+            title: normalizedTitle,
+            frame: existing.frame,
+            displayStableKey: existing.displayStableKey,
+            displayID: existing.displayID,
+            isMinimized: existing.isMinimized,
+            isFocused: existing.isFocused,
+            isMain: existing.isMain,
+            isFullscreen: existing.isFullscreen,
+            isHiddenByApp: existing.isHiddenByApp,
+            fingerprint: existing.fingerprint,
+            lastSeenAt: now(),
+            documentURL: existing.documentURL,
+            processLaunchDate: existing.processLaunchDate
+        )
+        windowsByID[windowID] = updated
+        emit(.windowUpdated(updated))
+        return updated
+    }
+
+    private func refreshPIDInternal(
+        app: RunningApplicationDescriptor,
+        enforceBudget: Bool,
+        precomputedCGMetadata: [UInt32: LiveAXClient.CGWindowMeta]? = nil
+    ) async {
         guard app.isRegularActivationPolicy else { return }
         if enforceBudget {
             if case .exhausted = readBudget.tryConsume(pid: app.pid) {
@@ -734,7 +810,10 @@ public actor WindowInventoryCoordinator {
         let snapshots: [AXWindowSnapshot]
         do {
             snapshots = try await scheduler.schedule(for: app.pid) {
-                try client.enumerateWindows(pid: app.pid)
+                if let liveAX = client as? LiveAXClient {
+                    return try liveAX.enumerateWindows(pid: app.pid, precomputedCGMetadata: precomputedCGMetadata)
+                }
+                return try client.enumerateWindows(pid: app.pid)
             }
         } catch {
             OpenStageLog.accessibility.debug(
