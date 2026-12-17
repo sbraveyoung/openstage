@@ -74,6 +74,35 @@ public struct BentoBoxSettingsPanel: View {
                 $0.isBuiltIn && !TabbedLayoutPresetStore.matchesCanonicalBuiltInGeometry($0)
             }
             Section(L10n.string("settings.bento_box.presets_section", language: language)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent(L10n.string("settings.bento_box.apply_target_mode", language: language)) {
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { viewModel.presetApplyTargetMode },
+                                set: { viewModel.setPresetApplyTargetMode($0) }
+                            )
+                        ) {
+                            Text(L10n.string("settings.bento_box.target_mode.follow_stage", language: language))
+                                .tag(PresetApplyTargetMode.followStage)
+                            Text(L10n.string("settings.bento_box.target_mode.native", language: language))
+                                .tag(PresetApplyTargetMode.native)
+                            Text(L10n.string("settings.bento_box.target_mode.bento_box", language: language))
+                                .tag(PresetApplyTargetMode.bentoBox)
+                            Text(L10n.string("settings.bento_box.target_mode.tabstack", language: language))
+                                .tag(PresetApplyTargetMode.tabbedLayout)
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(maxWidth: 260, alignment: .trailing)
+                    }
+
+                    Text(L10n.string("settings.bento_box.apply_target_mode_hint", language: language))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack {
                     TextField(
                         L10n.string("settings.bento_box.new_preset_placeholder", language: language),
@@ -161,55 +190,100 @@ public struct BentoBoxSettingsPanel: View {
                                 .foregroundStyle(.secondary)
                             }
 
-                            HStack(spacing: 10) {
-                                Toggle(
-                                    L10n.string("settings.bento_box.lock_structure", language: language),
-                                    isOn: Binding(
-                                        get: { preset.isLockedStructure },
-                                        set: { viewModel.setBentoPresetLocked($0, presetID: preset.id) }
+                            LabeledContent(L10n.string("settings.bento_box.preset_preferred_mode", language: language)) {
+                                Picker(
+                                    "",
+                                    selection: Binding<DefaultWindowMode?>(
+                                        get: { preset.preferredMode },
+                                        set: { newMode in
+                                            try? viewModel.setBentoPresetPreferredMode(newMode, presetID: preset.id)
+                                        }
                                     )
-                                )
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
+                                ) {
+                                    Text(L10n.string("settings.bento_box.preset_preferred_mode.follow_global", language: language))
+                                        .tag(Optional<DefaultWindowMode>.none)
+                                    Text(L10n.string("settings.bento_box.target_mode.native", language: language))
+                                        .tag(Optional<DefaultWindowMode>.some(.native))
+                                    Text(L10n.string("settings.bento_box.target_mode.bento_box", language: language))
+                                        .tag(Optional<DefaultWindowMode>.some(.bentoBox))
+                                    Text(L10n.string("settings.bento_box.target_mode.tabstack", language: language))
+                                        .tag(Optional<DefaultWindowMode>.some(.tabbedLayout))
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .frame(maxWidth: 240, alignment: .trailing)
+                            }
 
-                                Spacer(minLength: 4)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    Toggle(
+                                        L10n.string("settings.bento_box.lock_structure", language: language),
+                                        isOn: Binding(
+                                            get: { preset.isLockedStructure },
+                                            set: { viewModel.setBentoPresetLocked($0, presetID: preset.id) }
+                                        )
+                                    )
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
 
-                                if needsBuiltInReset {
-                                    Button(L10n.string("settings.bento_box.reset_built_in", language: language)) {
-                                        viewModel.resetBuiltInBentoPreset(id: preset.id)
-                                        if activePreset?.id == preset.id,
-                                           let refreshed = viewModel.tabbedPresetStore.preset(id: preset.id) {
-                                            selectPreset(refreshed)
+                                    Spacer(minLength: 4)
+
+                                    if needsBuiltInReset {
+                                        Button(L10n.string("settings.bento_box.reset_built_in", language: language)) {
+                                            viewModel.resetBuiltInBentoPreset(id: preset.id)
+                                            if activePreset?.id == preset.id,
+                                               let refreshed = viewModel.tabbedPresetStore.preset(id: preset.id) {
+                                                selectPreset(refreshed)
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                    }
+
+                                    Button(L10n.string("settings.bento_box.duplicate_custom", language: language)) {
+                                        if let copy = viewModel.duplicateBentoPreset(id: preset.id) {
+                                            selectPreset(copy)
                                         }
                                     }
                                     .controlSize(.small)
-                                }
 
-                                Button(L10n.string("settings.bento_box.duplicate_custom", language: language)) {
-                                    if let copy = viewModel.duplicateBentoPreset(id: preset.id) {
-                                        selectPreset(copy)
-                                    }
-                                }
-                                .controlSize(.small)
-
-                                Button(L10n.string("settings.bento_box.assign_active_stage", language: language)) {
-                                    viewModel.assignBentoPresetToActiveStage(preset.id)
-                                }
-                                .controlSize(.small)
-
-                                if !preset.isBuiltIn {
-                                    Button(L10n.string("common.delete", language: language), role: .destructive) {
-                                        let wasSelected = (selectedPresetID == preset.id || activePreset?.id == preset.id)
-                                        viewModel.deleteBentoPreset(id: preset.id)
-                                        if wasSelected {
-                                            if let nextPreset = viewModel.tabbedPresetStore.allPresets().first {
-                                                selectPreset(nextPreset)
-                                            } else {
-                                                selectedPresetID = nil
-                                                selectedPaneID = nil
-                                                syncPaneDraft(to: nil, title: nil)
+                                    if !preset.isBuiltIn {
+                                        Button(L10n.string("common.delete", language: language), role: .destructive) {
+                                            let wasSelected = (selectedPresetID == preset.id || activePreset?.id == preset.id)
+                                            viewModel.deleteBentoPreset(id: preset.id)
+                                            if wasSelected {
+                                                if let nextPreset = viewModel.tabbedPresetStore.allPresets().first {
+                                                    selectPreset(nextPreset)
+                                                } else {
+                                                    selectedPresetID = nil
+                                                    selectedPaneID = nil
+                                                    syncPaneDraft(to: nil, title: nil)
+                                                }
                                             }
                                         }
+                                        .controlSize(.small)
+                                    }
+                                }
+
+                                HStack(spacing: 10) {
+                                    Spacer(minLength: 4)
+
+                                    Button(L10n.string("settings.bento_box.assign_active_stage", language: language)) {
+                                        viewModel.assignBentoPresetToActiveStage(preset.id)
+                                    }
+                                    .controlSize(.small)
+
+                                    Menu {
+                                        Button(L10n.string("settings.bento_box.apply_as_native", language: language)) {
+                                            viewModel.assignBentoPresetToActiveStage(preset.id, targetMode: .native)
+                                        }
+                                        Button(L10n.string("settings.bento_box.apply_as_tilegrid", language: language)) {
+                                            viewModel.assignBentoPresetToActiveStage(preset.id, targetMode: .bentoBox)
+                                        }
+                                        Button(L10n.string("settings.bento_box.apply_as_tabstack", language: language)) {
+                                            viewModel.assignBentoPresetToActiveStage(preset.id, targetMode: .tabbedLayout)
+                                        }
+                                    } label: {
+                                        Text(L10n.string("settings.bento_box.apply_as_menu", language: language))
                                     }
                                     .controlSize(.small)
                                 }

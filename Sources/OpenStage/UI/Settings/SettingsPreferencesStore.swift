@@ -67,6 +67,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         public var cachedUpdateETag: String? = nil
         public var lastUpdateCheckEpoch: TimeInterval? = nil
         public var cachedUpdateCandidate: ReleaseCandidate? = nil
+        public var presetApplyTargetModeRaw: String = PresetApplyTargetMode.tabbedLayout.rawValue
 
         private enum CodingKeys: String, CodingKey {
             case menuBarIndicatorStyleRaw, stagesBarPreviewStyleRaw
@@ -82,6 +83,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
             case confirmCloseStageShortcut
             case updateChannelRaw, skippedUpdateIdentifier
             case updateRemindLaterUntilEpoch, cachedUpdateETag, lastUpdateCheckEpoch, cachedUpdateCandidate
+            case presetApplyTargetModeRaw
         }
 
         private enum LegacyCodingKeys: String, CodingKey {
@@ -127,6 +129,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
             self.cachedUpdateETag = try c.decodeIfPresent(String.self, forKey: .cachedUpdateETag)
             self.lastUpdateCheckEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckEpoch)
             self.cachedUpdateCandidate = try c.decodeIfPresent(ReleaseCandidate.self, forKey: .cachedUpdateCandidate)
+            self.presetApplyTargetModeRaw = try c.decodeIfPresent(String.self, forKey: .presetApplyTargetModeRaw) ?? PresetApplyTargetMode.tabbedLayout.rawValue
         }
 
         public init() {}
@@ -492,6 +495,9 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
     public var cachedUpdateCandidate: ReleaseCandidate? {
         didSet { persist() }
     }
+    public var presetApplyTargetMode: PresetApplyTargetMode {
+        didSet { persist() }
+    }
 
     public var updateRemindLaterUntil: Date? {
         get { updateRemindLaterUntilEpoch.map(Date.init(timeIntervalSince1970:)) }
@@ -779,6 +785,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         self.cachedUpdateETag = ext.cachedUpdateETag
         self.lastUpdateCheckEpoch = ext.lastUpdateCheckEpoch
         self.cachedUpdateCandidate = ext.cachedUpdateCandidate
+        self.presetApplyTargetMode = PresetApplyTargetMode(rawValue: ext.presetApplyTargetModeRaw) ?? .tabbedLayout
 
         let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
         if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
@@ -1102,6 +1109,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         cachedUpdateETag = nil
         lastUpdateCheckEpoch = nil
         cachedUpdateCandidate = nil
+        presetApplyTargetMode = .tabbedLayout
         isApplyingBulkUpdate = false
         apply(GeneralPreferencesRecord())
     }
@@ -1145,6 +1153,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         ext.cachedUpdateETag = cachedUpdateETag
         ext.lastUpdateCheckEpoch = lastUpdateCheckEpoch
         ext.cachedUpdateCandidate = cachedUpdateCandidate
+        ext.presetApplyTargetModeRaw = presetApplyTargetMode.rawValue
         if let extData = try? JSONEncoder().encode(ext) {
             userDefaults.set(extData, forKey: Keys.extendedPreferencesData)
         }

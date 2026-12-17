@@ -1267,3 +1267,15 @@
 "updates.alert.up_to_date_title" = "OpenStage is up to date";
 "menubar.check_for_updates" = "Check for Updates…";
 "menubar.update_available_fmt" = "Update Available: %@…";
+"settings.bento_box.apply_target_mode" = "Preset Application Mode";
+"settings.bento_box.apply_target_mode_hint" = "Follow Stage keeps the active Stage in macOS Native (one-shot snap), TileGrid (tab-less BSP), or TabStack when applying presets.";
+"settings.bento_box.target_mode.follow_stage" = "Follow Active Stage";
+"settings.bento_box.target_mode.native" = "Always macOS Native (One-Shot Snap)";
+"settings.bento_box.target_mode.bento_box" = "Always TileGrid (Tab-less BSP)";
+"settings.bento_box.target_mode.tabstack" = "Always TabStack (Tabbed Containers)";
+"settings.bento_box.preset_preferred_mode" = "Target Mode Override";
+"settings.bento_box.preset_preferred_mode.follow_global" = "Use Global Setting";
+"settings.bento_box.apply_as_menu" = "Apply As…";
+"settings.bento_box.apply_as_native" = "Apply as macOS Native";
+"settings.bento_box.apply_as_tilegrid" = "Apply as TileGrid";
+"settings.bento_box.apply_as_tabstack" = "Apply as TabStack";

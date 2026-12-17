@@ -157,6 +157,7 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
     public var rootNode: BentoPresetNode
     public var canvasBounds: PersistedRect
     public var hotkey: ShortcutKeyCombo?
+    public var preferredMode: DefaultWindowMode?
 
     public init(
         id: UUID = UUID(),
@@ -165,7 +166,8 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
         isLockedStructure: Bool = false,
         rootNode: BentoPresetNode,
         canvasBounds: PersistedRect = BentoPreset.fullScreenCanvasBounds,
-        hotkey: ShortcutKeyCombo? = nil
+        hotkey: ShortcutKeyCombo? = nil,
+        preferredMode: DefaultWindowMode? = nil
     ) {
         self.id = id
         self.name = name
@@ -174,6 +176,7 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.rootNode = rootNode
         self.canvasBounds = Self.clampCanvasBounds(canvasBounds)
         self.hotkey = hotkey
+        self.preferredMode = preferredMode
     }
 
     public init(record: BentoPresetRecord) {
@@ -187,7 +190,8 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
             isLockedStructure: record.isLockedStructure,
             rootNode: BentoPresetNode(record: record.rootNode),
             canvasBounds: Self.clampCanvasBounds(record.canvasBounds ?? Self.fullScreenCanvasBounds),
-            hotkey: decodedHotkey
+            hotkey: decodedHotkey,
+            preferredMode: record.preferredMode
         )
     }
 
@@ -203,7 +207,8 @@ public struct BentoPreset: Identifiable, Codable, Sendable, Equatable, Hashable 
             isLockedStructure: isLockedStructure,
             rootNode: rootNode.record,
             canvasBounds: clamped == Self.fullScreenCanvasBounds ? nil : clamped,
-            hotkey: hotkeyRecord
+            hotkey: hotkeyRecord,
+            preferredMode: preferredMode
         )
     }
 }

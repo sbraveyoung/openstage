@@ -906,6 +906,7 @@ public final class AppContainer: URLRouteHandling {
         let bentoPresetSnapshot: BentoPreset?
         let runtimeWindowOverrides: [WindowID: WindowBehaviorOverrideMode]
         let canvasBoundsOverrides: [StageDisplayKey: PersistedRect]
+        let displayModeOverrides: [String: DefaultWindowMode]
     }
 
     struct PendingSplitResizeBaseline {

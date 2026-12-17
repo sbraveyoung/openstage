@@ -159,7 +159,8 @@ public final class SettingsBackupCoordinator {
             menuBarConfig: menuBarConfigRecord,
             aiEndpointRegionRawValue: preferencesStore.aiEndpointRegion.rawValue,
             updateChannelRawValue: preferencesStore.updateChannel.rawValue,
-            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier
+            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+            presetApplyTargetModeRawValue: preferencesStore.presetApplyTargetMode.rawValue
         )
     }
 
@@ -315,6 +316,12 @@ public final class SettingsBackupCoordinator {
             preferencesStore.updateChannel = .stableOnly
         }
         preferencesStore.skippedUpdateIdentifier = document.skippedUpdateIdentifier
+        if let rawTargetMode = document.presetApplyTargetModeRawValue,
+           let targetMode = PresetApplyTargetMode(rawValue: rawTargetMode) {
+            preferencesStore.presetApplyTargetMode = targetMode
+        } else {
+            preferencesStore.presetApplyTargetMode = .tabbedLayout
+        }
         try? launchAtLogin?.setEnabled(document.generalPreferences.launchAtLogin)
 
         // 2. Display nicknames & spacing
@@ -532,6 +539,9 @@ public final class SettingsBackupCoordinator {
         appRoutingRuleStore.syncBehaviorRules(windowBehaviorRules)
         for stageID in tabbedPresetStore.allStageAssignments().keys {
             try? tabbedPresetStore.clearAssignment(for: stageID, persist: false)
+        }
+        for preset in tabbedPresetStore.allPresets() where preset.preferredMode != nil {
+            try? tabbedPresetStore.setPreferredMode(nil, forPresetID: preset.id, persist: false)
         }
         try? tabbedPresetStore.save()
         try displaySpacingConfig.setDefaultRule(.zero)

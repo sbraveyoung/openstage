@@ -267,6 +267,7 @@ public final class SettingsCallbacks {
     public var onSwitcherPreferencesChanged: (() -> Void)?
     public var onTilingPreferencesChanged: (() -> Void)?
     public var onAssignBentoPresetRequested: ((UUID) -> Void)?
+    public var onAssignBentoPresetWithModeRequested: ((UUID, DefaultWindowMode?) -> Void)?
     public var onBentoCanvasBoundsChanged: ((UUID) -> Void)?
     public var onBentoPresetHotkeysChanged: (() -> Void)?
     public var onSavedWorkspaceHotkeysChanged: (() -> Void)?

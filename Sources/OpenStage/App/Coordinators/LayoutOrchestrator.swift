@@ -226,7 +226,8 @@ extension AppContainer {
             paneStates: stagePaneStates,
             bentoPresetSnapshot: bentoPresetSnapshot,
             runtimeWindowOverrides: windowBehaviorRules.allRuntimeWindowOverrides(),
-            canvasBoundsOverrides: stageCanvasBoundsOverrides
+            canvasBoundsOverrides: stageCanvasBoundsOverrides,
+            displayModeOverrides: windowBehaviorRules.allDisplayModeOverrides()
         )
         return (snapshot, multiState)
     }
@@ -768,6 +769,24 @@ extension AppContainer {
         return (resolved.safeArea, resolved.innerGap)
     }
 
+    func effectiveTileGridCanvasRect(
+        for sdKey: StageDisplayKey,
+        effectiveMode: DefaultWindowMode,
+        in safeArea: CGRect
+    ) -> CGRect {
+        guard effectiveMode == .bentoBox,
+              let overrideBounds = canvasBoundsOverrideByStageDisplay[sdKey] else {
+            return safeArea
+        }
+        let clamped = BentoPreset.clampCanvasBounds(overrideBounds)
+        return CGRect(
+            x: safeArea.minX + safeArea.width * CGFloat(clamped.x),
+            y: safeArea.minY + safeArea.height * CGFloat(clamped.y),
+            width: safeArea.width * CGFloat(clamped.width),
+            height: safeArea.height * CGFloat(clamped.height)
+        ).integral
+    }
+
     func syncDisplaySpacingRetile() async {
         _ = await monitorManager.notifyMetadataChanged()
         lastRetileStructureSignature = nil
@@ -960,7 +979,8 @@ extension AppContainer {
         pushUndoSnapshot(reason: "reflowAsGrid", for: targetStage)
         tileTreesByStageDisplay[sdKey] = newTree
         let (safeArea, gap) = effectiveLayoutSafeArea(for: targetMonitor)
-        let targets = tileEngine.resolveFrames(tree: newTree, in: safeArea, gap: gap)
+        let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
+        let targets = tileEngine.resolveFrames(tree: newTree, in: tileRect, gap: gap)
         await applyTargetFrames(targets)
         refreshActiveOverlaysFromStoredState()
     }
@@ -2078,7 +2098,7 @@ extension AppContainer {
         return wid
     }
 
-    private func layoutCandidateForRetile(
+    func layoutCandidateForRetile(
         for tracked: TrackedWindow,
         in stage: Stage? = nil
     ) -> WindowLayoutCandidate {
@@ -2340,6 +2360,7 @@ extension AppContainer {
                 } else {
                     orderedEligible = eligible
                 }
+                let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
                 let tree: TileTreeRoot
                 if !forceInNativeMode,
                    let existingTree = tileTreesByStageDisplay[sdKey],
@@ -2354,7 +2375,7 @@ extension AppContainer {
                     var reconciled = autoBSPPlanner.reconcile(
                         existing: existingTree,
                         eligibleWindows: reconcileEligible,
-                        safeArea: safeArea,
+                        safeArea: tileRect,
                         gap: gap
                     )
                     if let focusedCandidate, reconciled.allWindowIDs.contains(focusedCandidate) {
@@ -2366,12 +2387,12 @@ extension AppContainer {
                         windowIDs: orderedEligible,
                         stageID: stage.id,
                         displayStableKey: mon.stableKey,
-                        safeArea: safeArea,
+                        safeArea: tileRect,
                         gap: gap
                     )
                 }
                 tileTreesByStageDisplay[sdKey] = tree
-                let solved = tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap)
+                let solved = tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap)
                 for (wid, frame) in solved {
                     allTargets[wid] = frame
                 }
@@ -2404,7 +2425,7 @@ extension AppContainer {
                 }
                 let handles = tileEngine.resolveSplits(
                     tree: tree,
-                    in: safeArea,
+                    in: tileRect,
                     gap: gap,
                     dividerThickness: CGFloat(preferencesStore.tilingDividerThickness)
                 )
@@ -3485,9 +3506,10 @@ extension AppContainer {
 
             if effectiveMode == .native || effectiveMode == .bentoBox {
                 guard let tree = tileTreesByStageDisplay[sdKey] else { continue }
+                let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
                 let handles = tileEngine.resolveSplits(
                     tree: tree,
-                    in: safeArea,
+                    in: tileRect,
                     gap: gap,
                     dividerThickness: CGFloat(preferencesStore.tilingDividerThickness)
                 )
@@ -5840,7 +5862,9 @@ extension AppContainer {
             tree.focusedWindowID = wid
         }
         let (safeArea, gap) = effectiveLayoutSafeArea(for: ctx.monitor)
-        guard let target = tileEngine.focus(direction: direction, in: &tree, safeArea: safeArea, gap: gap) else {
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: ctx.monitor.stableKey, stageMode: ctx.stage.mode)
+        let tileRect = effectiveTileGridCanvasRect(for: ctx.sdKey, effectiveMode: effectiveMode, in: safeArea)
+        guard let target = tileEngine.focus(direction: direction, in: &tree, safeArea: tileRect, gap: gap) else {
             return
         }
         tileTreesByStageDisplay[ctx.sdKey] = tree
@@ -5857,12 +5881,14 @@ extension AppContainer {
             tree.focusedWindowID = wid
         }
         let (safeArea, gap) = effectiveLayoutSafeArea(for: ctx.monitor)
-        guard tileEngine.swap(direction: direction, in: &tree, safeArea: safeArea, gap: gap) != nil else {
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: ctx.monitor.stableKey, stageMode: ctx.stage.mode)
+        let tileRect = effectiveTileGridCanvasRect(for: ctx.sdKey, effectiveMode: effectiveMode, in: safeArea)
+        guard tileEngine.swap(direction: direction, in: &tree, safeArea: tileRect, gap: gap) != nil else {
             return
         }
         pushUndoSnapshot(reason: "swapTile", for: ctx.stage)
         tileTreesByStageDisplay[ctx.sdKey] = tree
-        await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap))
+        await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap))
     }
 
     func adjustFocusedTile(grow: Bool) async {
@@ -5875,17 +5901,19 @@ extension AppContainer {
         }
         let previousTree = tree
         let (safeArea, gap) = effectiveLayoutSafeArea(for: ctx.monitor)
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: ctx.monitor.stableKey, stageMode: ctx.stage.mode)
+        let tileRect = effectiveTileGridCanvasRect(for: ctx.sdKey, effectiveMode: effectiveMode, in: safeArea)
         let delta = CGFloat(preferencesStore.tilingResizeDelta)
         let updated: CGFloat?
         if grow {
-            updated = tileEngine.growFocusedTile(delta: delta, in: &tree, safeArea: safeArea, gap: gap)
+            updated = tileEngine.growFocusedTile(delta: delta, in: &tree, safeArea: tileRect, gap: gap)
         } else {
-            updated = tileEngine.shrinkFocusedTile(delta: delta, in: &tree, safeArea: safeArea, gap: gap)
+            updated = tileEngine.shrinkFocusedTile(delta: delta, in: &tree, safeArea: tileRect, gap: gap)
         }
         guard updated != nil, tree != previousTree else { return }
         pushUndoSnapshot(reason: grow ? "growTile" : "shrinkTile", for: ctx.stage)
         tileTreesByStageDisplay[ctx.sdKey] = tree
-        await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap))
+        await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap))
     }
 
 
@@ -6156,6 +6184,14 @@ extension AppContainer {
             lastKnownStageModes[previous.stageID] = targetMode
         }
 
+        if previous.reason == "selectPreset", let savedDisplayOverrides = multiState?.displayModeOverrides {
+            let currentOverrides = windowBehaviorRules.allDisplayModeOverrides()
+            for key in Set(currentOverrides.keys).union(savedDisplayOverrides.keys) {
+                windowBehaviorRules.setDisplayModeOverride(savedDisplayOverrides[key], forDisplayStableKey: key)
+            }
+            preferencesStore.displayModeOverrides = windowBehaviorRules.allDisplayModeOverrides()
+        }
+
         let stageUsedBentoAtSnapshot: Bool = targetMode != .native
             || !(multiState?.paneStates.isEmpty ?? true)
             || previous.reason == "bentoResizeSplit"
@@ -6220,7 +6256,12 @@ extension AppContainer {
                 canvasBoundsOverrideByStageDisplay[k] = v
             }
             if let savedPreset = multiState.bentoPresetSnapshot {
-                if stageUsedBentoAtSnapshot {
+                let hasTabMonitorAtSnapshot = monitors.contains { mon in
+                    activeTargetMonitorKeys.contains(mon.stableKey)
+                        && windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: targetMode) == .tabbedLayout
+                } || !multiState.paneStates.isEmpty
+                let shouldRestorePresetAssignment = (previous.bentoPresetID != nil || targetMode == .tabbedLayout || hasTabMonitorAtSnapshot)
+                if stageUsedBentoAtSnapshot && shouldRestorePresetAssignment {
                     let existingPreset = tabbedPresetStore.preset(id: savedPreset.id)
                     let defaultFallbackID = tabbedPresetStore.allPresets().first?.id
                     let isUsedByOtherStage = stageManager.stages.contains { otherStage in
@@ -6251,7 +6292,9 @@ extension AppContainer {
                             isBuiltIn: false,
                             isLockedStructure: savedPreset.isLockedStructure,
                             rootNode: savedPreset.rootNode,
-                            canvasBounds: savedPreset.canvasBounds
+                            canvasBounds: savedPreset.canvasBounds,
+                            hotkey: savedPreset.hotkey,
+                            preferredMode: savedPreset.preferredMode
                         )
                         try? tabbedPresetStore.upsertPreset(forkedPreset, persist: true)
                         try? tabbedPresetStore.assignPreset(forkedPreset.id, to: previous.stageID, persist: true)
@@ -6269,10 +6312,15 @@ extension AppContainer {
                         savedPresetRestored = true
                     }
                 } else {
-                    let savedAssignedID = previous.bentoPresetID ?? savedPreset.id
-                    try? tabbedPresetStore.assignPreset(savedAssignedID, to: previous.stageID, persist: true)
-                    lastKnownBentoPresetIDByStage[previous.stageID] = savedAssignedID
-                    lastKnownBentoPresetByStage[previous.stageID] = tabbedPresetStore.preset(id: savedAssignedID) ?? savedPreset
+                    if let savedAssignedID = previous.bentoPresetID {
+                        try? tabbedPresetStore.assignPreset(savedAssignedID, to: previous.stageID, persist: true)
+                        lastKnownBentoPresetIDByStage[previous.stageID] = savedAssignedID
+                        lastKnownBentoPresetByStage[previous.stageID] = tabbedPresetStore.preset(id: savedAssignedID) ?? savedPreset
+                    } else {
+                        try? tabbedPresetStore.clearAssignment(for: previous.stageID, persist: true)
+                        lastKnownBentoPresetIDByStage.removeValue(forKey: previous.stageID)
+                        lastKnownBentoPresetByStage.removeValue(forKey: previous.stageID)
+                    }
                 }
             } else if let savedAssignedID = previous.bentoPresetID {
                 try? tabbedPresetStore.assignPreset(savedAssignedID, to: previous.stageID, persist: true)
@@ -6323,11 +6371,11 @@ extension AppContainer {
                 targetFrames[wid] = rect
             }
 
-            if targetMode == .native && !preferencesStore.tilingAutoBSPEnabled,
+            if !preferencesStore.tilingAutoBSPEnabled,
                var saved = savedNativeFramesByStage[previous.stageID] {
                 for wid in targetFrames.keys {
                     if let windowMon = undoWindowMonitor(for: wid, stage: stage, monitors: monitors, trackedByID: trackedByID),
-                       windowBehaviorRules.resolvedDisplayMode(for: windowMon.stableKey, stageMode: .native) == .native {
+                       windowBehaviorRules.resolvedDisplayMode(for: windowMon.stableKey, stageMode: targetMode) == .native {
                         saved.removeValue(forKey: wid)
                     }
                 }
@@ -6369,9 +6417,10 @@ extension AppContainer {
                         let activeWindows = monConfig.preset.rootNode.allPaneIDs.compactMap { monPaneStates[$0]?.activeWindowID }
                         let focusedOnMonitor = stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID
                         activePaneRaiseSpecs.append((stageID: stage.id, orderedActiveWindows: activeWindows, focusedWindowID: focusedOnMonitor))
-                    } else if effectiveMode == .native,
+                    } else if (effectiveMode == .native || effectiveMode == .bentoBox),
                               let tree = tileTreesByStageDisplay[sdKey] {
-                        for (wid, rect) in tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap) {
+                        let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
+                        for (wid, rect) in tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap) {
                             targetFrames[wid] = rect
                         }
                     }
@@ -7049,6 +7098,7 @@ extension AppContainer {
             case .top: (.vertical, .second)
             case .bottom: (.vertical, .first)
             }
+            let destTileRect = effectiveTileGridCanvasRect(for: destSDKey, effectiveMode: destMode, in: safeArea)
             let destTree = autoBSPPlanner.insertFacingWindow(
                 windowID,
                 into: tileTreesByStageDisplay[destSDKey],
@@ -7057,11 +7107,11 @@ extension AppContainer {
                 slot: slot,
                 stageID: targetStage.id,
                 displayStableKey: destMonitor.stableKey,
-                safeArea: safeArea,
+                safeArea: destTileRect,
                 gap: gap
             )
             tileTreesByStageDisplay[destSDKey] = destTree
-            targetFrame = tileEngine.resolveFrames(tree: destTree, in: safeArea, gap: gap)[windowID]
+            targetFrame = tileEngine.resolveFrames(tree: destTree, in: destTileRect, gap: gap)[windowID]
                 ?? snapEngine.targetFrame(
                     for: crossingDirection.facingHalfZone,
                     in: destMonitor,

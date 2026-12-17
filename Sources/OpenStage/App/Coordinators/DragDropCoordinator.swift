@@ -410,7 +410,8 @@ extension AppContainer {
             return nil
         }
         let (safeArea, gap) = effectiveLayoutSafeArea(for: monitor)
-        let frames = tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap)
+        let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
+        let frames = tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap)
         let candidateFrames = frames.filter { $0.key != draggedWindowID }
         let searchFrames = candidateFrames.isEmpty ? frames : candidateFrames
         guard !searchFrames.isEmpty else { return nil }
@@ -563,7 +564,9 @@ extension AppContainer {
             }
         }
         let (safeArea, gap) = effectiveLayoutSafeArea(for: monitor)
-        let resolvedFrames = tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap)
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: stage.mode)
+        let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
+        let resolvedFrames = tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap)
         let transferProtectedIDs: Set<WindowID> = [windowID]
         stageManager.beginCrossDisplayTransferProtection(for: transferProtectedIDs)
         defer { stageManager.endCrossDisplayTransferProtection(for: transferProtectedIDs) }
@@ -645,11 +648,12 @@ extension AppContainer {
 
         switch effectiveMode {
         case .native, .bentoBox:
+            let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
             guard var previewTree = tileTreesByStageDisplay[sdKey] else { return }
-            guard tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &previewTree, safeArea: safeArea, gap: gap) != nil else {
+            guard tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &previewTree, safeArea: tileRect, gap: gap) != nil else {
                 return
             }
-            let previewFrames = tileEngine.resolveFrames(tree: previewTree, in: safeArea, gap: gap)
+            let previewFrames = tileEngine.resolveFrames(tree: previewTree, in: tileRect, gap: gap)
             let targets: [BSPResizeGhostTarget] = previewFrames.map { wid, frame in
                 let win = trackedByID[wid]
                 return BSPResizeGhostTarget(
@@ -750,13 +754,14 @@ extension AppContainer {
 
         switch effectiveMode {
         case .native, .bentoBox:
+            let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
             guard var tree = tileTreesByStageDisplay[sdKey],
-                  tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &tree, safeArea: safeArea, gap: gap) != nil else {
+                  tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &tree, safeArea: tileRect, gap: gap) != nil else {
                 return
             }
             beginLiveSplitResizeSessionIfNeeded(splitID: splitID)
             tileTreesByStageDisplay[sdKey] = tree
-            await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap))
+            await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap))
 
         case .tabbedLayout:
             guard let config = resolvedPresetAndTabConfig(for: targetStage, displayKey: monitor.stableKey, effectiveMode: effectiveMode),
@@ -820,12 +825,13 @@ extension AppContainer {
 
         switch effectiveMode {
         case .native, .bentoBox:
+            let tileRect = effectiveTileGridCanvasRect(for: sdKey, effectiveMode: effectiveMode, in: safeArea)
             guard var tree = tileTreesByStageDisplay[sdKey] else {
                 pendingSplitResizeUndoBySDKey.removeValue(forKey: sdKey)
                 return
             }
             let currentTree = tree
-            guard tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &tree, safeArea: safeArea, gap: gap) != nil else {
+            guard tileEngine.resizeSplit(splitID: realSplitID, newRatio: ratio, in: &tree, safeArea: tileRect, gap: gap) != nil else {
                 pendingSplitResizeUndoBySDKey.removeValue(forKey: sdKey)
                 return
             }
@@ -845,7 +851,7 @@ extension AppContainer {
             }
             tileTreesByStageDisplay[sdKey] = tree
             refreshActiveOverlaysFromStoredState()
-            await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: safeArea, gap: gap))
+            await applyTargetFrames(tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap))
 
         case .tabbedLayout:
             guard let config = resolvedPresetAndTabConfig(for: targetStage, displayKey: monitor.stableKey, effectiveMode: effectiveMode),
@@ -2412,66 +2418,520 @@ extension AppContainer {
         scheduleWorkspaceLayoutSave(reason: .manual)
     }
 
-    func handlePresetSelectPreset(_ presetID: UUID, onMonitor targetMonitor: MonitorSnapshot? = nil) async {
-        guard let targetStage = targetMonitor.flatMap({ stageManager.activeStage(forDisplayKey: $0.stableKey) })
-                ?? focusedTargetStage()
-                ?? stageManager.activeStage,
-              let preset = tabbedPresetStore.preset(id: presetID) else {
+    struct PreparedPresetApplication {
+        let stageID: StageID
+        let preset: BentoPreset
+        let oldStageMode: DefaultWindowMode
+        let oldMonitorModesByDisplay: [String: DefaultWindowMode]
+        let resolvedModeByDisplay: [String: DefaultWindowMode]
+        let targetMonitors: [MonitorSnapshot]
+        let seededCandidateSignatureByDisplay: [String: [WindowID]]
+    }
+
+    static func resolvePresetApplyMode(
+        explicitTargetMode: DefaultWindowMode?,
+        presetPreferredMode: DefaultWindowMode?,
+        globalTargetMode: PresetApplyTargetMode,
+        currentStageMode: DefaultWindowMode
+    ) -> DefaultWindowMode {
+        if let explicitTargetMode {
+            return explicitTargetMode
+        }
+        if let presetPreferredMode {
+            return presetPreferredMode
+        }
+        return globalTargetMode.resolvedMode(currentStageMode: currentStageMode)
+    }
+
+    func requestPresetAssignmentFromSettings(
+        presetID: UUID,
+        targetMode: DefaultWindowMode? = nil
+    ) {
+        guard let prepared = preparePresetApplication(
+            presetID: presetID,
+            onMonitor: nil,
+            preferActiveStage: true,
+            targetMode: targetMode
+        ) else {
+            return
+        }
+        stageModeTransitionTask?.cancel()
+        stageModeTransitionTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, !self.isShutDown else { return }
+            await self.completePreparedPresetApplication(prepared)
+        }
+    }
+
+    func handlePresetSelectPreset(
+        _ presetID: UUID,
+        onMonitor targetMonitor: MonitorSnapshot? = nil,
+        targetMode: DefaultWindowMode? = nil
+    ) async {
+        guard let prepared = preparePresetApplication(
+            presetID: presetID,
+            onMonitor: targetMonitor,
+            preferActiveStage: false,
+            targetMode: targetMode
+        ) else {
             return
         }
         stageModeTransitionTask?.cancel()
         stageModeTransitionTask = nil
+        await completePreparedPresetApplication(prepared)
+    }
+
+    private func orderedPresetCandidates(
+        for stage: Stage,
+        on monitor: MonitorSnapshot,
+        allMonitors: [MonitorSnapshot],
+        stageMode: DefaultWindowMode,
+        trackedByID: [WindowID: TrackedWindow]
+    ) -> [(windowID: WindowID, bundleID: String?)] {
+        var eligibleSet = Set<WindowID>()
+        for wid in stage.windows {
+            guard let tracked = trackedByID[wid],
+                  resolvedMonitor(for: tracked, in: allMonitors)?.stableKey == monitor.stableKey else {
+                continue
+            }
+            let candidate = layoutCandidateForRetile(for: tracked, in: stage)
+            if windowBehaviorRules.evaluate(candidate, stageMode: stageMode, displayStableKey: monitor.stableKey).isTileEligible {
+                eligibleSet.insert(wid)
+            }
+        }
+        guard !eligibleSet.isEmpty else { return [] }
+
+        var orderedIDs: [WindowID] = []
+        var seen = Set<WindowID>()
+        if let focused = stage.focusedWindowByDisplay[monitor.stableKey] ?? stage.focusedWindowID,
+           eligibleSet.contains(focused),
+           seen.insert(focused).inserted {
+            orderedIDs.append(focused)
+        }
+        for wid in stage.zOrderWindowIDs.reversed() where eligibleSet.contains(wid) && seen.insert(wid).inserted {
+            orderedIDs.append(wid)
+        }
+        for wid in stage.windows where eligibleSet.contains(wid) && seen.insert(wid).inserted {
+            orderedIDs.append(wid)
+        }
+        return orderedIDs.map { wid in
+            (windowID: wid, bundleID: trackedByID[wid]?.bundleIdentifier)
+        }
+    }
+
+    private func resolvePresetTargetMonitors(
+        for targetStage: Stage,
+        explicitMonitor: MonitorSnapshot?
+    ) -> [MonitorSnapshot] {
+        if let explicitMonitor {
+            return [explicitMonitor]
+        }
+        let monitors = activeNonMirroredMonitors()
+        let activeID = stageManager.activeStageID
+        let assigned = monitors.filter { mon in
+            let monStageID = stageManager.activeStageID(forDisplayKey: mon.stableKey) ?? activeID
+            return monStageID == targetStage.id
+        }
+        if !assigned.isEmpty {
+            return assigned
+        }
+        if let main = monitors.first(where: \.isMain) ?? monitors.first {
+            return [main]
+        }
+        return monitors
+    }
+
+    private func seedTileGridTrees(
+        for stage: Stage,
+        preset: BentoPreset,
+        on monitors: [MonitorSnapshot],
+        allMonitors: [MonitorSnapshot],
+        keepExtraWindowsFloating: Bool
+    ) -> [String: [WindowID]] {
+        let trackedByID = Dictionary(
+            windowTracker.windows.map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let customBounds = (preset.canvasBounds != BentoPreset.fullScreenCanvasBounds)
+            ? BentoPreset.clampCanvasBounds(preset.canvasBounds)
+            : nil
+        var seededByDisplay: [String: [WindowID]] = [:]
+
+        for mon in monitors {
+            let sdKey = StageDisplayKey(stageID: stage.id, displayKey: mon.stableKey)
+            if let customBounds {
+                canvasBoundsOverrideByStageDisplay[sdKey] = customBounds
+            } else {
+                canvasBoundsOverrideByStageDisplay.removeValue(forKey: sdKey)
+            }
+            let candidates = orderedPresetCandidates(
+                for: stage,
+                on: mon,
+                allMonitors: allMonitors,
+                stageMode: .bentoBox,
+                trackedByID: trackedByID
+            )
+            seededByDisplay[mon.stableKey] = candidates.map(\.windowID)
+            let (safeArea, gap) = effectiveLayoutSafeArea(for: mon)
+            let result = PresetTileTreeBuilder.buildTileTree(
+                preset: preset,
+                candidates: candidates,
+                stageID: stage.id,
+                displayStableKey: mon.stableKey,
+                safeArea: safeArea,
+                gap: gap,
+                keepExtraWindowsFloating: keepExtraWindowsFloating,
+                focusedWindowID: stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID,
+                autoBSPPlanner: autoBSPPlanner
+            )
+            if result.tree.root != nil {
+                tileTreesByStageDisplay[sdKey] = result.tree
+            } else {
+                tileTreesByStageDisplay.removeValue(forKey: sdKey)
+            }
+        }
+        return seededByDisplay
+    }
+
+    func preparePresetApplication(
+        presetID: UUID,
+        onMonitor targetMonitor: MonitorSnapshot?,
+        preferActiveStage: Bool,
+        targetMode: DefaultWindowMode?
+    ) -> PreparedPresetApplication? {
+        let resolvedStage: Stage? = if preferActiveStage {
+            stageManager.activeStage
+        } else {
+            targetMonitor.flatMap { stageManager.activeStage(forDisplayKey: $0.stableKey) }
+                ?? focusedTargetStage()
+                ?? stageManager.activeStage
+        }
+        guard let targetStage = resolvedStage,
+              let preset = tabbedPresetStore.preset(id: presetID) else {
+            return nil
+        }
+
         pushUndoSnapshot(reason: "selectPreset", for: targetStage)
-        let oldMode = targetStage.mode
+
+        let allMonitors = activeNonMirroredMonitors()
+        let oldStageMode = targetStage.mode
+        let referenceMonitor = targetMonitor
+            ?? activeMonitor(for: targetStage.focusedWindowID)
+            ?? allMonitors.first(where: { stageManager.activeStageID(forDisplayKey: $0.stableKey) == targetStage.id })
+            ?? allMonitors.first(where: \.isMain)
+            ?? allMonitors.first
+        let referenceEffectiveMode = referenceMonitor.map {
+            windowBehaviorRules.resolvedDisplayMode(for: $0.stableKey, stageMode: oldStageMode)
+        } ?? oldStageMode
+
+        let targetMonitors = resolvePresetTargetMonitors(for: targetStage, explicitMonitor: targetMonitor)
+        let targetDisplayKeys = Set(targetMonitors.map(\.stableKey))
+        var oldMonitorModesByDisplay: [String: DefaultWindowMode] = [:]
+        for mon in targetMonitors {
+            oldMonitorModesByDisplay[mon.stableKey] = windowBehaviorRules.resolvedDisplayMode(
+                for: mon.stableKey,
+                stageMode: oldStageMode
+            )
+        }
+
+        let isMixedFollowStage = (preferencesStore.presetApplyTargetMode == .followStage
+            && targetMode == nil
+            && preset.preferredMode == nil)
+
+        var resolvedModeByDisplay: [String: DefaultWindowMode] = [:]
+        let primaryResolvedMode = Self.resolvePresetApplyMode(
+            explicitTargetMode: targetMode,
+            presetPreferredMode: preset.preferredMode,
+            globalTargetMode: preferencesStore.presetApplyTargetMode,
+            currentStageMode: referenceEffectiveMode
+        )
+        if isMixedFollowStage {
+            for mon in targetMonitors {
+                resolvedModeByDisplay[mon.stableKey] = oldMonitorModesByDisplay[mon.stableKey] ?? oldStageMode
+            }
+        } else {
+            for mon in targetMonitors {
+                resolvedModeByDisplay[mon.stableKey] = primaryResolvedMode
+            }
+        }
+
         let previousPresetID = lastKnownBentoPresetIDByStage[targetStage.id]
             ?? tabbedPresetStore.assignedPresetID(for: targetStage.id)
-        dismissedEmptyTabStageDisplays = dismissedEmptyTabStageDisplays.filter { $0.stageID != targetStage.id }
-        for key in Array(canvasBoundsOverrideByStageDisplay.keys) where key.stageID == targetStage.id {
-            canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
+        let previousPreset = lastKnownBentoPresetByStage[targetStage.id]
+            ?? previousPresetID.flatMap { tabbedPresetStore.preset(id: $0) }
+
+        dismissedEmptyTabStageDisplays = dismissedEmptyTabStageDisplays.filter {
+            !($0.stageID == targetStage.id && targetDisplayKeys.contains($0.displayKey))
         }
-        for key in zoomedPaneIDByStageDisplay.keys where key.stageID == targetStage.id {
+        for key in Array(zoomedPaneIDByStageDisplay.keys)
+        where key.stageID == targetStage.id && targetDisplayKeys.contains(key.displayKey) {
             zoomedPaneIDByStageDisplay.removeValue(forKey: key)
         }
-        for key in Array(pendingSplitResizeUndoBySDKey.keys) where key.stageID == targetStage.id {
+        for key in Array(pendingSplitResizeUndoBySDKey.keys)
+        where key.stageID == targetStage.id && targetDisplayKeys.contains(key.displayKey) {
             pendingSplitResizeUndoBySDKey.removeValue(forKey: key)
         }
-        if previousPresetID != presetID {
-            let previousPreset = lastKnownBentoPresetByStage[targetStage.id]
-                ?? previousPresetID.flatMap { tabbedPresetStore.preset(id: $0) }
-            for key in Array(bentoPaneStatesByStageDisplay.keys) where key.stageID == targetStage.id {
-                if let oldStates = bentoPaneStatesByStageDisplay[key] {
-                    bentoPaneStatesByStageDisplay[key] = bentoSolver.migratePaneStates(
+
+        try? tabbedPresetStore.assignPreset(presetID, to: targetStage.id, persist: true)
+        lastKnownBentoPresetIDByStage[targetStage.id] = presetID
+        lastKnownBentoPresetByStage[targetStage.id] = preset
+
+        let fallbackActiveStageID = stageManager.activeStageID
+        let targetStageSharedAcrossSiblingMonitors = allMonitors.contains { mon in
+            guard let explicitMon = targetMonitor, mon.stableKey != explicitMon.stableKey else {
+                return false
+            }
+            let monStageID = stageManager.activeStageID(forDisplayKey: mon.stableKey) ?? fallbackActiveStageID
+            return monStageID == targetStage.id
+        }
+        if !isMixedFollowStage,
+           let explicitMon = targetMonitor,
+           allMonitors.count > 1,
+           targetStageSharedAcrossSiblingMonitors {
+            let oldMonMode = oldMonitorModesByDisplay[explicitMon.stableKey] ?? oldStageMode
+            let newMonMode = resolvedModeByDisplay[explicitMon.stableKey] ?? oldMonMode
+            if newMonMode != oldMonMode || windowBehaviorRules.allDisplayModeOverrides()[explicitMon.stableKey] != nil {
+                windowBehaviorRules.setDisplayModeOverride(newMonMode, forDisplayStableKey: explicitMon.stableKey)
+                preferencesStore.displayModeOverrides = windowBehaviorRules.allDisplayModeOverrides()
+            }
+        } else if !isMixedFollowStage {
+            if allMonitors.count <= 1 {
+                for mon in targetMonitors where windowBehaviorRules.allDisplayModeOverrides()[mon.stableKey] != nil {
+                    windowBehaviorRules.setDisplayModeOverride(nil, forDisplayStableKey: mon.stableKey)
+                }
+                preferencesStore.displayModeOverrides = windowBehaviorRules.allDisplayModeOverrides()
+            } else {
+                var didAdjustOverrides = false
+                for mon in targetMonitors
+                where windowBehaviorRules.allDisplayModeOverrides()[mon.stableKey] != nil
+                    && windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: primaryResolvedMode) != primaryResolvedMode {
+                    windowBehaviorRules.setDisplayModeOverride(nil, forDisplayStableKey: mon.stableKey)
+                    didAdjustOverrides = true
+                }
+                if didAdjustOverrides {
+                    preferencesStore.displayModeOverrides = windowBehaviorRules.allDisplayModeOverrides()
+                }
+            }
+            if oldStageMode != primaryResolvedMode {
+                suppressStageModeEventRetile = true
+                _ = try? stageManager.setStageMode(id: targetStage.id, mode: primaryResolvedMode)
+                suppressStageModeEventRetile = false
+                lastKnownStageModes[targetStage.id] = primaryResolvedMode
+            }
+        }
+
+        let trackedByID = Dictionary(
+            windowTracker.windows.map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var seededSignature: [String: [WindowID]] = [:]
+
+        for mon in targetMonitors {
+            let sdKey = StageDisplayKey(stageID: targetStage.id, displayKey: mon.stableKey)
+            let oldMonMode = oldMonitorModesByDisplay[mon.stableKey] ?? oldStageMode
+            let newMonMode = resolvedModeByDisplay[mon.stableKey] ?? oldMonMode
+
+            switch newMonMode {
+            case .tabbedLayout:
+                canvasBoundsOverrideByStageDisplay.removeValue(forKey: sdKey)
+                tileTreesByStageDisplay.removeValue(forKey: sdKey)
+                if previousPresetID != presetID, let oldStates = bentoPaneStatesByStageDisplay[sdKey] {
+                    bentoPaneStatesByStageDisplay[sdKey] = bentoSolver.migratePaneStates(
                         from: oldStates,
                         oldPreset: previousPreset,
                         to: preset
                     )
                 }
+                if oldMonMode == .native {
+                    captureNativeFramesIfNeeded(for: targetStage, displayKeyFilter: mon.stableKey)
+                    if preferencesStore.nativeStackEnabled {
+                        convertNativeGroupsToTabStackPanes(for: targetStage, displayKeyFilter: mon.stableKey)
+                    }
+                } else if oldMonMode == .bentoBox {
+                    dissolveNativeGroupsForBentoMode(for: targetStage, displayKeyFilter: mon.stableKey)
+                }
+
+            case .bentoBox:
+                bentoPaneStatesByStageDisplay.removeValue(forKey: sdKey)
+                canvasBoundsOverrideByStageDisplay.removeValue(forKey: sdKey)
+                if oldMonMode == .native {
+                    captureNativeFramesIfNeeded(for: targetStage, displayKeyFilter: mon.stableKey)
+                }
+                if oldMonMode != .bentoBox {
+                    dissolveNativeGroupsForBentoMode(for: targetStage, displayKeyFilter: mon.stableKey)
+                }
+                let stageForSeed = stageManager.stage(for: targetStage.id) ?? targetStage
+                let seeded = seedTileGridTrees(
+                    for: stageForSeed,
+                    preset: preset,
+                    on: [mon],
+                    allMonitors: allMonitors,
+                    keepExtraWindowsFloating: preferencesStore.tabStackNewWindowPlacement == .keepFloating
+                )
+                for (k, v) in seeded {
+                    seededSignature[k] = v
+                }
+
+            case .native:
+                bentoPaneStatesByStageDisplay.removeValue(forKey: sdKey)
+                tileTreesByStageDisplay.removeValue(forKey: sdKey)
+                canvasBoundsOverrideByStageDisplay.removeValue(forKey: sdKey)
+                if oldMonMode != .native {
+                    if var saved = savedNativeFramesByStage[targetStage.id] {
+                        for wid in Array(saved.keys) {
+                            let widMonKey: String? = if let tracked = trackedByID[wid] {
+                                resolvedMonitor(for: tracked, in: allMonitors)?.stableKey
+                            } else {
+                                targetStage.windowRecords[wid]?.displayKey
+                            }
+                            if widMonKey == nil || widMonKey == mon.stableKey {
+                                saved.removeValue(forKey: wid)
+                            }
+                        }
+                        if saved.isEmpty {
+                            savedNativeFramesByStage.removeValue(forKey: targetStage.id)
+                        } else {
+                            savedNativeFramesByStage[targetStage.id] = saved
+                        }
+                    }
+                    if oldMonMode == .bentoBox {
+                        dissolveNativeGroupsForBentoMode(for: targetStage, displayKeyFilter: mon.stableKey)
+                    }
+                }
             }
         }
-        try? tabbedPresetStore.assignPreset(presetID, to: targetStage.id, persist: true)
-        lastKnownBentoPresetIDByStage[targetStage.id] = presetID
-        lastKnownBentoPresetByStage[targetStage.id] = preset
-        if oldMode != .tabbedLayout {
-            suppressStageModeEventRetile = true
-            _ = try? stageManager.setStageMode(id: targetStage.id, mode: .tabbedLayout)
-            suppressStageModeEventRetile = false
-            lastKnownStageModes[targetStage.id] = .tabbedLayout
-            if oldMode == .native {
-                captureNativeFramesIfNeeded(for: targetStage)
-                if preferencesStore.nativeStackEnabled {
-                    convertNativeGroupsToTabStackPanes(for: targetStage)
-                }
-            } else if oldMode == .bentoBox {
-                for key in Array(tileTreesByStageDisplay.keys) where key.stageID == targetStage.id {
-                    tileTreesByStageDisplay.removeValue(forKey: key)
-                }
-                dissolveNativeGroupsForBentoMode(for: targetStage)
+
+        if targetStage.id == stageManager.activeStageID {
+            let currentStage = stageManager.stage(for: targetStage.id) ?? targetStage
+            let activeModes = allMonitors.compactMap { mon -> DefaultWindowMode? in
+                let monStage = stageManager.activeStage(forDisplayKey: mon.stableKey) ?? currentStage
+                guard monStage.id == targetStage.id else { return nil }
+                return windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: monStage.mode)
             }
+            if !activeModes.contains(.tabbedLayout) {
+                presetPaneTabOverlayController.dismiss()
+            }
+            if !activeModes.contains(where: { $0 == .bentoBox || ($0 == .native && preferencesStore.tilingAutoBSPEnabled) }) {
+                bspResizeOverlayController.dismiss()
+                bspResizeGhostOverlayController.dismiss()
+            }
+        }
+        lastRetileStructureSignature = nil
+
+        return PreparedPresetApplication(
+            stageID: targetStage.id,
+            preset: preset,
+            oldStageMode: oldStageMode,
+            oldMonitorModesByDisplay: oldMonitorModesByDisplay,
+            resolvedModeByDisplay: resolvedModeByDisplay,
+            targetMonitors: targetMonitors,
+            seededCandidateSignatureByDisplay: seededSignature
+        )
+    }
+
+    func completePreparedPresetApplication(_ prepared: PreparedPresetApplication) async {
+        let exitedTabStack = prepared.targetMonitors.contains { mon in
+            let oldMode = prepared.oldMonitorModesByDisplay[mon.stableKey] ?? prepared.oldStageMode
+            let newMode = prepared.resolvedModeByDisplay[mon.stableKey] ?? oldMode
+            return oldMode == .tabbedLayout && newMode != .tabbedLayout
+        }
+        if exitedTabStack {
+            restoreAllTabStackHiddenWindows()
+        }
+        let changedAnyMode = prepared.targetMonitors.contains { mon in
+            let oldMode = prepared.oldMonitorModesByDisplay[mon.stableKey] ?? prepared.oldStageMode
+            let newMode = prepared.resolvedModeByDisplay[mon.stableKey] ?? oldMode
+            return oldMode != newMode
+        }
+        if changedAnyMode {
             await ensureLiveDesktopWindowsTracked()
-            await retileActiveStage(forceInNativeMode: false, recordUndo: false)
-        } else {
+        }
+
+        let bentoMonitors = prepared.targetMonitors.filter {
+            prepared.resolvedModeByDisplay[$0.stableKey] == .bentoBox
+        }
+        let tabMonitors = prepared.targetMonitors.filter {
+            prepared.resolvedModeByDisplay[$0.stableKey] == .tabbedLayout
+        }
+        let nativeMonitors = prepared.targetMonitors.filter {
+            prepared.resolvedModeByDisplay[$0.stableKey] == .native
+        }
+
+        if !bentoMonitors.isEmpty, let stage = stageManager.stage(for: prepared.stageID) {
+            let allMonitors = activeNonMirroredMonitors()
+            let trackedByID = Dictionary(
+                windowTracker.windows.map { ($0.windowID, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let monitorsToReseed = bentoMonitors.filter { mon in
+                let sdKey = StageDisplayKey(stageID: stage.id, displayKey: mon.stableKey)
+                let currentEligible = orderedPresetCandidates(
+                    for: stage,
+                    on: mon,
+                    allMonitors: allMonitors,
+                    stageMode: .bentoBox,
+                    trackedByID: trackedByID
+                ).map(\.windowID)
+                if tileTreesByStageDisplay[sdKey] == nil && !currentEligible.isEmpty {
+                    return true
+                }
+                return prepared.seededCandidateSignatureByDisplay[mon.stableKey] != currentEligible
+            }
+            if !monitorsToReseed.isEmpty {
+                _ = seedTileGridTrees(
+                    for: stage,
+                    preset: prepared.preset,
+                    on: monitorsToReseed,
+                    allMonitors: allMonitors,
+                    keepExtraWindowsFloating: preferencesStore.tabStackNewWindowPlacement == .keepFloating
+                )
+                lastRetileStructureSignature = nil
+            }
+        }
+
+        if !bentoMonitors.isEmpty || !tabMonitors.isEmpty {
             await retileActiveStage(forceInNativeMode: false, recordUndo: false)
         }
+
+        if !nativeMonitors.isEmpty, let stage = stageManager.stage(for: prepared.stageID) {
+            let allMonitors = activeNonMirroredMonitors()
+            let trackedByID = Dictionary(
+                windowTracker.windows.map { ($0.windowID, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var allTargets: [WindowID: CGRect] = [:]
+            for mon in nativeMonitors {
+                let candidates = orderedPresetCandidates(
+                    for: stage,
+                    on: mon,
+                    allMonitors: allMonitors,
+                    stageMode: .native,
+                    trackedByID: trackedByID
+                )
+                let (safeArea, gap) = effectiveLayoutSafeArea(for: mon)
+                let plan = PresetTileTreeBuilder.solveNativePlacementFrames(
+                    preset: prepared.preset,
+                    candidates: candidates,
+                    in: safeArea,
+                    gap: gap
+                )
+                for (wid, frame) in plan.framesByWindowID {
+                    allTargets[wid] = frame
+                    stageManager.updateWindowFrameRecord(
+                        wid,
+                        inStageID: stage.id,
+                        frame: PersistedRect(frame),
+                        displayKey: mon.stableKey
+                    )
+                }
+            }
+            if !allTargets.isEmpty {
+                await applyTargetFrames(allTargets)
+            }
+            if bentoMonitors.isEmpty && tabMonitors.isEmpty {
+                refreshActiveOverlaysFromStoredState()
+            }
+        }
+
         menuBarManager.refresh()
         scheduleWorkspaceLayoutSave(reason: .manual)
     }

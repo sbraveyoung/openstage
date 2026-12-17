@@ -860,6 +860,15 @@ public final class SettingsViewModel {
         }
     }
 
+    public var presetApplyTargetMode: PresetApplyTargetMode {
+        preferencesStore.presetApplyTargetMode
+    }
+
+    public func setPresetApplyTargetMode(_ mode: PresetApplyTargetMode) {
+        preferencesStore.presetApplyTargetMode = mode
+        storeRevision &+= 1
+    }
+
     public func setBentoPresetLocked(_ isLocked: Bool, presetID: UUID) {
         do {
             try tabbedPresetStore.setLockedStructure(isLocked, forPresetID: presetID, persist: true)
@@ -870,21 +879,43 @@ public final class SettingsViewModel {
         }
     }
 
-    public func assignBentoPresetToActiveStage(_ presetID: UUID) {
+    public func setBentoPresetPreferredMode(_ preferredMode: DefaultWindowMode?, presetID: UUID) throws {
+        do {
+            try tabbedPresetStore.setPreferredMode(preferredMode, forPresetID: presetID, persist: true)
+            errorMessage = nil
+            storeRevision &+= 1
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func assignBentoPresetToActiveStage(_ presetID: UUID, targetMode: DefaultWindowMode? = nil) {
         guard let activeStageID = stageManager.activeStageID else { return }
-        if let onAssignBentoPresetRequested = callbacks.onAssignBentoPresetRequested {
-            guard tabbedPresetStore.preset(id: presetID) != nil else {
-                errorMessage = TabbedLayoutPresetStoreError.presetNotFound(presetID).localizedDescription
-                return
-            }
+        guard let preset = tabbedPresetStore.preset(id: presetID) else {
+            errorMessage = TabbedLayoutPresetStoreError.presetNotFound(presetID).localizedDescription
+            return
+        }
+        if let onAssignBentoPresetWithModeRequested = callbacks.onAssignBentoPresetWithModeRequested {
+            onAssignBentoPresetWithModeRequested(presetID, targetMode)
+            errorMessage = nil
+            storeRevision &+= 1
+            return
+        }
+        if targetMode == nil,
+           let onAssignBentoPresetRequested = callbacks.onAssignBentoPresetRequested {
             onAssignBentoPresetRequested(presetID)
             errorMessage = nil
             storeRevision &+= 1
             return
         }
         do {
+            let currentStageMode = stageManager.stage(for: activeStageID)?.mode ?? preferencesStore.defaultWindowMode
+            let resolvedMode = targetMode
+                ?? preset.preferredMode
+                ?? preferencesStore.presetApplyTargetMode.resolvedMode(currentStageMode: currentStageMode)
             try tabbedPresetStore.assignPreset(presetID, to: activeStageID, persist: true)
-            try stageManager.setStageMode(id: activeStageID, mode: .tabbedLayout)
+            try stageManager.setStageMode(id: activeStageID, mode: resolvedMode)
             errorMessage = nil
             storeRevision &+= 1
         } catch {
@@ -951,7 +982,8 @@ public final class SettingsViewModel {
             isBuiltIn: false,
             isLockedStructure: false,
             rootNode: clonedRoot,
-            canvasBounds: source.canvasBounds
+            canvasBounds: source.canvasBounds,
+            preferredMode: source.preferredMode
         )
         do {
             try tabbedPresetStore.upsertPreset(duplicate, persist: true)

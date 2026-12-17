@@ -411,6 +411,19 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
         }
     }
 
+    /// Sets or clears the per-preset preferred layout mode override without mutating preset geometry.
+    public func setPreferredMode(_ preferredMode: DefaultWindowMode?, forPresetID id: UUID, persist: Bool = true) throws {
+        try lock.withLock { state in
+            guard let index = state.presets.firstIndex(where: { $0.id == id }) else {
+                throw TabbedLayoutPresetStoreError.presetNotFound(id)
+            }
+            state.presets[index].preferredMode = preferredMode
+        }
+        if persist {
+            try save()
+        }
+    }
+
     // MARK: - Stage Assignments
 
     public func assignPreset(_ presetID: UUID, to stageID: StageID, persist: Bool = true) throws {
@@ -481,6 +494,7 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
                 var restored = canonical
                 restored.hotkey = existing.hotkey
                 restored.isLockedStructure = existing.isLockedStructure
+                restored.preferredMode = existing.preferredMode
                 restored.rootNode = Self.applyingPinnedBundleIDs(from: existing.rootNode, to: canonical.rootNode)
                 state.presets[index] = restored
             } else {
@@ -500,6 +514,7 @@ public final class TabbedLayoutPresetStore: @unchecked Sendable {
                     var restored = canonical
                     restored.hotkey = existing.hotkey
                     restored.isLockedStructure = existing.isLockedStructure
+                    restored.preferredMode = existing.preferredMode
                     restored.rootNode = Self.applyingPinnedBundleIDs(from: existing.rootNode, to: canonical.rootNode)
                     state.presets[index] = restored
                 } else {

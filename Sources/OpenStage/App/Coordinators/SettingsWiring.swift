@@ -490,68 +490,10 @@ extension AppContainer {
             }
         }
         settingsCallbacks.onAssignBentoPresetRequested = { [weak self] presetID in
-            guard let self,
-                  let targetStage = self.stageManager.activeStage,
-                  let preset = self.tabbedPresetStore.preset(id: presetID) else {
-                return
-            }
-            self.pushUndoSnapshot(reason: "selectPreset", for: targetStage)
-            let oldMode = targetStage.mode
-            let previousPresetID = self.lastKnownBentoPresetIDByStage[targetStage.id]
-                ?? self.tabbedPresetStore.assignedPresetID(for: targetStage.id)
-            self.dismissedEmptyTabStageDisplays = self.dismissedEmptyTabStageDisplays.filter { $0.stageID != targetStage.id }
-            for key in Array(self.canvasBoundsOverrideByStageDisplay.keys) where key.stageID == targetStage.id {
-                self.canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
-            }
-            for key in Array(self.zoomedPaneIDByStageDisplay.keys) where key.stageID == targetStage.id {
-                self.zoomedPaneIDByStageDisplay.removeValue(forKey: key)
-            }
-            for key in Array(self.pendingSplitResizeUndoBySDKey.keys) where key.stageID == targetStage.id {
-                self.pendingSplitResizeUndoBySDKey.removeValue(forKey: key)
-            }
-            if previousPresetID != presetID {
-                let previousPreset = self.lastKnownBentoPresetByStage[targetStage.id]
-                    ?? previousPresetID.flatMap { self.tabbedPresetStore.preset(id: $0) }
-                for key in Array(self.bentoPaneStatesByStageDisplay.keys) where key.stageID == targetStage.id {
-                    if let oldStates = self.bentoPaneStatesByStageDisplay[key] {
-                        self.bentoPaneStatesByStageDisplay[key] = self.bentoSolver.migratePaneStates(
-                            from: oldStates,
-                            oldPreset: previousPreset,
-                            to: preset
-                        )
-                    }
-                }
-            }
-            try? self.tabbedPresetStore.assignPreset(presetID, to: targetStage.id, persist: true)
-            self.lastKnownBentoPresetIDByStage[targetStage.id] = presetID
-            self.lastKnownBentoPresetByStage[targetStage.id] = preset
-            if oldMode != .tabbedLayout {
-                self.suppressStageModeEventRetile = true
-                _ = try? self.stageManager.setStageMode(id: targetStage.id, mode: .tabbedLayout)
-                self.suppressStageModeEventRetile = false
-                self.lastKnownStageModes[targetStage.id] = .tabbedLayout
-                if oldMode == .native {
-                    self.captureNativeFramesIfNeeded(for: targetStage)
-                    if self.preferencesStore.nativeStackEnabled {
-                        self.convertNativeGroupsToTabStackPanes(for: targetStage)
-                    }
-                } else if oldMode == .bentoBox {
-                    for key in Array(self.tileTreesByStageDisplay.keys) where key.stageID == targetStage.id {
-                        self.tileTreesByStageDisplay.removeValue(forKey: key)
-                    }
-                    self.dissolveNativeGroupsForBentoMode(for: targetStage)
-                }
-            }
-            self.stageModeTransitionTask?.cancel()
-            self.stageModeTransitionTask = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled, !self.isShutDown else { return }
-                if oldMode != .tabbedLayout {
-                    await self.ensureLiveDesktopWindowsTracked()
-                }
-                await self.retileActiveStage(forceInNativeMode: false, recordUndo: false)
-                self.menuBarManager.refresh()
-                self.scheduleWorkspaceLayoutSave(reason: .manual)
-            }
+            self?.requestPresetAssignmentFromSettings(presetID: presetID, targetMode: nil)
+        }
+        settingsCallbacks.onAssignBentoPresetWithModeRequested = { [weak self] presetID, targetMode in
+            self?.requestPresetAssignmentFromSettings(presetID: presetID, targetMode: targetMode)
         }
         settingsCallbacks.onBentoPresetHotkeysChanged = { [weak self] in
             self?.syncBentoPresetHotkeys()

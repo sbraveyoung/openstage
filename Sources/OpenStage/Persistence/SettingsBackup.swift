@@ -664,6 +664,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
     public var aiEndpointRegionRawValue: String?
     public var updateChannelRawValue: String?
     public var skippedUpdateIdentifier: String?
+    public var presetApplyTargetModeRawValue: String?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAt, appVersion, generalPreferences
@@ -673,7 +674,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         case customShortcutPresets, tabbedPresets, snapWheelConfig
         case appRoutingRules, appRoutingRuleExtras, userActions, aiPrompts, savedSetups
         case mouseBindings, shortcutKeyboardFlavorRawValue, menuBarConfig, aiEndpointRegionRawValue
-        case updateChannelRawValue, skippedUpdateIdentifier
+        case updateChannelRawValue, skippedUpdateIdentifier, presetApplyTargetModeRawValue
     }
 
     public init(from decoder: Decoder) throws {
@@ -706,6 +707,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.aiEndpointRegionRawValue = try c.decodeIfPresent(String.self, forKey: .aiEndpointRegionRawValue)
         self.updateChannelRawValue = try c.decodeIfPresent(String.self, forKey: .updateChannelRawValue)
         self.skippedUpdateIdentifier = try c.decodeIfPresent(String.self, forKey: .skippedUpdateIdentifier)
+        self.presetApplyTargetModeRawValue = try c.decodeIfPresent(String.self, forKey: .presetApplyTargetModeRawValue)
     }
 
     public init(
@@ -736,7 +738,8 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         menuBarConfig: MenuBarDisplayConfigRecord? = nil,
         aiEndpointRegionRawValue: String? = nil,
         updateChannelRawValue: String? = nil,
-        skippedUpdateIdentifier: String? = nil
+        skippedUpdateIdentifier: String? = nil,
+        presetApplyTargetModeRawValue: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -766,6 +769,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.aiEndpointRegionRawValue = aiEndpointRegionRawValue
         self.updateChannelRawValue = updateChannelRawValue
         self.skippedUpdateIdentifier = skippedUpdateIdentifier
+        self.presetApplyTargetModeRawValue = presetApplyTargetModeRawValue
     }
 
     public static func migrate(from version: Int, data: Data, decoder: JSONDecoder) throws -> Self {

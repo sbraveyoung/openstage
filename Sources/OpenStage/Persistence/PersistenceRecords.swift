@@ -677,6 +677,27 @@ public struct PersistedKeyComboRecord: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Controls which window management mode is used when applying a Bento preset to a Stage.
+public enum PresetApplyTargetMode: String, Codable, Sendable, CaseIterable, Hashable {
+    case followStage
+    case native
+    case bentoBox
+    case tabbedLayout
+
+    public func resolvedMode(currentStageMode: DefaultWindowMode) -> DefaultWindowMode {
+        switch self {
+        case .followStage:
+            return currentStageMode
+        case .native:
+            return .native
+        case .bentoBox:
+            return .bentoBox
+        case .tabbedLayout:
+            return .tabbedLayout
+        }
+    }
+}
+
 public struct BentoPresetRecord: Codable, Sendable, Equatable {
     public var id: UUID
     public var name: String
@@ -685,6 +706,7 @@ public struct BentoPresetRecord: Codable, Sendable, Equatable {
     public var rootNode: BentoPresetNodeRecord
     public var canvasBounds: PersistedRect?
     public var hotkey: PersistedKeyComboRecord?
+    public var preferredMode: DefaultWindowMode?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -694,6 +716,7 @@ public struct BentoPresetRecord: Codable, Sendable, Equatable {
         case rootNode
         case canvasBounds
         case hotkey
+        case preferredMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -705,6 +728,11 @@ public struct BentoPresetRecord: Codable, Sendable, Equatable {
         self.rootNode = try container.decode(BentoPresetNodeRecord.self, forKey: .rootNode)
         self.canvasBounds = try container.decodeIfPresent(PersistedRect.self, forKey: .canvasBounds)
         self.hotkey = try container.decodeIfPresent(PersistedKeyComboRecord.self, forKey: .hotkey)
+        if let rawPreferredMode = try container.decodeIfPresent(String.self, forKey: .preferredMode) {
+            self.preferredMode = DefaultWindowMode(rawValue: rawPreferredMode)
+        } else {
+            self.preferredMode = nil
+        }
     }
 
     public init(
@@ -714,7 +742,8 @@ public struct BentoPresetRecord: Codable, Sendable, Equatable {
         isLockedStructure: Bool = false,
         rootNode: BentoPresetNodeRecord,
         canvasBounds: PersistedRect? = nil,
-        hotkey: PersistedKeyComboRecord? = nil
+        hotkey: PersistedKeyComboRecord? = nil,
+        preferredMode: DefaultWindowMode? = nil
     ) {
         self.id = id
         self.name = name
@@ -723,6 +752,7 @@ public struct BentoPresetRecord: Codable, Sendable, Equatable {
         self.rootNode = rootNode
         self.canvasBounds = canvasBounds
         self.hotkey = hotkey
+        self.preferredMode = preferredMode
     }
 }
 

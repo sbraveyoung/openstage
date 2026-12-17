@@ -1267,3 +1267,15 @@
 "updates.alert.up_to_date_title" = "OpenStage 已是最新版本";
 "menubar.check_for_updates" = "检查更新…";
 "menubar.update_available_fmt" = "有可用更新：%@…";
+"settings.bento_box.apply_target_mode" = "预设应用模式";
+"settings.bento_box.apply_target_mode_hint" = "「跟随当前工作台」在应用预设时保留当前工作台的模式：macOS 原生（一次性对齐）、TileGrid（无标签分屏）或 TabStack（分栏标签页）。";
+"settings.bento_box.target_mode.follow_stage" = "跟随当前工作台模式";
+"settings.bento_box.target_mode.native" = "始终 macOS 原生（一次性对齐）";
+"settings.bento_box.target_mode.bento_box" = "始终 TileGrid（无标签分屏）";
+"settings.bento_box.target_mode.tabstack" = "始终 TabStack（分栏标签页）";
+"settings.bento_box.preset_preferred_mode" = "目标模式覆盖";
+"settings.bento_box.preset_preferred_mode.follow_global" = "跟随全局设置";
+"settings.bento_box.apply_as_menu" = "按指定模式应用…";
+"settings.bento_box.apply_as_native" = "作为 macOS 原生应用（一次性对齐）";
+"settings.bento_box.apply_as_tilegrid" = "作为 TileGrid 应用（无标签分屏）";
+"settings.bento_box.apply_as_tabstack" = "作为 TabStack 应用（分栏标签页）";
