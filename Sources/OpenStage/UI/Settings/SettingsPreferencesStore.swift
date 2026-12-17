@@ -26,7 +26,7 @@ public typealias PresetTabBarPlacement = BentoTabBarPlacement
 /// Workspaces, AI privacy, and Trackpad settings.
 @MainActor
 @Observable
-public final class SettingsPreferencesStore {
+public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
     public enum Keys {
         public static let onboardingCompleted = "com.openstage.onboarding.completed.v1"
         public static let generalPreferencesData = "com.openstage.preferences.general.v1"
@@ -61,6 +61,12 @@ public final class SettingsPreferencesStore {
         public var tabStackOverviewHotkey: ShortcutKeyCombo? = TabStackOverviewDefaults.defaultHotkey
         public var tabStackOverviewHotkeyConfigured: Bool = false
         public var confirmCloseStageShortcut: Bool = true
+        public var updateChannelRaw: String = UpdateChannel.stableOnly.rawValue
+        public var skippedUpdateIdentifier: String? = nil
+        public var updateRemindLaterUntilEpoch: TimeInterval? = nil
+        public var cachedUpdateETag: String? = nil
+        public var lastUpdateCheckEpoch: TimeInterval? = nil
+        public var cachedUpdateCandidate: ReleaseCandidate? = nil
 
         private enum CodingKeys: String, CodingKey {
             case menuBarIndicatorStyleRaw, stagesBarPreviewStyleRaw
@@ -74,6 +80,8 @@ public final class SettingsPreferencesStore {
             case tabStackOverviewAutoShowOnMissionControl, tabStackOverviewPreferThumbnails
             case tabStackOverviewHotkey, tabStackOverviewHotkeyConfigured
             case confirmCloseStageShortcut
+            case updateChannelRaw, skippedUpdateIdentifier
+            case updateRemindLaterUntilEpoch, cachedUpdateETag, lastUpdateCheckEpoch, cachedUpdateCandidate
         }
 
         private enum LegacyCodingKeys: String, CodingKey {
@@ -113,6 +121,12 @@ public final class SettingsPreferencesStore {
                 self.tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
             }
             self.confirmCloseStageShortcut = try c.decodeIfPresent(Bool.self, forKey: .confirmCloseStageShortcut) ?? true
+            self.updateChannelRaw = try c.decodeIfPresent(String.self, forKey: .updateChannelRaw) ?? UpdateChannel.stableOnly.rawValue
+            self.skippedUpdateIdentifier = try c.decodeIfPresent(String.self, forKey: .skippedUpdateIdentifier)
+            self.updateRemindLaterUntilEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .updateRemindLaterUntilEpoch)
+            self.cachedUpdateETag = try c.decodeIfPresent(String.self, forKey: .cachedUpdateETag)
+            self.lastUpdateCheckEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckEpoch)
+            self.cachedUpdateCandidate = try c.decodeIfPresent(ReleaseCandidate.self, forKey: .cachedUpdateCandidate)
         }
 
         public init() {}
@@ -460,6 +474,34 @@ public final class SettingsPreferencesStore {
     public var confirmCloseStageShortcut: Bool {
         didSet { persist() }
     }
+    public var updateChannel: UpdateChannel {
+        didSet { persist() }
+    }
+    public var skippedUpdateIdentifier: String? {
+        didSet { persist() }
+    }
+    public var updateRemindLaterUntilEpoch: TimeInterval? {
+        didSet { persist() }
+    }
+    public var cachedUpdateETag: String? {
+        didSet { persist() }
+    }
+    public var lastUpdateCheckEpoch: TimeInterval? {
+        didSet { persist() }
+    }
+    public var cachedUpdateCandidate: ReleaseCandidate? {
+        didSet { persist() }
+    }
+
+    public var updateRemindLaterUntil: Date? {
+        get { updateRemindLaterUntilEpoch.map(Date.init(timeIntervalSince1970:)) }
+        set { updateRemindLaterUntilEpoch = newValue?.timeIntervalSince1970 }
+    }
+
+    public var lastUpdateCheckDate: Date? {
+        get { lastUpdateCheckEpoch.map(Date.init(timeIntervalSince1970:)) }
+        set { lastUpdateCheckEpoch = newValue?.timeIntervalSince1970 }
+    }
 
     // MARK: - M1 TabStack & NativeStack Preferences (#1–#14)
     public var ghostFramePreviewEnabled: Bool {
@@ -731,6 +773,12 @@ public final class SettingsPreferencesStore {
         self.tabStackOverviewPreferThumbnails = ext.tabStackOverviewPreferThumbnails
         self.tabStackOverviewHotkey = ext.tabStackOverviewHotkey
         self.confirmCloseStageShortcut = ext.confirmCloseStageShortcut
+        self.updateChannel = UpdateChannel(rawValue: ext.updateChannelRaw) ?? .stableOnly
+        self.skippedUpdateIdentifier = ext.skippedUpdateIdentifier
+        self.updateRemindLaterUntilEpoch = ext.updateRemindLaterUntilEpoch
+        self.cachedUpdateETag = ext.cachedUpdateETag
+        self.lastUpdateCheckEpoch = ext.lastUpdateCheckEpoch
+        self.cachedUpdateCandidate = ext.cachedUpdateCandidate
 
         let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
         if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
@@ -1048,6 +1096,12 @@ public final class SettingsPreferencesStore {
         tabStackOverviewPreferThumbnails = true
         tabStackOverviewHotkey = TabStackOverviewDefaults.defaultHotkey
         confirmCloseStageShortcut = true
+        updateChannel = .stableOnly
+        skippedUpdateIdentifier = nil
+        updateRemindLaterUntilEpoch = nil
+        cachedUpdateETag = nil
+        lastUpdateCheckEpoch = nil
+        cachedUpdateCandidate = nil
         isApplyingBulkUpdate = false
         apply(GeneralPreferencesRecord())
     }
@@ -1085,6 +1139,12 @@ public final class SettingsPreferencesStore {
         ext.tabStackOverviewHotkey = tabStackOverviewHotkey
         ext.tabStackOverviewHotkeyConfigured = true
         ext.confirmCloseStageShortcut = confirmCloseStageShortcut
+        ext.updateChannelRaw = updateChannel.rawValue
+        ext.skippedUpdateIdentifier = skippedUpdateIdentifier
+        ext.updateRemindLaterUntilEpoch = updateRemindLaterUntilEpoch
+        ext.cachedUpdateETag = cachedUpdateETag
+        ext.lastUpdateCheckEpoch = lastUpdateCheckEpoch
+        ext.cachedUpdateCandidate = cachedUpdateCandidate
         if let extData = try? JSONEncoder().encode(ext) {
             userDefaults.set(extData, forKey: Keys.extendedPreferencesData)
         }

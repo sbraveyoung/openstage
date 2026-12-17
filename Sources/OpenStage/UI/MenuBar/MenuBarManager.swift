@@ -469,6 +469,26 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     public var onAfterStageSwitch: (@MainActor (StageSwitchResult) -> Void)?
     @ObservationIgnored
     public var displayModesProvider: (@MainActor () -> [DefaultWindowMode])?
+    @ObservationIgnored
+    public var onCheckForUpdates: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onOpenAvailableUpdate: (@MainActor (ReleaseCandidate) -> Void)?
+
+    public var availableUpdateCandidate: ReleaseCandidate? {
+        didSet {
+            if availableUpdateCandidate != oldValue {
+                refresh()
+            }
+        }
+    }
+
+    public var isCheckingForUpdates: Bool = false {
+        didSet {
+            if isCheckingForUpdates != oldValue {
+                refresh()
+            }
+        }
+    }
 
     public init(
         stageManager: StageManager,
@@ -552,6 +572,8 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         let snapshot: MenuBarSnapshot
         let language: AppLanguage
         let presets: [MenuPresetSignature]
+        let availableUpdateCandidate: ReleaseCandidate?
+        let isCheckingForUpdates: Bool
     }
 
     @ObservationIgnored
@@ -617,7 +639,9 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         let signature = MenuRebuildSignature(
             snapshot: snapshot,
             language: L10n.activeLanguageOverride,
-            presets: presets
+            presets: presets,
+            availableUpdateCandidate: availableUpdateCandidate,
+            isCheckingForUpdates: isCheckingForUpdates
         )
         if !force && lastMenuRebuildSignature == signature && !menu.items.isEmpty {
             return
@@ -972,6 +996,41 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        if let candidate = availableUpdateCandidate {
+            let updateTitle = String(
+                format: L10n.string("menubar.update_available_fmt", fallback: "Update Available: %@…"),
+                candidate.displayTitle
+            )
+            let updateItem = NSMenuItem(
+                title: updateTitle,
+                action: #selector(handleOpenAvailableUpdateMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            updateItem.target = self
+            updateItem.tag = MenuItemTag.updateAvailable.rawValue
+            updateItem.representedObject = candidate
+            if let icon = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: updateTitle) {
+                icon.isTemplate = true
+                updateItem.image = icon
+            }
+            menu.addItem(updateItem)
+        }
+
+        let checkUpdatesTitle = isCheckingForUpdates
+            ? L10n.string("settings.update_support.checking", fallback: "Checking for updates…")
+            : L10n.string("menubar.check_for_updates", fallback: "Check for Updates…")
+        let checkUpdatesItem = NSMenuItem(
+            title: checkUpdatesTitle,
+            action: #selector(handleCheckForUpdatesMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        checkUpdatesItem.target = self
+        checkUpdatesItem.tag = MenuItemTag.checkForUpdates.rawValue
+        checkUpdatesItem.isEnabled = !isCheckingForUpdates
+        menu.addItem(checkUpdatesItem)
+
+        menu.addItem(.separator())
+
         let settingsItem = NSMenuItem(
             title: L10n.string("menubar.open_settings", fallback: "Settings…"),
             action: #selector(handleOpenSettingsMenuItem(_:)),
@@ -1235,6 +1294,15 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         onOpenSettings?()
     }
 
+    public func triggerCheckForUpdates() {
+        onCheckForUpdates?()
+    }
+
+    public func triggerOpenAvailableUpdate() {
+        guard let availableUpdateCandidate else { return }
+        onOpenAvailableUpdate?(availableUpdateCandidate)
+    }
+
     public func triggerRescueWindows() {
         onRescueWindows?()
     }
@@ -1356,6 +1424,18 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     @objc private func handleOpenSettingsMenuItem(_ sender: NSMenuItem) {
         triggerOpenSettings()
+    }
+
+    @objc private func handleCheckForUpdatesMenuItem(_ sender: NSMenuItem) {
+        triggerCheckForUpdates()
+    }
+
+    @objc private func handleOpenAvailableUpdateMenuItem(_ sender: NSMenuItem) {
+        if let candidate = sender.representedObject as? ReleaseCandidate {
+            onOpenAvailableUpdate?(candidate)
+        } else {
+            triggerOpenAvailableUpdate()
+        }
     }
 
     @objc private func handleRescueWindowsMenuItem(_ sender: NSMenuItem) {
@@ -1591,6 +1671,8 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         case settings = 500
         case rescueWindows = 501
         case revealDiagnosticLog = 502
+        case updateAvailable = 503
+        case checkForUpdates = 504
         case quit = 600
         case restart = 601
     }

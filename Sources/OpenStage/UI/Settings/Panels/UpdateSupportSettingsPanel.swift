@@ -1,4 +1,5 @@
 import AppKit
+import OpenStageCore
 import OpenStagePersistence
 import OpenStageSystem
 import SwiftUI
@@ -20,12 +21,25 @@ public struct UpdateSupportSettingsPanel: View {
     }
 
     public var body: some View {
+        let _ = viewModel.storeRevision
         let diag = viewModel.diagnosticsSnapshot
+        let updateSnapshot = viewModel.updateStatusSnapshot
+        let shortCommitSHA = updateSnapshot.embeddedCommitSHA ?? BuildVersionStamp.current().shortCommitSHA
+        let isCheckingUpdates: Bool = {
+            if case .checking = updateSnapshot.state { return true }
+            return false
+        }()
 
         Form {
             Section(L10n.string("settings.update_support.version_section", language: language)) {
                 LabeledContent(L10n.string("settings.update_support.version_label", language: language)) {
-                    Text("OpenStage \(SettingsBackupCoordinator.currentAppVersion()) (\(diag.buildNumber))")
+                    if let shortCommitSHA {
+                        Text("OpenStage \(SettingsBackupCoordinator.currentAppVersion()) (\(diag.buildNumber) · \(shortCommitSHA))")
+                            .monospacedDigit()
+                    } else {
+                        Text("OpenStage \(SettingsBackupCoordinator.currentAppVersion()) (\(diag.buildNumber))")
+                            .monospacedDigit()
+                    }
                 }
                 LabeledContent(L10n.string("settings.update_support.macos_label", language: language)) {
                     Text(diag.macOSVersion)
@@ -35,9 +49,62 @@ public struct UpdateSupportSettingsPanel: View {
                     L10n.string("settings.update_support.auto_check_updates", language: language),
                     isOn: Binding(
                         get: { viewModel.preferencesStore.autoCheckUpdates },
-                        set: { viewModel.preferencesStore.autoCheckUpdates = $0 }
+                        set: { viewModel.setAutoCheckUpdates($0) }
                     )
                 )
+                LabeledContent(L10n.string("settings.update_support.channel_label", language: language)) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { viewModel.preferencesStore.updateChannel },
+                            set: { viewModel.setUpdateChannel($0) }
+                        )
+                    ) {
+                        Text(L10n.string("settings.update_support.channel.stable_only", language: language))
+                            .tag(UpdateChannel.stableOnly)
+                        Text(L10n.string("settings.update_support.channel.stable_and_rolling", language: language))
+                            .tag(UpdateChannel.stableAndRollingLatest)
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 260)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Button(L10n.string("settings.update_support.check_now", language: language)) {
+                            Task { @MainActor in
+                                await viewModel.checkForUpdatesNow()
+                            }
+                        }
+                        .disabled(isCheckingUpdates)
+                        .accessibilityLabel(L10n.string("settings.update_support.check_now", language: language))
+
+                        updateStatusSummaryView(snapshot: updateSnapshot)
+                    }
+
+                    if let skippedID = updateSnapshot.skippedUpdateIdentifier ?? viewModel.preferencesStore.skippedUpdateIdentifier {
+                        HStack(spacing: 8) {
+                            Text(
+                                String(
+                                    format: L10n.string("settings.update_support.skipped_fmt", language: language),
+                                    skippedID
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                            Spacer(minLength: 4)
+
+                            Button(L10n.string("settings.update_support.clear_skipped", language: language)) {
+                                viewModel.clearSkippedUpdate()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityLabel(L10n.string("settings.update_support.clear_skipped", language: language))
+                        }
+                    }
+                }
                 Button(L10n.string("settings.update_support.release_notes", language: language)) {
                     viewModel.callbacks.onReleaseNotesRequested?()
                 }
@@ -157,6 +224,120 @@ public struct UpdateSupportSettingsPanel: View {
         if panel.runModal() == .OK, let url = panel.url {
             _ = viewModel.exportDiagnosticsReport(to: url)
         }
+    }
+
+    @ViewBuilder
+    private func updateStatusSummaryView(snapshot: UpdateCheckStatusSnapshot) -> some View {
+        switch snapshot.state {
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.string("settings.update_support.checking", language: language))
+                    .font(.caption)
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+            }
+
+        case let .updateAvailable(candidate, _):
+            let isSuppressedBySkip = (candidate.id == (snapshot.skippedUpdateIdentifier ?? viewModel.preferencesStore.skippedUpdateIdentifier))
+                && !snapshot.isManualCheckResult
+            if isSuppressedBySkip {
+                Text(L10n.string("updates.alert.up_to_date_title", language: language))
+                    .font(.caption)
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 8) {
+                    Text(
+                        String(
+                            format: L10n.string("settings.update_support.status.available", language: language),
+                            candidate.displayTitle
+                        )
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                    Button(L10n.string("settings.update_support.view_update", language: language)) {
+                        viewModel.openAvailableUpdate(candidate)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.string("settings.update_support.view_update", language: language))
+                }
+            }
+
+        case let .upToDate(checkedAt):
+            Text(
+                String(
+                    format: L10n.string("settings.update_support.status.up_to_date_checked_at", language: language),
+                    formattedCheckTime(checkedAt)
+                )
+            )
+            .font(.caption)
+            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+
+        case let .failed(kind, _, _):
+            HStack(spacing: 8) {
+                Text(localizedUpdateErrorMessage(for: kind))
+                    .font(.caption)
+                    .foregroundStyle(ObsidianTheme.destructive(for: colorScheme))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button(L10n.string("settings.update_support.retry_check", language: language)) {
+                    Task { @MainActor in
+                        await viewModel.checkForUpdatesNow()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel(L10n.string("settings.update_support.retry_check", language: language))
+            }
+
+        case .idle:
+            if let lastChecked = snapshot.lastCheckedAt ?? viewModel.preferencesStore.lastUpdateCheckDate {
+                Text(
+                    String(
+                        format: L10n.string("settings.update_support.status.up_to_date_checked_at", language: language),
+                        formattedCheckTime(lastChecked)
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                .lineLimit(1)
+            } else {
+                Text(L10n.string("settings.update_support.status.last_checked_never", language: language))
+                    .font(.caption)
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func localizedUpdateErrorMessage(for kind: UpdateCheckErrorKind) -> String {
+        switch kind {
+        case .offline:
+            return L10n.string("settings.update_support.status.error_offline", language: language)
+        case .rateLimited:
+            return L10n.string("settings.update_support.status.error_rate_limited", language: language)
+        case .httpError, .invalidPayload:
+            return L10n.string("settings.update_support.status.error_generic", language: language)
+        }
+    }
+
+    private func formattedCheckTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        if let code = language.lprojDirectoryName {
+            formatter.locale = Locale(identifier: code)
+        }
+        return formatter.string(from: date)
     }
 
     private func localizedStashMethod(_ rawValue: String) -> String {

@@ -662,6 +662,8 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
     public var shortcutKeyboardFlavorRawValue: String?
     public var menuBarConfig: MenuBarDisplayConfigRecord?
     public var aiEndpointRegionRawValue: String?
+    public var updateChannelRawValue: String?
+    public var skippedUpdateIdentifier: String?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAt, appVersion, generalPreferences
@@ -671,6 +673,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         case customShortcutPresets, tabbedPresets, snapWheelConfig
         case appRoutingRules, appRoutingRuleExtras, userActions, aiPrompts, savedSetups
         case mouseBindings, shortcutKeyboardFlavorRawValue, menuBarConfig, aiEndpointRegionRawValue
+        case updateChannelRawValue, skippedUpdateIdentifier
     }
 
     public init(from decoder: Decoder) throws {
@@ -701,6 +704,8 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.shortcutKeyboardFlavorRawValue = try c.decodeIfPresent(String.self, forKey: .shortcutKeyboardFlavorRawValue)
         self.menuBarConfig = try c.decodeIfPresent(MenuBarDisplayConfigRecord.self, forKey: .menuBarConfig)
         self.aiEndpointRegionRawValue = try c.decodeIfPresent(String.self, forKey: .aiEndpointRegionRawValue)
+        self.updateChannelRawValue = try c.decodeIfPresent(String.self, forKey: .updateChannelRawValue)
+        self.skippedUpdateIdentifier = try c.decodeIfPresent(String.self, forKey: .skippedUpdateIdentifier)
     }
 
     public init(
@@ -729,7 +734,9 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         mouseBindings: [MouseButtonBindingRecord]? = nil,
         shortcutKeyboardFlavorRawValue: String? = nil,
         menuBarConfig: MenuBarDisplayConfigRecord? = nil,
-        aiEndpointRegionRawValue: String? = nil
+        aiEndpointRegionRawValue: String? = nil,
+        updateChannelRawValue: String? = nil,
+        skippedUpdateIdentifier: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -757,6 +764,8 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.shortcutKeyboardFlavorRawValue = shortcutKeyboardFlavorRawValue
         self.menuBarConfig = menuBarConfig
         self.aiEndpointRegionRawValue = aiEndpointRegionRawValue
+        self.updateChannelRawValue = updateChannelRawValue
+        self.skippedUpdateIdentifier = skippedUpdateIdentifier
     }
 
     public static func migrate(from version: Int, data: Data, decoder: JSONDecoder) throws -> Self {
@@ -988,6 +997,12 @@ public struct SettingsBackupService: Sendable {
 
         if copy.shortcutPresetID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             copy.shortcutPresetID = "openStageDefault"
+        }
+        if let rawChannel = copy.updateChannelRawValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            copy.updateChannelRawValue = rawChannel.isEmpty ? nil : rawChannel
+        }
+        if let skipped = copy.skippedUpdateIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            copy.skippedUpdateIdentifier = skipped.isEmpty ? nil : skipped
         }
 
         if let tabbed = document.tabbedPresets {

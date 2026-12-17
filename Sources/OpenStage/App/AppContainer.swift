@@ -854,6 +854,8 @@ public final class AppContainer: URLRouteHandling {
     public let windowStagesPickerController: WindowStagesPickerController
     public let workspaceRestoreHUDController: WorkspaceRestoreHUDController
     public let disconnectedDisplayReminderController: DisconnectedDisplayReminderController
+    public let updateReminderController: UpdateReminderController
+    public let releaseUpdateCoordinator: ReleaseUpdateCoordinator
     public let menuBarManager: MenuBarManager
     public let settingsBackupCoordinator: SettingsBackupCoordinator
     public let settingsViewModel: SettingsViewModel
@@ -2346,7 +2348,10 @@ public final class AppContainer: URLRouteHandling {
         multitouchWatcher: (any MultitouchDeviceWatching)? = nil,
         runningAppProvider: (any RunningApplicationProviding)? = nil,
         notificationBadgeProvider: (any AppNotificationBadgeProviding)? = nil,
-        desktopExposureMonitor: DesktopExposureMonitor? = nil
+        desktopExposureMonitor: DesktopExposureMonitor? = nil,
+        releaseHTTPFetcher: (any ReleaseHTTPFetching)? = nil,
+        releaseBuildStamp: BuildVersionStamp = .current(),
+        releaseURLOpener: (@MainActor (URL) -> Bool)? = nil
     ) {
         self.paths = paths
         self.durableFile = durableFile
@@ -3227,6 +3232,21 @@ public final class AppContainer: URLRouteHandling {
             orderPanelsOnScreen: orderPanels,
             forceVisualEffectFallback: forceFallback
         )
+        self.updateReminderController = UpdateReminderController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        let resolvedURLOpener: @MainActor (URL) -> Bool = releaseURLOpener ?? { url in
+            guard let validated = ReleaseURLValidator.validatedReleaseURL(url) else { return false }
+            guard orderPanels else { return true }
+            return NSWorkspace.shared.open(validated)
+        }
+        self.releaseUpdateCoordinator = ReleaseUpdateCoordinator(
+            preferences: preferencesStore,
+            buildStamp: releaseBuildStamp,
+            fetcher: releaseHTTPFetcher ?? URLSessionReleaseFetcher(),
+            urlOpener: resolvedURLOpener
+        )
 
         let statusItem: any StatusItemProviding = runtimeConfiguration.installStatusItem
             ? SystemStatusItemAdapter()
@@ -3906,6 +3926,9 @@ public final class AppContainer: URLRouteHandling {
 
         continuityCoordinator.start()
         present7DayDisconnectedReminderIfNeeded()
+        if runtimeConfiguration.orderPanelsOnScreen {
+            releaseUpdateCoordinator.startAutomaticScheduling()
+        }
         startPeriodicWorkspaceAutoSave()
 
         symbolicHotKeyGuard.recoverFromUncleanExitIfNeeded()
@@ -4208,6 +4231,8 @@ public final class AppContainer: URLRouteHandling {
         windowStagesPickerController.teardown()
         workspaceRestoreHUDController.teardown()
         disconnectedDisplayReminderController.teardown()
+        releaseUpdateCoordinator.stopAutomaticScheduling()
+        updateReminderController.teardown()
         snapWheelEditorPresenter.close()
         menuBarManager.teardown()
         settingsWindowController.teardown()

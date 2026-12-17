@@ -224,6 +224,29 @@ public struct RuntimeDiagnosticsSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+/// Snapshot driving Update & Support UI status rows without leaking Core internals into Views.
+public struct UpdateCheckStatusSnapshot: Sendable, Equatable {
+    public var state: UpdateCheckState
+    public var isManualCheckResult: Bool
+    public var lastCheckedAt: Date?
+    public var skippedUpdateIdentifier: String?
+    public var embeddedCommitSHA: String?
+
+    public init(
+        state: UpdateCheckState = .idle,
+        isManualCheckResult: Bool = false,
+        lastCheckedAt: Date? = nil,
+        skippedUpdateIdentifier: String? = nil,
+        embeddedCommitSHA: String? = nil
+    ) {
+        self.state = state
+        self.isManualCheckResult = isManualCheckResult
+        self.lastCheckedAt = lastCheckedAt
+        self.skippedUpdateIdentifier = skippedUpdateIdentifier
+        self.embeddedCommitSHA = embeddedCommitSHA
+    }
+}
+
 /// Action hooks connecting Settings UI actions back to `AppContainer` live runtime controllers.
 @MainActor
 public final class SettingsCallbacks {
@@ -259,6 +282,13 @@ public final class SettingsCallbacks {
     public var onWorkspaceRestoreConfigurationChanged: ((WorkspaceRestoreConfiguration) -> Void)?
     public var onDiagnosticsRequested: (() -> RuntimeDiagnosticsSnapshot)?
     public var onReleaseNotesRequested: (() -> Void)?
+    public var onAutoCheckUpdatesChanged: ((Bool) -> Void)?
+    public var onUpdateChannelChanged: ((UpdateChannel) -> Void)?
+    public var onCheckForUpdatesRequested: (() async -> Void)?
+    public var onOpenAvailableUpdateRequested: ((ReleaseCandidate) -> Void)?
+    public var onClearSkippedUpdateRequested: (() -> Void)?
+    public var onUpdateStatusSnapshotRequested: (() -> UpdateCheckStatusSnapshot)?
+    public var onUpdatePreferencesImported: (() -> Void)?
 
     public init(
         onOpenOnboarding: (() -> Void)? = nil,

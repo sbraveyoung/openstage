@@ -102,7 +102,7 @@ public enum ObsidianTheme: Sendable {
     public static func accentText(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 74.0 / 255.0, green: 222.0 / 255.0, blue: 128.0 / 255.0) // #4ADE80
-            : Color(red: 21.0 / 255.0, green: 128.0 / 255.0, blue: 61.0 / 255.0) // #15803D
+            : Color(red: 22.0 / 255.0, green: 101.0 / 255.0, blue: 52.0 / 255.0) // #166534
     }
 
     public static func secondaryAccent(for scheme: ColorScheme) -> Color {
@@ -120,7 +120,7 @@ public enum ObsidianTheme: Sendable {
     public static func destructive(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0) // #EF4444
-            : Color(red: 220.0 / 255.0, green: 38.0 / 255.0, blue: 38.0 / 255.0) // #DC2626
+            : Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 28.0 / 255.0) // #B91C1C
     }
 
     public static func primaryText(for scheme: ColorScheme) -> Color {

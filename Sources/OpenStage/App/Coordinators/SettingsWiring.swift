@@ -219,6 +219,25 @@ extension AppContainer {
         menuBarManager.onQuit = {
             NSApp?.terminate(nil)
         }
+        menuBarManager.onCheckForUpdates = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let result = await self.releaseUpdateCoordinator.checkForUpdates(trigger: .manual)
+                if case .updateAvailable = result {
+                    return
+                }
+                if self.runtimeConfiguration.orderPanelsOnScreen {
+                    _ = self.settingsWindowController.show(panel: .updateSupport)
+                }
+            }
+        }
+        menuBarManager.onOpenAvailableUpdate = { [weak self] candidate in
+            guard let self else { return }
+            self.updateReminderController.present(
+                candidate: candidate,
+                language: self.preferencesStore.languageOverride
+            )
+        }
 
         let previousSettingsOnLanguageChanged = settingsViewModel.onLanguageChanged
         settingsViewModel.onLanguageChanged = { [weak self] language in
@@ -229,6 +248,7 @@ extension AppContainer {
             self.nativeTabGroupStripOverlayController.language = language
             self.refreshNativeTabGroupStrips()
             self.stagesBarController.rebuildCards()
+            self.updateReminderController.refreshLanguage(language)
             self.menuBarManager.refresh()
         }
         let previousOnboardingOnLanguageChanged = onboardingVM.onLanguageChanged
@@ -240,6 +260,7 @@ extension AppContainer {
             self.nativeTabGroupStripOverlayController.language = language
             self.refreshNativeTabGroupStrips()
             self.stagesBarController.rebuildCards()
+            self.updateReminderController.refreshLanguage(language)
             self.menuBarManager.refresh()
         }
 
@@ -708,6 +729,55 @@ extension AppContainer {
             )
             alert.runModal()
         }
+        settingsCallbacks.onAutoCheckUpdatesChanged = { [weak self] enabled in
+            self?.releaseUpdateCoordinator.handleAutoCheckSettingChanged(enabled)
+        }
+        settingsCallbacks.onUpdateChannelChanged = { [weak self] channel in
+            self?.releaseUpdateCoordinator.handleChannelChanged(channel)
+        }
+        settingsCallbacks.onCheckForUpdatesRequested = { [weak self] in
+            guard let self else { return }
+            _ = await self.releaseUpdateCoordinator.checkForUpdates(trigger: .manual)
+        }
+        settingsCallbacks.onOpenAvailableUpdateRequested = { [weak self] candidate in
+            guard let self else { return }
+            self.updateReminderController.present(
+                candidate: candidate,
+                language: self.preferencesStore.languageOverride
+            )
+        }
+        settingsCallbacks.onClearSkippedUpdateRequested = { [weak self] in
+            self?.releaseUpdateCoordinator.clearSkippedVersion()
+        }
+        settingsCallbacks.onUpdateStatusSnapshotRequested = { [weak self] in
+            self?.makeUpdateStatusSnapshot() ?? UpdateCheckStatusSnapshot()
+        }
+        settingsCallbacks.onUpdatePreferencesImported = { [weak self] in
+            self?.releaseUpdateCoordinator.syncPreferencesFromStore()
+        }
+        releaseUpdateCoordinator.onStateChanged = { [weak self] _ in
+            self?.syncUpdateStateToUI()
+        }
+        releaseUpdateCoordinator.onPresentReminder = { [weak self] candidate in
+            guard let self else { return }
+            self.updateReminderController.present(
+                candidate: candidate,
+                language: self.preferencesStore.languageOverride
+            )
+        }
+        releaseUpdateCoordinator.onDismissReminder = { [weak self] in
+            self?.updateReminderController.dismiss()
+        }
+        updateReminderController.onDownload = { [weak self] candidate in
+            _ = self?.releaseUpdateCoordinator.openDownload(for: candidate)
+        }
+        updateReminderController.onRemindLater = { [weak self] _ in
+            self?.releaseUpdateCoordinator.remindMeLater()
+        }
+        updateReminderController.onSkipVersion = { [weak self] candidate in
+            self?.releaseUpdateCoordinator.skipVersion(candidate.id)
+        }
+        syncUpdateStateToUI()
     }
 
     func currentVisibleWindowRoutingContext() -> (zOrder: [WindowID], excludedWindowIDs: Set<WindowID>) {
@@ -2735,6 +2805,22 @@ extension AppContainer {
             heldCountsByKey: countsByKey,
             language: preferencesStore.languageOverride
         )
+    }
+
+    public func makeUpdateStatusSnapshot() -> UpdateCheckStatusSnapshot {
+        UpdateCheckStatusSnapshot(
+            state: releaseUpdateCoordinator.state,
+            isManualCheckResult: releaseUpdateCoordinator.lastTrigger == .manual,
+            lastCheckedAt: preferencesStore.lastUpdateCheckDate,
+            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+            embeddedCommitSHA: releaseUpdateCoordinator.buildStamp.shortCommitSHA
+        )
+    }
+
+    public func syncUpdateStateToUI() {
+        menuBarManager.isCheckingForUpdates = releaseUpdateCoordinator.isChecking
+        menuBarManager.availableUpdateCandidate = releaseUpdateCoordinator.visibleAvailableCandidate
+        settingsViewModel.applyUpdateStatusSnapshot(makeUpdateStatusSnapshot())
     }
 
     private nonisolated static func isSystemFocusedElementTextInputSync() -> Bool {

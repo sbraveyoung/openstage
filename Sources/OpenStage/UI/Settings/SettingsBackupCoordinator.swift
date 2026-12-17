@@ -157,7 +157,9 @@ public final class SettingsBackupCoordinator {
             },
             shortcutKeyboardFlavorRawValue: activePreset.keyboardFlavor.rawValue,
             menuBarConfig: menuBarConfigRecord,
-            aiEndpointRegionRawValue: preferencesStore.aiEndpointRegion.rawValue
+            aiEndpointRegionRawValue: preferencesStore.aiEndpointRegion.rawValue,
+            updateChannelRawValue: preferencesStore.updateChannel.rawValue,
+            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier
         )
     }
 
@@ -306,6 +308,13 @@ public final class SettingsBackupCoordinator {
            let region = AIEndpointRegionPreset(rawValue: rawRegion) {
             preferencesStore.aiEndpointRegion = region
         }
+        if let rawChannel = document.updateChannelRawValue,
+           let channel = UpdateChannel(rawValue: rawChannel) {
+            preferencesStore.updateChannel = channel
+        } else {
+            preferencesStore.updateChannel = .stableOnly
+        }
+        preferencesStore.skippedUpdateIdentifier = document.skippedUpdateIdentifier
         try? launchAtLogin?.setEnabled(document.generalPreferences.launchAtLogin)
 
         // 2. Display nicknames & spacing
@@ -470,6 +479,9 @@ public final class SettingsBackupCoordinator {
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)
         callbacks?.onAIEndpointRegionChanged?(preferencesStore.aiEndpointRegion)
+        callbacks?.onAutoCheckUpdatesChanged?(preferencesStore.autoCheckUpdates)
+        callbacks?.onUpdateChannelChanged?(preferencesStore.updateChannel)
+        callbacks?.onUpdatePreferencesImported?()
         callbacks?.onStagesBarConfigurationChanged?(preferencesStore.stagesBarConfiguration)
         callbacks?.onStagesBarFlashOnSwitchChanged?(preferencesStore.stagesBarFlashOnSwitch)
         callbacks?.onSwitcherPreferencesChanged?()
@@ -532,6 +544,9 @@ public final class SettingsBackupCoordinator {
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)
         callbacks?.onAIEndpointRegionChanged?(preferencesStore.aiEndpointRegion)
+        callbacks?.onAutoCheckUpdatesChanged?(preferencesStore.autoCheckUpdates)
+        callbacks?.onUpdateChannelChanged?(preferencesStore.updateChannel)
+        callbacks?.onUpdatePreferencesImported?()
         callbacks?.onStagesBarConfigurationChanged?(preferencesStore.stagesBarConfiguration)
         callbacks?.onStagesBarFlashOnSwitchChanged?(preferencesStore.stagesBarFlashOnSwitch)
         callbacks?.onSwitcherPreferencesChanged?()

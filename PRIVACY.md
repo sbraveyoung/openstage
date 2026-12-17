@@ -3,8 +3,14 @@
 OpenStage is designed from the ground up as a local-first, zero-telemetry macOS utility.
 
 ## Zero Telemetry & Zero Cloud Accounts
-- **No analytics, tracking, crash uploaders, or account logins**: OpenStage does not collect usage metrics, hardware identifiers, window titles, or telemetry of any kind, and does not phone home on launch, idle, or quit.
+- **No analytics, tracking, crash uploaders, or account logins**: OpenStage does not collect usage metrics, hardware identifiers, window titles, or telemetry of any kind, and does not send telemetry on launch, idle, or quit.
 - **No external third-party SDKs**: The app has zero third-party networking or analytics dependencies.
+
+## Optional Release Update Checks (Opt-Out, Zero Identifiers)
+- When **Check for Updates Automatically** is enabled in **Settings → System → Update & Support**, OpenStage performs a read-only `GET` query to the public GitHub Releases endpoint (`https://api.github.com/repos/sbraveyoung/openstage/releases?per_page=10`) after launch settles and at most once every 24 hours (using `ETag` / `If-None-Match` conditional caching).
+- Update queries run on an ephemeral `URLSession` with **zero cookies, zero authorization tokens, zero hardware/installation IDs, and zero workspace or window metadata**.
+- Turning **Check for Updates Automatically** **OFF** immediately halts all background update checks (zero automatic outbound network requests; manual **Check for Updates…** performs the same read-only public lookup on demand).
+- Choosing **Go to Download** opens only the verified `https://github.com/sbraveyoung/openstage/...` release page in your default browser without performing silent background installation or self-modification.
 
 ## Local Storage
 - Workspaces, Stages, SnapDeck configurations, TileGrid layouts, rules, and preferences are stored **exclusively on your Mac** under standard macOS application containers (`~/Library/Application Support/OpenStage/` and UserDefaults).

@@ -175,6 +175,15 @@ fi
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
+BUILD_COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || true)"
+BUILD_TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+if [[ -n "$BUILD_COMMIT_SHA" ]]; then
+    /usr/libexec/PlistBuddy -c "Delete :OSBuildCommitSHA" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :OSBuildCommitSHA string $BUILD_COMMIT_SHA" "$CONTENTS_DIR/Info.plist"
+fi
+/usr/libexec/PlistBuddy -c "Delete :OSBuildTimestamp" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :OSBuildTimestamp string $BUILD_TIMESTAMP" "$CONTENTS_DIR/Info.plist"
+
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi

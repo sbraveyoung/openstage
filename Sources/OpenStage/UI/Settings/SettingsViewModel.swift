@@ -113,6 +113,7 @@ public final class SettingsViewModel {
     public private(set) var trackpadConnectedCount: Int = 0
     public private(set) var deniedBrowserAutomationBundleIDs: [String] = []
     public private(set) var lastDeniedWorkspaceSetupID: UUID?
+    public private(set) var updateStatusSnapshot: UpdateCheckStatusSnapshot = UpdateCheckStatusSnapshot()
 
     // Revision ticker so non-@Observable stores trigger clean SwiftUI refreshes after mutations
     public private(set) var storeRevision: UInt64 = 0
@@ -220,6 +221,13 @@ public final class SettingsViewModel {
         magicKeyConfiguration = magicKeyManager?.configuration ?? preferencesStore.magicKeyConfiguration
         trackpadConnectedCount = multitouchWatcher.connectedDeviceCount
         diagnosticsSnapshot = callbacks.onDiagnosticsRequested?() ?? diagnosticsSnapshot
+        updateStatusSnapshot = callbacks.onUpdateStatusSnapshotRequested?() ?? UpdateCheckStatusSnapshot(
+            state: updateStatusSnapshot.state,
+            isManualCheckResult: updateStatusSnapshot.isManualCheckResult,
+            lastCheckedAt: preferencesStore.lastUpdateCheckDate,
+            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+            embeddedCommitSHA: updateStatusSnapshot.embeddedCommitSHA ?? BuildVersionStamp.current().shortCommitSHA
+        )
         callbacks.onExcludedAppsChanged?()
         storeRevision &+= 1
         onLanguageChanged?(preferencesStore.languageOverride)
@@ -1920,6 +1928,104 @@ public final class SettingsViewModel {
     public func refreshDiagnostics() {
         diagnosticsSnapshot = callbacks.onDiagnosticsRequested?() ?? diagnosticsSnapshot
         storeRevision &+= 1
+    }
+
+    public func setAutoCheckUpdates(_ enabled: Bool) {
+        preferencesStore.autoCheckUpdates = enabled
+        callbacks.onAutoCheckUpdatesChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func setUpdateChannel(_ channel: UpdateChannel) {
+        guard preferencesStore.updateChannel != channel else { return }
+        preferencesStore.updateChannel = channel
+        preferencesStore.cachedUpdateETag = nil
+        preferencesStore.cachedUpdateCandidate = nil
+        preferencesStore.lastUpdateCheckDate = nil
+        statusMessage = nil
+        errorMessage = nil
+        callbacks.onUpdateChannelChanged?(channel)
+        if callbacks.onUpdateStatusSnapshotRequested == nil {
+            updateStatusSnapshot = UpdateCheckStatusSnapshot(
+                state: .idle,
+                isManualCheckResult: false,
+                lastCheckedAt: nil,
+                skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+                embeddedCommitSHA: updateStatusSnapshot.embeddedCommitSHA ?? BuildVersionStamp.current().shortCommitSHA
+            )
+        } else {
+            syncUpdateStatusFromCallbacksOrStore()
+        }
+        storeRevision &+= 1
+    }
+
+    public func checkForUpdatesNow() async {
+        let language = preferencesStore.languageOverride
+        statusMessage = nil
+        errorMessage = nil
+        if let onCheckForUpdates = callbacks.onCheckForUpdatesRequested {
+            updateStatusSnapshot.state = .checking
+            storeRevision &+= 1
+            await onCheckForUpdates()
+            syncUpdateStatusFromCallbacksOrStore()
+            switch updateStatusSnapshot.state {
+            case .upToDate:
+                statusMessage = L10n.string("settings.update_support.status.up_to_date", language: language)
+                errorMessage = nil
+            case .updateAvailable, .failed, .idle, .checking:
+                statusMessage = nil
+                errorMessage = nil
+            }
+        } else {
+            let now = Date()
+            preferencesStore.lastUpdateCheckDate = now
+            updateStatusSnapshot = UpdateCheckStatusSnapshot(
+                state: .upToDate(checkedAt: now),
+                isManualCheckResult: true,
+                lastCheckedAt: now,
+                skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+                embeddedCommitSHA: BuildVersionStamp.current().shortCommitSHA
+            )
+            statusMessage = L10n.string("settings.update_support.status.up_to_date", language: language)
+        }
+        storeRevision &+= 1
+    }
+
+    public func openAvailableUpdate(_ candidate: ReleaseCandidate) {
+        callbacks.onOpenAvailableUpdateRequested?(candidate)
+    }
+
+    public func clearSkippedUpdate() {
+        preferencesStore.skippedUpdateIdentifier = nil
+        callbacks.onClearSkippedUpdateRequested?()
+        syncUpdateStatusFromCallbacksOrStore()
+        storeRevision &+= 1
+    }
+
+    public func applyUpdateStatusSnapshot(_ snapshot: UpdateCheckStatusSnapshot) {
+        let upToDateBanner = L10n.string(
+            "settings.update_support.status.up_to_date",
+            language: preferencesStore.languageOverride
+        )
+        if statusMessage == upToDateBanner {
+            if case .upToDate = snapshot.state {
+                // Keep active up-to-date confirmation banner.
+            } else {
+                statusMessage = nil
+            }
+        }
+        updateStatusSnapshot = snapshot
+        storeRevision &+= 1
+    }
+
+    private func syncUpdateStatusFromCallbacksOrStore() {
+        updateStatusSnapshot = callbacks.onUpdateStatusSnapshotRequested?() ?? UpdateCheckStatusSnapshot(
+            state: updateStatusSnapshot.state,
+            isManualCheckResult: updateStatusSnapshot.isManualCheckResult,
+            lastCheckedAt: preferencesStore.lastUpdateCheckDate,
+            skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
+            embeddedCommitSHA: updateStatusSnapshot.embeddedCommitSHA ?? BuildVersionStamp.current().shortCommitSHA
+        )
     }
 
     public func exportDiagnosticsReport(to url: URL) -> Bool {
