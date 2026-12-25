@@ -732,9 +732,11 @@ struct AIStagingV2AndContextTriggerTests {
             startUltradianTimer: false
         )
         coordinator.onApplyWarmPreset = { preset, displayKey in
+            #expect(!Task.isCancelled)
             appliedPresets.append((preset, displayKey))
         }
         coordinator.onRebalanceWorkspace = {
+            #expect(!Task.isCancelled)
             rebalanceCount += 1
         }
         coordinator.start()
@@ -752,6 +754,7 @@ struct AIStagingV2AndContextTriggerTests {
         #expect(appliedPresets[0].0 == .eveningWarm)
         #expect(appliedPresets[0].1 == external.stableKey)
         #expect(rebalanceCount == 1)
+        #expect(coordinator.hasPendingTopologyDebounce == false)
 
         // Unplug external monitor: warm preset should NOT fire again on disconnect
         topology.setMonitors([builtIn], events: [.disconnected(external)])
@@ -759,6 +762,7 @@ struct AIStagingV2AndContextTriggerTests {
 
         #expect(appliedPresets.count == 1)
         #expect(rebalanceCount == 2)
+        #expect(coordinator.hasPendingTopologyDebounce == false)
 
         coordinator.shutdown()
     }

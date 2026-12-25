@@ -68,35 +68,100 @@ private struct WorkspaceObserverBox: @unchecked Sendable {
 }
 
 private final class SmartContextTriggerTeardownResources: @unchecked Sendable {
+    private struct TrackedTask: Sendable {
+        let generation: UInt64
+        let task: Task<Void, Never>
+    }
+
     private struct State: Sendable {
-        var topologyDebounceTask: Task<Void, Never>?
-        var ultradianTimerTask: Task<Void, Never>?
+        var topologyGeneration: UInt64 = 0
+        var topologyDebounce: TrackedTask?
+        var ultradianGeneration: UInt64 = 0
+        var ultradianTimer: TrackedTask?
         var workspaceObservers: [WorkspaceObserverBox] = []
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     var hasUltradianTimer: Bool {
-        lock.withLock { $0.ultradianTimerTask != nil }
+        lock.withLock { $0.ultradianTimer != nil }
     }
 
     var hasTopologyDebounce: Bool {
-        lock.withLock { $0.topologyDebounceTask != nil }
+        lock.withLock { $0.topologyDebounce != nil }
     }
 
-    func setTopologyDebounceTask(_ task: Task<Void, Never>?) {
+    func nextTopologyDebounceGeneration() -> UInt64 {
+        lock.withLock { state in
+            state.topologyGeneration &+= 1
+            return state.topologyGeneration
+        }
+    }
+
+    func setTopologyDebounceTask(_ task: Task<Void, Never>, generation: UInt64) {
+        let toCancel = lock.withLock { state -> Task<Void, Never>? in
+            guard state.topologyGeneration == generation else {
+                return task
+            }
+            let prev = state.topologyDebounce?.task
+            state.topologyDebounce = TrackedTask(generation: generation, task: task)
+            return prev
+        }
+        toCancel?.cancel()
+    }
+
+    /// Non-cancelling cleanup called from `defer` at the end of a settled topology task.
+    func clearTopologyDebounceTaskIfMatches(generation: UInt64) {
+        lock.withLock { state in
+            if state.topologyDebounce?.generation == generation {
+                state.topologyDebounce = nil
+            }
+        }
+    }
+
+    func cancelTopologyDebounceTask() {
         let old = lock.withLock { state -> Task<Void, Never>? in
-            let prev = state.topologyDebounceTask
-            state.topologyDebounceTask = task
+            state.topologyGeneration &+= 1
+            let prev = state.topologyDebounce?.task
+            state.topologyDebounce = nil
             return prev
         }
         old?.cancel()
     }
 
-    func setUltradianTimerTask(_ task: Task<Void, Never>?) {
+    func nextUltradianTimerGeneration() -> UInt64 {
+        lock.withLock { state in
+            state.ultradianGeneration &+= 1
+            return state.ultradianGeneration
+        }
+    }
+
+    func setUltradianTimerTask(_ task: Task<Void, Never>, generation: UInt64) {
+        let toCancel = lock.withLock { state -> Task<Void, Never>? in
+            guard state.ultradianGeneration == generation else {
+                return task
+            }
+            let prev = state.ultradianTimer?.task
+            state.ultradianTimer = TrackedTask(generation: generation, task: task)
+            return prev
+        }
+        toCancel?.cancel()
+    }
+
+    /// Non-cancelling cleanup called from `defer` when an ultradian loop exits.
+    func clearUltradianTimerTaskIfMatches(generation: UInt64) {
+        lock.withLock { state in
+            if state.ultradianTimer?.generation == generation {
+                state.ultradianTimer = nil
+            }
+        }
+    }
+
+    func cancelUltradianTimerTask() {
         let old = lock.withLock { state -> Task<Void, Never>? in
-            let prev = state.ultradianTimerTask
-            state.ultradianTimerTask = task
+            state.ultradianGeneration &+= 1
+            let prev = state.ultradianTimer?.task
+            state.ultradianTimer = nil
             return prev
         }
         old?.cancel()
@@ -118,8 +183,12 @@ private final class SmartContextTriggerTeardownResources: @unchecked Sendable {
         workspaceObservers: [WorkspaceObserverBox]
     ) {
         lock.withLock { state in
-            let taken = (state.topologyDebounceTask, state.ultradianTimerTask, state.workspaceObservers)
-            state = State()
+            let taken = (state.topologyDebounce?.task, state.ultradianTimer?.task, state.workspaceObservers)
+            state.topologyGeneration &+= 1
+            state.ultradianGeneration &+= 1
+            state.topologyDebounce = nil
+            state.ultradianTimer = nil
+            state.workspaceObservers = []
             return taken
         }
     }
@@ -310,8 +379,8 @@ public final class SmartContextTriggerCoordinator {
     /// Stops all active timers/tasks, restores any suspended meeting-shield state, and clears
     /// active ultradian nudges cleanly without respawning background timers.
     public func performSafeRecovery() {
-        resources.setTopologyDebounceTask(nil)
-        resources.setUltradianTimerTask(nil)
+        resources.cancelTopologyDebounceTask()
+        resources.cancelUltradianTimerTask()
 
         if isMeetingShieldActive {
             restoreMeetingShieldState(forceWarmRestore: true)
@@ -327,8 +396,8 @@ public final class SmartContextTriggerCoordinator {
 
     public func shutdown() {
         isStarted = false
-        resources.setTopologyDebounceTask(nil)
-        resources.setUltradianTimerTask(nil)
+        resources.cancelTopologyDebounceTask()
+        resources.cancelUltradianTimerTask()
         cancellables.removeAll()
         removeWorkspaceObservers()
 
@@ -357,16 +426,19 @@ public final class SmartContextTriggerCoordinator {
     }
 
     private func scheduleTopologyChangeEvaluation(_ change: DisplayTopologyChange) {
+        let generation = resources.nextTopologyDebounceGeneration()
         let debounceNS = topologyDebounceNanoseconds
         let task = Task { @MainActor [weak self] in
+            defer {
+                self?.resources.clearTopologyDebounceTaskIfMatches(generation: generation)
+            }
             if debounceNS > 0 {
                 try? await Task.sleep(nanoseconds: debounceNS)
             }
             guard let self, !Task.isCancelled else { return }
-            self.resources.setTopologyDebounceTask(nil)
             await self.handleSettledTopologyChange(change)
         }
-        resources.setTopologyDebounceTask(task)
+        resources.setTopologyDebounceTask(task, generation: generation)
     }
 
     public func handleSettledTopologyChange(_ change: DisplayTopologyChange) async {
@@ -598,7 +670,7 @@ public final class SmartContextTriggerCoordinator {
     }
 
     private func reconcileUltradianTimer() {
-        resources.setUltradianTimerTask(nil)
+        resources.cancelUltradianTimerTask()
 
         guard configuration.ultradianCoachEnabled else {
             continuousWorkSeconds = 0
@@ -612,15 +684,19 @@ public final class SmartContextTriggerCoordinator {
         if lastUltradianSampleDate == nil {
             lastUltradianSampleDate = nowProvider()
         }
+        let generation = resources.nextUltradianTimerGeneration()
         let interval = ultradianSampleIntervalSeconds
         let task = Task { @MainActor [weak self] in
+            defer {
+                self?.resources.clearUltradianTimerTaskIfMatches(generation: generation)
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard let self, !Task.isCancelled else { return }
                 self.evaluateUltradianTick()
             }
         }
-        resources.setUltradianTimerTask(task)
+        resources.setUltradianTimerTask(task, generation: generation)
     }
 
     // MARK: - Workspace Observers & Persistence
