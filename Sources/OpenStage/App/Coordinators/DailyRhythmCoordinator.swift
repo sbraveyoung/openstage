@@ -63,7 +63,10 @@ extension AppContainer {
             dailyRhythmOverlayController.dismiss()
         }
 
-        // 5. Floating card host: Dry-Run notice, gentle reminder, lock-stages-only banner, upcoming break, Deep Work break, nudge, morning momentum
+        // 5. Prepare Wave 3 presentation state (auto-surface or auto-clear 15s Daily Wrap-Up) BEFORE updating floating cards
+        focusIntelligenceCoordinator.preparePresentationState(container: self)
+
+        // Floating card host: Dry-Run notice, gentle reminder, lock-stages-only banner, upcoming break, Deep Work break, nudge, morning momentum, principles & wrap-up
         let isGentlePreview = dailyRhythmManager.isGentleReminderPreviewActive
         let gentleBlock: RhythmBlockRecord? = isGentlePreview
             ? dailyRhythmManager.previewOverlayBlock

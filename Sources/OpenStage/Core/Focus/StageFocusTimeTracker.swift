@@ -2,10 +2,12 @@ import Foundation
 import Observation
 import OpenStagePersistence
 import OpenStageSystem
+import os
 
 /// Event-driven per-Stage daily focus duration tracker and persisted Focus Intelligence manager.
 /// Accumulates active Stage seconds without polling timers, pauses on OS screen lock/sleep,
-/// prunes ledger entries older than 30 days, and triggers a once-per-day soft budget callback.
+/// honors `isCurrentlyLocked` across wake events, schedules a single one-shot deadline task for
+/// the active Stage's soft daily time budget, and prunes ledger entries older than 30 days.
 @MainActor
 @Observable
 public final class StageFocusTimeTracker {
@@ -24,9 +26,15 @@ public final class StageFocusTimeTracker {
     @ObservationIgnored
     private let calendar: Calendar
     @ObservationIgnored
+    private let softBudgetDelayOverrideSeconds: TimeInterval?
+    @ObservationIgnored
     private var segmentStartedAt: Date?
     @ObservationIgnored
+    private var isScreenLocked: Bool = false
+    @ObservationIgnored
     private var firedSoftBudgetKeys: Set<String> = []
+    @ObservationIgnored
+    private let budgetTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     /// Fired at most once per Stage per cycle-day when accumulated minutes reach or exceed `softDailyBudgetMinutes`.
     @ObservationIgnored
@@ -37,15 +45,26 @@ public final class StageFocusTimeTracker {
     public init(
         store: any FocusIntelligenceStoring,
         now: @escaping @Sendable () -> Date = { Date() },
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        softBudgetDelayOverrideSeconds: TimeInterval? = nil
     ) {
         self.store = store
         self.nowProvider = now
         self.calendar = calendar
+        self.softBudgetDelayOverrideSeconds = softBudgetDelayOverrideSeconds
 
         let loaded = store.loadConfiguration()
         self.configuration = loaded.value
         self.lastLoadWarning = loaded.warning
+    }
+
+    deinit {
+        let task = budgetTaskLock.withLock { current -> Task<Void, Never>? in
+            let prev = current
+            current = nil
+            return prev
+        }
+        task?.cancel()
     }
 
     // MARK: - Event-Driven Focus Time Accumulation
@@ -72,34 +91,40 @@ public final class StageFocusTimeTracker {
         if let stageID, stageID != prevStageID {
             checkSoftBudgetIfNeeded(for: stageID, at: timestamp)
         }
+        rescheduleSoftBudgetDeadline(at: timestamp)
         revision &+= 1
         if mutated || pruned {
             onConfigurationChanged?()
         }
     }
 
-    public func handleSystemLifecycleEvent(_ event: SleepWakeLifecycleEvent, at date: Date? = nil) {
+    public func handleSystemLifecycleEvent(
+        _ event: SleepWakeLifecycleEvent,
+        isCurrentlyLocked: Bool = false,
+        at date: Date? = nil
+    ) {
         let timestamp = date ?? nowProvider()
         switch event {
-        case .screenLocked, .willSleep, .screensDidSleep:
-            guard !isPaused else { return }
-            let mutated = commitElapsedSegment(upTo: timestamp)
-            let pruned = pruneLedger(referenceDate: timestamp)
-            isPaused = true
-            segmentStartedAt = nil
-            if mutated || pruned {
-                persistConfiguration()
-            }
-            if let stageID = activeStageID {
-                checkSoftBudgetIfNeeded(for: stageID, at: timestamp)
-            }
-            revision &+= 1
+        case .screenLocked:
+            isScreenLocked = true
+            pauseAccumulation(at: timestamp)
 
-        case .screenUnlocked, .didWake, .screensDidWake:
-            guard isPaused else { return }
-            isPaused = false
-            segmentStartedAt = (activeStageID != nil) ? timestamp : nil
-            revision &+= 1
+        case .willSleep, .screensDidSleep:
+            if isCurrentlyLocked {
+                isScreenLocked = true
+            }
+            pauseAccumulation(at: timestamp)
+
+        case .screenUnlocked:
+            isScreenLocked = false
+            resumeAccumulation(at: timestamp)
+
+        case .didWake, .screensDidWake:
+            if isCurrentlyLocked || isScreenLocked {
+                isScreenLocked = true
+                return
+            }
+            resumeAccumulation(at: timestamp)
         }
     }
 
@@ -117,7 +142,14 @@ public final class StageFocusTimeTracker {
         if let stageID = activeStageID {
             checkSoftBudgetIfNeeded(for: stageID, at: timestamp)
         }
+        rescheduleSoftBudgetDeadline(at: timestamp)
         revision &+= 1
+    }
+
+    public func shutdown() {
+        cancelSoftBudgetDeadline()
+        flushElapsed()
+        cancelSoftBudgetDeadline()
     }
 
     public func totalSecondsToday(for stageID: UUID, at date: Date? = nil) -> Int {
@@ -179,9 +211,22 @@ public final class StageFocusTimeTracker {
         persistAndNotify()
     }
 
-    public func setSelectedCurtainTheme(_ theme: CurtainThemeID) {
+    public func resolvedCurtainTheme(unlockedThemes: [CurtainThemeID]) -> CurtainThemeID {
+        let configured = configuration.selectedCurtainTheme
+        return unlockedThemes.contains(configured) ? configured : .nocturnalAmber
+    }
+
+    @discardableResult
+    public func setSelectedCurtainTheme(
+        _ theme: CurtainThemeID,
+        unlockedThemes: [CurtainThemeID]? = nil
+    ) -> Bool {
+        if let unlockedThemes, !unlockedThemes.contains(theme) {
+            return false
+        }
         configuration.selectedCurtainTheme = theme
         persistAndNotify()
+        return true
     }
 
     public func breadcrumb(for stageID: UUID) -> StageBreadcrumbNoteRecord? {
@@ -224,20 +269,91 @@ public final class StageFocusTimeTracker {
             configuration.intentionRulesByStageID[sanitized.stageID] = sanitized
         }
         persistAndNotify()
+        rescheduleSoftBudgetDeadline(at: nowProvider())
     }
 
     public func clearIntentionRule(stageID: UUID) {
         guard configuration.intentionRulesByStageID.removeValue(forKey: stageID) != nil else { return }
         persistAndNotify()
+        rescheduleSoftBudgetDeadline(at: nowProvider())
     }
 
     public func performSafeRecovery() {
+        cancelSoftBudgetDeadline()
         flushElapsed()
+        cancelSoftBudgetDeadline()
         configuration.visualSpotlightEnabled = false
         persistAndNotify()
     }
 
-    // MARK: - Private Ledger Helpers
+    // MARK: - Private Ledger & One-Shot Budget Deadline Helpers
+
+    private func pauseAccumulation(at timestamp: Date) {
+        cancelSoftBudgetDeadline()
+        guard !isPaused else { return }
+        let mutated = commitElapsedSegment(upTo: timestamp)
+        let pruned = pruneLedger(referenceDate: timestamp)
+        isPaused = true
+        segmentStartedAt = nil
+        if mutated || pruned {
+            persistConfiguration()
+        }
+        if let stageID = activeStageID {
+            checkSoftBudgetIfNeeded(for: stageID, at: timestamp)
+        }
+        revision &+= 1
+    }
+
+    private func resumeAccumulation(at timestamp: Date) {
+        guard isPaused else { return }
+        isPaused = false
+        segmentStartedAt = (activeStageID != nil) ? timestamp : nil
+        rescheduleSoftBudgetDeadline(at: timestamp)
+        revision &+= 1
+    }
+
+    private func cancelSoftBudgetDeadline() {
+        let prev = budgetTaskLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        prev?.cancel()
+    }
+
+    private func rescheduleSoftBudgetDeadline(at referenceDate: Date) {
+        cancelSoftBudgetDeadline()
+        guard !isPaused,
+              let stageID = activeStageID,
+              let budgetMinutes = configuration.intentionRulesByStageID[stageID]?.softDailyBudgetMinutes else {
+            return
+        }
+        let todayKey = DailyRhythmScheduler.cycleKey(for: referenceDate, calendar: calendar)
+        let dedupeKey = "\(todayKey):\(stageID.uuidString)"
+        guard !firedSoftBudgetKeys.contains(dedupeKey) else { return }
+
+        let targetSeconds = budgetMinutes * 60
+        let elapsedSeconds = totalSecondsToday(for: stageID, at: referenceDate)
+        let remainingSeconds = targetSeconds - elapsedSeconds
+        if remainingSeconds <= 0 {
+            checkSoftBudgetIfNeeded(for: stageID, at: referenceDate)
+            return
+        }
+
+        let delay = softBudgetDelayOverrideSeconds ?? TimeInterval(remainingSeconds)
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.01, delay)))
+            guard let self, !Task.isCancelled, !self.isPaused, self.activeStageID == stageID else { return }
+            self.budgetTaskLock.withLock { $0 = nil }
+            self.flushElapsed()
+        }
+        let previous = budgetTaskLock.withLock { current -> Task<Void, Never>? in
+            let old = current
+            current = task
+            return old
+        }
+        previous?.cancel()
+    }
 
     @discardableResult
     private func commitElapsedSegment(upTo endDate: Date) -> Bool {

@@ -686,4 +686,267 @@ struct FocusIntelligenceAndHabitTests {
             host.layoutSubtreeIfNeeded()
         }
     }
+
+    // MARK: - 9. Review Remediation Regression Tests (P1-1 through P3-3)
+
+    @Test("P1-1 & P1-2 & P2-5: AmbientSoundscapeDSP resets envelope on cold start (zero pop), crossfades live kind switches smoothly, and uses non-blocking RT parameter refresh")
+    func ambientSoundscapeColdStartCrossfadeAndNonBlockingRT() {
+        let dsp = AmbientSoundscapeDSP(kind: .brownNoise, volume: 0.8, fadeInSeconds: 0.5, sampleRate: 48_000)
+
+        // 1. Warm up to steady-state amplitude
+        var warmup = [Float](repeating: 0, count: 48_000)
+        warmup.withUnsafeMutableBufferPointer { buf in
+            dsp.render(into: buf.baseAddress!, frameCount: 48_000, sampleRate: 48_000)
+        }
+        let steadyBefore = sqrt(warmup[36_000..<48_000].reduce(0.0) { $0 + Double($1) * Double($1) } / 12_000.0)
+        #expect(steadyBefore > 0.01)
+
+        // 2. P1-2a: Simulate stopImmediately() -> play() cold start: envelope MUST restart from 0.0 (no startup pop!)
+        dsp.resetForColdStart()
+        dsp.configure(kind: .brownNoise, volume: 0.8, fadeInSeconds: 0.5)
+        var coldRestart = [Float](repeating: 0, count: 48_000)
+        coldRestart.withUnsafeMutableBufferPointer { buf in
+            dsp.render(into: buf.baseAddress!, frameCount: 48_000, sampleRate: 48_000)
+        }
+        #expect(abs(coldRestart[0]) < 0.005, "Cold restart sample[0] popped at \(coldRestart[0])")
+        let earlyRestartRMS = sqrt(coldRestart[0..<1_500].reduce(0.0) { $0 + Double($1) * Double($1) } / 1_500.0)
+        let steadyRestartRMS = sqrt(coldRestart[36_000..<48_000].reduce(0.0) { $0 + Double($1) * Double($1) } / 12_000.0)
+        #expect(steadyRestartRMS > earlyRestartRMS * 2.5, "Cold restart did not fade in smoothly: early=\(earlyRestartRMS) steady=\(steadyRestartRMS)")
+
+        // 3. P1-2b: Live kind switch while playing must crossfade smoothly (no full-scale step click)
+        let lastBeforeSwitch = coldRestart[coldRestart.count - 1]
+        dsp.configure(kind: .pinkNoise, volume: 0.8, fadeInSeconds: 0.5)
+        var afterSwitch = [Float](repeating: 0, count: 4_800)
+        afterSwitch.withUnsafeMutableBufferPointer { buf in
+            dsp.render(into: buf.baseAddress!, frameCount: 4_800, sampleRate: 48_000)
+        }
+        let boundaryJump = abs(afterSwitch[0] - lastBeforeSwitch)
+        #expect(boundaryJump < 0.15, "Live kind switch produced harsh discontinuity jump: \(boundaryJump)")
+        #expect(dsp.didPerformCrossfadeForTesting == true)
+
+        // 4. P2-5: Explicit standard non-interleaved Float32 format builder
+        let fmt = LiveAmbientSoundscapeEngine.makeStandardRenderFormat(sampleRate: 48_000, channelCount: 2)
+        #expect(fmt != nil)
+        #expect(fmt?.commonFormat == .pcmFormatFloat32)
+        #expect(fmt?.isInterleaved == false)
+        #expect(fmt?.channelCount == 2)
+    }
+
+    @Test("P1-3: AmbientSoundscapeSynthesizing fires onPlaybackStateChanged when device disconnect stops playback")
+    func ambientSoundscapeDeviceDisconnectNotifiesPlaybackState() {
+        let synth = NoOpAmbientSoundscapeSynthesizer()
+        let states = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        synth.setOnPlaybackStateChanged { playing in
+            states.withLock { $0.append(playing) }
+        }
+        synth.play(kind: .gentleRain, volume: 0.5, fadeInSeconds: 1.0)
+        synth.simulateExternalStopForTesting()
+        #expect(synth.isPlaying == false)
+        #expect(states.withLock { $0 } == [true, false])
+    }
+
+    @Test("P1-4 & P2-1: VisualSpotlight filters mirrored displays, converts CG top-left frames to AppKit bottom-left, and keeps hide() fade-out idempotent")
+    func visualSpotlightCoordinatesMirroredFilterAndHideIdempotency() async throws {
+        let primaryFP = DisplayFingerprint(displayUUID: "p1", hardwareSerial: "P1", vendorID: 1, modelID: 1)
+        let extFP = DisplayFingerprint(displayUUID: "e1", hardwareSerial: "E1", vendorID: 2, modelID: 2)
+        let mirrorFP = DisplayFingerprint(displayUUID: "m1", hardwareSerial: "M1", vendorID: 3, modelID: 3)
+
+        // Primary 1440x900 (AppKit y=0..900), External 2560x1440 stacked above in CG (CG y=-1440..0 -> AppKit y=900..2340)
+        let primary = MonitorSnapshot(
+            displayID: 1,
+            fingerprint: primaryFP,
+            index: 1,
+            localizedName: "Built-in",
+            nickname: nil,
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            safeAreaFrame: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            appKitFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            appKitVisibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            appKitSafeAreaFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            spacingRule: .zero,
+            backingScaleFactor: 2.0,
+            isMain: true,
+            isBuiltIn: true,
+            mirroredMasterDisplayID: nil,
+            isExcluded: false,
+            isPinned: false
+        )
+        let external = MonitorSnapshot(
+            displayID: 2,
+            fingerprint: extFP,
+            index: 2,
+            localizedName: "External",
+            nickname: nil,
+            frame: CGRect(x: 0, y: -1440, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 0, y: -1415, width: 2560, height: 1415),
+            safeAreaFrame: CGRect(x: 0, y: -1415, width: 2560, height: 1415),
+            appKitFrame: CGRect(x: 0, y: 900, width: 2560, height: 1440),
+            appKitVisibleFrame: CGRect(x: 0, y: 900, width: 2560, height: 1415),
+            appKitSafeAreaFrame: CGRect(x: 0, y: 900, width: 2560, height: 1415),
+            spacingRule: .zero,
+            backingScaleFactor: 2.0,
+            isMain: false,
+            isBuiltIn: false,
+            mirroredMasterDisplayID: nil,
+            isExcluded: false,
+            isPinned: false
+        )
+        let mirrored = MonitorSnapshot(
+            displayID: 3,
+            fingerprint: mirrorFP,
+            index: 3,
+            localizedName: "Mirror",
+            nickname: nil,
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            safeAreaFrame: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            appKitFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            appKitVisibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            appKitSafeAreaFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            spacingRule: .zero,
+            backingScaleFactor: 2.0,
+            isMain: false,
+            isBuiltIn: false,
+            mirroredMasterDisplayID: 1,
+            isExcluded: false,
+            isPinned: false
+        )
+
+        // Focused window on external monitor in CG coords: x=100, y=-1200, w=800, h=600 -> AppKit y = 900 - (-1200 + 600) = 1500
+        let resolved = VisualSpotlightOverlayController.resolveAppKitTargets(
+            monitors: [primary, external, mirrored],
+            focusedWindowCGFrame: CGRect(x: 100, y: -1200, width: 800, height: 600)
+        )
+        #expect(resolved.appKitFrames.count == 2) // mirrored filtered out
+        #expect(resolved.appKitFrames[0] == CGRect(x: 0, y: 0, width: 1440, height: 900))
+        #expect(resolved.appKitFrames[1] == CGRect(x: 0, y: 900, width: 2560, height: 1440))
+        #expect(resolved.focusedAppKitFrame == CGRect(x: 100, y: 1500, width: 800, height: 600))
+
+        let controller = VisualSpotlightOverlayController(orderPanelsOnScreen: false, allowAnimatedFadeInHeadless: true)
+        defer { controller.teardown() }
+        controller.update(
+            isActive: true,
+            opacity: 0.20,
+            focusedWindowID: 777,
+            focusedWindowFrame: resolved.focusedAppKitFrame,
+            displayFrames: resolved.appKitFrames,
+            reduceMotion: false
+        )
+        #expect(controller.lastAppliedWindowFrames == resolved.appKitFrames)
+        #expect(controller.lastFocusedDisplayIndex == 1)
+
+        // P2-1: Rapid repeated hide() calls must NOT cancel/restart the in-flight 180ms fade-out task
+        controller.hide(reduceMotion: false)
+        controller.hide(reduceMotion: false)
+        controller.hide(reduceMotion: false)
+        #expect(controller.fadeOutScheduleCount == 1)
+        try await Task.sleep(for: .milliseconds(230))
+        #expect(controller.activeWindowCount == 0)
+    }
+
+    @Test("P1-6 & P1-7 & P1-8: StageFocusTimeTracker enforces theme unlocks, ignores wake while still locked, and fires one-shot soft budget deadline while staying in Stage")
+    func stageFocusTimeTrackerUnlockGatingLockedWakeAndOneShotBudgetTimer() async throws {
+        let (paths, root) = try Self.makeTempPaths(prefix: "f005-p1-fixes")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = FocusIntelligenceStore(paths: paths)
+        let stageID = UUID()
+        let (startDay, cal) = Self.makeUTCDate(year: 2026, month: 12, day: 25, hour: 14, minute: 0)
+        let nowBox = OSAllocatedUnfairLock<Date>(initialState: startDay)
+
+        let tracker = StageFocusTimeTracker(
+            store: store,
+            now: { nowBox.withLock { $0 } },
+            calendar: cal,
+            softBudgetDelayOverrideSeconds: 0.05
+        )
+        defer { tracker.shutdown() }
+
+        // P1-6: Reject locked theme selection and fall back to .nocturnalAmber
+        let rejected = tracker.setSelectedCurtainTheme(.alpineAurora, unlockedThemes: [.nocturnalAmber])
+        #expect(rejected == false)
+        #expect(tracker.configuration.selectedCurtainTheme == .nocturnalAmber)
+        #expect(tracker.resolvedCurtainTheme(unlockedThemes: [.nocturnalAmber]) == .nocturnalAmber)
+
+        let accepted = tracker.setSelectedCurtainTheme(.alpineAurora, unlockedThemes: [.nocturnalAmber, .alpineAurora])
+        #expect(accepted == true)
+        #expect(tracker.resolvedCurtainTheme(unlockedThemes: [.nocturnalAmber, .alpineAurora]) == .alpineAurora)
+        #expect(tracker.resolvedCurtainTheme(unlockedThemes: [.nocturnalAmber]) == .nocturnalAmber)
+
+        // P1-7: .screenLocked -> .screensDidWake(isCurrentlyLocked: true) MUST stay paused until .screenUnlocked
+        tracker.recordStageSwitch(to: stageID)
+        nowBox.withLock { $0 = startDay.addingTimeInterval(120) }
+        tracker.handleSystemLifecycleEvent(.screenLocked, isCurrentlyLocked: true)
+        #expect(tracker.isPaused == true)
+        #expect(tracker.totalSecondsToday(for: stageID) == 120)
+
+        nowBox.withLock { $0 = startDay.addingTimeInterval(420) }
+        tracker.handleSystemLifecycleEvent(.screensDidWake, isCurrentlyLocked: true)
+        #expect(tracker.isPaused == true)
+
+        nowBox.withLock { $0 = startDay.addingTimeInterval(720) }
+        tracker.handleSystemLifecycleEvent(.screenUnlocked, isCurrentlyLocked: false)
+        #expect(tracker.isPaused == false)
+        #expect(tracker.totalSecondsToday(for: stageID) == 120)
+
+        // P1-8: Soft daily budget fires automatically via one-shot deadline Task while staying inside Stage
+        var fired: (UUID, Int, Int)?
+        tracker.onSoftBudgetExceeded = { id, elapsed, budget in
+            fired = (id, elapsed, budget)
+        }
+        tracker.setIntentionRule(
+            StageIntentionRuleRecord(stageID: stageID, principles: ["Stay focused"], softDailyBudgetMinutes: 10)
+        )
+        // Advance clock past the 10-minute budget (already have 2m + 9m = 11m) while remaining in stageID
+        nowBox.withLock { $0 = startDay.addingTimeInterval(720 + 540) }
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(fired?.0 == stageID)
+        #expect(fired?.2 == 10)
+    }
+
+    @Test("P2-4, P3-2 & P3-3: IMEMarkedTextSubmitGate Escape protection, 0-minute aborted Deep Work exclusion, and bare \\r principle normalization")
+    func imeEscapeProtectionZeroMinuteDeepWorkAndCarriageReturnSanitization() async throws {
+        // P2-4: IME Escape cancel gate blocks cancel when marked text is active and fires when clear
+        var cancelled = false
+        let gate = IMEMarkedTextSubmitGate(onSubmit: {}, onCancel: { cancelled = true })
+        #expect(gate.shouldCancelOnEscape(hasMarkedText: true) == false)
+        #expect(cancelled == false)
+        #expect(gate.shouldCancelOnEscape(hasMarkedText: false) == true)
+        #expect(cancelled == true)
+
+        // P3-3: Bare \r normalized to space in StageIntentionRuleRecord.sanitizePrinciples
+        let rule = StageIntentionRuleRecord(
+            stageID: UUID(),
+            principles: ["Line A\rLine B\r\nLine C\nLine D"]
+        )
+        #expect(rule.principles == ["Line A Line B Line C Line D"])
+
+        // P3-2: Aborted 0-minute Deep Work stop is NOT logged or counted in DailyWrapUpSummary
+        let (paths, root) = try Self.makeTempPaths(prefix: "f005-p3-2")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DailyRhythmStore(paths: paths)
+        let (now, cal) = Self.makeUTCDate(year: 2026, month: 12, day: 25, hour: 15, minute: 0)
+        let manager = DailyRhythmManager(store: store, stageManager: nil, now: { now }, calendar: cal)
+        await manager.startDeepWorkShield(durationMinutes: 45, shieldedStageIDs: [], focusLabel: "Aborted")
+        await manager.stopDeepWorkShield(completedNaturally: false)
+        #expect(manager.journal.deepWorkSessionLogs.isEmpty)
+
+        // Also ensure DailyWrapUpBuilder ignores any legacy 0-min aborted record
+        var legacyJournal = DailyRhythmJournalRecord.empty
+        let key = DailyRhythmScheduler.cycleKey(for: now, calendar: cal)
+        legacyJournal.deepWorkSessionLogs = [
+            DeepWorkSessionLogRecord(cycleKey: key, startedAt: now, endedAt: now, durationMinutes: 0, completedNaturally: false, focusLabel: "Aborted")
+        ]
+        let wrapUp = DailyWrapUpBuilder().build(
+            journal: legacyJournal,
+            stageFocusMinutesByID: [:],
+            stageNamesByID: [:],
+            referenceDate: now,
+            calendar: cal
+        )
+        #expect(wrapUp.deepWorkSessionCount == 0)
+        #expect(wrapUp.totalDeepWorkMinutes == 0)
+        #expect(wrapUp.hasAnyActivity == false)
+    }
 }

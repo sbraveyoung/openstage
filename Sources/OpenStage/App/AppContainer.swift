@@ -4554,7 +4554,7 @@ public final class AppContainer: URLRouteHandling {
                 let stillLocked = (transition.phase == .locked)
                 await self?.dailyRhythmManager.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
                 await self?.singleWindowRemoteManager.handleSystemLifecycleEvent(event)
-                self?.focusIntelligenceCoordinator.handleSystemLifecycleEvent(event)
+                self?.focusIntelligenceCoordinator.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
             }
         }
 

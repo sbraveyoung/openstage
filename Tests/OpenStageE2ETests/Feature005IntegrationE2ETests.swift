@@ -132,8 +132,20 @@ struct Feature005IntegrationE2ETests {
         #expect(radar.visionScore > 0)
         #expect(radar.activeDaysStreak >= 1)
 
-        // 6. Curtain Theme selection flows into DailyRhythmOverlayController preview
-        focus.focusTracker.setSelectedCurtainTheme(.alpineAurora)
+        // 6. P1-6: Curtain Theme unlock enforcement: day-1 (1 active day) MUST reject/fall back from .alpineAurora (3-day threshold) to .nocturnalAmber
+        #expect(focus.selectCurtainTheme(.alpineAurora) == false)
+        #expect(focus.selectedCurtainTheme == .nocturnalAmber)
+        rhythm.openPreview(.fullScreenSleepOverlay, for: nil)
+        #expect(container.dailyRhythmOverlayController.viewModel.curtainTheme == .nocturnalAmber)
+        rhythm.closeAllPreviews()
+
+        // Seed 2 prior active days (total 3 active days) -> .alpineAurora unlocks and applies to curtain preview!
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
+        let twoDaysAgo = Calendar.current.date(byAdding: .day, value: -2, to: Date())!
+        try rhythm.recordEyeCareBreakCompleted(at: yesterday)
+        try rhythm.recordEyeCareBreakCompleted(at: twoDaysAgo)
+        #expect(focus.selectCurtainTheme(.alpineAurora) == true)
+        #expect(focus.selectedCurtainTheme == .alpineAurora)
         rhythm.openPreview(.fullScreenSleepOverlay, for: nil)
         #expect(container.dailyRhythmOverlayController.viewModel.curtainTheme == .alpineAurora)
         rhythm.closeAllPreviews()
@@ -145,14 +157,56 @@ struct Feature005IntegrationE2ETests {
         #expect(focus.activeDailyWrapUp?.eyeCareBreaksCount == 1)
         #expect(focus.activeDailyWrapUp?.todayOneWin == "Completed Wave 3 end-to-end")
         #expect(container.morningHandoffController.viewModel.dailyWrapUpSummary?.totalDeepWorkMinutes == 45)
+        focus.dismissDailyWrapUp()
 
-        // 8. Lock/sleep pauses StageFocusTimeTracker via stageSleepWakeGate
+        // 7b. P1-5: Entering Sleep .windDown automatically surfaces the 15s Daily Wrap-Up in MorningHandoffController on the same sync pass, and clears stale wrap-up after leaving wind-down
+        let now = Date()
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.hour, .minute], from: now)
+        let nowMin = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        let sleepStartMin = (nowMin + 10) % 1440
+        let sleepEndMin = (sleepStartMin + 360) % 1440
+        var sleepBlock = RhythmBlockRecord.sleepTemplate(name: "Sleep WindDown Test")
+        sleepBlock.startMinutes = sleepStartMin
+        sleepBlock.endMinutes = sleepEndMin
+        sleepBlock.windDownMinutes = 25
+        sleepBlock.gradualPlan = nil
+        var windDownCfg = rhythm.configuration
+        windDownCfg.masterEnabled = true
+        windDownCfg.dryRunModeEnabled = true
+        windDownCfg.blocks = [sleepBlock]
+        _ = try rhythm.applyConfiguration(windDownCfg)
+        await rhythm.reconcileNow()
+        #expect(rhythm.currentPhase == .windDown)
+        #expect(focus.activeDailyWrapUp != nil)
+        #expect(container.morningHandoffController.viewModel.dailyWrapUpSummary != nil)
+        #expect(container.morningHandoffController.viewModel.isDailyWrapUpPreview == false)
+
+        // Turning off master transitions to .idle -> non-preview activeDailyWrapUp auto-clears
+        _ = try rhythm.requestSetMasterEnabled(false)
+        await rhythm.reconcileNow()
+        #expect(rhythm.currentPhase == .idle)
+        #expect(focus.activeDailyWrapUp == nil)
+        #expect(container.morningHandoffController.viewModel.dailyWrapUpSummary == nil)
+
+        // 8. P1-7: Lock/sleep pauses StageFocusTimeTracker via stageSleepWakeGate, and wake-while-locked MUST keep it paused until screenUnlocked
         container.stageSleepWakeGate.handleEvent(.screenLocked)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(focus.focusTracker.isPaused == true)
+        container.stageSleepWakeGate.handleEvent(.screensDidWake)
         try await Task.sleep(for: .milliseconds(50))
         #expect(focus.focusTracker.isPaused == true)
         container.stageSleepWakeGate.handleEvent(.screenUnlocked)
         try await Task.sleep(for: .milliseconds(50))
         #expect(focus.focusTracker.isPaused == false)
+
+        // 8b. P1-3: Soundscape external stop (device disconnect) updates SettingsViewModel.isAmbientSoundscapePlaying immediately
+        focus.soundscapeEngine.play(kind: .pinkNoise, volume: 0.4, fadeInSeconds: 1.0)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(container.settingsViewModel.isAmbientSoundscapePlaying == true)
+        (focus.soundscapeEngine as? NoOpAmbientSoundscapeSynthesizer)?.simulateExternalStopForTesting()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(container.settingsViewModel.isAmbientSoundscapePlaying == false)
 
         // 9. Safe Recovery clears spotlight, stops soundscape, and dismisses wrap-up cleanly without wiping history
         focus.soundscapeEngine.play(kind: .gentleRain, volume: 0.4, fadeInSeconds: 1.0)

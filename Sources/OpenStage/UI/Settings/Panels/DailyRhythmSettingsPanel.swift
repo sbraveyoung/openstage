@@ -41,6 +41,7 @@ public struct DailyRhythmSettingsPanel: View {
     @State private var softBudgetEnabledDraft: Bool = false
     @State private var softBudgetMinutesDraft: Int = 60
     @State private var showOnEntryDraft: Bool = true
+    @State private var dismissedFocusLoadWarning: Bool = false
 
     public init(viewModel: SettingsViewModel) {
         self.viewModel = viewModel
@@ -74,6 +75,23 @@ public struct DailyRhythmSettingsPanel: View {
                         }
                         if let warning = manager.lastLoadWarning {
                             GlassBanner(tone: .warning, iconName: "exclamationmark.circle.fill", message: warning)
+                        }
+                        if !dismissedFocusLoadWarning,
+                           let focusWarning = viewModel.focusTracker?.lastLoadWarning {
+                            HStack(spacing: 8) {
+                                GlassBanner(
+                                    tone: .warning,
+                                    iconName: "exclamationmark.circle.fill",
+                                    message: focusWarning
+                                )
+                                Button(L10n.string("common.close", language: language)) {
+                                    dismissedFocusLoadWarning = true
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .frame(minHeight: 44)
+                                .accessibilityLabel(L10n.string("common.close", language: language))
+                            }
                         }
                         switch activeTab {
                         case .schedule:
@@ -1358,7 +1376,9 @@ public struct DailyRhythmSettingsPanel: View {
     private func stageIntentionsSection(tracker: StageFocusTimeTracker) -> some View {
         let _ = tracker.revision
         let stages = viewModel.stageManager.stages
-        let targetID = selectedIntentionStageID ?? stages.first?.id.rawValue
+        let stageUUIDs = stages.map(\.id.rawValue)
+        let targetID = stages.first(where: { $0.id.rawValue == selectedIntentionStageID })?.id.rawValue
+            ?? stages.first?.id.rawValue
         let todayMinutes = targetID.map { tracker.totalSecondsToday(for: $0) / 60 } ?? 0
 
         return flatCard {
@@ -1491,6 +1511,16 @@ public struct DailyRhythmSettingsPanel: View {
                 }
             }
         }
+        .onChange(of: stageUUIDs) { _, updatedIDs in
+            if let current = selectedIntentionStageID, !updatedIDs.contains(current) {
+                let fallback = updatedIDs.first
+                selectedIntentionStageID = fallback
+                loadIntentionDrafts(for: fallback)
+            } else if selectedIntentionStageID == nil, let first = updatedIDs.first {
+                selectedIntentionStageID = first
+                loadIntentionDrafts(for: first)
+            }
+        }
     }
 
     private func loadIntentionDrafts(for stageID: UUID?) {
@@ -1524,7 +1554,7 @@ public struct DailyRhythmSettingsPanel: View {
     ) -> some View {
         let _ = tracker.revision
         let summary = HabitRadarCalculator().compute(journal: manager.journal, referenceDate: Date())
-        let selectedTheme = tracker.configuration.selectedCurtainTheme
+        let selectedTheme = tracker.resolvedCurtainTheme(unlockedThemes: summary.unlockedThemes)
 
         return VStack(alignment: .leading, spacing: 14) {
             flatCard {
@@ -1560,7 +1590,7 @@ public struct DailyRhythmSettingsPanel: View {
                             visionLabel: L10n.string("focus_intel.radar.axis_vision", language: language),
                             rhythmLabel: L10n.string("focus_intel.radar.axis_rhythm", language: language)
                         )
-                        .frame(width: 190, height: 190)
+                        .frame(width: 268, height: 204)
 
                         VStack(alignment: .leading, spacing: 10) {
                             radarMetricRow(
@@ -1610,8 +1640,9 @@ public struct DailyRhythmSettingsPanel: View {
 
                             Button {
                                 guard isUnlocked else { return }
-                                tracker.setSelectedCurtainTheme(theme)
-                                viewModel.onFocusIntelligenceChanged?()
+                                if tracker.setSelectedCurtainTheme(theme, unlockedThemes: summary.unlockedThemes) {
+                                    viewModel.onFocusIntelligenceChanged?()
+                                }
                             } label: {
                                 HStack(spacing: 10) {
                                     ZStack {
@@ -3157,7 +3188,9 @@ private struct HabitRadarDiamondView: View {
     var body: some View {
         GeometryReader { geo in
             let center = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
-            let radius = max(24, min(geo.size.width, geo.size.height) * 0.34)
+            let radius = max(24, min(geo.size.width * 0.22, geo.size.height * 0.30))
+            let leftGutter = max(48, center.x - radius - 10)
+            let rightGutter = max(48, geo.size.width - (center.x + radius + 10))
             let accent = ObsidianTheme.primaryAccent(for: colorScheme)
             let gridColor = ObsidianTheme.border(for: colorScheme)
 
@@ -3190,9 +3223,23 @@ private struct HabitRadarDiamondView: View {
                     .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: bodyScore + focusScore + visionScore + rhythmScore)
 
                 axisBadge("\(bodyLabel) \(bodyScore)", position: CGPoint(x: center.x, y: center.y - radius - 16))
-                axisBadge("\(focusLabel) \(focusScore)", position: CGPoint(x: center.x + radius + 24, y: center.y))
                 axisBadge("\(visionLabel) \(visionScore)", position: CGPoint(x: center.x, y: center.y + radius + 16))
-                axisBadge("\(rhythmLabel) \(rhythmScore)", position: CGPoint(x: center.x - radius - 24, y: center.y))
+
+                Text("\(rhythmLabel) \(rhythmScore)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: leftGutter, alignment: .trailing)
+                    .position(x: leftGutter * 0.5, y: center.y)
+
+                Text("\(focusLabel) \(focusScore)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: rightGutter, alignment: .leading)
+                    .position(x: geo.size.width - (rightGutter * 0.5), y: center.y)
             }
         }
         .accessibilityElement(children: .ignore)

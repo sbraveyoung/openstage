@@ -117,10 +117,11 @@ public struct StageBreadcrumbNoteRecord: Codable, Sendable, Equatable {
 
     public static func sanitizeNoteText(_ raw: String) -> String {
         let singleLine = raw
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         guard singleLine.count > maxLength else { return singleLine }
         return String(singleLine.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -168,9 +169,11 @@ public struct StageIntentionRuleRecord: Codable, Sendable, Equatable {
         cleaned.reserveCapacity(maxPrinciples)
         for item in raw {
             let trimmed = item
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
             guard !trimmed.isEmpty else { continue }
             let capped = trimmed.count > maxPrincipleLength
                 ? String(trimmed.prefix(maxPrincipleLength)).trimmingCharacters(in: .whitespacesAndNewlines)

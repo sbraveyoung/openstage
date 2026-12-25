@@ -68,7 +68,9 @@ public struct DailyWrapUpBuilder: Sendable {
     ) -> DailyWrapUpSummary {
         let cycleKey = DailyRhythmScheduler.cycleKey(for: referenceDate, calendar: calendar)
 
-        let todayDeepWork = journal.deepWorkSessionLogs.filter { $0.cycleKey == cycleKey }
+        let todayDeepWork = journal.deepWorkSessionLogs.filter {
+            $0.cycleKey == cycleKey && ($0.durationMinutes > 0 || $0.completedNaturally)
+        }
         let totalDeepWorkMinutes = todayDeepWork.reduce(0) { $0 + max(0, $1.durationMinutes) }
 
         let topStageDurations = stageFocusMinutesByID

@@ -12,6 +12,13 @@ public protocol AmbientSoundscapeSynthesizing: AnyObject, Sendable {
     func setVolume(_ volume: Double)
     func fadeOutAndStop(fadeOutSeconds: Double)
     func stopImmediately()
+    func setOnPlaybackStateChanged(_ handler: (@Sendable (Bool) -> Void)?)
+}
+
+public extension AmbientSoundscapeSynthesizing {
+    func setOnPlaybackStateChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        _ = handler
+    }
 }
 
 // MARK: - Sleep-Audio Mutual Exclusion Wrapper
@@ -88,6 +95,7 @@ public final class NoOpAmbientSoundscapeSynthesizer: AmbientSoundscapeSynthesizi
         var stopImmediatelyCallCount: Int = 0
         var lastFadeInSeconds: Double = 0
         var lastFadeOutSeconds: Double = 0
+        var onPlaybackStateChanged: (@Sendable (Bool) -> Void)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -103,16 +111,23 @@ public final class NoOpAmbientSoundscapeSynthesizer: AmbientSoundscapeSynthesizi
     public var lastFadeInSeconds: Double { state.withLock { $0.lastFadeInSeconds } }
     public var lastFadeOutSeconds: Double { state.withLock { $0.lastFadeOutSeconds } }
 
+    public func setOnPlaybackStateChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        state.withLock { $0.onPlaybackStateChanged = handler }
+    }
+
     public func play(kind: AmbientSoundscapeKind, volume: Double, fadeInSeconds: Double) {
         let clampedVol = AmbientSoundscapeConfigRecord.clampVolume(volume)
         let clampedFade = AmbientSoundscapeConfigRecord.clampFadeSeconds(fadeInSeconds)
-        state.withLock {
+        let callback: (@Sendable (Bool) -> Void)? = state.withLock {
+            let wasPlaying = $0.isPlaying
             $0.isPlaying = true
             $0.activeKind = kind
             $0.currentVolume = clampedVol
             $0.playCallCount += 1
             $0.lastFadeInSeconds = clampedFade
+            return wasPlaying ? nil : $0.onPlaybackStateChanged
         }
+        callback?(true)
     }
 
     public func setVolume(_ volume: Double) {
@@ -122,28 +137,40 @@ public final class NoOpAmbientSoundscapeSynthesizer: AmbientSoundscapeSynthesizi
 
     public func fadeOutAndStop(fadeOutSeconds: Double) {
         let clampedFade = AmbientSoundscapeConfigRecord.clampFadeSeconds(fadeOutSeconds)
-        state.withLock {
+        let callback: (@Sendable (Bool) -> Void)? = state.withLock {
+            let wasPlaying = $0.isPlaying
             $0.isPlaying = false
             $0.activeKind = nil
             $0.fadeOutCallCount += 1
             $0.lastFadeOutSeconds = clampedFade
+            return wasPlaying ? $0.onPlaybackStateChanged : nil
         }
+        callback?(false)
     }
 
     public func stopImmediately() {
-        state.withLock {
+        let callback: (@Sendable (Bool) -> Void)? = state.withLock {
+            let wasPlaying = $0.isPlaying
             $0.isPlaying = false
             $0.activeKind = nil
             $0.stopImmediatelyCallCount += 1
+            return wasPlaying ? $0.onPlaybackStateChanged : nil
         }
+        callback?(false)
+    }
+
+    /// Simulates an external audio hardware disconnect stopping playback asynchronously.
+    public func simulateExternalStopForTesting() {
+        stopImmediately()
     }
 }
 
-// MARK: - Deterministic Pure-Math Offline DSP Core
+// MARK: - Deterministic Pure-Math Offline DSP Core (Real-Time Lock-Free Render Path)
 
 /// Real-time safe offline synthesizer for Pink Noise (Paul Kellet 7-pole IIR),
 /// Brown Noise (leaky integrator), and Gentle Rain (band-shaped rain sheet + stochastic damped droplets).
-/// Guarantees finite samples bounded strictly in `[-1.0, 1.0]` with click-free fade envelopes.
+/// Guarantees finite samples bounded strictly in `[-1.0, 1.0]`, zero blocking locks on the audio render thread,
+/// click-free cold-start fade-in envelopes, and smooth crossfade transitions when switching soundscapes live.
 public final class AmbientSoundscapeDSP: @unchecked Sendable {
     private struct DropletVoice {
         var phase: Double = 0
@@ -158,12 +185,23 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
         var targetEnvelope: Double
         var fadeDurationSeconds: Double
         var fadingOutToStop: Bool
+        var coldStartGeneration: UInt64
     }
 
     private let paramLock: OSAllocatedUnfairLock<Params>
+    private let silentAfterFadeFlag = OSAllocatedUnfairLock(initialState: false)
+    private let crossfadeTriggeredFlag = OSAllocatedUnfairLock(initialState: false)
 
-    // Audio-render-thread-only DSP state (no locks per sample)
+    // Audio-render-thread-only cached parameters & DSP state (never acquires blocking locks in `render`)
+    private var cachedParams: Params
+    private var appliedColdStartGeneration: UInt64 = 0
+    private var didReportSilentAfterFade: Bool = false
+
     private var rngState: UInt64
+    private var activeKind: AmbientSoundscapeKind
+    private var previousKind: AmbientSoundscapeKind?
+    private var crossfadeProgress: Double = 1.0
+
     private var pinkB0: Double = 0
     private var pinkB1: Double = 0
     private var pinkB2: Double = 0
@@ -182,7 +220,6 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 
     private var currentVolume: Double
     private var currentEnvelope: Double = 0.0
-    private var silentAfterFadeFlag = OSAllocatedUnfairLock(initialState: false)
 
     public init(
         kind: AmbientSoundscapeKind = .brownNoise,
@@ -193,13 +230,17 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
     ) {
         let clampedVol = AmbientSoundscapeConfigRecord.clampVolume(volume)
         let clampedFade = AmbientSoundscapeConfigRecord.clampFadeSeconds(fadeInSeconds)
-        self.paramLock = OSAllocatedUnfairLock(initialState: Params(
+        let initial = Params(
             kind: kind,
             targetVolume: clampedVol,
             targetEnvelope: 1.0,
             fadeDurationSeconds: clampedFade,
-            fadingOutToStop: false
-        ))
+            fadingOutToStop: false,
+            coldStartGeneration: 0
+        )
+        self.paramLock = OSAllocatedUnfairLock(initialState: initial)
+        self.cachedParams = initial
+        self.activeKind = kind
         self.currentVolume = clampedVol
         self.rngState = seed == 0 ? 0x9E37_79B9_7F4A_7C15 : seed
         _ = sampleRate
@@ -207,6 +248,20 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 
     public var isSilentAfterFadeOut: Bool {
         silentAfterFadeFlag.withLock { $0 }
+    }
+
+    public var didPerformCrossfadeForTesting: Bool {
+        crossfadeTriggeredFlag.withLock { $0 }
+    }
+
+    /// Marks the next render buffer as a cold start so envelope resets to `0.0` and filter/droplet registers clear cleanly.
+    public func resetForColdStart() {
+        silentAfterFadeFlag.withLock { $0 = false }
+        paramLock.withLock {
+            $0.coldStartGeneration &+= 1
+            $0.fadingOutToStop = false
+            $0.targetEnvelope = 1.0
+        }
     }
 
     public func configure(kind: AmbientSoundscapeKind, volume: Double, fadeInSeconds: Double) {
@@ -236,11 +291,30 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
         }
     }
 
-    /// Renders `frameCount` mono samples into `output` (all finite and bounded within `[-1.0, 1.0]`).
+    /// Renders `frameCount` mono samples into `output` (finite, bounded in `[-1.0, 1.0]`, strictly non-blocking on RT thread).
     public func render(into output: UnsafeMutablePointer<Float>, frameCount: Int, sampleRate: Double) {
         guard frameCount > 0 else { return }
         let sr = max(8_000.0, sampleRate.isFinite ? sampleRate : 48_000.0)
-        let params = paramLock.withLock { $0 }
+
+        // Non-blocking parameter snapshot: if control thread holds the lock, reuse cachedParams rather than blocking Core Audio.
+        if let latest = paramLock.withLockIfAvailable({ $0 }) {
+            cachedParams = latest
+        }
+        let params = cachedParams
+
+        if params.coldStartGeneration != appliedColdStartGeneration {
+            appliedColdStartGeneration = params.coldStartGeneration
+            resetRenderState(initialKind: params.kind, initialVolume: params.targetVolume)
+        } else if !params.fadingOutToStop {
+            didReportSilentAfterFade = false
+            if params.kind != activeKind {
+                previousKind = activeKind
+                activeKind = params.kind
+                crossfadeProgress = 0.0
+                _ = crossfadeTriggeredFlag.withLockIfAvailable { $0 = true }
+            }
+        }
+
         let envStep = 1.0 / max(1.0, params.fadeDurationSeconds * sr)
         let volSmoothing = min(0.01, 40.0 / sr)
         let brownAlpha = min(0.06, 850.0 / sr)
@@ -248,6 +322,7 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
         let rainDropletProb = 9.0 / sr
         let lfoStep = (2.0 * Double.pi * 0.09) / sr
         let twoPi = 2.0 * Double.pi
+        let crossfadeStep = 1.0 / max(1.0, 0.035 * sr) // 35ms smooth live kind crossfade
 
         var env = currentEnvelope
         var vol = currentVolume
@@ -262,15 +337,39 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 
             let white = nextWhiteSample()
             let raw: Double
-            switch params.kind {
-            case .pinkNoise:
-                raw = nextPinkSample(white: white)
-            case .brownNoise:
-                raw = nextBrownSample(white: white, alpha: brownAlpha)
-            case .gentleRain:
-                raw = nextGentleRainSample(
+            if let prevKind = previousKind, crossfadeProgress < 1.0 {
+                let oldSample = sample(
+                    for: prevKind,
                     white: white,
-                    lpCoeff: rainLPCoeff,
+                    brownAlpha: brownAlpha,
+                    rainLPCoeff: rainLPCoeff,
+                    dropletProb: rainDropletProb,
+                    lfoStep: lfoStep,
+                    sampleRate: sr,
+                    twoPi: twoPi
+                )
+                let newSample = sample(
+                    for: activeKind,
+                    white: nextWhiteSample(),
+                    brownAlpha: brownAlpha,
+                    rainLPCoeff: rainLPCoeff,
+                    dropletProb: rainDropletProb,
+                    lfoStep: lfoStep,
+                    sampleRate: sr,
+                    twoPi: twoPi
+                )
+                let t = crossfadeProgress
+                raw = oldSample * (1.0 - t) + newSample * t
+                crossfadeProgress = min(1.0, crossfadeProgress + crossfadeStep)
+                if crossfadeProgress >= 1.0 {
+                    previousKind = nil
+                }
+            } else {
+                raw = sample(
+                    for: activeKind,
+                    white: white,
+                    brownAlpha: brownAlpha,
+                    rainLPCoeff: rainLPCoeff,
                     dropletProb: rainDropletProb,
                     lfoStep: lfoStep,
                     sampleRate: sr,
@@ -279,21 +378,76 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
             }
 
             let shaped = tanh(raw * 0.85) * env * vol * 0.42
-            let sample = shaped.isFinite ? Float(min(max(shaped, -1.0), 1.0)) : 0.0
-            output[frame] = sample
+            let outSample = shaped.isFinite ? Float(min(max(shaped, -1.0), 1.0)) : 0.0
+            output[frame] = outSample
         }
 
         currentEnvelope = env
         currentVolume = vol
 
-        if params.fadingOutToStop && env <= 0.0005 {
-            silentAfterFadeFlag.withLock { $0 = true }
+        if params.fadingOutToStop && env <= 0.0005 && !didReportSilentAfterFade {
+            if silentAfterFadeFlag.withLockIfAvailable({ $0 = true }) != nil {
+                didReportSilentAfterFade = true
+            }
+        }
+    }
+
+    private func resetRenderState(initialKind: AmbientSoundscapeKind, initialVolume: Double) {
+        currentEnvelope = 0.0
+        currentVolume = initialVolume
+        activeKind = initialKind
+        previousKind = nil
+        crossfadeProgress = 1.0
+        didReportSilentAfterFade = false
+        pinkB0 = 0
+        pinkB1 = 0
+        pinkB2 = 0
+        pinkB3 = 0
+        pinkB4 = 0
+        pinkB5 = 0
+        pinkB6 = 0
+        brownIntegrator = 0
+        rainLP1 = 0
+        rainLP2 = 0
+        rainHPPrevIn = 0
+        rainHPPrevOut = 0
+        rainLFOPhase = 0
+        for idx in droplets.indices {
+            droplets[idx] = DropletVoice()
+        }
+        nextDropletIndex = 0
+    }
+
+    @inline(__always)
+    private func sample(
+        for kind: AmbientSoundscapeKind,
+        white: Double,
+        brownAlpha: Double,
+        rainLPCoeff: Double,
+        dropletProb: Double,
+        lfoStep: Double,
+        sampleRate: Double,
+        twoPi: Double
+    ) -> Double {
+        switch kind {
+        case .pinkNoise:
+            return nextPinkSample(white: white)
+        case .brownNoise:
+            return nextBrownSample(white: white, alpha: brownAlpha)
+        case .gentleRain:
+            return nextGentleRainSample(
+                white: white,
+                lpCoeff: rainLPCoeff,
+                dropletProb: dropletProb,
+                lfoStep: lfoStep,
+                sampleRate: sampleRate,
+                twoPi: twoPi
+            )
         }
     }
 
     @inline(__always)
     private func nextUniform() -> Double {
-        // xorshift64* deterministic fast PRNG suitable for audio render threads.
         var x = rngState
         x ^= x >> 12
         x ^= x << 25
@@ -310,7 +464,6 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 
     @inline(__always)
     private func nextPinkSample(white: Double) -> Double {
-        // Paul Kellet's refined 7-stage IIR approximation to -3dB/octave pink noise.
         pinkB0 = 0.99886 * pinkB0 + white * 0.0555179
         pinkB1 = 0.99332 * pinkB1 + white * 0.0750759
         pinkB2 = 0.96900 * pinkB2 + white * 0.1538520
@@ -324,7 +477,6 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 
     @inline(__always)
     private func nextBrownSample(white: Double, alpha: Double) -> Double {
-        // Leaky integrator for warm low-frequency Brownian rumble with zero DC drift.
         brownIntegrator = (brownIntegrator * 0.996) + (white * alpha)
         if brownIntegrator > 1.5 { brownIntegrator = 1.5 }
         if brownIntegrator < -1.5 { brownIntegrator = -1.5 }
@@ -340,7 +492,6 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
         sampleRate: Double,
         twoPi: Double
     ) -> Double {
-        // Continuous soft rain bed: pink noise through gentle bandpass + slow breeze modulation
         let pink = nextPinkSample(white: white)
         let hpOut = 0.985 * (rainHPPrevOut + pink - rainHPPrevIn)
         rainHPPrevIn = pink
@@ -354,7 +505,6 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
         let breezeMod = 0.86 + 0.14 * sin(rainLFOPhase)
         let sheet = rainLP2 * 1.75 * breezeMod
 
-        // Stochastic damped droplet resonances
         if nextUniform() < dropletProb {
             let freq = 900.0 + nextUniform() * 1700.0
             let decayMs = 0.016 + nextUniform() * 0.036
@@ -382,7 +532,8 @@ public final class AmbientSoundscapeDSP: @unchecked Sendable {
 // MARK: - Live Zero-Network AVAudioEngine Soundscape Synthesizer
 
 /// Procedurally generates offline Pink Noise, Brown Noise, and Gentle Rain via `AVAudioEngine` + `AVAudioSourceNode`,
-/// with graceful headless/no-output handling and automatic recovery on audio hardware unplug events.
+/// using an explicit non-interleaved Float32 format, real-time non-blocking DSP synthesis, graceful headless/no-output
+/// handling, and UI state notifications on audio hardware disconnect events.
 public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @unchecked Sendable {
     private struct EngineBox: @unchecked Sendable {
         let engine: AVAudioEngine
@@ -395,6 +546,7 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
         var isPlaying: Bool = false
         var activeKind: AmbientSoundscapeKind?
         var fadeOutTask: Task<Void, Never>?
+        var onPlaybackStateChanged: (@Sendable (Bool) -> Void)?
     }
 
     private let dsp = AmbientSoundscapeDSP()
@@ -414,40 +566,60 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
         stateLock.withLock { $0.activeKind }
     }
 
+    public func setOnPlaybackStateChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        stateLock.withLock { $0.onPlaybackStateChanged = handler }
+    }
+
+    public static func makeStandardRenderFormat(
+        sampleRate: Double,
+        channelCount: AVAudioChannelCount
+    ) -> AVAudioFormat? {
+        guard sampleRate.isFinite, sampleRate > 0, channelCount > 0 else { return nil }
+        let safeRate = max(8_000.0, sampleRate)
+        let safeChannels = max(AVAudioChannelCount(1), min(channelCount, AVAudioChannelCount(2)))
+        return AVAudioFormat(standardFormatWithSampleRate: safeRate, channels: safeChannels)
+    }
+
     public func play(kind: AmbientSoundscapeKind, volume: Double, fadeInSeconds: Double) {
         let clampedVol = AmbientSoundscapeConfigRecord.clampVolume(volume)
         let clampedFade = AmbientSoundscapeConfigRecord.clampFadeSeconds(fadeInSeconds)
 
-        // Cancel any pending fade-out teardown and reuse running engine smoothly if active.
-        let alreadyRunning: Bool = stateLock.withLock { state in
+        // Reuse running engine smoothly (triggers 35ms crossfade inside DSP if switching kinds).
+        let reuseResult: (reused: Bool, notifyPlaying: (@Sendable (Bool) -> Void)?) = stateLock.withLock { state in
             state.fadeOutTask?.cancel()
             state.fadeOutTask = nil
             if let box = state.engineBox, box.engine.isRunning {
+                let wasPlaying = state.isPlaying
                 state.isPlaying = true
                 state.activeKind = kind
-                return true
+                return (true, wasPlaying ? nil : state.onPlaybackStateChanged)
             }
-            return false
+            return (false, nil)
         }
-        if alreadyRunning {
+        if reuseResult.reused {
             dsp.configure(kind: kind, volume: clampedVol, fadeInSeconds: clampedFade)
+            reuseResult.notifyPlaying?(true)
             return
         }
 
         stopImmediately()
+        dsp.resetForColdStart()
         dsp.configure(kind: kind, volume: clampedVol, fadeInSeconds: clampedFade)
 
         let engine = AVAudioEngine()
-        let format = engine.outputNode.inputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
+        let outputFormat = engine.outputNode.inputFormat(forBus: 0)
+        guard let renderFormat = Self.makeStandardRenderFormat(
+            sampleRate: outputFormat.sampleRate,
+            channelCount: outputFormat.channelCount
+        ) else {
             OpenStageLog.app.warning("Skipping ambient soundscape playback: no audio output device available.")
             return
         }
 
-        let sampleRate = max(8_000.0, format.sampleRate)
+        let sampleRate = renderFormat.sampleRate
         let dspRef = dsp
 
-        let sourceNode = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
+        let sourceNode = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
             let count = Int(frameCount)
             guard count > 0 else { return noErr }
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
@@ -466,7 +638,7 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
         }
 
         engine.attach(sourceNode)
-        engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
+        engine.connect(sourceNode, to: engine.mainMixerNode, format: renderFormat)
 
         let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -481,11 +653,14 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
         do {
             try engine.start()
             let box = EngineBox(engine: engine, sourceNode: sourceNode, configObserver: observer)
-            stateLock.withLock {
+            let notify: (@Sendable (Bool) -> Void)? = stateLock.withLock {
+                let wasPlaying = $0.isPlaying
                 $0.engineBox = box
                 $0.isPlaying = true
                 $0.activeKind = kind
+                return wasPlaying ? nil : $0.onPlaybackStateChanged
             }
+            notify?(true)
         } catch {
             NotificationCenter.default.removeObserver(observer)
             OpenStageLog.app.warning("Ambient soundscape engine failed to start: \(error.localizedDescription)")
@@ -498,18 +673,20 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
 
     public func fadeOutAndStop(fadeOutSeconds: Double) {
         let clampedFade = AmbientSoundscapeConfigRecord.clampFadeSeconds(fadeOutSeconds)
-        let shouldFade: Bool = stateLock.withLock { state in
+        let result: (shouldFade: Bool, notify: (@Sendable (Bool) -> Void)?) = stateLock.withLock { state in
+            let wasPlaying = state.isPlaying
             guard state.engineBox != nil else {
                 state.isPlaying = false
                 state.activeKind = nil
-                return false
+                return (false, wasPlaying ? state.onPlaybackStateChanged : nil)
             }
             state.fadeOutTask?.cancel()
             state.isPlaying = false
             state.activeKind = nil
-            return true
+            return (true, wasPlaying ? state.onPlaybackStateChanged : nil)
         }
-        guard shouldFade else { return }
+        result.notify?(false)
+        guard result.shouldFade else { return }
         dsp.beginFadeOut(seconds: clampedFade)
         let waitMillis = Int(((clampedFade + 0.15) * 1000.0).rounded())
         let task = Task { [weak self] in
@@ -521,21 +698,24 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
     }
 
     public func stopImmediately() {
-        let (box, task) = stateLock.withLock { state -> (EngineBox?, Task<Void, Never>?) in
+        let (box, task, notify) = stateLock.withLock { state -> (EngineBox?, Task<Void, Never>?, (@Sendable (Bool) -> Void)?) in
             let prevBox = state.engineBox
             let prevTask = state.fadeOutTask
+            let wasPlaying = state.isPlaying
             state.engineBox = nil
             state.fadeOutTask = nil
             state.isPlaying = false
             state.activeKind = nil
-            return (prevBox, prevTask)
+            return (prevBox, prevTask, wasPlaying ? state.onPlaybackStateChanged : nil)
         }
         task?.cancel()
+        dsp.resetForColdStart()
         if let box {
             NotificationCenter.default.removeObserver(box.configObserver)
             box.engine.stop()
             box.engine.detach(box.sourceNode)
         }
+        notify?(false)
     }
 
     private func tearDownEngineOnly() {
@@ -547,6 +727,7 @@ public final class LiveAmbientSoundscapeEngine: AmbientSoundscapeSynthesizing, @
             return prevBox
         }
         if let box {
+            dsp.resetForColdStart()
             NotificationCenter.default.removeObserver(box.configObserver)
             box.engine.stop()
             box.engine.detach(box.sourceNode)

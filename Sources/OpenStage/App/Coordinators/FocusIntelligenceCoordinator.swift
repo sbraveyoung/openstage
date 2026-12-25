@@ -28,8 +28,11 @@ public final class FocusIntelligenceCoordinator {
     private var soundscapeAutoStartedByDeepWork: Bool = false
     private weak var container: AppContainer?
 
+    /// Resolves the active Curtain Theme strictly against currently unlocked local habit milestones,
+    /// falling back to `.nocturnalAmber` if the persisted selection is locked.
     public var selectedCurtainTheme: CurtainThemeID {
-        focusTracker.configuration.selectedCurtainTheme
+        let unlocked = computeHabitRadarSummary().unlockedThemes
+        return focusTracker.resolvedCurtainTheme(unlockedThemes: unlocked)
     }
 
     public init(
@@ -71,7 +74,18 @@ public final class FocusIntelligenceCoordinator {
             self?.performSafeRecovery()
         }
 
-        // 2. Wire StagesBar 3-second breadcrumb store
+        // 2. Keep Settings Play/Stop UI in sync on hardware unplug or async soundscape teardown
+        soundscapeEngine.setOnPlaybackStateChanged { [weak self] isPlaying in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !isPlaying {
+                    self.soundscapeAutoStartedByDeepWork = false
+                }
+                self.container?.settingsViewModel.isAmbientSoundscapePlaying = isPlaying
+            }
+        }
+
+        // 3. Wire StagesBar 3-second breadcrumb store
         syncStagesBarBreadcrumbs()
         StagesBarBreadcrumbStore.shared.onSaveBreadcrumb = { [weak self] stageID, text in
             self?.focusTracker.setBreadcrumb(stageID: stageID, text: text)
@@ -80,7 +94,7 @@ public final class FocusIntelligenceCoordinator {
             self?.focusTracker.clearBreadcrumb(stageID: stageID)
         }
 
-        // 3. Hook soft daily time-budget notification (once per Stage per cycle-day)
+        // 4. Hook soft daily time-budget notification (once per Stage per cycle-day)
         focusTracker.onSoftBudgetExceeded = { [weak self] stageID, _, _ in
             self?.presentStagePrinciplesCard(stageID: stageID, forceBudgetWarning: true)
         }
@@ -88,12 +102,12 @@ public final class FocusIntelligenceCoordinator {
             self?.syncStagesBarBreadcrumbs()
         }
 
-        // 4. Hook DailyRhythmManager Deep Work start/stop for Visual Spotlight + Soundscape auto-play
+        // 5. Hook DailyRhythmManager Deep Work start/stop for Visual Spotlight + Soundscape auto-play
         container.dailyRhythmManager.onDeepWorkStateChanged = { [weak self] isActive in
             self?.handleDeepWorkStateChanged(isActive: isActive)
         }
 
-        // 5. Hook MorningHandoffController card dismissals
+        // 6. Hook MorningHandoffController card dismissals
         container.morningHandoffController.onDismissStageIntentionCard = { [weak self] in
             self?.dismissStageIntentionCard()
         }
@@ -101,7 +115,7 @@ public final class FocusIntelligenceCoordinator {
             self?.dismissDailyWrapUp()
         }
 
-        // 6. Observe Stage switches (focus time tracking + first-entry principles card + spotlight sync)
+        // 7. Observe Stage switches (focus time tracking + first-entry principles card + spotlight sync)
         container.stageManager.switchPublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] summary in
@@ -113,7 +127,7 @@ public final class FocusIntelligenceCoordinator {
             }
             .store(in: &cancellables)
 
-        // 7. Observe focused window changes so Visual Spotlight always orders `.below` the live active window
+        // 8. Observe focused window changes so Visual Spotlight always orders `.below` the live active window
         container.windowTracker.eventsPublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] event in
@@ -137,31 +151,58 @@ public final class FocusIntelligenceCoordinator {
         syncVisualSpotlight()
     }
 
-    public func handleSystemLifecycleEvent(_ event: SleepWakeLifecycleEvent) {
-        focusTracker.handleSystemLifecycleEvent(event)
+    public func handleSystemLifecycleEvent(
+        _ event: SleepWakeLifecycleEvent,
+        isCurrentlyLocked: Bool = false
+    ) {
+        focusTracker.handleSystemLifecycleEvent(event, isCurrentlyLocked: isCurrentlyLocked)
         switch event {
         case .screenLocked, .willSleep, .screensDidSleep:
             spotlightOverlayController.hide()
-        case .screenUnlocked, .didWake, .screensDidWake:
+        case .screenUnlocked:
             syncVisualSpotlight()
+        case .didWake, .screensDidWake:
+            if isCurrentlyLocked || focusTracker.isPaused {
+                spotlightOverlayController.hide()
+            } else {
+                syncVisualSpotlight()
+            }
+        }
+    }
+
+    /// Runs BEFORE `morningHandoffController.update(...)` inside `syncDailyRhythmPresentation()`
+    /// so the 15-second Daily Wrap-Up card surfaces automatically on Sleep `.windDown` entry and
+    /// clears cleanly once Sleep wind-down finishes.
+    public func preparePresentationState(container: AppContainer) {
+        self.container = container
+        let manager = container.dailyRhythmManager
+        let isSleepWindDown = (manager.currentPhase == .windDown)
+            && (manager.activeBlock?.category == .sleep)
+
+        if isSleepWindDown {
+            let cycleKey = manager.runtimeState.cycleKey ?? DailyRhythmScheduler.cycleKey(for: Date())
+            if shownWrapUpCycleKeys.insert(cycleKey).inserted {
+                presentDailyWrapUp(isPreview: false, triggerResync: false)
+            }
+        } else if !isDailyWrapUpPreview && activeDailyWrapUp != nil {
+            activeDailyWrapUp = nil
         }
     }
 
     public func syncForDailyRhythmChange(container: AppContainer) {
         self.container = container
         container.settingsViewModel.isAmbientSoundscapePlaying = soundscapeEngine.isPlaying
-
-        // Auto-surface 15s Daily Wrap-Up card once per cycle when entering Sleep wind-down
-        let manager = container.dailyRhythmManager
-        if manager.currentPhase == .windDown,
-           let block = manager.activeBlock,
-           block.category == .sleep {
-            let cycleKey = manager.runtimeState.cycleKey ?? DailyRhythmScheduler.cycleKey(for: Date())
-            if shownWrapUpCycleKeys.insert(cycleKey).inserted {
-                presentDailyWrapUp(isPreview: false, triggerResync: false)
-            }
-        }
         syncVisualSpotlight()
+    }
+
+    @discardableResult
+    public func selectCurtainTheme(_ theme: CurtainThemeID) -> Bool {
+        let unlocked = computeHabitRadarSummary().unlockedThemes
+        guard focusTracker.setSelectedCurtainTheme(theme, unlockedThemes: unlocked) else {
+            return false
+        }
+        container?.syncDailyRhythmPresentation()
+        return true
     }
 
     public func presentDailyWrapUp(isPreview: Bool, triggerResync: Bool = true) {
@@ -239,8 +280,9 @@ public final class FocusIntelligenceCoordinator {
     }
 
     public func shutdown() {
-        focusTracker.flushElapsed()
+        focusTracker.shutdown()
         cancellables.removeAll()
+        soundscapeEngine.setOnPlaybackStateChanged(nil)
         soundscapeAutoStartedByDeepWork = false
         soundscapeEngine.stopImmediately()
         spotlightOverlayController.teardown()
@@ -299,6 +341,7 @@ public final class FocusIntelligenceCoordinator {
         let shouldSpotlight = focusTracker.configuration.visualSpotlightEnabled
             && manager.isDeepWorkActive
             && !manager.shouldShowFullScreenOverlay
+            && !focusTracker.isPaused
 
         guard shouldSpotlight else {
             spotlightOverlayController.hide()
@@ -308,15 +351,32 @@ public final class FocusIntelligenceCoordinator {
         let focusedWID = container.windowTracker.focusedWindowID
             ?? container.windowTracker.windows.first(where: \.isFocused)?.windowID
         let focusedTracked = focusedWID.flatMap { container.windowTracker.window(for: $0) }
-        let frames = container.monitorManager.connectedMonitors().map(\.frame)
-        let resolvedFrames = frames.isEmpty ? NSScreen.screens.map(\.frame) : frames
+        let monitors = container.monitorManager.connectedMonitors()
+
+        let appKitFrames: [CGRect]
+        let focusedAppKitFrame: CGRect?
+        if !monitors.isEmpty {
+            let resolved = VisualSpotlightOverlayController.resolveAppKitTargets(
+                monitors: monitors,
+                focusedWindowCGFrame: focusedTracked?.frame
+            )
+            appKitFrames = resolved.appKitFrames
+            focusedAppKitFrame = resolved.focusedAppKitFrame
+        } else {
+            appKitFrames = NSScreen.screens.map(\.frame)
+            if let cgFrame = focusedTracked?.frame, let primaryHeight = appKitFrames.first?.height, primaryHeight > 0 {
+                focusedAppKitFrame = SafeAreaCalculator.toAppKitCoordinates(cgFrame, primaryDisplayHeight: primaryHeight)
+            } else {
+                focusedAppKitFrame = nil
+            }
+        }
 
         spotlightOverlayController.update(
             isActive: true,
             opacity: focusTracker.configuration.visualSpotlightOpacity,
             focusedWindowID: focusedWID?.rawValue,
-            focusedWindowFrame: focusedTracked?.frame,
-            displayFrames: resolvedFrames
+            focusedWindowFrame: focusedAppKitFrame,
+            displayFrames: appKitFrames
         )
     }
 }

@@ -1268,21 +1268,23 @@ public final class DailyRhythmManager {
             let endedAt = completedNaturally ? session.endsAt : now
             let rawMinutes = Int((endedAt.timeIntervalSince(session.startedAt) / 60.0).rounded())
             let loggedMinutes = completedNaturally ? max(1, rawMinutes) : max(0, rawMinutes)
-            let cycleKey = DailyRhythmScheduler.cycleKey(for: endedAt, calendar: calendar)
-            journal.deepWorkSessionLogs.append(
-                DeepWorkSessionLogRecord(
-                    cycleKey: cycleKey,
-                    startedAt: session.startedAt,
-                    endedAt: endedAt,
-                    durationMinutes: loggedMinutes,
-                    completedNaturally: completedNaturally,
-                    focusLabel: session.focusLabel
+            if completedNaturally || loggedMinutes >= 1 {
+                let cycleKey = DailyRhythmScheduler.cycleKey(for: endedAt, calendar: calendar)
+                journal.deepWorkSessionLogs.append(
+                    DeepWorkSessionLogRecord(
+                        cycleKey: cycleKey,
+                        startedAt: session.startedAt,
+                        endedAt: endedAt,
+                        durationMinutes: loggedMinutes,
+                        completedNaturally: completedNaturally,
+                        focusLabel: session.focusLabel
+                    )
                 )
-            )
-            if journal.deepWorkSessionLogs.count > 200 {
-                journal.deepWorkSessionLogs.removeFirst(journal.deepWorkSessionLogs.count - 200)
+                if journal.deepWorkSessionLogs.count > 200 {
+                    journal.deepWorkSessionLogs.removeFirst(journal.deepWorkSessionLogs.count - 200)
+                }
+                try? store.saveJournal(journal)
             }
-            try? store.saveJournal(journal)
         }
         if hadSession && completedNaturally && configuration.deepWorkDefaults.offerBreakOnComplete {
             shuffleExerciseSnack()

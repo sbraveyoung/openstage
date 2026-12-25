@@ -590,39 +590,65 @@ private struct StageCardView: View {
                         isDarkAppearance: colorScheme == .dark,
                         fontSize: 12,
                         focusRequestToken: breadcrumbFocusToken,
-                        onSubmit: onCommitBreadcrumb
+                        onSubmit: onCommitBreadcrumb,
+                        onCancel: onCancelBreadcrumb
                     )
-                    .frame(height: 26)
+                    .frame(height: 28)
 
                     HStack(spacing: 6) {
-                        Button(L10n.string("focus_intel.breadcrumb.save")) {
+                        Button {
                             onCommitBreadcrumb()
+                        } label: {
+                            Text(L10n.string("focus_intel.breadcrumb.save"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                        .fill(accent)
+                                )
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(accent)
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
                         .accessibilityLabel(L10n.string("focus_intel.breadcrumb.save"))
 
                         if breadcrumbNote != nil {
-                            Button(L10n.string("focus_intel.breadcrumb.clear_menu")) {
+                            Button {
                                 onClearBreadcrumb()
+                            } label: {
+                                Text(L10n.string("focus_intel.breadcrumb.clear_menu"))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 34)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                            .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.plain)
                             .accessibilityLabel(L10n.string("focus_intel.breadcrumb.clear_menu"))
                         }
 
                         Spacer(minLength: 2)
 
-                        Button(L10n.string("focus_intel.breadcrumb.cancel")) {
+                        Button {
                             onCancelBreadcrumb()
+                        } label: {
+                            Text(L10n.string("focus_intel.breadcrumb.cancel"))
+                                .font(.caption)
+                                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 34)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
                         .accessibilityLabel(L10n.string("focus_intel.breadcrumb.cancel"))
                     }
                 }
-                .padding(6)
+                .padding(8)
                 .background(
                     RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
                         .fill(ObsidianTheme.wellBackground(for: colorScheme))
@@ -631,6 +657,8 @@ private struct StageCardView: View {
                                 .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: 1)
                         )
                 )
+                .contentShape(Rectangle())
+                .onTapGesture {}
             }
 
             if card.windows.isEmpty {
@@ -713,7 +741,10 @@ private struct StageCardView: View {
         .animation(reorderAnim, value: isBeingDragged)
         .animation(transition, value: insertionEdge)
         .onHover { isCardHovered = $0 }
-        .onTapGesture(perform: onActivate)
+        .onTapGesture {
+            guard !isEditingBreadcrumb && !isRenaming else { return }
+            onActivate()
+        }
         .contextMenu {
             Button(L10n.string("stagesbar.menu.switch_to_stage", fallback: "Switch to Stage"), action: onActivate)
             Button(L10n.string("stagesbar.menu.rename_stage", fallback: "Rename Stage"), action: onBeginRename)
