@@ -83,6 +83,10 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("ipc.sock", isDirectory: false)
     }
 
+    public var cliSocketURL: URL {
+        rootURL.appendingPathComponent("cli.sock", isDirectory: false)
+    }
+
     public var dailyRhythmDirectory: URL {
         rootURL.appendingPathComponent("daily-rhythm", isDirectory: true)
     }
