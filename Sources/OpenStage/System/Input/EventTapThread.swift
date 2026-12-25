@@ -27,6 +27,38 @@ public enum EventTapEventKind: String, Sendable, Equatable {
     case other
 }
 
+/// Hardware media/brightness key types transmitted inside macOS `NX_SYSDEFINED` (`subtype == 8`) events.
+public enum SystemMediaKeyKind: Int, Sendable, Equatable, CaseIterable {
+    case soundUp = 0          // NX_KEYTYPE_SOUND_UP
+    case soundDown = 1        // NX_KEYTYPE_SOUND_DOWN
+    case brightnessUp = 2     // NX_KEYTYPE_BRIGHTNESS_UP
+    case brightnessDown = 3   // NX_KEYTYPE_BRIGHTNESS_DOWN
+    case soundMute = 7        // NX_KEYTYPE_MUTE
+}
+
+/// Decoded `NX_SYSDEFINED` auxiliary media/brightness key event snapshot.
+public struct SystemDefinedKeyEvent: Sendable, Equatable {
+    public let key: SystemMediaKeyKind
+    public let isKeyDown: Bool
+    public let isAutoRepeat: Bool
+    public let modifiers: ShortcutModifiers
+    public let mouseLocation: CGPoint
+
+    public init(
+        key: SystemMediaKeyKind,
+        isKeyDown: Bool,
+        isAutoRepeat: Bool = false,
+        modifiers: ShortcutModifiers = [],
+        mouseLocation: CGPoint = .zero
+    ) {
+        self.key = key
+        self.isKeyDown = isKeyDown
+        self.isAutoRepeat = isAutoRepeat
+        self.modifiers = modifiers.canonicalized
+        self.mouseLocation = mouseLocation
+    }
+}
+
 /// Immutable Sendable snapshot of an intercepted `CGEvent`.
 public struct EventTapEventSnapshot: Sendable, Equatable {
     public let kind: EventTapEventKind
@@ -243,8 +275,12 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
         var displayCornerBoundsProvider: (@Sendable () -> [CGRect])?
         var wasPointerInHotCorner: Bool = false
         var lastExposureHintUptime: TimeInterval = -.infinity
+        var nativeKeyTakeoverEnabled: Bool = false
+        var systemMediaKeyHandler: (@Sendable (SystemDefinedKeyEvent) -> EventTapDisposition)?
         var handles = EventTapHandleBox()
     }
+
+    public static let systemDefinedEventTypeRawValue: UInt32 = 14
 
     public static var defaultEventMask: CGEventMask {
         let types: [CGEventType] = [
@@ -261,9 +297,10 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
             .otherMouseDragged,
             .otherMouseUp
         ]
-        return types.reduce(0) { mask, type in
+        let baseMask = types.reduce(CGEventMask(0)) { mask, type in
             mask | (CGEventMask(1) << type.rawValue)
         }
+        return baseMask | (CGEventMask(1) << systemDefinedEventTypeRawValue)
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -280,6 +317,64 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
 
     public var timeoutRecoveryCount: Int {
         lock.withLock { $0.timeoutRecoveryCount }
+    }
+
+    public var isNativeKeyTakeoverEnabled: Bool {
+        lock.withLock { $0.nativeKeyTakeoverEnabled }
+    }
+
+    public func setNativeKeyTakeoverEnabled(_ enabled: Bool) {
+        lock.withLock { $0.nativeKeyTakeoverEnabled = enabled }
+    }
+
+    public func setSystemMediaKeyHandler(_ handler: (@Sendable (SystemDefinedKeyEvent) -> EventTapDisposition)?) {
+        lock.withLock { $0.systemMediaKeyHandler = handler }
+    }
+
+    /// Pure decoder for macOS `NX_SYSDEFINED` (`subtype == 8`) media and brightness keys.
+    public static func decodeSystemDefinedKeyEvent(
+        subtype: Int16,
+        data1: Int,
+        modifiers: ShortcutModifiers = [],
+        mouseLocation: CGPoint = .zero
+    ) -> SystemDefinedKeyEvent? {
+        guard subtype == 8 else { return nil }
+        let rawKeyCode = (data1 & 0xFFFF_0000) >> 16
+        guard let key = SystemMediaKeyKind(rawValue: rawKeyCode) else { return nil }
+        let keyFlags = data1 & 0x0000_FFFF
+        let keyState = (keyFlags & 0xFF00) >> 8
+        guard keyState == 0x0A || keyState == 0x0B else { return nil }
+        return SystemDefinedKeyEvent(
+            key: key,
+            isKeyDown: keyState == 0x0A,
+            isAutoRepeat: (keyFlags & 0x01) != 0,
+            modifiers: modifiers,
+            mouseLocation: mouseLocation
+        )
+    }
+
+    /// Routes an `NX_SYSDEFINED` event payload when opt-in native key takeover is enabled;
+    /// returns `.passThrough` immediately when disabled or unrecognised.
+    public func routeSystemDefinedEvent(
+        subtype: Int16,
+        data1: Int,
+        modifiers: ShortcutModifiers = [],
+        mouseLocation: CGPoint = .zero
+    ) -> EventTapDisposition {
+        let (enabled, mediaHandler) = lock.withLock {
+            ($0.nativeKeyTakeoverEnabled, $0.systemMediaKeyHandler)
+        }
+        guard enabled,
+              let mediaHandler,
+              let decoded = Self.decodeSystemDefinedKeyEvent(
+                  subtype: subtype,
+                  data1: data1,
+                  modifiers: modifiers,
+                  mouseLocation: mouseLocation
+              ) else {
+            return .passThrough
+        }
+        return mediaHandler(decoded)
     }
 
     public func setLivenessCheck(_ check: (@Sendable () -> Bool)?) {
@@ -506,11 +601,31 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        let (handler, livenessCheck, exposureHintHandler, boundsProvider) = lock.withLock {
-            ($0.handler, $0.livenessCheck, $0.exposureTriggerHintHandler, $0.displayCornerBoundsProvider)
+        let (handler, livenessCheck, exposureHintHandler, boundsProvider, takeoverEnabled, hasMediaHandler) = lock.withLock {
+            (
+                $0.handler,
+                $0.livenessCheck,
+                $0.exposureTriggerHintHandler,
+                $0.displayCornerBoundsProvider,
+                $0.nativeKeyTakeoverEnabled,
+                $0.systemMediaKeyHandler != nil
+            )
         }
         if let livenessCheck, !livenessCheck() {
             return Unmanaged.passUnretained(event)
+        }
+
+        if type.rawValue == Self.systemDefinedEventTypeRawValue {
+            guard takeoverEnabled, hasMediaHandler, let nsEvent = NSEvent(cgEvent: event) else {
+                return Unmanaged.passUnretained(event)
+            }
+            let disposition = routeSystemDefinedEvent(
+                subtype: nsEvent.subtype.rawValue,
+                data1: nsEvent.data1,
+                modifiers: ShortcutModifiers(cgEventFlags: event.flags),
+                mouseLocation: event.location
+            )
+            return disposition == .consume ? nil : Unmanaged.passUnretained(event)
         }
 
         let snapshot = Self.makeSnapshot(type: type, event: event)

@@ -122,6 +122,205 @@ public final class SettingsViewModel {
     // Revision ticker so non-@Observable stores trigger clean SwiftUI refreshes after mutations
     public private(set) var storeRevision: UInt64 = 0
 
+    // MARK: - External Display Control (Feature 005 Wave 2)
+
+    public struct ExternalDisplayControlMonitorState: Sendable, Equatable, Identifiable {
+        public var id: String { displayKey }
+        public var displayKey: String
+        public var ddcSupported: Bool
+        public var ddcStatusReason: String?
+        public var brightness: Int
+        public var brightnessMaximum: Int
+        public var contrast: Int
+        public var volume: Int
+        public var inputSource: DisplayInputSourcePreset?
+        public var softwareDimOpacity: Double
+        public var warmPreset: DisplayWarmPreset
+        public var warmTintOpacity: Double
+        public var availableModes: [DisplayResolutionPresetRecord]
+        public var currentMode: DisplayResolutionPresetRecord?
+
+        public init(
+            displayKey: String,
+            ddcSupported: Bool = false,
+            ddcStatusReason: String? = nil,
+            brightness: Int = 70,
+            brightnessMaximum: Int = 100,
+            contrast: Int = 75,
+            volume: Int = 50,
+            inputSource: DisplayInputSourcePreset? = nil,
+            softwareDimOpacity: Double = 0.0,
+            warmPreset: DisplayWarmPreset = .daylight,
+            warmTintOpacity: Double = 0.0,
+            availableModes: [DisplayResolutionPresetRecord] = [],
+            currentMode: DisplayResolutionPresetRecord? = nil
+        ) {
+            self.displayKey = displayKey
+            self.ddcSupported = ddcSupported
+            self.ddcStatusReason = ddcStatusReason
+            self.brightness = brightness
+            self.brightnessMaximum = max(1, brightnessMaximum)
+            self.contrast = contrast
+            self.volume = volume
+            self.inputSource = inputSource
+            self.softwareDimOpacity = PerDisplayControlPreferenceRecord.clampOpacity(
+                softwareDimOpacity,
+                max: PerDisplayControlPreferenceRecord.maxSoftwareDimOpacity
+            )
+            self.warmPreset = warmPreset
+            self.warmTintOpacity = PerDisplayControlPreferenceRecord.clampOpacity(
+                warmTintOpacity,
+                max: PerDisplayControlPreferenceRecord.maxWarmTintOpacity
+            )
+            self.availableModes = availableModes
+            self.currentMode = currentMode
+        }
+    }
+
+    public var displayControlConfig: DisplayControlConfigurationRecord = .default
+    public var displayControlStatesByKey: [String: ExternalDisplayControlMonitorState] = [:]
+    public var pendingDisplayModeRevertToken: DisplayModeApplyToken?
+    public var pendingDisplayModeRevertSeconds: Int = 0
+    public var displayControlWarningMessage: String?
+    public var isProbingExternalDisplays: Bool = false
+
+    @ObservationIgnored
+    public var onDisplayControlRefreshRequested: (() async -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlBrightnessChanged: ((String, Int) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlContrastChanged: ((String, Int) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlVolumeChanged: ((String, Int) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlInputSourceSelected: ((String, DisplayInputSourcePreset) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlSoftwareDimChanged: ((String, Double) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlWarmPresetSelected: ((String, DisplayWarmPreset) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlResolutionSelected: ((String, DisplayResolutionPresetRecord) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlConfirmResolution: (() -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlRevertResolution: (() -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlKeyTakeoverChanged: ((Bool) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlRestoreLayoutOnReconnectChanged: ((Bool) -> Void)?
+    @ObservationIgnored
+    public var onDisplayControlSaveArrangementRequested: (() -> Void)?
+
+    public func displayControlState(forDisplayKey displayKey: String) -> ExternalDisplayControlMonitorState {
+        if let existing = displayControlStatesByKey[displayKey] {
+            return existing
+        }
+        let pref = displayControlConfig.preference(forDisplayKey: displayKey)
+        return ExternalDisplayControlMonitorState(
+            displayKey: displayKey,
+            contrast: pref.lastKnownContrast ?? 75,
+            volume: pref.lastKnownVolume ?? 50,
+            inputSource: pref.lastInputSourceCode.flatMap(DisplayInputSourcePreset.init(rawValue:)),
+            softwareDimOpacity: pref.softwareDimOpacity,
+            warmPreset: pref.warmPreset,
+            warmTintOpacity: pref.warmTintOpacity
+        )
+    }
+
+    public func setDisplayControlBrightness(_ value: Int, forDisplayKey displayKey: String) {
+        let clamped = min(max(0, value), 100)
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.brightness = clamped
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlBrightnessChanged?(displayKey, clamped)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlContrast(_ value: Int, forDisplayKey displayKey: String) {
+        let clamped = min(max(0, value), 100)
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.contrast = clamped
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlContrastChanged?(displayKey, clamped)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlVolume(_ value: Int, forDisplayKey displayKey: String) {
+        let clamped = min(max(0, value), 100)
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.volume = clamped
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlVolumeChanged?(displayKey, clamped)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlInputSource(_ preset: DisplayInputSourcePreset, forDisplayKey displayKey: String) {
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.inputSource = preset
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlInputSourceSelected?(displayKey, preset)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlSoftwareDim(_ opacity: Double, forDisplayKey displayKey: String) {
+        let clamped = PerDisplayControlPreferenceRecord.clampOpacity(
+            opacity,
+            max: PerDisplayControlPreferenceRecord.maxSoftwareDimOpacity
+        )
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.softwareDimOpacity = clamped
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlSoftwareDimChanged?(displayKey, clamped)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlWarmPreset(_ preset: DisplayWarmPreset, forDisplayKey displayKey: String) {
+        var state = displayControlState(forDisplayKey: displayKey)
+        state.warmPreset = preset
+        state.warmTintOpacity = preset.warmTintOpacity
+        state.softwareDimOpacity = preset.softwareDimOpacity
+        displayControlStatesByKey[displayKey] = state
+        onDisplayControlWarmPresetSelected?(displayKey, preset)
+        storeRevision &+= 1
+    }
+
+    public func selectDisplayControlResolution(_ mode: DisplayResolutionPresetRecord, forDisplayKey displayKey: String) {
+        onDisplayControlResolutionSelected?(displayKey, mode)
+        storeRevision &+= 1
+    }
+
+    public func confirmPendingDisplayResolution() {
+        onDisplayControlConfirmResolution?()
+        storeRevision &+= 1
+    }
+
+    public func revertPendingDisplayResolution() {
+        onDisplayControlRevertResolution?()
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlNativeKeyTakeover(_ enabled: Bool) {
+        displayControlConfig.nativeKeyTakeoverEnabled = enabled
+        onDisplayControlKeyTakeoverChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func setDisplayControlRestoreLayoutOnReconnect(_ enabled: Bool) {
+        displayControlConfig.restoreLayoutOnReconnect = enabled
+        onDisplayControlRestoreLayoutOnReconnectChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func saveCurrentDisplayArrangement() {
+        onDisplayControlSaveArrangementRequested?()
+        storeRevision &+= 1
+    }
+
+    public func refreshExternalDisplays() async {
+        await onDisplayControlRefreshRequested?()
+        storeRevision &+= 1
+    }
+
     public init(
         initialPanel: SettingsPanelID = .general,
         preferencesStore: SettingsPreferencesStore,

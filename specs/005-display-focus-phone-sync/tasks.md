@@ -81,13 +81,13 @@ description: "Actionable 3-Wave implementation tasks for Feature 005-display-foc
 
 ## Phase 6: Wave 2 — User Story 3: External Display Control, Resolution & Anti-Drift (Priority: P1 — Pending Wave 1 Acceptance)
 
-- [ ] T018 [P] [US3] Write failing unit tests in `Tests/OpenStageTests/ExternalDisplayControlTests.swift` covering VCP `0x12`/`0x62`/`0x60` packet codecs, 120ms write debounce, `DisplayWarmPreset` & `softwareDimOpacity` clamping `0.0...0.75` (`data-model.md`), `DisplayModeController` 15s auto-revert token, and saved arrangement restoration.
-- [ ] T019 [US3] Add `DisplayControlRecords.swift` (`DisplayWarmPreset`, `DisplayInputSourcePreset`, `DisplayResolutionPresetRecord`, `SavedDisplayArrangementRecord`, `PerDisplayControlPreferenceRecord` with `softwareDimOpacity` `0.0...0.75` & `warmTintOpacity` `0.0...0.55` per `data-model.md`, `DisplayControlConfigurationRecord`) and `DisplayControlStore.swift` + path in `AppSupportPaths.swift`.
-- [ ] T020 [US3] Extend `Sources/OpenStage/System/Display/DisplayDDCBridge.swift` with `DisplayVCPFeature` (`0x10`/`0x12`/`0x62`/`0x60`), `DisplayHardwareControlling`, and 120ms trailing write debounce.
-- [ ] T021 [US3] Create `Sources/OpenStage/System/Display/DisplayModeController.swift` (usable HiDPI/standard modes, `CGConfigureDisplayWithDisplayMode`, 15s auto-revert token, arrangement restore) and integrate reconnect restoration in `MonitorManager.swift`.
-- [ ] T022 [US3] Add opt-in `NX_SYSDEFINED` brightness/volume key interception hook in `EventTapThread.swift` (released immediately on toggle-off / Safe Recovery) and single-layer glass `DisplayControlHUDController.swift`.
-- [ ] T023 [US3] Upgrade `CircadianWarmTintOverlayController.swift` to composite per-display software dimming alpha + warm eye-care preset inside a single click-through `NSWindow`.
-- [ ] T024 [US3] Add DDC sliders, input source picker, key-takeover toggle, warm presets, deep dimming slider, and resolution preset selector (with 15s confirm/revert banner) to `MonitorsSettingsPanel.swift` + EN/ZH keys + Wave 2 tests, independent review, GateHarness seal, deploy, and user acceptance.
+- [x] T018 [P] [US3] Write failing unit tests in `Tests/OpenStageTests/ExternalDisplayControlTests.swift` covering VCP `0x12`/`0x62`/`0x60` packet codecs, 120ms write debounce, `DisplayWarmPreset` & `softwareDimOpacity` clamping `0.0...0.75` (`data-model.md`), `DisplayModeController` 15s auto-revert token, and saved arrangement restoration.
+- [x] T019 [US3] Add `DisplayControlRecords.swift` (`DisplayWarmPreset`, `DisplayInputSourcePreset`, `DisplayResolutionPresetRecord`, `SavedDisplayArrangementRecord`, `PerDisplayControlPreferenceRecord` with `softwareDimOpacity` `0.0...0.75` & `warmTintOpacity` `0.0...0.55` per `data-model.md`, `DisplayControlConfigurationRecord`) and `DisplayControlStore.swift` + path in `AppSupportPaths.swift`.
+- [x] T020 [US3] Extend `Sources/OpenStage/System/Display/DisplayDDCBridge.swift` with `DisplayVCPFeature` (`0x10`/`0x12`/`0x62`/`0x60`), `DisplayHardwareControlling`, and 120ms trailing write debounce.
+- [x] T021 [US3] Create `Sources/OpenStage/System/Display/DisplayModeController.swift` (usable HiDPI/standard modes, `CGConfigureDisplayWithDisplayMode`, 15s auto-revert token, arrangement restore) and integrate reconnect restoration in `MonitorManager.swift`.
+- [x] T022 [US3] Add opt-in `NX_SYSDEFINED` brightness/volume key interception hook in `EventTapThread.swift` (released immediately on toggle-off / Safe Recovery) and single-layer glass `DisplayControlHUDController.swift`.
+- [x] T023 [US3] Upgrade `CircadianWarmTintOverlayController.swift` to composite per-display software dimming alpha + warm eye-care preset inside a single click-through `NSWindow`.
+- [x] T024 [US3] Add DDC sliders, input source picker, key-takeover toggle, warm presets, deep dimming slider, and resolution preset selector (with 15s confirm/revert banner) to `MonitorsSettingsPanel.swift` + EN/ZH keys + Wave 2 tests, independent review, GateHarness seal, deploy, and user acceptance.
 
 ---
 

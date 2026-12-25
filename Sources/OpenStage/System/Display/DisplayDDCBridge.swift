@@ -1,8 +1,16 @@
 import Darwin
 import Foundation
 import IOKit
+import os
 
-// MARK: - Public DDC/CI Models & Protocol
+// MARK: - Public DDC/CI Models & Protocols
+
+public enum DisplayVCPFeature: UInt8, Sendable, CaseIterable {
+    case brightness = 0x10
+    case contrast = 0x12
+    case speakerVolume = 0x62
+    case inputSource = 0x60
+}
 
 public struct DisplayBrightnessReading: Sendable, Equatable {
     public let displayKey: String
@@ -29,7 +37,13 @@ public protocol DisplayBrightnessControlling: Sendable {
     func setBrightness(displayKey: String, value: Int, maximum: Int) async -> Bool
 }
 
-public struct NoOpDisplayBrightnessController: DisplayBrightnessControlling {
+public protocol DisplayHardwareControlling: DisplayBrightnessControlling, Sendable {
+    func readFeature(_ feature: DisplayVCPFeature, displayKey: String) async -> DisplayBrightnessReading?
+    func setFeature(_ feature: DisplayVCPFeature, displayKey: String, value: Int, maximum: Int) async -> Bool
+    func setInputSource(displayKey: String, code: UInt16) async -> Bool
+}
+
+public struct NoOpDisplayBrightnessController: DisplayHardwareControlling {
     public let status: DisplayDDCStatus
 
     public init(status: DisplayDDCStatus = .unavailableFallbackToSoftware(reason: "headless")) {
@@ -50,6 +64,289 @@ public struct NoOpDisplayBrightnessController: DisplayBrightnessControlling {
     public func setBrightness(displayKey: String, value: Int, maximum: Int) async -> Bool {
         false
     }
+
+    public func readFeature(_ feature: DisplayVCPFeature, displayKey: String) async -> DisplayBrightnessReading? {
+        guard feature == .brightness else { return nil }
+        return await readBrightness(displayKey: displayKey)
+    }
+
+    public func setFeature(_ feature: DisplayVCPFeature, displayKey: String, value: Int, maximum: Int) async -> Bool {
+        false
+    }
+
+    public func setInputSource(displayKey: String, code: UInt16) async -> Bool {
+        false
+    }
+}
+
+// MARK: - 120ms Trailing Write Debouncer (Serial Background Queue)
+
+/// Coalesces rapid DDC/CI writes per `(displayKey, feature)` with a trailing debounce window
+/// on a serial background queue so slider drags never flood I2C or block `@MainActor`.
+public final class DisplayDDCWriteDebouncer: @unchecked Sendable {
+    public struct WriteKey: Hashable, Sendable {
+        public let displayKey: String
+        public let feature: DisplayVCPFeature
+
+        public init(displayKey: String, feature: DisplayVCPFeature) {
+            self.displayKey = displayKey
+            self.feature = feature
+        }
+    }
+
+    private struct WorkItemBox: @unchecked Sendable {
+        let item: DispatchWorkItem
+    }
+
+    private struct PendingEntry: @unchecked Sendable {
+        var generation: UInt64 = 0
+        var value: Int = 0
+        var maximum: Int = 100
+        var operation: (@Sendable (Int, Int) -> Bool)?
+        var workItem: WorkItemBox?
+        var continuations: [CheckedContinuation<Bool, Never>] = []
+    }
+
+    private let queue: DispatchQueue
+    public let debounceMilliseconds: Int
+    private let lock = OSAllocatedUnfairLock<[WriteKey: PendingEntry]>(initialState: [:])
+
+    public init(
+        queue: DispatchQueue = DispatchQueue(label: "com.openstage.display-ddc.debounce", qos: .utility),
+        debounceMilliseconds: Int = 120
+    ) {
+        self.queue = queue
+        self.debounceMilliseconds = max(0, debounceMilliseconds)
+    }
+
+    deinit {
+        let orphaned = lock.withLock { state -> [PendingEntry] in
+            let values = Array(state.values)
+            state.removeAll()
+            return values
+        }
+        for entry in orphaned {
+            entry.workItem?.item.cancel()
+            for continuation in entry.continuations {
+                continuation.resume(returning: false)
+            }
+        }
+    }
+
+    public func enqueue(
+        displayKey: String,
+        feature: DisplayVCPFeature,
+        value: Int,
+        maximum: Int,
+        operation: @escaping @Sendable (Int, Int) -> Bool
+    ) async -> Bool {
+        let key = WriteKey(displayKey: displayKey, feature: feature)
+        let delayMs = debounceMilliseconds
+        return await withCheckedContinuation { continuation in
+            let (previousBox, nextBox) = lock.withLock { state -> (WorkItemBox?, WorkItemBox) in
+                var entry = state[key] ?? PendingEntry()
+                let oldWork = entry.workItem
+                entry.generation &+= 1
+                let expectedGeneration = entry.generation
+                entry.value = value
+                entry.maximum = maximum
+                entry.operation = operation
+                entry.continuations.append(continuation)
+
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let batch = self.lock.withLock { inner -> (Int, Int, (@Sendable (Int, Int) -> Bool)?, [CheckedContinuation<Bool, Never>])? in
+                        guard let current = inner[key], current.generation == expectedGeneration else {
+                            return nil
+                        }
+                        inner.removeValue(forKey: key)
+                        return (current.value, current.maximum, current.operation, current.continuations)
+                    }
+                    guard let batch else { return }
+                    let result = batch.2?(batch.0, batch.1) ?? false
+                    for waiter in batch.3 {
+                        waiter.resume(returning: result)
+                    }
+                }
+                let boxed = WorkItemBox(item: workItem)
+                entry.workItem = boxed
+                state[key] = entry
+                return (oldWork, boxed)
+            }
+            previousBox?.item.cancel()
+            if delayMs <= 0 {
+                queue.async(execute: nextBox.item)
+            } else {
+                queue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: nextBox.item)
+            }
+        }
+    }
+
+    public func cancelAll() {
+        let active = lock.withLock { state -> [PendingEntry] in
+            let values = Array(state.values)
+            state.removeAll()
+            return values
+        }
+        for entry in active {
+            entry.workItem?.item.cancel()
+            for waiter in entry.continuations {
+                waiter.resume(returning: false)
+            }
+        }
+    }
+}
+
+// MARK: - Injectable Recording / Mock Hardware Controller for Deterministic Tests
+
+public struct RecordedDisplayDDCWrite: Sendable, Equatable {
+    public let displayKey: String
+    public let feature: DisplayVCPFeature
+    public let value: Int
+    public let maximum: Int
+    public let executedOnMainThread: Bool
+
+    public init(
+        displayKey: String,
+        feature: DisplayVCPFeature,
+        value: Int,
+        maximum: Int,
+        executedOnMainThread: Bool
+    ) {
+        self.displayKey = displayKey
+        self.feature = feature
+        self.value = value
+        self.maximum = maximum
+        self.executedOnMainThread = executedOnMainThread
+    }
+}
+
+/// Thread-safe injectable `DisplayHardwareControlling` test double sharing the exact
+/// `DisplayDDCWriteDebouncer` trailing-write semantics used by `LiveDisplayDDCBridge`.
+public final class RecordingDisplayHardwareController: DisplayHardwareControlling, @unchecked Sendable {
+    private struct State: Sendable {
+        var displays: [String: DisplayBrightnessReading]
+        var valuesByDisplayAndFeature: [String: [DisplayVCPFeature: (current: Int, maximum: Int)]]
+        var writes: [RecordedDisplayDDCWrite] = []
+        var writeShouldSucceed: Bool = true
+        var unavailableReason: String?
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+    private let debouncer: DisplayDDCWriteDebouncer
+
+    public init(
+        initialReadings: [String: DisplayBrightnessReading] = [:],
+        debounceMilliseconds: Int = 120,
+        unavailableReason: String? = nil
+    ) {
+        var initialValues: [String: [DisplayVCPFeature: (current: Int, maximum: Int)]] = [:]
+        for (key, reading) in initialReadings {
+            initialValues[key] = [
+                .brightness: (reading.current, reading.maximum),
+                .contrast: (75, 100),
+                .speakerVolume: (50, 100),
+                .inputSource: (0x1B, 0xFFFF)
+            ]
+        }
+        self.lock = OSAllocatedUnfairLock(
+            initialState: State(
+                displays: initialReadings,
+                valuesByDisplayAndFeature: initialValues,
+                unavailableReason: unavailableReason
+            )
+        )
+        self.debouncer = DisplayDDCWriteDebouncer(
+            queue: DispatchQueue(label: "com.openstage.display-ddc.recording", qos: .utility),
+            debounceMilliseconds: debounceMilliseconds
+        )
+    }
+
+    public var recordedWrites: [RecordedDisplayDDCWrite] {
+        lock.withLock { $0.writes }
+    }
+
+    public func setWriteShouldSucceed(_ succeed: Bool) {
+        lock.withLock { $0.writeShouldSucceed = succeed }
+    }
+
+    public func probeExternalDisplays() async -> DisplayDDCStatus {
+        lock.withLock { state in
+            if let reason = state.unavailableReason {
+                return .unavailableFallbackToSoftware(reason: reason)
+            }
+            let list = state.displays.values.sorted { $0.displayKey < $1.displayKey }
+            guard !list.isEmpty else {
+                return .unavailableFallbackToSoftware(reason: "no displays")
+            }
+            return .supported(displays: list)
+        }
+    }
+
+    public func readBrightness(displayKey: String) async -> DisplayBrightnessReading? {
+        await readFeature(.brightness, displayKey: displayKey)
+    }
+
+    public func setBrightness(displayKey: String, value: Int, maximum: Int) async -> Bool {
+        await setFeature(.brightness, displayKey: displayKey, value: value, maximum: maximum)
+    }
+
+    public func readFeature(_ feature: DisplayVCPFeature, displayKey: String) async -> DisplayBrightnessReading? {
+        lock.withLock { state in
+            guard state.unavailableReason == nil,
+                  let base = state.displays[displayKey],
+                  let pair = state.valuesByDisplayAndFeature[displayKey]?[feature] else {
+                return nil
+            }
+            return DisplayBrightnessReading(
+                displayKey: base.displayKey,
+                displayName: base.displayName,
+                current: pair.current,
+                maximum: pair.maximum
+            )
+        }
+    }
+
+    public func setFeature(_ feature: DisplayVCPFeature, displayKey: String, value: Int, maximum: Int) async -> Bool {
+        await debouncer.enqueue(
+            displayKey: displayKey,
+            feature: feature,
+            value: value,
+            maximum: maximum
+        ) { [lock] latestValue, latestMax in
+            let onMain = Thread.isMainThread
+            return lock.withLock { state in
+                guard state.unavailableReason == nil, state.writeShouldSucceed else {
+                    return false
+                }
+                let safeMax = max(1, latestMax)
+                let clamped = min(max(0, latestValue), safeMax)
+                state.writes.append(
+                    RecordedDisplayDDCWrite(
+                        displayKey: displayKey,
+                        feature: feature,
+                        value: clamped,
+                        maximum: safeMax,
+                        executedOnMainThread: onMain
+                    )
+                )
+                state.valuesByDisplayAndFeature[displayKey, default: [:]][feature] = (clamped, safeMax)
+                if feature == .brightness, let existing = state.displays[displayKey] {
+                    state.displays[displayKey] = DisplayBrightnessReading(
+                        displayKey: existing.displayKey,
+                        displayName: existing.displayName,
+                        current: clamped,
+                        maximum: safeMax
+                    )
+                }
+                return true
+            }
+        }
+    }
+
+    public func setInputSource(displayKey: String, code: UInt16) async -> Bool {
+        await setFeature(.inputSource, displayKey: displayKey, value: Int(code), maximum: 0xFFFF)
+    }
 }
 
 // MARK: - Pure VESA MCCS DDC/CI Packet Codec (Testable)
@@ -59,12 +356,19 @@ public enum DisplayDDCPacketCodec: Sendable {
     public static let ddcDataAddress: UInt32 = 0x51
     public static let hostWriteChecksumSeed: UInt8 = 0x6E
     public static let hostReadChecksumSeed: UInt8 = 0x50
-    public static let vcpBrightness: UInt8 = 0x10
+    public static let vcpBrightness: UInt8 = DisplayVCPFeature.brightness.rawValue
+    public static let vcpContrast: UInt8 = DisplayVCPFeature.contrast.rawValue
+    public static let vcpSpeakerVolume: UInt8 = DisplayVCPFeature.speakerVolume.rawValue
+    public static let vcpInputSource: UInt8 = DisplayVCPFeature.inputSource.rawValue
 
     public static func buildGetVCPPacket(vcpCode: UInt8) -> [UInt8] {
         let payload: [UInt8] = [0x82, 0x01, vcpCode]
         let checksum = xorChecksum(seed: hostWriteChecksumSeed ^ UInt8(ddcDataAddress), bytes: payload)
         return payload + [checksum]
+    }
+
+    public static func buildGetVCPPacket(feature: DisplayVCPFeature) -> [UInt8] {
+        buildGetVCPPacket(vcpCode: feature.rawValue)
     }
 
     public static func buildSetVCPPacket(vcpCode: UInt8, value: Int, maximum: Int) -> [UInt8] {
@@ -75,6 +379,14 @@ public enum DisplayDDCPacketCodec: Sendable {
         let payload: [UInt8] = [0x84, 0x03, vcpCode, hi, lo]
         let checksum = xorChecksum(seed: hostWriteChecksumSeed ^ UInt8(ddcDataAddress), bytes: payload)
         return payload + [checksum]
+    }
+
+    public static func buildSetVCPPacket(feature: DisplayVCPFeature, value: Int, maximum: Int = 100) -> [UInt8] {
+        buildSetVCPPacket(vcpCode: feature.rawValue, value: value, maximum: maximum)
+    }
+
+    public static func buildSetInputSourcePacket(code: UInt16) -> [UInt8] {
+        buildSetVCPPacket(vcpCode: vcpInputSource, value: Int(code), maximum: 0xFFFF)
     }
 
     public static func decodeVCPReply(_ bytes: [UInt8], expectedCode: UInt8) -> (current: Int, maximum: Int)? {
@@ -90,6 +402,10 @@ public enum DisplayDDCPacketCodec: Sendable {
         return (current: min(max(0, curValue), maxValue), maximum: maxValue)
     }
 
+    public static func decodeVCPReply(_ bytes: [UInt8], expectedFeature: DisplayVCPFeature) -> (current: Int, maximum: Int)? {
+        decodeVCPReply(bytes, expectedCode: expectedFeature.rawValue)
+    }
+
     private static func xorChecksum(seed: UInt8, bytes: [UInt8]) -> UInt8 {
         bytes.reduce(seed, ^)
     }
@@ -98,9 +414,11 @@ public enum DisplayDDCPacketCodec: Sendable {
 // MARK: - Live Apple Silicon IOAVService DDC/CI Bridge (Isolated SPI)
 
 /// Dynamically binds Apple Silicon `IOAVService` DDC/CI symbols via `dlsym` inside `OpenStageSystem`
-/// so external displays (e.g., `DELL U2725QE`) can smoothly dim and restore hardware brightness
-/// without any third-party SwiftPM dependencies or Homebrew binaries.
-public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecked Sendable {
+/// so external displays (e.g., `DELL U2725QE`) can smoothly adjust hardware brightness, contrast,
+/// speaker volume, and video input source without any third-party SwiftPM dependencies.
+public final class LiveDisplayDDCBridge: DisplayHardwareControlling, @unchecked Sendable {
+    public static let defaultWriteDebounceMilliseconds: Int = 120
+
     private typealias IOAVServiceCreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> UnsafeMutableRawPointer?
     private typealias IOAVServiceWriteI2CFn = @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UnsafePointer<UInt8>, UInt32) -> IOReturn
     private typealias IOAVServiceReadI2CFn = @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32, UnsafeMutablePointer<UInt8>, UInt32) -> IOReturn
@@ -122,14 +440,27 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
     }
 
     private let queue = DispatchQueue(label: "com.openstage.display-ddc", qos: .utility)
+    private let debouncer: DisplayDDCWriteDebouncer
     private let symbols: ResolvedSymbols
     private let interPacketDelayMs: UInt32
     private let maxRetries: Int
 
-    public init(interPacketDelayMs: UInt32 = 45, maxRetries: Int = 3) {
+    public init(
+        interPacketDelayMs: UInt32 = 45,
+        maxRetries: Int = 3,
+        writeDebounceMilliseconds: Int = LiveDisplayDDCBridge.defaultWriteDebounceMilliseconds
+    ) {
         self.interPacketDelayMs = max(40, interPacketDelayMs)
         self.maxRetries = max(1, min(5, maxRetries))
         self.symbols = Self.resolveSymbols()
+        self.debouncer = DisplayDDCWriteDebouncer(
+            queue: queue,
+            debounceMilliseconds: writeDebounceMilliseconds
+        )
+    }
+
+    deinit {
+        debouncer.cancelAll()
     }
 
     public func probeExternalDisplays() async -> DisplayDDCStatus {
@@ -146,7 +477,7 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
                 }
                 var readings: [DisplayBrightnessReading] = []
                 for descriptor in descriptors {
-                    if let reading = self.readBrightnessSync(descriptor: descriptor) {
+                    if let reading = self.readFeatureSync(descriptor: descriptor, feature: .brightness) {
                         readings.append(reading)
                     }
                 }
@@ -160,6 +491,14 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
     }
 
     public func readBrightness(displayKey: String) async -> DisplayBrightnessReading? {
+        await readFeature(.brightness, displayKey: displayKey)
+    }
+
+    public func setBrightness(displayKey: String, value: Int, maximum: Int) async -> Bool {
+        await setFeature(.brightness, displayKey: displayKey, value: value, maximum: maximum)
+    }
+
+    public func readFeature(_ feature: DisplayVCPFeature, displayKey: String) async -> DisplayBrightnessReading? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 guard symbols.isAvailable else {
@@ -167,35 +506,59 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
                     return
                 }
                 let descriptors = Self.enumerateExternalAVServices()
-                guard let descriptor = descriptors.first(where: { $0.key == displayKey }) ?? (displayKey == "external-primary" ? descriptors.first : nil) else {
+                guard let descriptor = Self.resolveDescriptor(for: displayKey, in: descriptors) else {
                     continuation.resume(returning: nil)
                     return
                 }
-                continuation.resume(returning: self.readBrightnessSync(descriptor: descriptor))
+                continuation.resume(returning: self.readFeatureSync(descriptor: descriptor, feature: feature))
             }
         }
     }
 
-    public func setBrightness(displayKey: String, value: Int, maximum: Int) async -> Bool {
-        await withCheckedContinuation { continuation in
-            queue.async { [self] in
-                guard symbols.isAvailable else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                let descriptors = Self.enumerateExternalAVServices()
-                guard let descriptor = descriptors.first(where: { $0.key == displayKey }) ?? (displayKey == "external-primary" ? descriptors.first : nil) else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                continuation.resume(returning: self.setBrightnessSync(descriptor: descriptor, value: value, maximum: maximum))
+    public func setFeature(_ feature: DisplayVCPFeature, displayKey: String, value: Int, maximum: Int) async -> Bool {
+        await debouncer.enqueue(
+            displayKey: displayKey,
+            feature: feature,
+            value: value,
+            maximum: maximum
+        ) { [self] latestValue, latestMax in
+            guard symbols.isAvailable else { return false }
+            let descriptors = Self.enumerateExternalAVServices()
+            guard let descriptor = Self.resolveDescriptor(for: displayKey, in: descriptors) else {
+                return false
             }
+            return self.setFeatureSync(
+                descriptor: descriptor,
+                feature: feature,
+                value: latestValue,
+                maximum: latestMax
+            )
         }
+    }
+
+    public func setInputSource(displayKey: String, code: UInt16) async -> Bool {
+        await setFeature(.inputSource, displayKey: displayKey, value: Int(code), maximum: 0xFFFF)
     }
 
     // MARK: - Private I2C Execution (Background Serial Queue Only)
 
-    private func readBrightnessSync(descriptor: ExternalServiceDescriptor) -> DisplayBrightnessReading? {
+    private static func resolveDescriptor(
+        for displayKey: String,
+        in descriptors: [ExternalServiceDescriptor]
+    ) -> ExternalServiceDescriptor? {
+        if let exact = descriptors.first(where: { $0.key == displayKey }) {
+            return exact
+        }
+        if displayKey == "external-primary" {
+            return descriptors.first
+        }
+        return descriptors.first(where: { $0.name.caseInsensitiveCompare(displayKey) == .orderedSame })
+    }
+
+    private func readFeatureSync(
+        descriptor: ExternalServiceDescriptor,
+        feature: DisplayVCPFeature
+    ) -> DisplayBrightnessReading? {
         guard let createWithService = symbols.createWithService,
               let writeI2C = symbols.writeI2C,
               let readI2C = symbols.readI2C,
@@ -208,7 +571,7 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
         }
         defer { Unmanaged<AnyObject>.fromOpaque(avService).release() }
 
-        let packet = DisplayDDCPacketCodec.buildGetVCPPacket(vcpCode: DisplayDDCPacketCodec.vcpBrightness)
+        let packet = DisplayDDCPacketCodec.buildGetVCPPacket(feature: feature)
         for _ in 0..<maxRetries {
             let writeResult = packet.withUnsafeBufferPointer { ptr -> IOReturn in
                 guard let base = ptr.baseAddress else { return kIOReturnBadArgument }
@@ -238,7 +601,7 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
                 )
             }
             if readResult == kIOReturnSuccess,
-               let decoded = DisplayDDCPacketCodec.decodeVCPReply(reply, expectedCode: DisplayDDCPacketCodec.vcpBrightness) {
+               let decoded = DisplayDDCPacketCodec.decodeVCPReply(reply, expectedFeature: feature) {
                 return DisplayBrightnessReading(
                     displayKey: descriptor.key,
                     displayName: descriptor.name,
@@ -251,7 +614,12 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
         return nil
     }
 
-    private func setBrightnessSync(descriptor: ExternalServiceDescriptor, value: Int, maximum: Int) -> Bool {
+    private func setFeatureSync(
+        descriptor: ExternalServiceDescriptor,
+        feature: DisplayVCPFeature,
+        value: Int,
+        maximum: Int
+    ) -> Bool {
         guard let createWithService = symbols.createWithService,
               let writeI2C = symbols.writeI2C,
               let ioService = Self.matchingService(registryEntryID: descriptor.registryEntryID) else {
@@ -264,7 +632,7 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
         defer { Unmanaged<AnyObject>.fromOpaque(avService).release() }
 
         let packet = DisplayDDCPacketCodec.buildSetVCPPacket(
-            vcpCode: DisplayDDCPacketCodec.vcpBrightness,
+            feature: feature,
             value: value,
             maximum: maximum
         )
@@ -281,8 +649,10 @@ public final class LiveDisplayDDCBridge: DisplayBrightnessControlling, @unchecke
             }
             usleep(interPacketDelayMs * 1_000)
             if writeResult == kIOReturnSuccess {
-                // Confirm via readback when supported; tolerate monitors that take slightly longer to settle.
-                if let verified = readBrightnessSync(descriptor: descriptor) {
+                if feature == .inputSource {
+                    return true
+                }
+                if let verified = readFeatureSync(descriptor: descriptor, feature: feature) {
                     let clamped = min(max(0, value), max(1, maximum))
                     if abs(verified.current - clamped) <= 2 {
                         return true

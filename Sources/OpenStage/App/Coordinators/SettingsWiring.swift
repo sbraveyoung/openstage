@@ -274,6 +274,7 @@ extension AppContainer {
             Task { @MainActor [weak self] in
                 await self?.dailyRhythmManager.performSafeRecovery()
                 await self?.singleWindowRemoteManager.performSafeRecovery()
+                self?.displayControlCoordinator.performSafeRecovery()
             }
         }
         dailyRhythmOverlayController.onDismissEarly = { [weak self] in
@@ -499,6 +500,7 @@ extension AppContainer {
         settingsCallbacks.onIdentifyDisplays = { [weak self] in
             self?.displayIdentifyOverlayController.show()
         }
+        wireDisplayControlCallbacks()
         settingsCallbacks.onMenuBarVisibilityChanged = { [weak self] visible in
             self?.menuBarManager.statusItem.isVisible = visible
         }
@@ -1296,6 +1298,7 @@ extension AppContainer {
                     guard let container else { return }
                     container.systemChromeClickTracker.updateMonitors(container.monitorManager.connectedMonitors())
                     container.syncCachedDisplayBoundsForFrameParker()
+                    container.displayControlCoordinator.handleTopologyChange()
                     container.syncDailyRhythmPresentation()
                     container.present7DayDisconnectedReminderIfNeeded()
                     guard container.shouldAutoRetileAnyActiveMonitor() else { return }

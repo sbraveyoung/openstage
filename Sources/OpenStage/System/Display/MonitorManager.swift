@@ -134,6 +134,12 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
         var screenObserver: NotificationTokenBox?
         var isRefreshing = false
         var refreshWaiters: [CheckedContinuation<Void, Never>] = []
+        var restoreLayoutOnReconnect: Bool = true
+        var reconnectModeController: (any DisplayModeControlling)?
+        var savedArrangementsProvider: (@Sendable () -> [SavedDisplayArrangementRecord])?
+        var reconnectRestoreCooldownSeconds: TimeInterval = 2.0
+        var lastReconnectRestoreUptime: TimeInterval = -.infinity
+        var reconnectArrangementRestoreCount: Int = 0
     }
 
     private let screenReader: any DisplayScreenReading
@@ -157,6 +163,34 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
 
     public var pinnedDisplayKeys: Set<String> {
         lock.withLock { $0.pinnedDisplayKeys }
+    }
+
+    public var restoreLayoutOnReconnect: Bool {
+        lock.withLock { $0.restoreLayoutOnReconnect }
+    }
+
+    public var reconnectArrangementRestoreCount: Int {
+        lock.withLock { $0.reconnectArrangementRestoreCount }
+    }
+
+    public func configureReconnectArrangementRestoration(
+        modeController: (any DisplayModeControlling)?,
+        savedArrangementsProvider: (@Sendable () -> [SavedDisplayArrangementRecord])?,
+        restoreEnabled: Bool = true,
+        cooldownSeconds: TimeInterval = 2.0
+    ) {
+        lock.withLock { state in
+            state.reconnectModeController = modeController
+            state.savedArrangementsProvider = savedArrangementsProvider
+            state.restoreLayoutOnReconnect = restoreEnabled
+            state.reconnectRestoreCooldownSeconds = max(0.0, cooldownSeconds)
+        }
+    }
+
+    public func setRestoreLayoutOnReconnect(_ enabled: Bool) {
+        lock.withLock { state in
+            state.restoreLayoutOnReconnect = enabled
+        }
     }
 
     public func setExcluded(_ excluded: Bool, forDisplayKey stableKey: String) {
@@ -403,8 +437,13 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
             )
         }
 
-        let (change, continuations, shouldEmit) = lock.withLock {
-            state -> (DisplayTopologyChange, [AsyncStream<DisplayTopologyChange>.Continuation], Bool) in
+        let (change, continuations, shouldEmit, reconnectRestorePlan) = lock.withLock {
+            state -> (
+                DisplayTopologyChange,
+                [AsyncStream<DisplayTopologyChange>.Continuation],
+                Bool,
+                (any DisplayModeControlling, [SavedDisplayArrangementRecord], [String: UInt32])?
+            ) in
             let previousMonitors = state.monitors
             let events = Self.diff(previous: previousMonitors, current: nextMonitors)
             state.monitors = nextMonitors
@@ -412,7 +451,59 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
 
             let change = DisplayTopologyChange(monitors: nextMonitors, events: events)
             let changed = !events.isEmpty || previousMonitors != nextMonitors || forceBroadcast
-            return (change, Array(state.continuations.values), changed)
+
+            var restorePlan: (any DisplayModeControlling, [SavedDisplayArrangementRecord], [String: UInt32])?
+            let connectedSnapshots: [MonitorSnapshot] = events.compactMap { event in
+                if case let .connected(snapshot) = event {
+                    return snapshot
+                }
+                return nil
+            }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if state.restoreLayoutOnReconnect,
+               !previousMonitors.isEmpty,
+               !connectedSnapshots.isEmpty,
+               (nowUptime - state.lastReconnectRestoreUptime) >= state.reconnectRestoreCooldownSeconds,
+               let controller = state.reconnectModeController,
+               let saved = state.savedArrangementsProvider?(),
+               !saved.isEmpty {
+                let connectedByKey = Dictionary(
+                    uniqueKeysWithValues: nextMonitors.map { ($0.stableKey, $0) }
+                )
+                let reconnectedKeys = Set(connectedSnapshots.map(\.stableKey))
+                let matchingSaved = saved.filter { connectedByKey[$0.displayKey] != nil }
+                let hasDriftedReconnect = matchingSaved.contains { record in
+                    guard reconnectedKeys.contains(record.displayKey),
+                          let live = connectedByKey[record.displayKey] else {
+                        return false
+                    }
+                    let originDrifted = Int(live.frame.origin.x.rounded()) != record.originX
+                        || Int(live.frame.origin.y.rounded()) != record.originY
+                    let resolutionDrifted: Bool = {
+                        guard let preferred = record.preferredResolution else { return false }
+                        return Int(live.frame.width.rounded()) != preferred.logicalWidth
+                            || Int(live.frame.height.rounded()) != preferred.logicalHeight
+                            || (live.backingScaleFactor > 1.0) != preferred.isHiDPI
+                    }()
+                    return originDrifted || resolutionDrifted
+                }
+                if hasDriftedReconnect {
+                    let displayIDByKey = Dictionary(
+                        uniqueKeysWithValues: nextMonitors.map { ($0.stableKey, $0.displayID) }
+                    )
+                    state.lastReconnectRestoreUptime = nowUptime
+                    restorePlan = (controller, matchingSaved, displayIDByKey)
+                }
+            }
+
+            return (change, Array(state.continuations.values), changed, restorePlan)
+        }
+
+        if let (controller, arrangements, displayIDByKey) = reconnectRestorePlan {
+            if controller.applyArrangement(arrangements, displayIDByKey: displayIDByKey) {
+                lock.withLock { $0.reconnectArrangementRestoreCount += 1 }
+                OpenStageLog.display.info("Restored saved monitor arrangement on reconnect (\(arrangements.count) display(s)).")
+            }
         }
 
         if shouldEmit {

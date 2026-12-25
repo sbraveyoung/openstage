@@ -1594,3 +1594,35 @@
 "remote_window.permission.accessibility_missing" = "Accessibility permission is missing; sessions run in View-Only mode.";
 "menubar.remote_window.active_fmt" = "Remote Window: %@";
 "menubar.remote_window.disconnect" = "Disconnect Remote Window";
+
+/* External Display Control (Feature 005 Wave 2) */
+"display_control.section_title" = "External Display Control";
+"display_control.refresh" = "Refresh Displays";
+"display_control.save_arrangement" = "Save Arrangement";
+"display_control.native_key_takeover" = "Route brightness & volume keys to external display";
+"display_control.restore_layout_on_reconnect" = "Restore monitor arrangement on reconnect";
+"display_control.badge.ddc_ready" = "DDC/CI";
+"display_control.badge.software_fallback" = "Software";
+"display_control.fallback_notice" = "Hardware DDC/CI unavailable on this display; using software dimming.";
+"display_control.brightness" = "Brightness";
+"display_control.contrast" = "Contrast";
+"display_control.volume" = "Speaker Volume";
+"display_control.muted" = "Muted";
+"display_control.input_source" = "Input Source";
+"display_control.input.hdmi1" = "HDMI 1";
+"display_control.input.hdmi2" = "HDMI 2";
+"display_control.input.dp1" = "DisplayPort 1";
+"display_control.input.dp2" = "DisplayPort 2";
+"display_control.input.usbc" = "USB-C";
+"display_control.warm_preset" = "Eye-Care Tone";
+"display_control.warm_preset.daylight" = "Daylight";
+"display_control.warm_preset.evening_warm" = "Evening Warm";
+"display_control.warm_preset.night_candle" = "Night Candle";
+"display_control.software_dimming" = "Deep Software Dimming";
+"display_control.resolution" = "Resolution & Scaling";
+"display_control.revert.title" = "Keep this display mode?";
+"display_control.revert.countdown_fmt" = "Reverting in %ds";
+"display_control.revert.confirm" = "Keep";
+"display_control.revert.revert_now" = "Revert";
+"display_control.probing" = "Checking displays…";
+"display_control.hud.software_dim" = "Software Dimming";
