@@ -121,6 +121,7 @@ extension AppContainer {
             stageIntentionCard: focusIntelligenceCoordinator.activeStageIntentionCard,
             dailyWrapUpSummary: focusIntelligenceCoordinator.activeDailyWrapUp,
             isDailyWrapUpPreview: focusIntelligenceCoordinator.isDailyWrapUpPreview,
+            ultradianStretchNudge: smartContextTriggerCoordinator.activeUltradianNudge,
             language: language
         )
 

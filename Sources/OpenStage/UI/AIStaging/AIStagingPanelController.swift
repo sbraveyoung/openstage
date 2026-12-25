@@ -232,11 +232,22 @@ public final class AIStagingViewModel {
     }
 
     public func refreshKeychainStatus() {
-        if let byoTransport {
+        if selectedProvider == .appleIntelligence {
+            hasStoredAPIKey = false
+        } else if let byoTransport {
             hasStoredAPIKey = byoTransport.hasAPIKey(for: selectedProvider)
         } else {
             hasStoredAPIKey = false
         }
+    }
+
+    public var isOnDeviceProviderSelected: Bool {
+        AIProviderMetadata.isOnDevice(selectedProvider)
+    }
+
+    public var onDeviceModelAvailability: OnDeviceModelAvailability {
+        byoTransport?.onDeviceTransport.checkAvailability()
+            ?? AppleFoundationModelsTransport().checkAvailability()
     }
 
     public func updatePromptText(_ newText: String, cursorUTF16Offset: Int? = nil) {
@@ -331,10 +342,11 @@ public final class AIStagingViewModel {
         selectedProvider = provider
         connectionTestMessage = nil
         connectionTestSucceeded = false
-        if modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || modelIdentifier == AIProviderMetadata.defaultModel(for: .openAI)
-            || modelIdentifier == AIProviderMetadata.defaultModel(for: .anthropic)
-            || modelIdentifier == AIProviderMetadata.defaultModel(for: .openAICompatible) {
+        if provider == .appleIntelligence {
+            endpointURLString = ""
+            modelIdentifier = AIProviderMetadata.defaultModel(for: .appleIntelligence)
+        } else if modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || AIProviderMetadata.supportedProviders.contains(where: { AIProviderMetadata.defaultModel(for: $0) == modelIdentifier }) {
             modelIdentifier = AIProviderMetadata.defaultModel(for: provider)
         }
         refreshKeychainStatus()
@@ -361,6 +373,11 @@ public final class AIStagingViewModel {
     }
 
     public func saveAPIKey(_ key: String) {
+        guard selectedProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         guard let byoTransport else {
             errorMessage = L10n.string(
                 "aistaging.error.keychain_unavailable",
@@ -387,6 +404,11 @@ public final class AIStagingViewModel {
     }
 
     public func deleteAPIKey() {
+        guard selectedProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         guard let byoTransport else { return }
         do {
             try byoTransport.deleteAPIKey(for: selectedProvider)
@@ -407,6 +429,20 @@ public final class AIStagingViewModel {
         connectionTestMessage = nil
         connectionTestSucceeded = false
         defer { isTestingConnection = false }
+
+        if selectedProvider == .appleIntelligence {
+            let availability = onDeviceModelAvailability
+            switch availability {
+            case .available:
+                connectionTestSucceeded = true
+                connectionTestMessage = L10n.string("ai_v2.on_device.ready")
+                return true
+            case let .unavailable(reason):
+                connectionTestSucceeded = false
+                connectionTestMessage = L10n.string(reason.localizationKey, fallback: reason.defaultDescription)
+                return false
+            }
+        }
 
         let model = modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
@@ -550,7 +586,12 @@ public final class AIStagingViewModel {
                 return nil
             }
             pendingPlan = nil
-            errorMessage = error.localizedDescription
+            if let transportError = error as? AIStagingTransportError,
+               case let .onDeviceModelUnavailable(reason) = transportError {
+                errorMessage = L10n.string(reason.localizationKey, fallback: reason.defaultDescription)
+            } else {
+                errorMessage = error.localizedDescription
+            }
             statusMessage = nil
             return nil
         }
@@ -609,7 +650,12 @@ public final class AIStagingViewModel {
                 return nil
             }
             pendingPlan = manager.pendingPlan
-            errorMessage = error.localizedDescription
+            if let transportError = error as? AIStagingTransportError,
+               case let .onDeviceModelUnavailable(reason) = transportError {
+                errorMessage = L10n.string(reason.localizationKey, fallback: reason.defaultDescription)
+            } else {
+                errorMessage = error.localizedDescription
+            }
             statusMessage = nil
             return nil
         }

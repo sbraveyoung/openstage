@@ -1195,6 +1195,7 @@ public struct UserActionsRecord: SchemaMigratable, Equatable {
 // MARK: - 9. AIPromptsRecord (`ai-prompts.json`) — API keys strictly stored in Keychain (`SecretStoring`)
 
 public enum AIProviderKind: String, Codable, Sendable, Equatable {
+    case appleIntelligence
     case openAI
     case anthropic
     case openAICompatible

@@ -126,6 +126,16 @@ public final class SettingsViewModel {
     public private(set) var aiConnectionTestMessage: String?
     public private(set) var aiConnectionTestSucceeded: Bool = false
 
+    // MARK: - AI Staging 2.0 & Smart Context Triggers
+    public var contextTriggerConfig: ContextTriggerConfigurationRecord = .default
+    public var isMeetingShieldActive: Bool = false
+    public var activeMeetingBundleID: String?
+    public var ultradianContinuousMinutes: Int = 0
+    public var meetingBundleIDsInput: String = ContextTriggerConfigurationRecord.defaultMeetingBundleIDs.joined(separator: ", ")
+
+    @ObservationIgnored
+    public var onContextTriggerConfigChanged: ((ContextTriggerConfigurationRecord) -> Void)?
+
     public private(set) var activeShortcutPreset: ShortcutPreset
     public private(set) var customShortcutPresets: [ShortcutPreset] = []
     public private(set) var magicKeyConfiguration: MagicKeyConfiguration
@@ -441,7 +451,9 @@ public final class SettingsViewModel {
         activeAIProvider = provider.provider
         aiEndpointURLInput = provider.endpointURLString ?? ""
         aiModelInput = provider.modelIdentifier
-        hasStoredAPIKey = byoAITransport.hasAPIKey(for: provider.provider)
+        hasStoredAPIKey = provider.provider == .appleIntelligence
+            ? false
+            : byoAITransport.hasAPIKey(for: provider.provider)
         aiStagingManager.privacyOptions = preferencesStore.aiPrivacyOptions
 
         activeShortcutPreset = hotkeyRouter.currentPreset
@@ -1439,12 +1451,28 @@ public final class SettingsViewModel {
 
     public func selectAIProvider(_ provider: AIProviderKind) {
         activeAIProvider = provider
-        if aiModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || AIProviderMetadata.supportedProviders.contains(where: { AIProviderMetadata.defaultModel(for: $0) == aiModelInput }) {
-            aiModelInput = AIProviderMetadata.defaultModel(for: provider)
+        aiConnectionTestMessage = nil
+        aiConnectionTestSucceeded = false
+        if provider == .appleIntelligence {
+            aiEndpointURLInput = ""
+            aiModelInput = AIProviderMetadata.defaultModel(for: .appleIntelligence)
+            hasStoredAPIKey = false
+        } else {
+            if aiModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || AIProviderMetadata.supportedProviders.contains(where: { AIProviderMetadata.defaultModel(for: $0) == aiModelInput }) {
+                aiModelInput = AIProviderMetadata.defaultModel(for: provider)
+            }
+            hasStoredAPIKey = byoAITransport.hasAPIKey(for: provider)
         }
-        hasStoredAPIKey = byoAITransport.hasAPIKey(for: provider)
         saveAIProviderConfig()
+    }
+
+    public var isOnDeviceAIProviderSelected: Bool {
+        AIProviderMetadata.isOnDevice(activeAIProvider)
+    }
+
+    public var onDeviceAIModelAvailability: OnDeviceModelAvailability {
+        byoAITransport.onDeviceTransport.checkAvailability()
     }
 
     public func saveAIProviderConfig() {
@@ -1463,6 +1491,11 @@ public final class SettingsViewModel {
     }
 
     public func saveAIAPIKey(_ key: String) {
+        guard activeAIProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         do {
             try byoAITransport.saveAPIKey(key, for: activeAIProvider)
             hasStoredAPIKey = byoAITransport.hasAPIKey(for: activeAIProvider)
@@ -1475,6 +1508,11 @@ public final class SettingsViewModel {
     }
 
     public func deleteAIAPIKey() {
+        guard activeAIProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         do {
             try byoAITransport.deleteAPIKey(for: activeAIProvider)
             hasStoredAPIKey = false
@@ -1508,6 +1546,23 @@ public final class SettingsViewModel {
         aiConnectionTestMessage = nil
         aiConnectionTestSucceeded = false
         defer { isTestingAIConnection = false }
+
+        if activeAIProvider == .appleIntelligence {
+            switch onDeviceAIModelAvailability {
+            case .available:
+                aiConnectionTestSucceeded = true
+                aiConnectionTestMessage = L10n.string("ai_v2.on_device.ready", language: language)
+                return true
+            case let .unavailable(reason):
+                aiConnectionTestSucceeded = false
+                aiConnectionTestMessage = L10n.string(
+                    reason.localizationKey,
+                    language: language,
+                    fallback: reason.defaultDescription
+                )
+                return false
+            }
+        }
 
         let model = aiModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
@@ -1611,6 +1666,71 @@ public final class SettingsViewModel {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - AI Staging 2.0 & Smart Context Triggers
+
+    public func syncContextTriggerState(
+        config: ContextTriggerConfigurationRecord,
+        isMeetingShieldActive: Bool,
+        activeMeetingBundleID: String?,
+        ultradianContinuousMinutes: Int
+    ) {
+        let bundleIDsChanged = config.meetingAppBundleIDs != self.contextTriggerConfig.meetingAppBundleIDs
+        self.contextTriggerConfig = config
+        self.isMeetingShieldActive = isMeetingShieldActive
+        self.activeMeetingBundleID = activeMeetingBundleID
+        self.ultradianContinuousMinutes = max(0, ultradianContinuousMinutes)
+        if bundleIDsChanged {
+            self.meetingBundleIDsInput = config.meetingAppBundleIDs.joined(separator: ", ")
+        }
+        storeRevision &+= 1
+    }
+
+    public func setExternalConnectWarmPreset(_ preset: DisplayWarmPreset?) {
+        contextTriggerConfig.applyWarmPresetOnExternalConnect = preset
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func setAutoRebalanceOnTopologyChange(_ enabled: Bool) {
+        contextTriggerConfig.autoRebalanceOnTopologyChange = enabled
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func setMeetingShieldEnabled(_ enabled: Bool) {
+        contextTriggerConfig.meetingShieldEnabled = enabled
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func updateMeetingAppBundleIDs(fromCommaSeparated text: String) {
+        let parsed = text
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map(String.init)
+        contextTriggerConfig.meetingAppBundleIDs = parsed
+        meetingBundleIDsInput = contextTriggerConfig.meetingAppBundleIDs.joined(separator: ", ")
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func setUltradianCoachEnabled(_ enabled: Bool) {
+        contextTriggerConfig.ultradianCoachEnabled = enabled
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func setUltradianThresholdMinutes(_ minutes: Int) {
+        contextTriggerConfig.continuousWorkThresholdMinutes = minutes
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
+    }
+
+    public func setUltradianIdleResetMinutes(_ minutes: Int) {
+        contextTriggerConfig.idleResetMinutes = minutes
+        onContextTriggerConfigChanged?(contextTriggerConfig)
+        storeRevision &+= 1
     }
 
     // MARK: - Panel 9 & 10: User Actions, Shared Apps, Exclusions
