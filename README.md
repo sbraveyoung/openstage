@@ -33,7 +33,7 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 - **Clean Window Stashing**: Inactive windows wait in private macOS Spaces (with automatic graceful degradation fallback and `WindowStashWatchdog` crash rescue) rather than parking at screen corners.
 - **Native Spaces Compatibility**: Supports native macOS Spaces inside a Stage, plus **Pinned Displays** that stay visible across Stage switches.
 - **Cross-Stage Window Sharing & Animated StageStrip (`⌥↑`)**: Per-window `Show in Stages / All Stages` membership with independent per-stage frames, `⌥`-drag sharing directly on the **StageStrip**, and live spring drag-reordering of Stages (oscillation-free swap threshold across variable card heights, dashed `#N` landing slot, insertion seam indicator, Force Touch alignment haptics, and `Esc` revert).
-- **Delayed Relaunch & SIP-Safe Isolation**: Preserves Stage ownership across delayed browser/PWA relaunches and isolates inactive same-PID sibling tabs under full SIP without evicting minimized tabs.
+- **Delayed Relaunch & Zero-Flash Multi-Window Isolation**: Preserves Stage ownership across delayed browser/PWA relaunches; parks inactive same-app window tabs (WeChat, Preview, Finder, and arbitrary multi-window apps) at unshared outer display edges inside compositor-batched transitions with zero Dock Genie animations; shields floating secondary popups and mini-programs at their natural size above parent windows; centers off-screen cascaded child spawns; restores all parked frames on clean quit or Watchdog crash recovery; and detaches cross-Stage native tabs universally using locale-independent actions with zero hardcoded app whitelists.
 
 ### 2. Per-Monitor Window Modes (`Enhanced Native` / `TabStack` / `TileGrid`)
 - **TabStack**: Resizable BSP/preset pane tree with multi-app tabbed panes:
@@ -47,7 +47,7 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
   - `Reflow as Grid` (`⌘⌥G`), `Raise Floats`, per-pane MRU tab fallback, file-drag hover tab activation, safe right-click `Quit App` (`⌥` switches to `Relaunch App`), and background helper ghost-tab pruning (Claude, ChatGPT, Discord, WeChat, Antigravity, etc.).
   - Green traffic-light hover menu (`Move & Resize`, `Fill & Arrange`, `Toggle Pane Zoom / Enter Full Screen`).
 - **NativeStack**: `⌥`-drag or hover-delay floating tab stacks inside `Enhanced Native`, 2-tab in-stack `Split View` with ratio resize, and lossless `TabStack ↔ Native` mode switching.
-- **Layout Picker & New Window Placement**: Wireframe previews with per-layout shortcuts and configurable placement (`Automatic`, `Active Pane`, `Adjacent Pane`, `Own Pane`).
+- **Cross-Mode Layout Presets & New Window Placement**: Wireframe previews with per-layout shortcuts, configurable placement (`Automatic`, `Active Pane`, `Adjacent Pane`, `Own Pane`, `Keep Floating`), and multi-mode preset application (`Follow Active Stage Mode`, `Enhanced Native` one-shot window placement, `TileGrid` tab-less interactive BSP split tree, or `TabStack` tabbed panes via per-preset `preferredMode` and `Apply as…`, all reversible with `Undo Layout`).
 
 ### 3. Snap Zones, Rectangular SnapDeck & Window Behavior
 - **17 Snap Zones**: Halves, quarters, thirds, two-thirds (`⌃⌥Q` / `⌃⌥Y` / `⌃⌥W`), center (`⌃⌥C`), maximize (`⌃⌥↩`), and almost maximize (`⌃⌥R`).
@@ -67,9 +67,15 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 - **Saved Workspaces**: Save and restore multi-display Stage layouts with per-workspace global shortcuts, hover pane/window manifest previews, `Clean Load`, bottom restore progress + one-click `Undo` HUD, guided Browser Automation recovery, and AppleScript tab capture/restore across **7 browsers**:
   **Safari, Google Chrome, Arc, Brave, Microsoft Edge, Vivaldi, and Zen / Firefox**.
 
-### 6. BYO-Key AI Staging, 3-Track Shortcuts & Settings
+### 6. Daily Rhythm, Circadian Display DDC & Single-Window Phone Remote
+- **Daily Rhythm & Sleep Sanctuary (`openstage://settings/daily-rhythm`)**: Multi-block daily scheduler (`Sleep` with Gradual Phase-Advance `-15 min` ramp, `Afternoon Exercise`, `Lunch`, `Dinner`, and `Deep Work`) with Same-Day Commitment Lock, 60-second high-friction Emergency Pass, evening Shutdown Note & next-morning handoff, 3-second Morning Check-In with 7-day local trend, 60-second Guided Breathing Ring + offline audio pacer, CBT-I rescue card, selective remote interactive entrypoint disconnection, 3-hook macOS Shortcuts linkage, and `Safe Recovery` emergency reset.
+- **Circadian Display DDC & Lock-Screen Synergy**: External monitor DDC/CI hardware brightness dimming and display controls paired with click-through warm amber low-blue-light overlays; 3-layer rest curtain and macOS lock-screen synergy (break keep-awake assertion, Sleep settle-delay display sleep / OS lock trigger, immediate post-unlock curtain re-cover); and an opt-in loopback-only (`127.0.0.1`) read-only **Phone Live Status** countdown page exposing zero private notes or window titles.
+- **Single-Window Live Phone Remote**: Opt-in (disabled by default) private Tailnet + `127.0.0.1` loopback single-window streaming via H.264 / WebCodecs (with adaptive bitrate and JPEG still-frame fallback), direct touch and virtual trackpad cursor, pinch-zoom, CJK text and image paste with automatic `NSPasteboard` restoration, strict 11-key utility strip, quick window switcher, Keychain-stored 6-digit PIN SHA-256 salted verifier (`30s/60s/300s` rate-limit lockout), `HttpOnly; SameSite=Strict` HMAC session cookie + instant revocation, MenuBar live indicator with one-click **Disconnect & Revoke**, and automatic Sleep Strict Curfew `403`/`4403` lockout.
+
+### 7. BYO-Key AI Staging, 3-Track Shortcuts, Settings & Updates
 - **BYO-Key & Local AI Staging (`⌥Z`)**: Natural-language `@`-mention layout planner with iterative `Change request` review chat, key-free **Prompt Preview** + excluded-app title redaction audit, domestic/international endpoint presets, **28 built-in provider presets** (OpenAI, Anthropic, Google Gemini, DeepSeek, Moonshot Kimi, Zhipu GLM, Qwen DashScope, MiniMax, SiliconFlow, Ollama, LM Studio, and more), with API keys stored exclusively in macOS **Keychain**.
-- **4-Group Settings (`⌃⌥,`)**: `Core`, `Controls`, `Automation`, and `System` (with unified 3-tab `Apps`), toolbar pin-on-top, and open-on-cursor-screen behavior.
+- **4-Group, 13 Settings Panels (`⌃⌥,`)**: `Core`, `Controls`, `Automation`, and `System` (`General`, `Stages`, `Workspaces`, `SnapDeck`, `Switcher`, `TabStack`, `TileGrid`, `AI Staging`, 3-tab `Apps`, `Daily Rhythm`, `Monitors`, `Shortcuts`, and `Update & Support`), toolbar pin-on-top, and open-on-cursor-screen behavior.
+- **Opt-Out GitHub Releases Update Reminder**: Dual-channel (`Stable` and `Stable + Rolling Latest`) conditional `ETag` update checker with zero cookies or identifiers, non-activating `LiquidGlassPanel` reminder card, `Skip This Version`, and 24-hour `Remind Me Later`.
 - **3-Track Shortcuts**: `Standard` and `European` presets, unified Keyboard / Mouse / Trackpad (`38` gestures) bindings per action, single-key shortcuts, and follow-system `⌘\`` / `⌘<` switching.
 - **MenuBar & Diagnostics**: Modular checkbox + drag-reorder menu items, `Restart OpenStage`, `Rescue Windows…`, `Reveal Diagnostic Log…` (10 MB rolling redacted log), and interactive sandbox Onboarding tour.
 
@@ -79,9 +85,9 @@ OpenStage organizes windows into named multi-display **Stages** that switch all 
 
 | Permission | Requirement | Purpose |
 |---|---|---|
-| **Accessibility** | **Required** | Inspect, move, resize, and organize windows into Stages, Snap Zones, and TabStack panes (`didBecomeActiveNotification` auto-refresh + ad-hoc TCC reset helper). |
-| **Screen Recording** | **Optional** | Live `ScreenCaptureKit` thumbnails in the Switcher and StageStrip. Kept in memory only; never written to disk or transmitted. Falls back cleanly to app icons. |
-| **Automation** | **Optional** | Save/restore browser tabs across the 7 supported browsers and run visible Terminal commands in Custom Actions. |
+| **Accessibility** | **Required** | Inspect, move, resize, and organize windows into Stages, Snap Zones, and TabStack panes (`didBecomeActiveNotification` auto-refresh + ad-hoc TCC reset helper), plus bounded input delivery during authenticated Single-Window Phone Remote sessions. |
+| **Screen Recording** | **Optional** | Live `ScreenCaptureKit` thumbnails in the Switcher, StageStrip, and TabStack Overview, or single-window streaming during an authenticated Single-Window Phone Remote session. Kept in memory only; never written to disk or transmitted externally. |
+| **Automation** | **Optional** | Save/restore browser tabs across the 7 supported browsers, run visible Terminal commands in Custom Actions, and execute user-configured local macOS Shortcuts. |
 
 - **Not Required**: No SIP disabling, no Input Monitoring permission, no user accounts, no telemetry, no analytics cookies.
 
