@@ -1594,3 +1594,35 @@
 "remote_window.permission.accessibility_missing" = "缺少辅助功能权限，当前将降级为仅观看模式。";
 "menubar.remote_window.active_fmt" = "手机远控中：%@";
 "menubar.remote_window.disconnect" = "断开手机远控";
+
+/* External Display Control (Feature 005 Wave 2) */
+"display_control.section_title" = "外接显示器控制";
+"display_control.refresh" = "刷新显示器";
+"display_control.save_arrangement" = "保存当前排列";
+"display_control.native_key_takeover" = "外接显示器接管亮度与音量键";
+"display_control.restore_layout_on_reconnect" = "重连时恢复显示器排列与分辨率";
+"display_control.badge.ddc_ready" = "DDC/CI";
+"display_control.badge.software_fallback" = "软件调光";
+"display_control.fallback_notice" = "此显示器未响应 DDC/CI，已切换为软件调光。";
+"display_control.brightness" = "亮度";
+"display_control.contrast" = "对比度";
+"display_control.volume" = "扬声器音量";
+"display_control.muted" = "已静音";
+"display_control.input_source" = "输入源";
+"display_control.input.hdmi1" = "HDMI 1";
+"display_control.input.hdmi2" = "HDMI 2";
+"display_control.input.dp1" = "DisplayPort 1";
+"display_control.input.dp2" = "DisplayPort 2";
+"display_control.input.usbc" = "USB-C";
+"display_control.warm_preset" = "护眼色温";
+"display_control.warm_preset.daylight" = "日光";
+"display_control.warm_preset.evening_warm" = "傍晚暖色";
+"display_control.warm_preset.night_candle" = "夜间烛光";
+"display_control.software_dimming" = "深度软件调光";
+"display_control.resolution" = "分辨率与缩放";
+"display_control.revert.title" = "保留当前显示模式？";
+"display_control.revert.countdown_fmt" = "%d 秒后自动恢复";
+"display_control.revert.confirm" = "保留";
+"display_control.revert.revert_now" = "恢复原分辨率";
+"display_control.probing" = "正在检测显示器…";
+"display_control.hud.software_dim" = "软件调光";

@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct MonitorsSettingsPanel: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var viewModel: SettingsViewModel
     @State private var nicknameDrafts: [String: String] = [:]
     @State private var isConfirmingForgetAll: Bool = false
@@ -50,10 +51,33 @@ public struct MonitorsSettingsPanel: View {
             }
 
             Section(L10n.string("settings.monitors.connected_section", language: language)) {
-                Button(L10n.string("settings.monitors.identify_button", language: language)) {
-                    viewModel.callbacks.onIdentifyDisplays?()
+                HStack(spacing: 10) {
+                    Button(L10n.string("settings.monitors.identify_button", language: language)) {
+                        viewModel.callbacks.onIdentifyDisplays?()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button(L10n.string("display_control.refresh", language: language)) {
+                        Task { @MainActor in
+                            await viewModel.refreshExternalDisplays()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isProbingExternalDisplays)
+
+                    Button(L10n.string("display_control.save_arrangement", language: language)) {
+                        viewModel.saveCurrentDisplayArrangement()
+                    }
+                    .buttonStyle(.bordered)
+
+                    if viewModel.isProbingExternalDisplays {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(L10n.string("display_control.probing", language: language))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
 
                 if monitors.isEmpty {
                     Text(L10n.string("settings.monitors.empty", language: language))
@@ -153,6 +177,8 @@ public struct MonitorsSettingsPanel: View {
                     }
                 }
             }
+
+            externalDisplayControlSection(monitors: monitors)
 
             Section(L10n.string("settings.monitors.default_spacing_section", language: language)) {
                 spacingEditor(
@@ -257,6 +283,300 @@ public struct MonitorsSettingsPanel: View {
         } message: {
             Text(L10n.string("monitors.not_connected.forget_all_confirm_message", language: language))
         }
+    }
+
+    // MARK: - External Display Control Section (Feature 005 Wave 2)
+
+    @ViewBuilder
+    private func externalDisplayControlSection(monitors: [MonitorSnapshot]) -> some View {
+        Section(L10n.string("display_control.section_title", language: language)) {
+            if let warning = viewModel.displayControlWarningMessage, !warning.isEmpty {
+                GlassBanner(tone: .warning, message: warning)
+            }
+
+            if let pending = viewModel.pendingDisplayModeRevertToken {
+                let countdown = String(
+                    format: L10n.string("display_control.revert.countdown_fmt", language: language),
+                    viewModel.pendingDisplayModeRevertSeconds
+                )
+                let keepLabel = L10n.string("display_control.revert.confirm", language: language)
+                let revertLabel = L10n.string("display_control.revert.revert_now", language: language)
+
+                GlassBanner(
+                    tone: .warning,
+                    iconName: "display",
+                    message: "\(L10n.string("display_control.revert.title", language: language)) \(pending.appliedMode.label) · \(countdown)"
+                ) {
+                    HStack(spacing: 8) {
+                        Button(revertLabel) {
+                            viewModel.revertPendingDisplayResolution()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityLabel(revertLabel)
+
+                        Button(keepLabel) {
+                            viewModel.confirmPendingDisplayResolution()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityLabel(keepLabel)
+                    }
+                }
+                .animation(
+                    ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion),
+                    value: viewModel.pendingDisplayModeRevertSeconds
+                )
+            }
+
+            Toggle(
+                L10n.string("display_control.native_key_takeover", language: language),
+                isOn: Binding(
+                    get: { viewModel.displayControlConfig.nativeKeyTakeoverEnabled },
+                    set: { viewModel.setDisplayControlNativeKeyTakeover($0) }
+                )
+            )
+
+            Toggle(
+                L10n.string("display_control.restore_layout_on_reconnect", language: language),
+                isOn: Binding(
+                    get: { viewModel.displayControlConfig.restoreLayoutOnReconnect },
+                    set: { viewModel.setDisplayControlRestoreLayoutOnReconnect($0) }
+                )
+            )
+
+            ForEach(monitors) { monitor in
+                monitorDisplayControlCard(monitor: monitor)
+            }
+        }
+    }
+
+    public static func shouldShowFallbackNotice(
+        isBuiltIn: Bool,
+        ddcSupported: Bool,
+        isProbing: Bool,
+        ddcStatusReason: String?
+    ) -> Bool {
+        guard !isBuiltIn, !ddcSupported else { return false }
+        if isProbing && ddcStatusReason == nil {
+            return false
+        }
+        return true
+    }
+
+    public static func resolvedResolutionPickerState(
+        availableModes: [DisplayResolutionPresetRecord],
+        currentMode: DisplayResolutionPresetRecord?
+    ) -> (modes: [DisplayResolutionPresetRecord], selectedID: String?) {
+        var seenIDs = Set<String>()
+        var deduplicated: [DisplayResolutionPresetRecord] = []
+        for mode in availableModes where seenIDs.insert(mode.id).inserted {
+            deduplicated.append(mode)
+        }
+        guard let currentMode else {
+            return (deduplicated, deduplicated.first?.id)
+        }
+        if let matched = deduplicated.first(where: { $0.id == currentMode.id }) {
+            return (deduplicated, matched.id)
+        }
+        let combined = [currentMode] + deduplicated
+        return (combined, currentMode.id)
+    }
+
+    @ViewBuilder
+    private func monitorDisplayControlCard(monitor: MonitorSnapshot) -> some View {
+        let state = viewModel.displayControlState(forDisplayKey: monitor.stableKey)
+        let dimPercent = Int((state.softwareDimOpacity * 100.0).rounded())
+        let isInitialProbe = !monitor.isBuiltIn
+            && !state.ddcSupported
+            && viewModel.isProbingExternalDisplays
+            && state.ddcStatusReason == nil
+        let showFallbackNotice = Self.shouldShowFallbackNotice(
+            isBuiltIn: monitor.isBuiltIn,
+            ddcSupported: state.ddcSupported,
+            isProbing: viewModel.isProbingExternalDisplays,
+            ddcStatusReason: state.ddcStatusReason
+        )
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("\(monitor.index). \(monitor.displayName)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                if !monitor.isBuiltIn {
+                    if isInitialProbe {
+                        GlassStatusBadge(
+                            L10n.string("display_control.probing", language: language),
+                            tone: .info,
+                            compact: true
+                        )
+                    } else {
+                        GlassStatusBadge(
+                            L10n.string(
+                                state.ddcSupported
+                                    ? "display_control.badge.ddc_ready"
+                                    : "display_control.badge.software_fallback",
+                                language: language
+                            ),
+                            tone: state.ddcSupported ? .success : .neutral,
+                            compact: true
+                        )
+                    }
+                }
+            }
+
+            if showFallbackNotice {
+                Text(L10n.string("display_control.fallback_notice", language: language))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !monitor.isBuiltIn && state.ddcSupported {
+                LabeledContent(L10n.string("display_control.brightness", language: language)) {
+                    HStack(spacing: 8) {
+                        Slider(
+                            value: Binding(
+                                get: { Double(state.brightness) },
+                                set: { viewModel.setDisplayControlBrightness(Int($0.rounded()), forDisplayKey: monitor.stableKey) }
+                            ),
+                            in: 0...100,
+                            step: 1
+                        )
+                        .frame(maxWidth: 200)
+                        .accessibilityLabel(L10n.string("display_control.brightness", language: language))
+                        Text("\(state.brightness)%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+
+                LabeledContent(L10n.string("display_control.contrast", language: language)) {
+                    HStack(spacing: 8) {
+                        Slider(
+                            value: Binding(
+                                get: { Double(state.contrast) },
+                                set: { viewModel.setDisplayControlContrast(Int($0.rounded()), forDisplayKey: monitor.stableKey) }
+                            ),
+                            in: 0...100,
+                            step: 1
+                        )
+                        .frame(maxWidth: 200)
+                        .accessibilityLabel(L10n.string("display_control.contrast", language: language))
+                        Text("\(state.contrast)%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                }
+
+                LabeledContent(L10n.string("display_control.volume", language: language)) {
+                    HStack(spacing: 8) {
+                        Slider(
+                            value: Binding(
+                                get: { Double(state.volume) },
+                                set: { viewModel.setDisplayControlVolume(Int($0.rounded()), forDisplayKey: monitor.stableKey) }
+                            ),
+                            in: 0...100,
+                            step: 1
+                        )
+                        .frame(maxWidth: 200)
+                        .accessibilityLabel(L10n.string("display_control.volume", language: language))
+                        Text(state.volume == 0
+                            ? L10n.string("display_control.muted", language: language)
+                            : "\(state.volume)%")
+                            .font(.caption.monospacedDigit())
+                            .frame(minWidth: 38, alignment: .trailing)
+                    }
+                }
+
+                LabeledContent(L10n.string("display_control.input_source", language: language)) {
+                    Picker(
+                        "",
+                        selection: Binding<DisplayInputSourcePreset?>(
+                            get: { state.inputSource },
+                            set: { chosen in
+                                guard let chosen else { return }
+                                viewModel.setDisplayControlInputSource(chosen, forDisplayKey: monitor.stableKey)
+                            }
+                        )
+                    ) {
+                        if state.inputSource == nil {
+                            Text("—").tag(DisplayInputSourcePreset?.none)
+                        }
+                        ForEach(DisplayInputSourcePreset.allCases) { preset in
+                            Text(L10n.string(preset.localizationKey, language: language)).tag(Optional(preset))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 200)
+                }
+            }
+
+            LabeledContent(L10n.string("display_control.warm_preset", language: language)) {
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { state.warmPreset },
+                        set: { viewModel.setDisplayControlWarmPreset($0, forDisplayKey: monitor.stableKey) }
+                    )
+                ) {
+                    ForEach(DisplayWarmPreset.allCases) { preset in
+                        Text(L10n.string(preset.localizationKey, language: language)).tag(preset)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 200)
+            }
+
+            LabeledContent(L10n.string("display_control.software_dimming", language: language)) {
+                HStack(spacing: 8) {
+                    Slider(
+                        value: Binding(
+                            get: { state.softwareDimOpacity },
+                            set: { viewModel.setDisplayControlSoftwareDim($0, forDisplayKey: monitor.stableKey) }
+                        ),
+                        in: 0...PerDisplayControlPreferenceRecord.maxSoftwareDimOpacity,
+                        step: 0.01
+                    )
+                    .frame(maxWidth: 200)
+                    .accessibilityLabel(L10n.string("display_control.software_dimming", language: language))
+                    Text("\(dimPercent)%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                }
+            }
+
+            let resolutionPicker = Self.resolvedResolutionPickerState(
+                availableModes: state.availableModes,
+                currentMode: state.currentMode
+            )
+            if !resolutionPicker.modes.isEmpty, let selectedID = resolutionPicker.selectedID {
+                LabeledContent(L10n.string("display_control.resolution", language: language)) {
+                    Picker(
+                        "",
+                        selection: Binding<String>(
+                            get: { selectedID },
+                            set: { chosenID in
+                                guard chosenID != selectedID,
+                                      let chosen = resolutionPicker.modes.first(where: { $0.id == chosenID }) else {
+                                    return
+                                }
+                                viewModel.selectDisplayControlResolution(chosen, forDisplayKey: monitor.stableKey)
+                            }
+                        )
+                    ) {
+                        ForEach(resolutionPicker.modes) { mode in
+                            Text(mode.label).tag(mode.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 240)
+                }
+            }
+        }
+        .glassCard(padding: 12)
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder

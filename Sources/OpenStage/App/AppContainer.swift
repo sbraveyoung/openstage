@@ -870,6 +870,8 @@ public final class AppContainer: URLRouteHandling {
     public let dailyRhythmManager: DailyRhythmManager
     public let singleWindowRemoteManager: SingleWindowRemoteManager
     public let circadianWarmTintOverlayController: CircadianWarmTintOverlayController
+    public let displayControlHUDController: DisplayControlHUDController
+    public let displayControlCoordinator: DisplayControlCoordinator
     public let eyeCareBorderOverlayController: EyeCareBorderOverlayController
     public let dailyRhythmOverlayController: DailyRhythmOverlayController
     public let windDownCardController: WindDownCardController
@@ -3629,7 +3631,7 @@ public final class AppContainer: URLRouteHandling {
         )
         let drStore = DailyRhythmStore(paths: paths)
         self.dailyRhythmStore = drStore
-        let drDDC: any DisplayBrightnessControlling = orderPanels
+        let drDDC: any DisplayHardwareControlling = orderPanels
             ? LiveDisplayDDCBridge()
             : NoOpDisplayBrightnessController()
         let drShortcuts: any SystemShortcutRunning = orderPanels
@@ -3784,6 +3786,28 @@ public final class AppContainer: URLRouteHandling {
         )
         self.circadianWarmTintOverlayController = CircadianWarmTintOverlayController(
             orderPanelsOnScreen: orderPanels
+        )
+        self.displayControlHUDController = DisplayControlHUDController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        let displayControlStore = DisplayControlStore(paths: paths, durableFile: durableFile)
+        let displayModeController: any DisplayModeControlling = orderPanels
+            ? LiveDisplayModeController(displayKeyProvider: { displayID in
+                resolvedMonitorManager.monitor(for: displayID)?.stableKey ?? "display-\(displayID)"
+            })
+            : NoOpDisplayModeController()
+        let resolvedLiveTap = (rawEventTap as? EventTapThread)
+        let prefsForDisplayLang = preferencesStore
+        self.displayControlCoordinator = DisplayControlCoordinator(
+            store: displayControlStore,
+            hardwareController: drDDC,
+            modeController: displayModeController,
+            monitorManager: resolvedMonitorManager,
+            warmTintOverlayController: self.circadianWarmTintOverlayController,
+            hudController: self.displayControlHUDController,
+            eventTapThread: resolvedLiveTap,
+            languageProvider: { prefsForDisplayLang.languageOverride }
         )
         self.eyeCareBorderOverlayController = EyeCareBorderOverlayController(
             orderPanelsOnScreen: orderPanels
@@ -4712,6 +4736,7 @@ public final class AppContainer: URLRouteHandling {
         updatePreShutdownLayoutBaselineIfHealthy(force: true)
         await dailyRhythmManager.start()
         await singleWindowRemoteManager.start()
+        displayControlCoordinator.start(probeHardwareImmediately: runtimeConfiguration.orderPanelsOnScreen)
         syncDailyRhythmPresentation()
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
@@ -4984,6 +5009,7 @@ public final class AppContainer: URLRouteHandling {
         releaseUpdateCoordinator.stopAutomaticScheduling()
         updateReminderController.teardown()
         dailyRhythmManager.shutdown()
+        displayControlCoordinator.shutdown()
         if runtimeConfiguration.orderPanelsOnScreen {
             singleWindowRemoteManager.shutdownWithBoundedCleanup(timeoutSeconds: 1.2)
         } else {
