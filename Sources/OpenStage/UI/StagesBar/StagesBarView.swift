@@ -1,28 +1,79 @@
 import AppKit
+import Observation
 import OpenStageCore
 import OpenStagePersistence
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Observable bridge supplying 3-second Stage-Switch Breadcrumb notes to `StagesBarView`
+/// without altering `StagesBarController` or `StagesBarModels`.
+@MainActor
+@Observable
+public final class StagesBarBreadcrumbStore {
+    public static let shared = StagesBarBreadcrumbStore()
+
+    public var breadcrumbsByStageID: [UUID: StageBreadcrumbNoteRecord] = [:]
+
+    @ObservationIgnored
+    public var onSaveBreadcrumb: (@MainActor (UUID, String) -> Void)?
+    @ObservationIgnored
+    public var onClearBreadcrumb: (@MainActor (UUID) -> Void)?
+
+    public init() {}
+
+    public func noteText(for stageID: StageID) -> String? {
+        guard let text = breadcrumbsByStageID[stageID.rawValue]?.noteText, !text.isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    public func save(stageID: StageID, text: String) {
+        let sanitized = StageBreadcrumbNoteRecord.sanitizeNoteText(text)
+        if sanitized.isEmpty {
+            breadcrumbsByStageID.removeValue(forKey: stageID.rawValue)
+            onClearBreadcrumb?(stageID.rawValue)
+        } else {
+            breadcrumbsByStageID[stageID.rawValue] = StageBreadcrumbNoteRecord(
+                stageID: stageID.rawValue,
+                noteText: sanitized,
+                updatedAt: Date()
+            )
+            onSaveBreadcrumb?(stageID.rawValue, sanitized)
+        }
+    }
+
+    public func clear(stageID: StageID) {
+        breadcrumbsByStageID.removeValue(forKey: stageID.rawValue)
+        onClearBreadcrumb?(stageID.rawValue)
+    }
+}
+
 public struct StagesBarView: View {
     @Bindable public var viewModel: StagesBarViewModel
+    @Bindable private var breadcrumbStore: StagesBarBreadcrumbStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var renamingStageID: StageID?
     @State private var renameDraft: String = ""
+    @State private var editingBreadcrumbStageID: StageID?
+    @State private var breadcrumbDraft: String = ""
+    @State private var breadcrumbFocusToken: Int = 0
     @State private var targetedStageID: StageID?
     @State private var isNewStageDropTargeted: Bool = false
     @State private var cardSizesByID: [StageID: CGSize] = [:]
     @State private var languageRevision: UInt64 = 0
     @FocusState private var focusedRenameStageID: StageID?
 
-    public init(viewModel: StagesBarViewModel) {
+    public init(viewModel: StagesBarViewModel, breadcrumbStore: StagesBarBreadcrumbStore = .shared) {
         self.viewModel = viewModel
+        self.breadcrumbStore = breadcrumbStore
     }
 
-    public init(controller: StagesBarController) {
+    public init(controller: StagesBarController, breadcrumbStore: StagesBarBreadcrumbStore = .shared) {
         self.viewModel = controller.viewModel
+        self.breadcrumbStore = breadcrumbStore
     }
 
     public var body: some View {
@@ -54,9 +105,14 @@ public struct StagesBarView: View {
             }
         }
         .onChange(of: viewModel.isInlineRenameActive) { _, isActive in
-            if !isActive && renamingStageID != nil {
-                renamingStageID = nil
-                focusedRenameStageID = nil
+            if !isActive {
+                if renamingStageID != nil {
+                    renamingStageID = nil
+                    focusedRenameStageID = nil
+                }
+                if editingBreadcrumbStageID != nil {
+                    editingBreadcrumbStageID = nil
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: L10n.languageDidChangeNotification)) { _ in
@@ -200,6 +256,36 @@ public struct StagesBarView: View {
                 isRenaming: renamingStageID == card.id,
                 renameDraft: $renameDraft,
                 focusedRenameStageID: $focusedRenameStageID,
+                breadcrumbNote: breadcrumbStore.noteText(for: card.id),
+                isEditingBreadcrumb: editingBreadcrumbStageID == card.id,
+                breadcrumbDraft: $breadcrumbDraft,
+                breadcrumbFocusToken: breadcrumbFocusToken,
+                onBeginBreadcrumbEdit: {
+                    renamingStageID = nil
+                    focusedRenameStageID = nil
+                    editingBreadcrumbStageID = card.id
+                    breadcrumbDraft = breadcrumbStore.noteText(for: card.id) ?? ""
+                    breadcrumbFocusToken &+= 1
+                    viewModel.beginInlineRename()
+                },
+                onCommitBreadcrumb: {
+                    guard !viewModel.hasActiveMarkedText else { return }
+                    breadcrumbStore.save(stageID: card.id, text: breadcrumbDraft)
+                    editingBreadcrumbStageID = nil
+                    viewModel.endInlineRename()
+                },
+                onCancelBreadcrumb: {
+                    guard !viewModel.hasActiveMarkedText else { return }
+                    editingBreadcrumbStageID = nil
+                    viewModel.endInlineRename()
+                },
+                onClearBreadcrumb: {
+                    breadcrumbStore.clear(stageID: card.id)
+                    if editingBreadcrumbStageID == card.id {
+                        editingBreadcrumbStageID = nil
+                        viewModel.endInlineRename()
+                    }
+                },
                 onActivate: {
                     Task { @MainActor in
                         await viewModel.switchToStage(card.id)
@@ -343,6 +429,14 @@ private struct StageCardView: View {
     let isRenaming: Bool
     @Binding var renameDraft: String
     var focusedRenameStageID: FocusState<StageID?>.Binding
+    let breadcrumbNote: String?
+    let isEditingBreadcrumb: Bool
+    @Binding var breadcrumbDraft: String
+    let breadcrumbFocusToken: Int
+    let onBeginBreadcrumbEdit: () -> Void
+    let onCommitBreadcrumb: () -> Void
+    let onCancelBreadcrumb: () -> Void
+    let onClearBreadcrumb: () -> Void
 
     let onActivate: () -> Void
     let onBeginRename: () -> Void
@@ -409,16 +503,58 @@ private struct StageCardView: View {
                         .onSubmit(onCommitRename)
                         .onExitCommand(perform: onCancelRename)
                 } else {
-                    Text(card.name)
+                    let stageTitle = Text(card.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
                         .lineLimit(1)
                         .onTapGesture(count: 2) {
                             onBeginRename()
                         }
+                    if let breadcrumbNote {
+                        stageTitle.compactHoverTooltip(
+                            String(
+                                format: L10n.string("focus_intel.breadcrumb.tooltip_prefix_fmt"),
+                                breadcrumbNote
+                            ),
+                            placement: isHorizontal ? .bottom : .trailing
+                        )
+                    } else {
+                        stageTitle
+                    }
                 }
 
                 Spacer(minLength: 4)
+
+                Button {
+                    onBeginBreadcrumbEdit()
+                } label: {
+                    Image(systemName: breadcrumbNote != nil ? "note.text" : "note.text.badge.plus")
+                        .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .medium))
+                        .foregroundStyle(
+                            breadcrumbNote != nil
+                                ? accent
+                                : ObsidianTheme.secondaryText(for: colorScheme)
+                        )
+                        .frame(
+                            width: ObsidianTheme.iconButtonMinHitSize,
+                            height: ObsidianTheme.iconButtonMinHitSize
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .opacity((breadcrumbNote != nil || isCardHovered || isEditingBreadcrumb) && !isAnyStageDragging ? 1 : 0)
+                .allowsHitTesting((breadcrumbNote != nil || isCardHovered || isEditingBreadcrumb) && !isAnyStageDragging)
+                .accessibilityLabel(
+                    breadcrumbNote.map {
+                        String(format: L10n.string("focus_intel.breadcrumb.tooltip_prefix_fmt"), $0)
+                    } ?? L10n.string("focus_intel.breadcrumb.edit_menu")
+                )
+                .compactHoverTooltip(
+                    breadcrumbNote.map {
+                        String(format: L10n.string("focus_intel.breadcrumb.tooltip_prefix_fmt"), $0)
+                    } ?? L10n.string("focus_intel.breadcrumb.edit_menu"),
+                    placement: .top
+                )
 
                 modeMenu
 
@@ -444,6 +580,57 @@ private struct StageCardView: View {
                         placement: .top
                     )
                 }
+            }
+
+            if isEditingBreadcrumb {
+                VStack(alignment: .leading, spacing: 6) {
+                    IMEMarkedTextSafeField(
+                        text: $breadcrumbDraft,
+                        placeholder: L10n.string("focus_intel.breadcrumb.placeholder"),
+                        isDarkAppearance: colorScheme == .dark,
+                        fontSize: 12,
+                        focusRequestToken: breadcrumbFocusToken,
+                        onSubmit: onCommitBreadcrumb
+                    )
+                    .frame(height: 26)
+
+                    HStack(spacing: 6) {
+                        Button(L10n.string("focus_intel.breadcrumb.save")) {
+                            onCommitBreadcrumb()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(accent)
+                        .controlSize(.mini)
+                        .accessibilityLabel(L10n.string("focus_intel.breadcrumb.save"))
+
+                        if breadcrumbNote != nil {
+                            Button(L10n.string("focus_intel.breadcrumb.clear_menu")) {
+                                onClearBreadcrumb()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .accessibilityLabel(L10n.string("focus_intel.breadcrumb.clear_menu"))
+                        }
+
+                        Spacer(minLength: 2)
+
+                        Button(L10n.string("focus_intel.breadcrumb.cancel")) {
+                            onCancelBreadcrumb()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.mini)
+                        .accessibilityLabel(L10n.string("focus_intel.breadcrumb.cancel"))
+                    }
+                }
+                .padding(6)
+                .background(
+                    RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                        .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
+                                .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: 1)
+                        )
+                )
             }
 
             if card.windows.isEmpty {
@@ -530,6 +717,10 @@ private struct StageCardView: View {
         .contextMenu {
             Button(L10n.string("stagesbar.menu.switch_to_stage", fallback: "Switch to Stage"), action: onActivate)
             Button(L10n.string("stagesbar.menu.rename_stage", fallback: "Rename Stage"), action: onBeginRename)
+            Button(L10n.string("focus_intel.breadcrumb.edit_menu"), action: onBeginBreadcrumbEdit)
+            if breadcrumbNote != nil {
+                Button(L10n.string("focus_intel.breadcrumb.clear_menu"), action: onClearBreadcrumb)
+            }
             Menu(L10n.string("stagesbar.menu.layout_mode", fallback: "Layout Mode")) {
                 ForEach(DefaultWindowMode.allCases, id: \.self) { mode in
                     Button {

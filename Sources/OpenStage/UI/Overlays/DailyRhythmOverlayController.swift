@@ -13,6 +13,7 @@ public final class DailyRhythmOverlayViewModel {
     public var startedAt: Date?
     public var remainingPasses: Int = 1
     public var language: AppLanguage = .simplifiedChinese
+    public var curtainTheme: CurtainThemeID = .nocturnalAmber
     public var localAudioFilePath: String?
     public var isDryRunPreview: Bool = false
     public var isDryRunSession: Bool = false
@@ -141,6 +142,7 @@ public final class DailyRhythmOverlayController {
         endsAt: Date?,
         remainingPasses: Int,
         language: AppLanguage,
+        curtainTheme: CurtainThemeID = .nocturnalAmber,
         audioGuide: any SleepAudioGuiding,
         localAudioPath: String?,
         audioConfig: SleepAudioConfigRecord = SleepAudioConfigRecord(),
@@ -171,6 +173,7 @@ public final class DailyRhythmOverlayController {
         viewModel.endsAt = endsAt
         viewModel.remainingPasses = remainingPasses
         viewModel.language = language
+        viewModel.curtainTheme = curtainTheme
         viewModel.localAudioFilePath = localAudioPath
         viewModel.isDryRunPreview = isDryRunPreview
         viewModel.isDryRunSession = isDryRunSession
@@ -573,6 +576,7 @@ private struct DailyRhythmOverlayView: View {
     let onUserInteraction: () -> Void
 
     private var language: AppLanguage { viewModel.language }
+    private var theme: CurtainThemeID { viewModel.curtainTheme }
 
     private var atmosphereTone: ObsidianTheme.CurtainAtmosphereTone {
         switch viewModel.block.category {
@@ -582,30 +586,33 @@ private struct DailyRhythmOverlayView: View {
         }
     }
 
+    private var primaryTextColor: Color {
+        ObsidianTheme.curtainPrimaryText(for: colorScheme, theme: theme)
+    }
+
+    private var secondaryTextColor: Color {
+        ObsidianTheme.curtainSecondaryText(for: colorScheme, theme: theme)
+    }
+
     private var accentColor: Color {
-        switch viewModel.block.category {
-        case .sleep: return ObsidianTheme.sleepCalmAccent(for: colorScheme)
-        case .exercise: return ObsidianTheme.primaryAccent(for: colorScheme)
-        case .meal, .custom: return ObsidianTheme.sleepCalmAccent(for: colorScheme)
+        if theme == .nocturnalAmber && viewModel.block.category == .exercise {
+            return ObsidianTheme.primaryAccent(for: colorScheme)
         }
+        return ObsidianTheme.curtainAccent(for: colorScheme, theme: theme)
     }
 
     private var onAccentColor: Color {
-        switch viewModel.block.category {
-        case .sleep, .meal, .custom: return ObsidianTheme.onSleepCalmAccent(for: colorScheme)
-        case .exercise: return ObsidianTheme.onPrimary(for: colorScheme)
+        if theme == .nocturnalAmber && viewModel.block.category == .exercise {
+            return ObsidianTheme.onPrimary(for: colorScheme)
         }
+        return ObsidianTheme.curtainOnAccent(for: colorScheme, theme: theme)
     }
 
     private var accentTextColor: Color {
-        switch viewModel.block.category {
-        case .sleep, .meal, .custom:
-            return colorScheme == .dark
-                ? ObsidianTheme.sleepCalmAccent(for: .dark)
-                : ObsidianTheme.cbtiAmberAccent(for: .light)
-        case .exercise:
+        if theme == .nocturnalAmber && viewModel.block.category == .exercise {
             return ObsidianTheme.accentText(for: colorScheme)
         }
+        return ObsidianTheme.curtainAccentText(for: colorScheme, theme: theme)
     }
 
     private var symbolName: String {
@@ -684,11 +691,11 @@ private struct DailyRhythmOverlayView: View {
 
     private var atmosphericBackdrop: some View {
         ZStack {
-            ObsidianTheme.curtainDeepBase(for: colorScheme)
+            ObsidianTheme.curtainDeepBase(for: colorScheme, theme: theme)
                 .ignoresSafeArea()
             LinearGradient(
                 colors: [
-                    ObsidianTheme.curtainAtmosphereTop(for: colorScheme, tone: atmosphereTone),
+                    ObsidianTheme.curtainAtmosphereTop(for: colorScheme, theme: theme, tone: atmosphereTone),
                     Color.clear
                 ],
                 startPoint: .top,
@@ -697,7 +704,7 @@ private struct DailyRhythmOverlayView: View {
             .ignoresSafeArea()
             RadialGradient(
                 colors: [
-                    ObsidianTheme.curtainHorizonGlow(for: colorScheme, tone: atmosphereTone),
+                    ObsidianTheme.curtainHorizonGlow(for: colorScheme, theme: theme, tone: atmosphereTone),
                     Color.clear
                 ],
                 center: .center,
@@ -718,7 +725,7 @@ private struct DailyRhythmOverlayView: View {
                     .frame(width: 7, height: 7)
                 Text("\(modeBadgeText) · \(viewModel.block.name)")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                     .lineLimit(1)
             }
             .padding(.horizontal, 14)
@@ -738,7 +745,7 @@ private struct DailyRhythmOverlayView: View {
                 Text(ctx.date, style: .time)
                     .font(.system(size: 13, weight: .regular, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                    .foregroundStyle(secondaryTextColor)
             }
 
             if viewModel.isDryRunDismissible {
@@ -761,7 +768,7 @@ private struct DailyRhythmOverlayView: View {
                         Text(exitTitle)
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                     .padding(.horizontal, 14)
                     .frame(minHeight: 44)
                     .background(
@@ -827,7 +834,7 @@ private struct DailyRhythmOverlayView: View {
                         Text(endsAt, style: .timer)
                             .font(.system(size: 84, weight: .ultraLight, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                            .foregroundStyle(primaryTextColor)
                             .minimumScaleFactor(0.65)
                             .lineLimit(1)
                     } else {
@@ -835,13 +842,13 @@ private struct DailyRhythmOverlayView: View {
                             Text(ctx.date, style: .time)
                                 .font(.system(size: 84, weight: .ultraLight, design: .rounded))
                                 .monospacedDigit()
-                                .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                                .foregroundStyle(primaryTextColor)
                         }
                     }
 
                     Text(L10n.string("daily_rhythm.overlay.sleep_subtitle", language: language))
                         .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                        .foregroundStyle(secondaryTextColor)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 420)
                 }
@@ -884,11 +891,11 @@ private struct DailyRhythmOverlayView: View {
 
                 Text(viewModel.block.name)
                     .font(.system(size: 26, weight: .medium, design: .rounded))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
 
                 Text(L10n.string("daily_rhythm.overlay.break_subtitle", language: language))
                     .font(.system(size: 14))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                    .foregroundStyle(secondaryTextColor)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 460)
             }
@@ -897,7 +904,7 @@ private struct DailyRhythmOverlayView: View {
                 Text(endsAt, style: .timer)
                     .font(.system(size: 80, weight: .ultraLight, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                     .minimumScaleFactor(0.65)
                     .lineLimit(1)
             }
@@ -947,7 +954,7 @@ private struct DailyRhythmOverlayView: View {
                     ))
                     .font(.system(size: 12, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                    .foregroundStyle(secondaryTextColor)
                 }
             }
         }
@@ -977,7 +984,7 @@ private struct DailyRhythmOverlayView: View {
                 .foregroundStyle(
                     selected
                         ? onAccentColor
-                        : ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme)
+                        : secondaryTextColor
                 )
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
@@ -1001,7 +1008,7 @@ private struct DailyRhythmOverlayView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L10n.string("daily_rhythm.brain_dump.title", language: language))
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                .foregroundStyle(secondaryTextColor)
 
             HStack(spacing: 10) {
                 IMEMarkedTextSafeField(
@@ -1010,7 +1017,7 @@ private struct DailyRhythmOverlayView: View {
                     isDarkAppearance: colorScheme == .dark,
                     isBorderless: true,
                     fontSize: 14,
-                    customTextColor: ObsidianTheme.sleepCurtainPrimaryNSColor(isDark: colorScheme == .dark),
+                    customTextColor: ObsidianTheme.curtainPrimaryNSColor(isDark: colorScheme == .dark, theme: theme),
                     focusRequestToken: viewModel.brainDumpFocusToken,
                     onSubmit: onSubmitBrainDump
                 )
@@ -1072,11 +1079,11 @@ private struct DailyRhythmOverlayView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Text(localizedSnackName(snack))
                                 .font(.system(size: 22, weight: .semibold, design: .rounded))
-                                .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                                .foregroundStyle(primaryTextColor)
                             Text(snack.unit == "sec" ? "\(snack.repCount) s" : "\(snack.repCount) ×")
                                 .font(.system(size: 15, weight: .medium, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                                .foregroundStyle(secondaryTextColor)
                         }
                     }
 
@@ -1085,7 +1092,7 @@ private struct DailyRhythmOverlayView: View {
                         viewModel.todayExerciseSets
                     ))
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                    .foregroundStyle(secondaryTextColor)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
                     .background(
@@ -1123,7 +1130,7 @@ private struct DailyRhythmOverlayView: View {
                     } label: {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                            .foregroundStyle(primaryTextColor)
                             .frame(width: 44, height: 44)
                             .background(
                                 Circle()
@@ -1143,7 +1150,7 @@ private struct DailyRhythmOverlayView: View {
             if !viewModel.todayExerciseSummary.isEmpty {
                 Text(viewModel.todayExerciseSummary)
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                    .foregroundStyle(secondaryTextColor)
                     .lineLimit(1)
             }
         }
@@ -1244,7 +1251,7 @@ private struct DailyRhythmOverlayView: View {
                 } label: {
                     Text(L10n.string("daily_rhythm.pass.open_button", language: language))
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                        .foregroundStyle(secondaryTextColor)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
                         .contentShape(Capsule(style: .continuous))
@@ -1276,8 +1283,8 @@ private struct DailyRhythmOverlayView: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(
                                 wait == 0
-                                    ? ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme)
-                                    : ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme)
+                                    ? primaryTextColor
+                                    : secondaryTextColor
                             )
                             .padding(.horizontal, 18)
                             .frame(minHeight: 44)
@@ -1295,7 +1302,7 @@ private struct DailyRhythmOverlayView: View {
                     } label: {
                         Text(L10n.string("daily_rhythm.pass.open_button", language: language))
                             .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                            .foregroundStyle(secondaryTextColor)
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
                             .contentShape(Capsule(style: .continuous))
@@ -1345,7 +1352,7 @@ private struct DailyRhythmOverlayView: View {
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                .foregroundStyle(primaryTextColor)
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
                 .background(
@@ -1370,7 +1377,7 @@ private struct DailyRhythmOverlayView: View {
                     .frame(width: 7, height: 7)
                 Text(modeBadgeText)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
@@ -1387,11 +1394,11 @@ private struct DailyRhythmOverlayView: View {
                 Text(endsAt, style: .timer)
                     .font(.system(size: 64, weight: .ultraLight, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
             }
             Text(viewModel.block.name)
                 .font(.system(size: 20, weight: .medium, design: .rounded))
-                .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                .foregroundStyle(secondaryTextColor)
         }
     }
 
@@ -1399,17 +1406,17 @@ private struct DailyRhythmOverlayView: View {
 
     private var cbtiRescueModal: some View {
         ZStack {
-            ObsidianTheme.curtainDeepBase(for: colorScheme).opacity(0.86).ignoresSafeArea()
+            ObsidianTheme.curtainDeepBase(for: colorScheme, theme: theme).opacity(0.86).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 14) {
                 Text(L10n.string("daily_rhythm.cbti.title", language: language))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(ObsidianTheme.cbtiAmberAccent(for: colorScheme))
                 Text(L10n.string("daily_rhythm.cbti.step1", language: language))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                 Text(L10n.string("daily_rhythm.cbti.step2", language: language))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                 Text(L10n.string("daily_rhythm.cbti.step3", language: language))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
                         Button {
@@ -1435,7 +1442,7 @@ private struct DailyRhythmOverlayView: View {
                         } label: {
                             Text(L10n.string("common.close", language: language))
                                 .font(.callout.weight(.medium))
-                                .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                                .foregroundStyle(primaryTextColor)
                                 .padding(.horizontal, 14)
                                 .frame(minHeight: 44)
                                 .background(
@@ -1507,7 +1514,7 @@ private struct DailyRhythmOverlayView: View {
     private var emergencyPassModal: some View {
         let remainingWait = max(0, DailyRhythmManager.requiredEmergencyCountdownSeconds - viewModel.elapsedPassCountdownSeconds)
         return ZStack {
-            ObsidianTheme.curtainDeepBase(for: colorScheme).opacity(0.86).ignoresSafeArea()
+            ObsidianTheme.curtainDeepBase(for: colorScheme, theme: theme).opacity(0.86).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Text(L10n.string(
@@ -1517,7 +1524,7 @@ private struct DailyRhythmOverlayView: View {
                         language: language
                     ))
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                    .foregroundStyle(primaryTextColor)
                     Spacer()
                     if viewModel.isDryRunDismissible {
                         Text(L10n.string(
@@ -1549,21 +1556,21 @@ private struct DailyRhythmOverlayView: View {
                             HStack(spacing: 6) {
                                 Text(L10n.string("daily_rhythm.pass.remaining_until_end", language: language))
                                     .font(.callout)
-                                    .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                                    .foregroundStyle(secondaryTextColor)
                                 Text(endsAt, style: .timer)
                                     .font(.callout.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                                    .foregroundStyle(primaryTextColor)
                             }
                         }
                     }
                 } else {
                     Text(String(format: L10n.string("daily_rhythm.pass.countdown_fmt", language: language), remainingWait))
                         .font(.callout.monospacedDigit())
-                        .foregroundStyle(ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme))
+                        .foregroundStyle(secondaryTextColor)
 
                     Text(String(format: L10n.string("daily_rhythm.pass.type_phrase_fmt", language: language), viewModel.expectedConfirmationPhrase))
                         .font(.callout.weight(.medium))
-                        .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                        .foregroundStyle(primaryTextColor)
 
                     recessedInputCapsule {
                         IMEMarkedTextSafeField(
@@ -1572,7 +1579,7 @@ private struct DailyRhythmOverlayView: View {
                             isDarkAppearance: colorScheme == .dark,
                             isBorderless: true,
                             fontSize: 13,
-                            customTextColor: ObsidianTheme.sleepCurtainPrimaryNSColor(isDark: colorScheme == .dark),
+                            customTextColor: ObsidianTheme.curtainPrimaryNSColor(isDark: colorScheme == .dark, theme: theme),
                             onSubmit: {
                                 if viewModel.canConfirmEmergencyPass { onConfirmPass() }
                             }
@@ -1587,7 +1594,7 @@ private struct DailyRhythmOverlayView: View {
                             isDarkAppearance: colorScheme == .dark,
                             isBorderless: true,
                             fontSize: 13,
-                            customTextColor: ObsidianTheme.sleepCurtainPrimaryNSColor(isDark: colorScheme == .dark)
+                            customTextColor: ObsidianTheme.curtainPrimaryNSColor(isDark: colorScheme == .dark, theme: theme)
                         )
                         .frame(height: 22)
                     }
@@ -1615,12 +1622,12 @@ private struct DailyRhythmOverlayView: View {
                                 language: language
                             ))
                                 .font(.callout.weight(.semibold))
-                                .foregroundStyle(ObsidianTheme.onSleepCalmAccent(for: colorScheme))
+                                .foregroundStyle(onAccentColor)
                                 .padding(.horizontal, 18)
                                 .frame(minHeight: 44)
                                 .background(
                                     Capsule(style: .continuous)
-                                        .fill(ObsidianTheme.sleepCalmAccent(for: colorScheme))
+                                        .fill(accentColor)
                                 )
                                 .contentShape(Capsule(style: .continuous))
                         }
@@ -1633,8 +1640,8 @@ private struct DailyRhythmOverlayView: View {
                                 .font(.callout.weight(.semibold))
                                 .foregroundStyle(
                                     viewModel.canConfirmEmergencyPass
-                                        ? ObsidianTheme.onSleepCalmAccent(for: colorScheme)
-                                        : ObsidianTheme.sleepCurtainSecondaryText(for: colorScheme)
+                                        ? onAccentColor
+                                        : secondaryTextColor
                                 )
                                 .padding(.horizontal, 18)
                                 .frame(minHeight: 44)
@@ -1642,7 +1649,7 @@ private struct DailyRhythmOverlayView: View {
                                     Capsule(style: .continuous)
                                         .fill(
                                             viewModel.canConfirmEmergencyPass
-                                                ? ObsidianTheme.sleepCalmAccent(for: colorScheme)
+                                                ? accentColor
                                                 : ObsidianTheme.curtainInputCapsuleFill(for: colorScheme)
                                         )
                                 )
@@ -1657,7 +1664,7 @@ private struct DailyRhythmOverlayView: View {
                     } label: {
                         Text(L10n.string("daily_rhythm.pass.return_to_rest", language: language))
                             .font(.callout.weight(.medium))
-                            .foregroundStyle(ObsidianTheme.sleepCurtainPrimaryText(for: colorScheme))
+                            .foregroundStyle(primaryTextColor)
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
                             .background(

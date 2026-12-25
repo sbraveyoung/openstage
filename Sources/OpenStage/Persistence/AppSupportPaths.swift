@@ -111,6 +111,10 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("remote-window-control.json", isDirectory: false)
     }
 
+    public var focusIntelligenceConfigURL: URL {
+        rootURL.appendingPathComponent("focus-intelligence.json", isDirectory: false)
+    }
+
     public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: savedSetupsDirectory, withIntermediateDirectories: true)

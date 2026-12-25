@@ -868,6 +868,7 @@ public final class AppContainer: URLRouteHandling {
     public let releaseUpdateCoordinator: ReleaseUpdateCoordinator
     public let dailyRhythmStore: DailyRhythmStore
     public let dailyRhythmManager: DailyRhythmManager
+    public let focusIntelligenceCoordinator: FocusIntelligenceCoordinator
     public let singleWindowRemoteManager: SingleWindowRemoteManager
     public let circadianWarmTintOverlayController: CircadianWarmTintOverlayController
     public let eyeCareBorderOverlayController: EyeCareBorderOverlayController
@@ -3659,6 +3660,11 @@ public final class AppContainer: URLRouteHandling {
         let drPhoneServer: any PhoneStatusServing = orderPanels
             ? LivePhoneStatusHTTPServer(registrar: LiveDevgateRouteRegistrar(commandExecutor: drCommandExecutor))
             : NoOpPhoneStatusServer()
+        self.focusIntelligenceCoordinator = FocusIntelligenceCoordinator(
+            paths: paths,
+            durableFile: durableFile,
+            orderPanelsOnScreen: orderPanels
+        )
         self.dailyRhythmManager = DailyRhythmManager(
             store: drStore,
             stageManager: resolvedStageManager,
@@ -3666,6 +3672,7 @@ public final class AppContainer: URLRouteHandling {
             shortcutRunner: drShortcuts,
             remoteController: drRemote,
             audioGuide: drAudio,
+            ambientSoundscape: self.focusIntelligenceCoordinator.soundscapeEngine,
             lockController: drLock,
             phoneStatusServer: drPhoneServer
         )
@@ -4547,6 +4554,7 @@ public final class AppContainer: URLRouteHandling {
                 let stillLocked = (transition.phase == .locked)
                 await self?.dailyRhythmManager.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
                 await self?.singleWindowRemoteManager.handleSystemLifecycleEvent(event)
+                self?.focusIntelligenceCoordinator.handleSystemLifecycleEvent(event)
             }
         }
 
@@ -4712,6 +4720,7 @@ public final class AppContainer: URLRouteHandling {
         updatePreShutdownLayoutBaselineIfHealthy(force: true)
         await dailyRhythmManager.start()
         await singleWindowRemoteManager.start()
+        focusIntelligenceCoordinator.start(container: self)
         syncDailyRhythmPresentation()
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
@@ -4984,6 +4993,7 @@ public final class AppContainer: URLRouteHandling {
         releaseUpdateCoordinator.stopAutomaticScheduling()
         updateReminderController.teardown()
         dailyRhythmManager.shutdown()
+        focusIntelligenceCoordinator.shutdown()
         if runtimeConfiguration.orderPanelsOnScreen {
             singleWindowRemoteManager.shutdownWithBoundedCleanup(timeoutSeconds: 1.2)
         } else {

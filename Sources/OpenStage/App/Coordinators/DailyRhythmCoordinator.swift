@@ -47,6 +47,7 @@ extension AppContainer {
                 endsAt: isPreview ? dailyRhythmManager.previewEndsAt : dailyRhythmManager.currentPhaseEndsAt,
                 remainingPasses: isPreview ? 1 : dailyRhythmManager.remainingEmergencyPassesInCycle,
                 language: language,
+                curtainTheme: focusIntelligenceCoordinator.selectedCurtainTheme,
                 audioGuide: dailyRhythmManager.audioGuide,
                 localAudioPath: dailyRhythmManager.configuration.audioGuide.localAudioFilePath,
                 audioConfig: dailyRhythmManager.configuration.audioGuide,
@@ -114,6 +115,9 @@ extension AppContainer {
             upcomingBreakEndsAt: upcomingBlock != nil ? dailyRhythmManager.currentPhaseEndsAt : nil,
             showDeepWorkBreakPrompt: dailyRhythmManager.deepWorkCompletionPromptActive,
             currentSnack: dailyRhythmManager.currentExerciseSnack,
+            stageIntentionCard: focusIntelligenceCoordinator.activeStageIntentionCard,
+            dailyWrapUpSummary: focusIntelligenceCoordinator.activeDailyWrapUp,
+            isDailyWrapUpPreview: focusIntelligenceCoordinator.isDailyWrapUpPreview,
             language: language
         )
 
@@ -164,6 +168,9 @@ extension AppContainer {
             lockedStageIDs: lockedStages
         )
         singleWindowRemoteManager.syncCurfewPolicy(remoteLockState)
+
+        // 9. Synchronize Feature 005 Wave 3 Focus Intelligence (Visual Spotlight, Daily Wrap-Up, Soundscape status)
+        focusIntelligenceCoordinator.syncForDailyRhythmChange(container: self)
     }
 
     public static func dailyRhythmPhaseTitle(_ phase: CurfewPhase, language: AppLanguage) -> String {
@@ -202,6 +209,7 @@ extension AppContainer {
             endsAt: dailyRhythmManager.currentPhaseEndsAt,
             remainingPasses: dailyRhythmManager.remainingEmergencyPassesInCycle,
             language: preferencesStore.languageOverride,
+            curtainTheme: focusIntelligenceCoordinator.selectedCurtainTheme,
             audioGuide: dailyRhythmManager.audioGuide,
             localAudioPath: dailyRhythmManager.configuration.audioGuide.localAudioFilePath,
             audioConfig: dailyRhythmManager.configuration.audioGuide,
@@ -221,6 +229,7 @@ extension AppContainer {
             endsAt: dailyRhythmManager.currentPhaseEndsAt,
             remainingPasses: dailyRhythmManager.remainingEmergencyPassesInCycle,
             language: preferencesStore.languageOverride,
+            curtainTheme: focusIntelligenceCoordinator.selectedCurtainTheme,
             audioGuide: dailyRhythmManager.audioGuide,
             localAudioPath: dailyRhythmManager.configuration.audioGuide.localAudioFilePath,
             audioConfig: dailyRhythmManager.configuration.audioGuide,
