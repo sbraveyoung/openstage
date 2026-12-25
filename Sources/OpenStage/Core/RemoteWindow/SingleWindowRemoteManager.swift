@@ -244,10 +244,12 @@ public final class SingleWindowRemoteManager {
 
     /// Synchronously validates, persists, and updates non-secret configuration (used by SettingsBackup import/rollback/reset).
     /// Strictly preserves Keychain pairing PIN hash/salt and HMAC signing secrets untouched.
+    /// When `reconcileServer` is `false` (mid-transaction write or rollback), live `status` and server tasks are untouched.
     public func applyConfigurationSynchronously(
         _ rawConfig: RemoteWindowControlConfigRecord,
-        reconcileServer: Bool = true
+        reconcileServer: Bool = false
     ) throws {
+        let previous = configuration
         let next = RemoteWindowControlConfigRecord(
             schemaVersion: rawConfig.schemaVersion,
             enabled: rawConfig.enabled,
@@ -259,32 +261,40 @@ public final class SingleWindowRemoteManager {
             allowInputControl: rawConfig.allowInputControl,
             excludedBundleIDs: rawConfig.excludedBundleIDs
         )
-        let needsRestart = (next.preferredPort != configuration.preferredPort)
-            || (next.registerWithDevgate != configuration.registerWithDevgate)
-            || (next.serviceName != configuration.serviceName)
-            || (next.enabled != configuration.enabled)
 
         try store.saveConfiguration(next)
         configuration = next
         bumpRevision()
 
+        if reconcileServer {
+            reconcileLiveServerAfterConfigurationChange(previousConfig: previous)
+        }
+    }
+
+    /// Reconciles live server lifecycle and `status` AFTER a backup/reset transaction commits cleanly.
+    public func reconcileLiveServerAfterConfigurationChange(
+        previousConfig: RemoteWindowControlConfigRecord
+    ) {
+        let next = configuration
+        let needsRestart = (next.preferredPort != previousConfig.preferredPort)
+            || (next.registerWithDevgate != previousConfig.registerWithDevgate)
+            || (next.serviceName != previousConfig.serviceName)
+            || (next.enabled != previousConfig.enabled)
+
         if !next.enabled {
             updateStatus(.disabled)
-        } else {
-            refreshInteractiveFlag()
-        }
-
-        guard reconcileServer else { return }
-        if !next.enabled {
             Task { @MainActor [weak self] in
                 guard let self, !self.configuration.enabled else { return }
                 await self.stopServerAndCapture(nextPhase: .disabled)
             }
         } else if needsRestart {
+            refreshInteractiveFlag()
             Task { @MainActor [weak self] in
                 guard let self, self.configuration.enabled else { return }
                 await self.startServerForCurrentConfig()
             }
+        } else {
+            refreshInteractiveFlag()
         }
     }
 

@@ -456,6 +456,10 @@ public final class DailyRhythmManager {
     }
 
     #if DEBUG
+    var hasActiveEyeCareTaskForTesting: Bool {
+        eyeCareTask != nil
+    }
+
     func setTestingActivePhaseForQuitGuard(block: RhythmBlockRecord, cycleKey: String) {
         activeBlock = block
         currentPhase = .active
@@ -677,6 +681,68 @@ public final class DailyRhythmManager {
         pushPhoneStatusSnapshot()
         revision &+= 1
         return []
+    }
+
+    /// Reconciles live `eyeCare202020` scheduler/border, `phoneStatusServer`, and wall-clock phase
+    /// after a committed SettingsBackup import or `resetAllSettingsToDefaults()`.
+    public func reconcileLiveSubsystemsAfterBackupCommit(
+        previousConfig: DailyRhythmConfigurationRecord
+    ) async {
+        if !configuration.eyeCare202020.enabled {
+            dismissEyeCareBorder()
+        }
+        let eyeCareChanged = (configuration.eyeCare202020 != previousConfig.eyeCare202020)
+        let eyeCareTaskMismatch = (configuration.eyeCare202020.enabled && isStarted && eyeCareTask == nil)
+            || (!configuration.eyeCare202020.enabled && eyeCareTask != nil)
+        if eyeCareChanged || eyeCareTaskMismatch {
+            restartEyeCareSchedulerIfNeeded()
+        }
+
+        let nextBridge = configuration.phoneStatusBridge
+        let prevBridge = previousConfig.phoneStatusBridge
+        let bridgeChanged = (nextBridge != prevBridge)
+        let runningMismatch: Bool = {
+            switch phoneStatusState {
+            case .stopped:
+                return nextBridge.enabled && isStarted
+            case .running, .failed:
+                return !nextBridge.enabled
+            }
+        }()
+
+        if bridgeChanged || runningMismatch {
+            phoneBridgeGeneration &+= 1
+            let gen = phoneBridgeGeneration
+            if nextBridge.enabled && isStarted {
+                pushPhoneStatusSnapshot()
+                let started = await phoneStatusServer.start(
+                    preferredPort: nextBridge.preferredPort,
+                    registerWithDevgate: nextBridge.registerWithDevgate,
+                    serviceName: nextBridge.serviceName
+                )
+                if phoneBridgeGeneration == gen && isStarted && configuration.phoneStatusBridge.enabled {
+                    phoneStatusState = started
+                    pushPhoneStatusSnapshot()
+                } else if !isStarted
+                    || !configuration.phoneStatusBridge.enabled
+                    || (phoneBridgeStoppedGeneration > gen && phoneBridgeGeneration == phoneBridgeStoppedGeneration) {
+                    await phoneStatusServer.stop()
+                    if phoneBridgeGeneration == gen || phoneBridgeGeneration == phoneBridgeStoppedGeneration {
+                        phoneStatusState = .stopped
+                    }
+                }
+            } else {
+                phoneBridgeStoppedGeneration = gen
+                await phoneStatusServer.stop()
+                if phoneBridgeGeneration == gen {
+                    phoneStatusState = .stopped
+                }
+            }
+            revision &+= 1
+            onPresentationStateChanged?()
+        }
+
+        await reconcileNow()
     }
 
     @discardableResult

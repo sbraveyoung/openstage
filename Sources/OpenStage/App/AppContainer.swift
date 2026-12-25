@@ -3888,7 +3888,7 @@ public final class AppContainer: URLRouteHandling {
             displayControlConfigProvider: { [box] in
                 box.container?.displayControlCoordinator.configuration
             },
-            onDailyRhythmConfigApplied: { [box] config, notify in
+            onDailyRhythmConfigApplied: { [box] config, _ in
                 guard let container = box.container else { return }
                 let errors = try container.dailyRhythmManager.applyConfiguration(config)
                 if !errors.isEmpty {
@@ -3896,22 +3896,26 @@ public final class AppContainer: URLRouteHandling {
                         reason: "dailyRhythmConfig validation failed during live apply."
                     )
                 }
-                if notify {
-                    container.syncDailyRhythmPresentation()
-                    Task { @MainActor [weak container] in
-                        await container?.dailyRhythmManager.reconcileNow()
-                    }
+            },
+            onDailyRhythmPostCommit: { [box] priorConfig in
+                guard let container = box.container else { return }
+                container.syncDailyRhythmPresentation()
+                Task { @MainActor [weak container] in
+                    await container?.dailyRhythmManager.reconcileLiveSubsystemsAfterBackupCommit(
+                        previousConfig: priorConfig
+                    )
+                    container?.syncDailyRhythmPresentation()
                 }
             },
             onDisplayControlConfigApplied: { [box] config, _ in
                 try box.container?.displayControlCoordinator.applyConfiguration(config)
             },
-            onFocusIntelligenceConfigApplied: { [box] config, notify in
+            onFocusIntelligenceConfigApplied: { [box] config, _ in
                 guard let container = box.container else { return }
                 try container.focusIntelligenceCoordinator.focusTracker.applyConfiguration(config)
-                if notify {
-                    container.focusIntelligenceCoordinator.syncAfterBackupRestore()
-                }
+            },
+            onFocusIntelligencePostCommit: { [box] in
+                box.container?.focusIntelligenceCoordinator.syncAfterBackupRestore()
             },
             callbacks: settingsCallbacks
         )

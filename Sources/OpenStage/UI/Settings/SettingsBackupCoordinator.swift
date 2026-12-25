@@ -41,8 +41,10 @@ public final class SettingsBackupCoordinator {
     public let focusTimeTracker: StageFocusTimeTracker?
     public let displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)?
     public let onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)?
+    public let onDailyRhythmPostCommit: (@MainActor (DailyRhythmConfigurationRecord) -> Void)?
     public let onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)?
     public let onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)?
+    public let onFocusIntelligencePostCommit: (@MainActor () -> Void)?
     public let callbacks: SettingsCallbacks?
 
     public init(
@@ -72,8 +74,10 @@ public final class SettingsBackupCoordinator {
         focusTimeTracker: StageFocusTimeTracker? = nil,
         displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)? = nil,
         onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)? = nil,
+        onDailyRhythmPostCommit: (@MainActor (DailyRhythmConfigurationRecord) -> Void)? = nil,
         onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)? = nil,
         onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)? = nil,
+        onFocusIntelligencePostCommit: (@MainActor () -> Void)? = nil,
         callbacks: SettingsCallbacks? = nil
     ) {
         self.backupService = backupService
@@ -102,8 +106,10 @@ public final class SettingsBackupCoordinator {
         self.focusTimeTracker = focusTimeTracker
         self.displayControlConfigProvider = displayControlConfigProvider
         self.onDailyRhythmConfigApplied = onDailyRhythmConfigApplied
+        self.onDailyRhythmPostCommit = onDailyRhythmPostCommit
         self.onDisplayControlConfigApplied = onDisplayControlConfigApplied
         self.onFocusIntelligenceConfigApplied = onFocusIntelligenceConfigApplied
+        self.onFocusIntelligencePostCommit = onFocusIntelligencePostCommit
         self.callbacks = callbacks
     }
 
@@ -537,7 +543,9 @@ public final class SettingsBackupCoordinator {
             try savedSetupLibrary.save(setup)
         }
 
-        // 11. Daily Rhythm configuration (excludes runtime state, journals & private markdown notes)
+        // 11. Daily Rhythm configuration (persistence/state write only; live side effects deferred until post-commit)
+        let priorDailyRhythmConfig = dailyRhythmManager?.configuration ?? .default
+        var didApplyDailyRhythm = false
         if let dailyRhythmConfig = document.dailyRhythmConfig {
             if let onDailyRhythmConfigApplied {
                 try onDailyRhythmConfigApplied(dailyRhythmConfig, notifyCallbacks)
@@ -551,9 +559,13 @@ public final class SettingsBackupCoordinator {
             } else if let dailyRhythmStore {
                 try dailyRhythmStore.saveConfiguration(dailyRhythmConfig)
             }
+            didApplyDailyRhythm = true
         }
 
-        // 12. Single-Window Remote Control non-secret configuration (strictly preserves Keychain PIN & signing secrets)
+        // 12. Single-Window Remote Control non-secret configuration (strictly preserves Keychain secrets;
+        // live server start/stop and `status` reconciliation are deferred until all 14 domains commit!)
+        let priorRemoteConfig = singleWindowRemoteManager?.configuration ?? .default
+        var didApplyRemoteConfig = false
         if let remoteConfig = document.remoteWindowControlConfig {
             let clamped = RemoteWindowControlConfigRecord(
                 schemaVersion: remoteConfig.schemaVersion,
@@ -569,11 +581,12 @@ public final class SettingsBackupCoordinator {
             if let singleWindowRemoteManager {
                 try singleWindowRemoteManager.applyConfigurationSynchronously(
                     clamped,
-                    reconcileServer: notifyCallbacks
+                    reconcileServer: false
                 )
             } else if let remoteWindowControlStore {
                 try remoteWindowControlStore.saveConfiguration(clamped)
             }
+            didApplyRemoteConfig = true
         }
 
         // 13. External Display Control configuration
@@ -586,6 +599,7 @@ public final class SettingsBackupCoordinator {
         }
 
         // 14. Focus Intelligence configuration
+        var didApplyFocusConfig = false
         if let focusConfig = document.focusIntelligenceConfig {
             if let onFocusIntelligenceConfigApplied {
                 try onFocusIntelligenceConfigApplied(focusConfig, notifyCallbacks)
@@ -594,9 +608,32 @@ public final class SettingsBackupCoordinator {
             } else if let focusIntelligenceStore {
                 try focusIntelligenceStore.saveConfiguration(focusConfig)
             }
+            didApplyFocusConfig = true
         }
 
         guard notifyCallbacks else { return }
+
+        // Post-commit live reconciliation for Features 004-006 (only fires after ALL 14 stores succeeded!)
+        if didApplyDailyRhythm {
+            if let onDailyRhythmPostCommit {
+                onDailyRhythmPostCommit(priorDailyRhythmConfig)
+            } else if let dailyRhythmManager {
+                Task { @MainActor [weak dailyRhythmManager] in
+                    await dailyRhythmManager?.reconcileLiveSubsystemsAfterBackupCommit(
+                        previousConfig: priorDailyRhythmConfig
+                    )
+                }
+            }
+        }
+        if didApplyRemoteConfig {
+            singleWindowRemoteManager?.reconcileLiveServerAfterConfigurationChange(
+                previousConfig: priorRemoteConfig
+            )
+        }
+        if didApplyFocusConfig {
+            onFocusIntelligencePostCommit?()
+        }
+
         // Notify live UI / engine listeners
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)
@@ -667,6 +704,8 @@ public final class SettingsBackupCoordinator {
             try monitorNicknameStore.setNickname(nil, forStableKey: key)
         }
         // Reset Features 004-006 configurations to defaults (without disturbing Keychain secrets)
+        let priorDailyRhythmConfig = dailyRhythmManager?.configuration ?? .default
+        let priorRemoteConfig = singleWindowRemoteManager?.configuration ?? .default
         if let onDailyRhythmConfigApplied {
             try onDailyRhythmConfigApplied(.default, true)
         } else if let dailyRhythmManager {
@@ -675,7 +714,7 @@ public final class SettingsBackupCoordinator {
             try dailyRhythmStore.saveConfiguration(.default)
         }
         if let singleWindowRemoteManager {
-            try singleWindowRemoteManager.applyConfigurationSynchronously(.default, reconcileServer: true)
+            try singleWindowRemoteManager.applyConfigurationSynchronously(.default, reconcileServer: false)
         } else if let remoteWindowControlStore {
             try remoteWindowControlStore.saveConfiguration(.default)
         }
@@ -691,6 +730,21 @@ public final class SettingsBackupCoordinator {
         } else if let focusIntelligenceStore {
             try focusIntelligenceStore.saveConfiguration(.default)
         }
+
+        // Post-commit live reconciliation for Features 004-006 after reset writes succeed
+        if let onDailyRhythmPostCommit {
+            onDailyRhythmPostCommit(priorDailyRhythmConfig)
+        } else if let dailyRhythmManager {
+            Task { @MainActor [weak dailyRhythmManager] in
+                await dailyRhythmManager?.reconcileLiveSubsystemsAfterBackupCommit(
+                    previousConfig: priorDailyRhythmConfig
+                )
+            }
+        }
+        singleWindowRemoteManager?.reconcileLiveServerAfterConfigurationChange(
+            previousConfig: priorRemoteConfig
+        )
+        onFocusIntelligencePostCommit?()
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)
         callbacks?.onAIEndpointRegionChanged?(preferencesStore.aiEndpointRegion)

@@ -41,15 +41,21 @@ public enum OpenStageCurfewInterlock {
         return nil
     }
 
-    /// Returns a rejection reason if applying a layout preset violates formal Sleep Curfew or Stage lock.
-    public static func presetApplyBlockReason(in container: AppContainer) -> String? {
+    /// Returns a rejection reason if applying a layout preset violates formal Sleep Curfew or Stage lock
+    /// on the resolved target Stage (`focusedTargetStage() ?? stageManager.activeStage`).
+    public static func presetApplyBlockReason(
+        targetStageID: StageID? = nil,
+        in container: AppContainer
+    ) -> String? {
         if isFormalSleepCurfewActive(in: container) {
             let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
             return "Curfew active: operation blocked (\(blockLabel) curfew prevents preset changes)."
         }
-        if let activeID = container.stageManager.activeStageID,
-           container.dailyRhythmManager.isStageLocked(activeID) {
-            return "Curfew active: operation blocked (active Stage is locked)."
+        let resolvedID = targetStageID
+            ?? container.focusedTargetStage()?.id
+            ?? container.stageManager.activeStageID
+        if let resolvedID, container.dailyRhythmManager.isStageLocked(resolvedID) {
+            return "Curfew active: operation blocked (target Stage is locked)."
         }
         return nil
     }
@@ -91,25 +97,30 @@ public enum OpenStageCurfewInterlock {
         return nil
     }
 
-    /// Returns a rejection reason if changing the display warm preset would weaken eye-care protection during formal Sleep Curfew.
+    /// Returns a rejection reason if changing the display warm preset would weaken eye-care protection
+    /// or brighten software dimming during formal Sleep Curfew.
     public static func displayWarmPresetBlockReason(
         preset: DisplayWarmPreset,
         targetDisplayKeys: [String],
         in container: AppContainer
     ) -> String? {
         guard isFormalSleepCurfewActive(in: container) else { return nil }
+        let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
         if preset == .daylight {
-            let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
             return "Curfew active: operation blocked (\(blockLabel) curfew blocks switching to daylight)."
         }
         let rhythmTint = container.dailyRhythmManager.warmTintOpacity
-        let maxCurrentTint = targetDisplayKeys
-            .map { container.displayControlCoordinator.configuration.preference(forDisplayKey: $0).warmTintOpacity }
-            .max() ?? 0.0
+        let prefs = targetDisplayKeys.map {
+            container.displayControlCoordinator.configuration.preference(forDisplayKey: $0)
+        }
+        let maxCurrentTint = prefs.map(\.warmTintOpacity).max() ?? 0.0
         let requiredTint = max(rhythmTint, maxCurrentTint)
         if preset.warmTintOpacity + 0.001 < requiredTint {
-            let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
             return "Curfew active: operation blocked (\(blockLabel) curfew blocks reducing warm eye-care tint)."
+        }
+        let maxCurrentSoftwareDim = prefs.map(\.softwareDimOpacity).max() ?? 0.0
+        if preset.softwareDimOpacity + 0.001 < maxCurrentSoftwareDim {
+            return "Curfew active: operation blocked (\(blockLabel) curfew blocks brightening software-dimmed display)."
         }
         return nil
     }
@@ -185,6 +196,7 @@ public enum OpenStageCLIError: Error, Sendable, Equatable, LocalizedError {
     case socketBindFailed(errno: Int32)
     case socketListenFailed(errno: Int32)
     case transportUnavailable(errno: Int32)
+    case insecureSocket(reason: String)
     case payloadTooLarge(maxBytes: Int)
     case invalidReply
 
@@ -198,6 +210,8 @@ public enum OpenStageCLIError: Error, Sendable, Equatable, LocalizedError {
             return "Failed to listen on CLI Unix socket (errno \(code): \(String(cString: strerror(code))))."
         case let .transportUnavailable(code):
             return "OpenStage CLI daemon unavailable (errno \(code): \(String(cString: strerror(code))))."
+        case let .insecureSocket(reason):
+            return "CLI Unix socket security verification failed: \(reason)"
         case let .payloadTooLarge(maxBytes):
             return "CLI request payload exceeded maximum limit of \(maxBytes) bytes."
         case .invalidReply:
@@ -594,8 +608,16 @@ public enum OpenStageCLIDispatcher {
         }
     }
 
+    public static func resolvePresetTargetStage(in container: AppContainer) -> Stage? {
+        container.focusedTargetStage() ?? container.stageManager.activeStage
+    }
+
     private static func handlePresetApply(target: String, container: AppContainer) async -> OpenStageCLIResponse {
-        if let blocked = OpenStageCurfewInterlock.presetApplyBlockReason(in: container) {
+        let targetStage = resolvePresetTargetStage(in: container)
+        if let blocked = OpenStageCurfewInterlock.presetApplyBlockReason(
+            targetStageID: targetStage?.id,
+            in: container
+        ) {
             return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
         }
         let allPresets = container.tabbedPresetStore.allPresets()
@@ -615,9 +637,9 @@ public enum OpenStageCLIDispatcher {
             )
         }
         await container.handlePresetSelectPreset(preset.id)
-        if let activeStageID = container.stageManager.activeStageID,
-           container.tabbedPresetStore.assignedPresetID(for: activeStageID) != preset.id {
-            try? container.tabbedPresetStore.assignPreset(preset.id, to: activeStageID, persist: true)
+        if let targetStageID = targetStage?.id,
+           container.tabbedPresetStore.assignedPresetID(for: targetStageID) != preset.id {
+            try? container.tabbedPresetStore.assignPreset(preset.id, to: targetStageID, persist: true)
         }
         return .success(message: "Applied preset '\(preset.name)'.")
     }
@@ -833,6 +855,10 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
 
     public init(socketURL: URL) {
         self.socketURL = UnixSocketSingleInstanceTransport.resolvedSocketURL(preferred: socketURL)
+    }
+
+    deinit {
+        stopListening()
     }
 
     public var isListening: Bool {
@@ -1129,6 +1155,27 @@ public struct OpenStageCLIClient: Sendable {
         }
         payload.append(0x0A)
 
+        // Pre-connect lstat verification: reject missing, symlink/non-socket, foreign-UID, or group/world-accessible sockets.
+        var socketStat = Darwin.stat()
+        guard Darwin.lstat(socketURL.path, &socketStat) == 0 else {
+            throw OpenStageCLIError.transportUnavailable(errno: Darwin.errno)
+        }
+        guard (socketStat.st_mode & S_IFMT) == S_IFSOCK else {
+            throw OpenStageCLIError.insecureSocket(
+                reason: "Path '\(socketURL.path)' is not a Unix domain socket."
+            )
+        }
+        guard socketStat.st_uid == Darwin.geteuid() else {
+            throw OpenStageCLIError.insecureSocket(
+                reason: "Socket '\(socketURL.path)' is not owned by the current user."
+            )
+        }
+        guard (socketStat.st_mode & 0o077) == 0 else {
+            throw OpenStageCLIError.insecureSocket(
+                reason: "Socket '\(socketURL.path)' must have 0600 permissions."
+            )
+        }
+
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 {
             throw OpenStageCLIError.transportUnavailable(errno: Darwin.errno)
@@ -1150,6 +1197,16 @@ public struct OpenStageCLIClient: Sendable {
         }
         if connectResult != 0 {
             throw OpenStageCLIError.transportUnavailable(errno: Darwin.errno)
+        }
+
+        // Post-connect peer UID verification (closes TOCTOU before transmitting any payload).
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard Darwin.getpeereid(fd, &peerUID, &peerGID) == 0,
+              peerUID == Darwin.geteuid() else {
+            throw OpenStageCLIError.insecureSocket(
+                reason: "Connected peer UID (\(peerUID)) does not match current user."
+            )
         }
 
         try OpenStageCLISocketServer.writeAll(payload, to: fd)
@@ -1243,14 +1300,27 @@ public enum OpenStageCLIEntryHandler {
         var commandTokens: [String] = []
         var idx = 0
         while idx < tokens.count {
-            if tokens[idx] == "--socket" {
+            let token = tokens[idx]
+            if token == "--socket" {
                 guard idx + 1 < tokens.count else {
                     return ([], socketURL, "Missing path after '--socket'.")
                 }
-                socketURL = URL(fileURLWithPath: tokens[idx + 1], isDirectory: false)
+                let candidate = tokens[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
+                    return ([], socketURL, "Invalid or empty socket path after '--socket'.")
+                }
+                socketURL = URL(fileURLWithPath: candidate, isDirectory: false)
                 idx += 2
+            } else if token.hasPrefix("--socket=") {
+                let rawValue = String(token.dropFirst("--socket=".count))
+                let candidate = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
+                    return ([], socketURL, "Invalid or empty socket path in '\(token)'.")
+                }
+                socketURL = URL(fileURLWithPath: candidate, isDirectory: false)
+                idx += 1
             } else {
-                commandTokens.append(tokens[idx])
+                commandTokens.append(token)
                 idx += 1
             }
         }

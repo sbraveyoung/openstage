@@ -7,6 +7,7 @@
 import AppIntents
 import Darwin
 import Foundation
+import os
 import Testing
 
 private struct MockBackupFailureError: Error {}
@@ -977,5 +978,375 @@ struct SettingsBackupAndCLIIntentsTests {
         let status = try await GetDailyRhythmStatusIntent().perform()
         #expect(status.value?.localizedCaseInsensitiveContains("active") == true)
         _ = try await DisconnectPhoneRemoteIntent().perform()
+    }
+
+    // MARK: - Reviewer F Remediation Regression Tests (P1-1, P1-2, P2-1, P2-2, P3-1, P3-2)
+
+    @Test("P1-1: Mid-import failure neither restarts running remote server nor corrupts status.phase/listeningPort")
+    func midImportRollbackPreservesLiveRemoteStatusWithoutRestart() async throws {
+        let harness = AgentFTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let spyServer = NoOpRemoteWindowWebServer()
+        let remoteStore = InMemoryRemoteWindowControlStore(
+            initial: RemoteWindowControlConfigRecord(
+                enabled: true,
+                preferredPort: 18451,
+                registerWithDevgate: false,
+                serviceName: "livebridge"
+            )
+        )
+        let remoteManager = SingleWindowRemoteManager(
+            store: remoteStore,
+            authManager: RemotePairingAuthManager(secretStore: harness.base.secretStore),
+            captureProvider: NoOpSingleWindowCaptureProvider(),
+            webServer: spyServer,
+            inputInjector: NoOpRemoteInputInjector()
+        )
+        await remoteManager.start()
+        #expect(spyServer.startCount == 1)
+        #expect(remoteManager.status.phase == .ready)
+        #expect(remoteManager.status.listeningPort == 18451)
+        #expect(remoteManager.status.localURL != nil)
+
+        let coordinator = SettingsBackupCoordinator(
+            backupService: harness.container.settingsBackupService,
+            preferencesStore: harness.container.preferencesStore,
+            monitorNicknameStore: harness.container.monitorNicknameStore,
+            displaySpacingConfig: harness.container.displaySpacingConfig,
+            shortcutPresetStore: harness.container.shortcutPresetStore,
+            hotkeyRouter: harness.container.hotkeyRouter,
+            trackpadMonitor: harness.container.rawTrackpadGestureMonitor,
+            tabbedPresetStore: harness.container.tabbedPresetStore,
+            snapWheelConfigStore: harness.container.snapWheelConfigStore,
+            appRoutingRuleStore: harness.container.appRoutingRuleStore,
+            windowBehaviorRules: harness.container.windowBehaviorRules,
+            stageWindowPolicy: harness.container.stageWindowPolicy,
+            userActionLibrary: harness.container.userActionLibrary,
+            aiPromptLibrary: harness.container.aiPromptLibrary,
+            savedSetupLibrary: harness.container.savedSetupLibrary,
+            aiStagingManager: harness.container.aiStagingManager,
+            dailyRhythmStore: harness.container.dailyRhythmStore,
+            dailyRhythmManager: harness.container.dailyRhythmManager,
+            remoteWindowControlStore: remoteStore,
+            singleWindowRemoteManager: remoteManager,
+            displayControlStore: harness.container.displayControlCoordinator.store,
+            focusIntelligenceStore: harness.container.focusIntelligenceCoordinator.store,
+            focusTimeTracker: harness.container.focusIntelligenceCoordinator.focusTracker,
+            onFocusIntelligenceConfigApplied: { _, notify in
+                if notify { throw MockBackupFailureError() }
+            }
+        )
+
+        // Scenario A: enabled true -> false fails at Step 14 -> status.phase & listeningPort must stay intact, zero stops
+        var disableDoc = coordinator.makeBackupDocument(appVersion: "0.0.1")
+        disableDoc.remoteWindowControlConfig?.enabled = false
+        disableDoc.focusIntelligenceConfig = FocusIntelligenceConfigurationRecord(visualSpotlightEnabled: true)
+        #expect(throws: MockBackupFailureError.self) {
+            try coordinator.applyBackupDocument(disableDoc)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(remoteManager.configuration.enabled == true)
+        #expect(remoteManager.status.phase == .ready)
+        #expect(remoteManager.status.listeningPort == 18451)
+        #expect(remoteManager.status.localURL != nil)
+        #expect(spyServer.stopCount == 0)
+        #expect(spyServer.startCount == 1)
+
+        // Scenario B: port 18451 -> 18600 fails at Step 14 -> server must NOT restart after rollback
+        var portChangeDoc = coordinator.makeBackupDocument(appVersion: "0.0.1")
+        portChangeDoc.remoteWindowControlConfig?.preferredPort = 18600
+        portChangeDoc.focusIntelligenceConfig = FocusIntelligenceConfigurationRecord(visualSpotlightEnabled: true)
+        #expect(throws: MockBackupFailureError.self) {
+            try coordinator.applyBackupDocument(portChangeDoc)
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(remoteManager.configuration.preferredPort == 18451)
+        #expect(remoteManager.status.phase == .ready)
+        #expect(remoteManager.status.listeningPort == 18451)
+        #expect(spyServer.startCount == 1)
+        #expect(spyServer.stopCount == 0)
+    }
+
+    @Test("P1-2: Formal Sleep Curfew blocks SetDisplayWarmPresetIntent from brightening a software-dimmed display")
+    func formalSleepCurfewBlocksWarmPresetSoftwareDimBrightening() async throws {
+        let harness = AgentFTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let extDisplayKey = try #require(
+            harness.container.monitorManager.connectedMonitors().first(where: { !$0.isBuiltIn })?.stableKey
+        )
+
+        // Software-dim non-DDC external display to 10% brightness (softwareDimOpacity == 0.675)
+        harness.container.displayControlCoordinator.setBrightness(10, forDisplayKey: extDisplayKey)
+        let expectedDim = harness.container.displayControlCoordinator.configuration.preference(forDisplayKey: extDisplayKey).softwareDimOpacity
+        #expect(expectedDim > 0.60)
+
+        var sleepBlock = RhythmBlockRecord.sleepTemplate(name: "Sleep Lock", lockedStageIDs: [])
+        sleepBlock.enforcementLevel = .strictCurfew
+        var formalConfig = DailyRhythmConfigurationRecord.default
+        formalConfig.masterEnabled = true
+        formalConfig.dryRunModeEnabled = false
+        formalConfig.blocks = [sleepBlock]
+        _ = try harness.container.dailyRhythmManager.applyConfiguration(formalConfig)
+        harness.container.dailyRhythmManager.setTestingActivePhaseForQuitGuard(
+            block: sleepBlock,
+            cycleKey: "2026-12-25"
+        )
+
+        // Both .nightCandle (0.35) and .eveningWarm (0.12) would brighten 0.675 -> MUST reject with .curfewBlocked
+        for preset in [DisplayWarmPresetAppEnum.nightCandle, .eveningWarm, .daylight] {
+            do {
+                _ = try await SetDisplayWarmPresetIntent(preset: preset, displayKey: extDisplayKey).perform()
+                Issue.record("Expected SetDisplayWarmPresetIntent(\(preset.rawValue)) to reject under formal Sleep Curfew when software dimmed to \(expectedDim)")
+            } catch let error as OpenStageIntentError {
+                if case .curfewBlocked = error {
+                    // expected
+                } else {
+                    Issue.record("Expected .curfewBlocked for \(preset.rawValue), got \(error)")
+                }
+            }
+        }
+        let afterDim = harness.container.displayControlCoordinator.configuration.preference(forDisplayKey: extDisplayKey).softwareDimOpacity
+        #expect(abs(afterDim - expectedDim) < 0.0001)
+    }
+
+    @Test("P2-1: Backup import and resetAllSettingsToDefaults reconcile live DailyRhythm phoneStatusServer and eyeCare202020 scheduler")
+    func backupCommitAndResetReconcileDailyRhythmPhoneBridgeAndEyeCare() async throws {
+        let harness = AgentFTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let spyPhoneServer = NoOpPhoneStatusServer()
+        let rhythmManager = DailyRhythmManager(
+            store: harness.container.dailyRhythmStore,
+            stageManager: harness.container.stageManager,
+            phoneStatusServer: spyPhoneServer
+        )
+        await rhythmManager.start()
+        defer { rhythmManager.shutdown() }
+
+        #expect(spyPhoneServer.startCount == 0)
+        #expect(rhythmManager.hasActiveEyeCareTaskForTesting == false)
+
+        let coordinator = SettingsBackupCoordinator(
+            backupService: harness.container.settingsBackupService,
+            preferencesStore: harness.container.preferencesStore,
+            monitorNicknameStore: harness.container.monitorNicknameStore,
+            displaySpacingConfig: harness.container.displaySpacingConfig,
+            shortcutPresetStore: harness.container.shortcutPresetStore,
+            hotkeyRouter: harness.container.hotkeyRouter,
+            trackpadMonitor: harness.container.rawTrackpadGestureMonitor,
+            tabbedPresetStore: harness.container.tabbedPresetStore,
+            snapWheelConfigStore: harness.container.snapWheelConfigStore,
+            appRoutingRuleStore: harness.container.appRoutingRuleStore,
+            windowBehaviorRules: harness.container.windowBehaviorRules,
+            stageWindowPolicy: harness.container.stageWindowPolicy,
+            userActionLibrary: harness.container.userActionLibrary,
+            aiPromptLibrary: harness.container.aiPromptLibrary,
+            savedSetupLibrary: harness.container.savedSetupLibrary,
+            aiStagingManager: harness.container.aiStagingManager,
+            dailyRhythmStore: harness.container.dailyRhythmStore,
+            dailyRhythmManager: rhythmManager
+        )
+
+        var importDoc = coordinator.makeBackupDocument(appVersion: "0.0.1")
+        var rhythmCfg = DailyRhythmConfigurationRecord.default
+        rhythmCfg.phoneStatusBridge = PhoneStatusBridgeConfigRecord(
+            enabled: true,
+            preferredPort: 18444,
+            registerWithDevgate: false,
+            serviceName: "backupstatus"
+        )
+        rhythmCfg.eyeCare202020 = EyeCare202020ConfigRecord(enabled: true, intervalMinutes: 25, breakSeconds: 20)
+        importDoc.dailyRhythmConfig = rhythmCfg
+
+        try coordinator.applyBackupDocument(importDoc)
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(spyPhoneServer.startCount == 1)
+        if case .running = rhythmManager.phoneStatusState {
+            // expected
+        } else {
+            Issue.record("Expected phoneStatusState .running after backup import, got \(rhythmManager.phoneStatusState)")
+        }
+        #expect(rhythmManager.hasActiveEyeCareTaskForTesting == true)
+
+        // Reset to defaults must stop phoneStatusServer and cancel eyeCareTask
+        try coordinator.resetAllSettingsToDefaults()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(spyPhoneServer.stopCount >= 1)
+        #expect(rhythmManager.phoneStatusState == .stopped)
+        #expect(rhythmManager.hasActiveEyeCareTaskForTesting == false)
+    }
+
+    @Test("P2-2 & P3-1: CLI rejects invalid --socket flags with exit 2, enforces client lstat/mode/symlink security, and unlinks socket in deinit")
+    func cliSocketParsingSecurityAndDeinitCleanup() async throws {
+        let harness = AgentFTestHarness(enableCLISocketServer: true)
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        // 1. P2-2a: Invalid --socket values MUST return exit code 2 (usage error)
+        let badSocketInvocations: [[String]] = [
+            ["OpenStage", "--cli", "status", "--socket", ""],
+            ["OpenStage", "--cli", "status", "--socket", "   "],
+            ["OpenStage", "--cli", "status", "--socket", "--json"],
+            ["OpenStage", "--cli", "status", "--socket"],
+            ["OpenStage", "--cli", "status", "--socket="],
+            ["OpenStage", "--cli", "status", "--socket=--json"]
+        ]
+        for args in badSocketInvocations {
+            var errOut = ""
+            let code = OpenStageCLIEntryHandler.run(
+                arguments: args,
+                defaultPaths: harness.base.paths,
+                stdout: { _ in },
+                stderr: { errOut += $0 }
+            )
+            #expect(code == 2, "Expected exit code 2 for \(args), got \(code) (\(errOut))")
+        }
+
+        // 2. P2-2b: Client rejects non-socket regular file, symlink to socket, and loose-permission (0644) socket
+        let regularFileURL = URL(fileURLWithPath: "/tmp/os-cli-reg-\(String(UUID().uuidString.prefix(8))).sock")
+        defer { _ = Darwin.unlink(regularFileURL.path) }
+        try Data("not a socket".utf8).write(to: regularFileURL)
+        _ = Darwin.chmod(regularFileURL.path, 0o600)
+        do {
+            _ = try await OpenStageCLIClient(socketURL: regularFileURL).sendAsync(OpenStageCLIRequest(arguments: ["status"]))
+            Issue.record("Expected regular file socket path to be rejected")
+        } catch let error as OpenStageCLIError {
+            if case .insecureSocket = error {} else {
+                Issue.record("Expected .insecureSocket for regular file, got \(error)")
+            }
+        }
+
+        let symlinkURL = URL(fileURLWithPath: "/tmp/os-cli-sym-\(String(UUID().uuidString.prefix(8))).sock")
+        defer { _ = Darwin.unlink(symlinkURL.path) }
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: harness.container.cliSocketURL.path)
+        do {
+            _ = try await OpenStageCLIClient(socketURL: symlinkURL).sendAsync(OpenStageCLIRequest(arguments: ["status"]))
+            Issue.record("Expected symlink socket path to be rejected")
+        } catch let error as OpenStageCLIError {
+            if case .insecureSocket = error {} else {
+                Issue.record("Expected .insecureSocket for symlink, got \(error)")
+            }
+        }
+
+        let looseSocketURL = URL(fileURLWithPath: "/tmp/os-cli-loose-\(String(UUID().uuidString.prefix(8))).sock")
+        defer { _ = Darwin.unlink(looseSocketURL.path) }
+        let looseServer = OpenStageCLISocketServer(socketURL: looseSocketURL)
+        defer { looseServer.stopListening() }
+        try looseServer.startListening { _ in .success(message: "ok") }
+        #expect(Darwin.chmod(looseSocketURL.path, 0o644) == 0)
+        do {
+            _ = try await OpenStageCLIClient(socketURL: looseSocketURL).sendAsync(OpenStageCLIRequest(arguments: ["status"]))
+            Issue.record("Expected 0644 loose-permission socket to be rejected")
+        } catch let error as OpenStageCLIError {
+            if case .insecureSocket = error {} else {
+                Issue.record("Expected .insecureSocket for 0644 socket, got \(error)")
+            }
+        }
+
+        // 3. P3-1: OpenStageCLISocketServer deinit unlinks socket and stops listener cleanly
+        let deinitSocketURL = URL(fileURLWithPath: "/tmp/os-cli-deinit-\(String(UUID().uuidString.prefix(8))).sock")
+        defer { _ = Darwin.unlink(deinitSocketURL.path) }
+        do {
+            var ephemeralServer: OpenStageCLISocketServer? = OpenStageCLISocketServer(socketURL: deinitSocketURL)
+            try ephemeralServer?.startListening { _ in .success(message: "ok") }
+            #expect(FileManager.default.fileExists(atPath: deinitSocketURL.path) == true)
+            ephemeralServer = nil
+            _ = ephemeralServer
+        }
+        #expect(FileManager.default.fileExists(atPath: deinitSocketURL.path) == false)
+    }
+
+    @Test("P3-2: CLI preset apply enforces curfew and assigns strictly on the single resolved focused Stage in multi-monitor setups")
+    func cliPresetApplyConsistentMultiMonitorTargetStage() async throws {
+        let harness = AgentFTestHarness(enableCLISocketServer: true)
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let monitors = harness.container.monitorManager.connectedMonitors()
+        let mainMonitor = try #require(monitors.first(where: { $0.isMain }))
+        let extMonitor = try #require(monitors.first(where: { !$0.isBuiltIn }))
+
+        let stage1 = try #require(harness.container.stageManager.stages.first)
+        let stage2 = try await harness.container.stageManager.createStage(
+            name: "Secondary Monitor Stage",
+            mode: .native,
+            primaryDisplayKey: extMonitor.stableKey,
+            switchToNewStage: false
+        )
+
+        // Pin Stage 1 on main monitor, Stage 2 on external monitor, and place a focused window on Stage 2
+        _ = try await harness.container.stageManager.switchToStage(stage1.id, scope: .display(mainMonitor.stableKey))
+        _ = try await harness.container.stageManager.switchToStage(stage2.id, scope: .display(extMonitor.stableKey))
+        _ = try await harness.container.stageManager.switchToStage(stage1.id, scope: .display(mainMonitor.stableKey))
+
+        let extPID: pid_t = 4242
+        let extWinID = WindowID(9001)
+        harness.base.runningAppProvider.setApplications([
+            RunningApplicationDescriptor(
+                pid: extPID,
+                bundleIdentifier: "com.apple.Terminal",
+                localizedName: "Terminal",
+                isRegularActivationPolicy: true,
+                isActive: true
+            )
+        ])
+        harness.base.axClient.setWindows([
+            AXWindowSnapshot(
+                windowID: extWinID,
+                pid: extPID,
+                title: "External Shell",
+                role: "AXWindow",
+                subrole: "AXStandardWindow",
+                frame: CGRect(x: extMonitor.frame.minX + 100, y: extMonitor.frame.minY + 100, width: 800, height: 600),
+                isMain: true,
+                isFocused: true
+            )
+        ], for: extPID)
+        await harness.container.windowTracker.refreshAll()
+        _ = try await harness.container.stageManager.assignWindow(extWinID, toStageID: stage2.id)
+
+        // Confirm multi-monitor split: activeStageID == stage1.id while focusedTargetStage()?.id == stage2.id
+        #expect(harness.container.stageManager.activeStageID == stage1.id)
+        #expect(harness.container.focusedTargetStage()?.id == stage2.id)
+
+        let customPreset = BentoPreset(
+            name: "MultiMon Split",
+            rootNode: .split(
+                axis: .horizontal,
+                ratio: 0.5,
+                first: .pane(id: UUID(), title: "Left", pinnedBundleIDs: [], activeTabIndex: 0),
+                second: .pane(id: UUID(), title: "Right", pinnedBundleIDs: [], activeTabIndex: 0)
+            )
+        )
+        try harness.container.tabbedPresetStore.upsertPreset(customPreset, persist: true)
+        let originalStage1Assignment = harness.container.tabbedPresetStore.assignedPresetID(for: stage1.id)
+
+        let client = OpenStageCLIClient(socketURL: harness.container.cliSocketURL)
+
+        // Part A: Shield ONLY Stage 2 (focusedTargetStage) -> preset apply MUST block with exit code 3
+        await harness.container.dailyRhythmManager.startDeepWorkShield(
+            durationMinutes: 30,
+            shieldedStageIDs: [stage2.id.rawValue]
+        )
+        let blockedPreset = try await client.sendAsync(OpenStageCLIRequest(arguments: ["preset", "apply", "MultiMon Split"]))
+        #expect(blockedPreset.ok == false)
+        #expect(blockedPreset.exitCode == 3)
+        #expect(harness.container.tabbedPresetStore.assignedPresetID(for: stage2.id) != customPreset.id)
+        #expect(harness.container.tabbedPresetStore.assignedPresetID(for: stage1.id) == originalStage1Assignment)
+
+        // Part B: Stop shield -> preset apply MUST assign ONLY to Stage 2 (focusedTargetStage) and NOT mutate Stage 1
+        await harness.container.dailyRhythmManager.stopDeepWorkShield(completedNaturally: false)
+        let appliedPreset = try await client.sendAsync(OpenStageCLIRequest(arguments: ["preset", "apply", "MultiMon Split"]))
+        #expect(appliedPreset.ok == true)
+        #expect(appliedPreset.exitCode == 0)
+        #expect(harness.container.tabbedPresetStore.assignedPresetID(for: stage2.id) == customPreset.id)
+        #expect(harness.container.tabbedPresetStore.assignedPresetID(for: stage1.id) == originalStage1Assignment)
     }
 }
