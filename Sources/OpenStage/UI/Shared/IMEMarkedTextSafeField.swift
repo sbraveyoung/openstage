@@ -1,19 +1,31 @@
 import AppKit
 import SwiftUI
 
-/// Pure testable gate protecting CJK IME composition (`NSTextView.hasMarkedText()`) from premature Return submits.
+/// Pure testable gate protecting CJK IME composition (`NSTextView.hasMarkedText()`) from premature Return submits or Escape cancels.
 @MainActor
 public final class IMEMarkedTextSubmitGate {
     public var onSubmit: @MainActor () -> Void
+    public var onCancel: (@MainActor () -> Void)?
 
-    public init(onSubmit: @escaping @MainActor () -> Void) {
+    public init(
+        onSubmit: @escaping @MainActor () -> Void,
+        onCancel: (@MainActor () -> Void)? = nil
+    ) {
         self.onSubmit = onSubmit
+        self.onCancel = onCancel
     }
 
     @discardableResult
     public func shouldSubmitOnReturn(hasMarkedText: Bool) -> Bool {
         guard !hasMarkedText else { return false }
         onSubmit()
+        return true
+    }
+
+    @discardableResult
+    public func shouldCancelOnEscape(hasMarkedText: Bool) -> Bool {
+        guard !hasMarkedText, let onCancel else { return false }
+        onCancel()
         return true
     }
 }
@@ -28,6 +40,7 @@ public struct IMEMarkedTextSafeField: NSViewRepresentable {
     public var customTextColor: NSColor?
     public var focusRequestToken: Int
     public var onSubmit: (() -> Void)?
+    public var onCancel: (() -> Void)?
 
     public init(
         text: Binding<String>,
@@ -37,7 +50,8 @@ public struct IMEMarkedTextSafeField: NSViewRepresentable {
         fontSize: CGFloat = 13,
         customTextColor: NSColor? = nil,
         focusRequestToken: Int = 0,
-        onSubmit: (() -> Void)? = nil
+        onSubmit: (() -> Void)? = nil,
+        onCancel: (() -> Void)? = nil
     ) {
         self._text = text
         self.placeholder = placeholder
@@ -47,6 +61,7 @@ public struct IMEMarkedTextSafeField: NSViewRepresentable {
         self.customTextColor = customTextColor
         self.focusRequestToken = focusRequestToken
         self.onSubmit = onSubmit
+        self.onCancel = onCancel
     }
 
     @MainActor
@@ -165,6 +180,16 @@ public struct IMEMarkedTextSafeField: NSViewRepresentable {
                     self.parent.onSubmit?()
                 }
                 if gate.shouldSubmitOnReturn(hasMarkedText: textView.hasMarkedText()) {
+                    return true
+                }
+                return false
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)),
+               parent.onCancel != nil {
+                let gate = IMEMarkedTextSubmitGate(onSubmit: {}, onCancel: { [weak self] in
+                    self?.parent.onCancel?()
+                })
+                if gate.shouldCancelOnEscape(hasMarkedText: textView.hasMarkedText()) {
                     return true
                 }
                 return false

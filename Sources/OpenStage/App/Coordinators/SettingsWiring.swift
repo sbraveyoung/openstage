@@ -275,6 +275,7 @@ extension AppContainer {
                 await self?.dailyRhythmManager.performSafeRecovery()
                 await self?.singleWindowRemoteManager.performSafeRecovery()
                 self?.displayControlCoordinator.performSafeRecovery()
+                self?.focusIntelligenceCoordinator.performSafeRecovery()
             }
         }
         dailyRhythmOverlayController.onDismissEarly = { [weak self] in
@@ -374,6 +375,7 @@ extension AppContainer {
         morningHandoffController.onShuffleExerciseSnack = { [weak self] in
             self?.dailyRhythmManager.shuffleExerciseSnack()
         }
+        focusIntelligenceCoordinator.wire(to: self)
         menuBarManager.onToggleDeepWorkShield = { [weak self] in
             guard let self else { return }
             Task { @MainActor [weak self] in

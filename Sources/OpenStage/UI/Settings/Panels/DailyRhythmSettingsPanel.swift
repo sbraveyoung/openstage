@@ -34,6 +34,14 @@ public struct DailyRhythmSettingsPanel: View {
     @State private var isTestingDim: Bool = false
     @State private var isTestingShortcut: Bool = false
     @State private var revealRemotePIN: Bool = false
+    @State private var selectedIntentionStageID: UUID?
+    @State private var principleDraft1: String = ""
+    @State private var principleDraft2: String = ""
+    @State private var principleDraft3: String = ""
+    @State private var softBudgetEnabledDraft: Bool = false
+    @State private var softBudgetMinutesDraft: Int = 60
+    @State private var showOnEntryDraft: Bool = true
+    @State private var dismissedFocusLoadWarning: Bool = false
 
     public init(viewModel: SettingsViewModel) {
         self.viewModel = viewModel
@@ -68,6 +76,23 @@ public struct DailyRhythmSettingsPanel: View {
                         if let warning = manager.lastLoadWarning {
                             GlassBanner(tone: .warning, iconName: "exclamationmark.circle.fill", message: warning)
                         }
+                        if !dismissedFocusLoadWarning,
+                           let focusWarning = viewModel.focusTracker?.lastLoadWarning {
+                            HStack(spacing: 8) {
+                                GlassBanner(
+                                    tone: .warning,
+                                    iconName: "exclamationmark.circle.fill",
+                                    message: focusWarning
+                                )
+                                Button(L10n.string("common.close", language: language)) {
+                                    dismissedFocusLoadWarning = true
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .frame(minHeight: 44)
+                                .accessibilityLabel(L10n.string("common.close", language: language))
+                            }
+                        }
                         switch activeTab {
                         case .schedule:
                             scheduleTabContent(manager: manager)
@@ -86,6 +111,12 @@ public struct DailyRhythmSettingsPanel: View {
                 deepWorkMinutes = manager.configuration.deepWorkDefaults.defaultDurationMinutes
                 if selectedBlockID == nil {
                     selectedBlockID = manager.configuration.blocks.first?.id
+                }
+                if selectedIntentionStageID == nil {
+                    let initialStageID = viewModel.stageManager.activeStageID?.rawValue
+                        ?? viewModel.stageManager.stages.first?.id.rawValue
+                    selectedIntentionStageID = initialStageID
+                    loadIntentionDrafts(for: initialStageID)
                 }
             }
             .sheet(isPresented: $showAppPicker) {
@@ -198,6 +229,10 @@ public struct DailyRhythmSettingsPanel: View {
             blockEditorSection(block: block, manager: manager)
         }
         deepWorkShieldSection(manager: manager)
+        if let tracker = viewModel.focusTracker {
+            ambientSoundscapeSection(tracker: tracker)
+            stageIntentionsSection(tracker: tracker)
+        }
     }
 
     // MARK: - Tab 2: Display, 20-20-20 Eye Care, Exercise Snacks, Audio, Nudges & Shortcuts
@@ -223,6 +258,9 @@ public struct DailyRhythmSettingsPanel: View {
         }
         remoteTargetsSection(manager: manager)
         bedsidePhoneDefenseSection(manager: manager)
+        if let tracker = viewModel.focusTracker {
+            habitRadarAndThemesSection(manager: manager, tracker: tracker)
+        }
         sevenDayTrendSection(manager: manager)
         safeRecoverySection(manager: manager)
     }
@@ -1144,7 +1182,550 @@ public struct DailyRhythmSettingsPanel: View {
                         .tint(ObsidianTheme.primaryAccent(for: colorScheme))
                     }
                 }
+
+                if let tracker = viewModel.focusTracker {
+                    let _ = tracker.revision
+                    Divider().opacity(0.45)
+                    Toggle(
+                        L10n.string("focus_intel.spotlight.enable", language: language),
+                        isOn: Binding(
+                            get: { tracker.configuration.visualSpotlightEnabled },
+                            set: { enabled in
+                                tracker.setVisualSpotlight(enabled: enabled)
+                                viewModel.onFocusIntelligenceChanged?()
+                            }
+                        )
+                    )
+                    .font(.callout)
+                    .accessibilityLabel(L10n.string("focus_intel.spotlight.enable", language: language))
+
+                    if tracker.configuration.visualSpotlightEnabled {
+                        HStack(spacing: 10) {
+                            Text(String(
+                                format: L10n.string("focus_intel.spotlight.opacity_fmt", language: language),
+                                Int((tracker.configuration.visualSpotlightOpacity * 100.0).rounded())
+                            ))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                            Slider(
+                                value: Binding(
+                                    get: { tracker.configuration.visualSpotlightOpacity },
+                                    set: { val in
+                                        tracker.setVisualSpotlight(enabled: true, opacity: val)
+                                        viewModel.onFocusIntelligenceChanged?()
+                                    }
+                                ),
+                                in: FocusIntelligenceConfigurationRecord.minSpotlightOpacity...FocusIntelligenceConfigurationRecord.maxSpotlightOpacity
+                            )
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    // MARK: - Offline Ambient Soundscape (Feature 005 Wave 3)
+
+    private func ambientSoundscapeSection(tracker: StageFocusTimeTracker) -> some View {
+        let _ = tracker.revision
+        let _ = viewModel.isAmbientSoundscapePlaying
+        let cfg = tracker.configuration.soundscape
+        let isPlaying = viewModel.ambientSoundscape?.isPlaying ?? viewModel.isAmbientSoundscapePlaying
+        return flatCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(
+                        L10n.string("focus_intel.soundscape.title", language: language),
+                        systemImage: "waveform.path.ecg"
+                    )
+                    .font(.headline)
+                    Spacer()
+                    Button {
+                        if let engine = viewModel.ambientSoundscape {
+                            if isPlaying {
+                                engine.fadeOutAndStop(fadeOutSeconds: cfg.fadeOutSeconds)
+                                viewModel.isAmbientSoundscapePlaying = false
+                            } else {
+                                engine.play(
+                                    kind: cfg.selectedKind,
+                                    volume: cfg.volume,
+                                    fadeInSeconds: cfg.fadeInSeconds
+                                )
+                                viewModel.isAmbientSoundscapePlaying = true
+                            }
+                            viewModel.onFocusIntelligenceChanged?()
+                        }
+                    } label: {
+                        Label(
+                            L10n.string(
+                                isPlaying ? "focus_intel.soundscape.stop" : "focus_intel.soundscape.play",
+                                language: language
+                            ),
+                            systemImage: isPlaying ? "stop.fill" : "play.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(
+                            isPlaying
+                                ? ObsidianTheme.primaryText(for: colorScheme)
+                                : ObsidianTheme.onPrimary(for: colorScheme)
+                        )
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(
+                            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+                                .fill(
+                                    isPlaying
+                                        ? ObsidianTheme.elevatedBackground(for: colorScheme)
+                                        : ObsidianTheme.primaryAccent(for: colorScheme)
+                                )
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.string(
+                        isPlaying ? "focus_intel.soundscape.stop" : "focus_intel.soundscape.play",
+                        language: language
+                    ))
+                }
+
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { cfg.selectedKind },
+                        set: { kind in
+                            tracker.updateSoundscapeConfig { $0.selectedKind = kind }
+                            if isPlaying, let engine = viewModel.ambientSoundscape {
+                                engine.play(kind: kind, volume: cfg.volume, fadeInSeconds: cfg.fadeInSeconds)
+                            }
+                            viewModel.onFocusIntelligenceChanged?()
+                        }
+                    )
+                ) {
+                    Text(L10n.string("focus_intel.soundscape.pink", language: language)).tag(AmbientSoundscapeKind.pinkNoise)
+                    Text(L10n.string("focus_intel.soundscape.brown", language: language)).tag(AmbientSoundscapeKind.brownNoise)
+                    Text(L10n.string("focus_intel.soundscape.rain", language: language)).tag(AmbientSoundscapeKind.gentleRain)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 10) {
+                    Text(L10n.string("focus_intel.soundscape.volume", language: language))
+                        .font(.caption)
+                    Slider(
+                        value: Binding(
+                            get: { cfg.volume },
+                            set: { vol in
+                                tracker.updateSoundscapeConfig { $0.volume = vol }
+                                viewModel.ambientSoundscape?.setVolume(vol)
+                                viewModel.onFocusIntelligenceChanged?()
+                            }
+                        ),
+                        in: AmbientSoundscapeConfigRecord.minVolume...AmbientSoundscapeConfigRecord.maxVolume
+                    )
+                    Text("\(Int((cfg.volume * 100.0).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                        .frame(width: 40, alignment: .trailing)
+                }
+
+                Toggle(
+                    L10n.string("focus_intel.soundscape.auto_deep_work", language: language),
+                    isOn: Binding(
+                        get: { cfg.autoPlayWithDeepWork },
+                        set: { enabled in
+                            tracker.updateSoundscapeConfig { $0.autoPlayWithDeepWork = enabled }
+                            viewModel.onFocusIntelligenceChanged?()
+                        }
+                    )
+                )
+                .font(.callout)
+
+                HStack(spacing: 14) {
+                    Stepper(
+                        String(format: L10n.string("focus_intel.soundscape.fade_in_fmt", language: language), cfg.fadeInSeconds),
+                        value: Binding(
+                            get: { cfg.fadeInSeconds },
+                            set: { val in
+                                tracker.updateSoundscapeConfig { $0.fadeInSeconds = val }
+                                viewModel.onFocusIntelligenceChanged?()
+                            }
+                        ),
+                        in: AmbientSoundscapeConfigRecord.minFadeSeconds...AmbientSoundscapeConfigRecord.maxFadeSeconds,
+                        step: 0.5
+                    )
+                    Stepper(
+                        String(format: L10n.string("focus_intel.soundscape.fade_out_fmt", language: language), cfg.fadeOutSeconds),
+                        value: Binding(
+                            get: { cfg.fadeOutSeconds },
+                            set: { val in
+                                tracker.updateSoundscapeConfig { $0.fadeOutSeconds = val }
+                                viewModel.onFocusIntelligenceChanged?()
+                            }
+                        ),
+                        in: AmbientSoundscapeConfigRecord.minFadeSeconds...AmbientSoundscapeConfigRecord.maxFadeSeconds,
+                        step: 0.5
+                    )
+                }
+                .font(.caption.monospacedDigit())
+            }
+        }
+    }
+
+    // MARK: - Per-Stage Principles & Soft Daily Time Budget (Feature 005 Wave 3)
+
+    private func stageIntentionsSection(tracker: StageFocusTimeTracker) -> some View {
+        let _ = tracker.revision
+        let stages = viewModel.stageManager.stages
+        let stageUUIDs = stages.map(\.id.rawValue)
+        let targetID = stages.first(where: { $0.id.rawValue == selectedIntentionStageID })?.id.rawValue
+            ?? stages.first?.id.rawValue
+        let todayMinutes = targetID.map { tracker.totalSecondsToday(for: $0) / 60 } ?? 0
+
+        return flatCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(
+                        L10n.string("focus_intel.principles.title", language: language),
+                        systemImage: "checklist"
+                    )
+                    .font(.headline)
+                    Spacer()
+                    if targetID != nil {
+                        GlassStatusBadge(
+                            String(format: L10n.string("focus_intel.principles.today_elapsed_fmt", language: language), todayMinutes),
+                            tone: .info,
+                            compact: true
+                        )
+                    }
+                }
+
+                if !stages.isEmpty {
+                    HStack {
+                        Text(L10n.string("focus_intel.principles.stage_label", language: language))
+                            .font(.caption)
+                        Spacer()
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { targetID ?? stages[0].id.rawValue },
+                                set: { newID in
+                                    selectedIntentionStageID = newID
+                                    loadIntentionDrafts(for: newID)
+                                }
+                            )
+                        ) {
+                            ForEach(stages) { stage in
+                                Text(stage.name).tag(stage.id.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                    }
+
+                    Toggle(
+                        L10n.string("focus_intel.principles.show_on_entry", language: language),
+                        isOn: $showOnEntryDraft
+                    )
+                    .font(.caption)
+
+                    HStack {
+                        Toggle(
+                            L10n.string("focus_intel.principles.soft_budget_enable", language: language),
+                            isOn: $softBudgetEnabledDraft
+                        )
+                        .font(.caption)
+                        Spacer()
+                        if softBudgetEnabledDraft {
+                            Stepper(
+                                String(
+                                    format: L10n.string("focus_intel.principles.budget_minutes_fmt", language: language),
+                                    softBudgetMinutesDraft
+                                ),
+                                value: $softBudgetMinutesDraft,
+                                in: StageIntentionRuleRecord.minBudgetMinutes...StageIntentionRuleRecord.maxBudgetMinutes,
+                                step: 15
+                            )
+                            .font(.caption.monospacedDigit())
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        IMEMarkedTextSafeField(
+                            text: $principleDraft1,
+                            placeholder: String(format: L10n.string("focus_intel.principles.rule_placeholder_fmt", language: language), 1),
+                            isDarkAppearance: colorScheme == .dark
+                        )
+                        .frame(height: 28)
+
+                        IMEMarkedTextSafeField(
+                            text: $principleDraft2,
+                            placeholder: String(format: L10n.string("focus_intel.principles.rule_placeholder_fmt", language: language), 2),
+                            isDarkAppearance: colorScheme == .dark
+                        )
+                        .frame(height: 28)
+
+                        IMEMarkedTextSafeField(
+                            text: $principleDraft3,
+                            placeholder: String(format: L10n.string("focus_intel.principles.rule_placeholder_fmt", language: language), 3),
+                            isDarkAppearance: colorScheme == .dark
+                        )
+                        .frame(height: 28)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button(L10n.string("focus_intel.principles.save", language: language)) {
+                            guard let stageID = targetID else { return }
+                            let rule = StageIntentionRuleRecord(
+                                stageID: stageID,
+                                principles: [principleDraft1, principleDraft2, principleDraft3],
+                                softDailyBudgetMinutes: softBudgetEnabledDraft ? softBudgetMinutesDraft : nil,
+                                showOnEntry: showOnEntryDraft
+                            )
+                            tracker.setIntentionRule(rule)
+                            loadIntentionDrafts(for: stageID)
+                            viewModel.onFocusIntelligenceChanged?()
+                            statusBanner = L10n.string("focus_intel.principles.saved", language: language)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(ObsidianTheme.primaryAccent(for: colorScheme))
+                        .controlSize(.small)
+
+                        Button(L10n.string("focus_intel.principles.preview", language: language)) {
+                            guard let stageID = targetID else { return }
+                            viewModel.onPreviewStagePrinciples?(stageID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(L10n.string("focus_intel.principles.clear", language: language)) {
+                            guard let stageID = targetID else { return }
+                            tracker.clearIntentionRule(stageID: stageID)
+                            loadIntentionDrafts(for: stageID)
+                            viewModel.onFocusIntelligenceChanged?()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .onChange(of: stageUUIDs) { _, updatedIDs in
+            if let current = selectedIntentionStageID, !updatedIDs.contains(current) {
+                let fallback = updatedIDs.first
+                selectedIntentionStageID = fallback
+                loadIntentionDrafts(for: fallback)
+            } else if selectedIntentionStageID == nil, let first = updatedIDs.first {
+                selectedIntentionStageID = first
+                loadIntentionDrafts(for: first)
+            }
+        }
+    }
+
+    private func loadIntentionDrafts(for stageID: UUID?) {
+        guard let stageID, let rule = viewModel.focusTracker?.intentionRule(for: stageID) else {
+            principleDraft1 = ""
+            principleDraft2 = ""
+            principleDraft3 = ""
+            softBudgetEnabledDraft = false
+            softBudgetMinutesDraft = 60
+            showOnEntryDraft = true
+            return
+        }
+        principleDraft1 = rule.principles.indices.contains(0) ? rule.principles[0] : ""
+        principleDraft2 = rule.principles.indices.contains(1) ? rule.principles[1] : ""
+        principleDraft3 = rule.principles.indices.contains(2) ? rule.principles[2] : ""
+        if let budget = rule.softDailyBudgetMinutes {
+            softBudgetEnabledDraft = true
+            softBudgetMinutesDraft = budget
+        } else {
+            softBudgetEnabledDraft = false
+            softBudgetMinutesDraft = 60
+        }
+        showOnEntryDraft = rule.showOnEntry
+    }
+
+    // MARK: - 4-Axis Habit Radar, Calm Curtain Themes & 15s Daily Wrap-Up (Feature 005 Wave 3)
+
+    private func habitRadarAndThemesSection(
+        manager: DailyRhythmManager,
+        tracker: StageFocusTimeTracker
+    ) -> some View {
+        let _ = tracker.revision
+        let summary = HabitRadarCalculator().compute(journal: manager.journal, referenceDate: Date())
+        let selectedTheme = tracker.resolvedCurtainTheme(unlockedThemes: summary.unlockedThemes)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            flatCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label(
+                            L10n.string("focus_intel.radar.title", language: language),
+                            systemImage: "hexagon.fill"
+                        )
+                        .font(.headline)
+                        Spacer()
+                        Button(L10n.string("focus_intel.wrapup.preview_btn", language: language)) {
+                            viewModel.onPreviewDailyWrapUp?()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if summary.isEmptyHistory {
+                        Text(L10n.string("focus_intel.radar.empty_hint", language: language))
+                            .font(.caption)
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    }
+
+                    HStack(alignment: .center, spacing: 20) {
+                        HabitRadarDiamondView(
+                            bodyScore: summary.bodyScore,
+                            focusScore: summary.focusScore,
+                            visionScore: summary.visionScore,
+                            rhythmScore: summary.rhythmScore,
+                            bodyLabel: L10n.string("focus_intel.radar.axis_body", language: language),
+                            focusLabel: L10n.string("focus_intel.radar.axis_focus", language: language),
+                            visionLabel: L10n.string("focus_intel.radar.axis_vision", language: language),
+                            rhythmLabel: L10n.string("focus_intel.radar.axis_rhythm", language: language)
+                        )
+                        .frame(width: 268, height: 204)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            radarMetricRow(
+                                label: L10n.string("focus_intel.radar.streak_current", language: language),
+                                value: String(format: L10n.string("focus_intel.radar.days_fmt", language: language), summary.activeDaysStreak)
+                            )
+                            radarMetricRow(
+                                label: L10n.string("focus_intel.radar.streak_longest", language: language),
+                                value: String(format: L10n.string("focus_intel.radar.days_fmt", language: language), summary.longestStreak)
+                            )
+                            radarMetricRow(
+                                label: L10n.string("focus_intel.radar.active_days", language: language),
+                                value: String(format: L10n.string("focus_intel.radar.days_fmt", language: language), summary.totalActiveDays)
+                            )
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            flatCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label(
+                            L10n.string("focus_intel.theme.title", language: language),
+                            systemImage: "paintpalette.fill"
+                        )
+                        .font(.headline)
+                        Spacer()
+                        Button(L10n.string("focus_intel.theme.preview_curtain", language: language)) {
+                            manager.openPreview(.fullScreenSleepOverlay)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 150), spacing: 10)],
+                        alignment: .leading,
+                        spacing: 10
+                    ) {
+                        ForEach(CurtainThemeID.allCases) { theme in
+                            let isUnlocked = summary.unlockedThemes.contains(theme)
+                            let isSelected = (selectedTheme == theme)
+                            let title = L10n.string(theme.localizationKey, language: language)
+                            let shape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+
+                            Button {
+                                guard isUnlocked else { return }
+                                if tracker.setSelectedCurtainTheme(theme, unlockedThemes: summary.unlockedThemes) {
+                                    viewModel.onFocusIntelligenceChanged?()
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(ObsidianTheme.curtainDeepBase(for: colorScheme, theme: theme))
+                                            .frame(width: 28, height: 28)
+                                        Circle()
+                                            .fill(ObsidianTheme.curtainAccent(for: colorScheme, theme: theme))
+                                            .frame(width: 12, height: 12)
+                                    }
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: 1)
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(title)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                                            .lineLimit(1)
+                                        Text(
+                                            isUnlocked
+                                                ? L10n.string("focus_intel.theme.unlocked", language: language)
+                                                : String(
+                                                    format: L10n.string("focus_intel.theme.unlock_days_fmt", language: language),
+                                                    theme.unlockActiveDays
+                                                )
+                                        )
+                                        .font(.caption2)
+                                        .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                                        .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(ObsidianTheme.primaryAccent(for: colorScheme))
+                                    } else if !isUnlocked {
+                                        Image(systemName: "lock.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                                .background(
+                                    shape
+                                        .fill(
+                                            isSelected
+                                                ? ObsidianTheme.elevatedBackground(for: colorScheme)
+                                                : ObsidianTheme.wellBackground(for: colorScheme)
+                                        )
+                                        .overlay(
+                                            shape.strokeBorder(
+                                                isSelected
+                                                    ? ObsidianTheme.primaryAccent(for: colorScheme)
+                                                    : ObsidianTheme.border(for: colorScheme),
+                                                lineWidth: isSelected ? ObsidianTheme.activeBorderWidth : ObsidianTheme.borderWidth
+                                            )
+                                        )
+                                )
+                                .opacity(isUnlocked ? 1.0 : 0.65)
+                                .contentShape(shape)
+                            }
+                            .disabled(!isUnlocked)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(title)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func radarMetricRow(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
         }
     }
 
@@ -2294,6 +2875,7 @@ public struct DailyRhythmSettingsPanel: View {
                     Task { @MainActor in
                         await manager.performSafeRecovery()
                         await viewModel.singleWindowRemoteManager?.performSafeRecovery()
+                        viewModel.onPerformFocusSafeRecovery?()
                         statusBanner = L10n.string("daily_rhythm.safe_recovery.done", language: language)
                     }
                 }
@@ -2587,5 +3169,106 @@ private struct RemoteTargetPickerSheet: View {
         }
         .padding(16)
         .frame(width: 460)
+    }
+}
+
+private struct HabitRadarDiamondView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let bodyScore: Int
+    let focusScore: Int
+    let visionScore: Int
+    let rhythmScore: Int
+    let bodyLabel: String
+    let focusLabel: String
+    let visionLabel: String
+    let rhythmLabel: String
+
+    var body: some View {
+        GeometryReader { geo in
+            let center = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+            let radius = max(24, min(geo.size.width * 0.22, geo.size.height * 0.30))
+            let leftGutter = max(48, center.x - radius - 10)
+            let rightGutter = max(48, geo.size.width - (center.x + radius + 10))
+            let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+            let gridColor = ObsidianTheme.border(for: colorScheme)
+
+            ZStack {
+                ForEach([0.33, 0.66, 1.0], id: \.self) { level in
+                    diamondPath(center: center, top: level, right: level, bottom: level, left: level, radius: radius)
+                        .stroke(gridColor.opacity(0.65), lineWidth: 1)
+                }
+
+                Path { path in
+                    path.move(to: CGPoint(x: center.x, y: center.y - radius))
+                    path.addLine(to: CGPoint(x: center.x, y: center.y + radius))
+                    path.move(to: CGPoint(x: center.x - radius, y: center.y))
+                    path.addLine(to: CGPoint(x: center.x + radius, y: center.y))
+                }
+                .stroke(gridColor.opacity(0.45), lineWidth: 1)
+
+                let dataPath = diamondPath(
+                    center: center,
+                    top: max(0.06, Double(bodyScore) / 100.0),
+                    right: max(0.06, Double(focusScore) / 100.0),
+                    bottom: max(0.06, Double(visionScore) / 100.0),
+                    left: max(0.06, Double(rhythmScore) / 100.0),
+                    radius: radius
+                )
+                dataPath
+                    .fill(accent.opacity(colorScheme == .dark ? 0.28 : 0.22))
+                dataPath
+                    .stroke(accent, lineWidth: 1.5)
+                    .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: bodyScore + focusScore + visionScore + rhythmScore)
+
+                axisBadge("\(bodyLabel) \(bodyScore)", position: CGPoint(x: center.x, y: center.y - radius - 16))
+                axisBadge("\(visionLabel) \(visionScore)", position: CGPoint(x: center.x, y: center.y + radius + 16))
+
+                Text("\(rhythmLabel) \(rhythmScore)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: leftGutter, alignment: .trailing)
+                    .position(x: leftGutter * 0.5, y: center.y)
+
+                Text("\(focusLabel) \(focusScore)")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(width: rightGutter, alignment: .leading)
+                    .position(x: geo.size.width - (rightGutter * 0.5), y: center.y)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(bodyLabel) \(bodyScore), \(focusLabel) \(focusScore), \(visionLabel) \(visionScore), \(rhythmLabel) \(rhythmScore)")
+    }
+
+    private func diamondPath(
+        center: CGPoint,
+        top: Double,
+        right: Double,
+        bottom: Double,
+        left: Double,
+        radius: CGFloat
+    ) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: center.x, y: center.y - radius * top))
+            path.addLine(to: CGPoint(x: center.x + radius * right, y: center.y))
+            path.addLine(to: CGPoint(x: center.x, y: center.y + radius * bottom))
+            path.addLine(to: CGPoint(x: center.x - radius * left, y: center.y))
+            path.closeSubpath()
+        }
+    }
+
+    private func axisBadge(_ text: String, position: CGPoint) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+            .lineLimit(1)
+            .fixedSize()
+            .position(position)
     }
 }

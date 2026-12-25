@@ -1,4 +1,5 @@
 import AppKit
+import OpenStagePersistence
 import SwiftUI
 
 /// Style B ("Obsidian Pro HUD") centralized design tokens, contrast math, and machined SwiftUI chrome.
@@ -419,6 +420,316 @@ public enum ObsidianTheme: Sendable {
         return wcagContrastRatio(
             r1: 36.0 / 255.0, g1: 28.0 / 255.0, b1: 22.0 / 255.0,
             r2: 246.0 / 255.0, g2: 242.0 / 255.0, b2: 234.0 / 255.0
+        )
+    }
+
+    // MARK: - Feature 005 Wave 3: Visual Spotlight & 4 WCAG-Verified Curtain Theme Palettes
+
+    public static var visualSpotlightScrimNSColor: NSColor {
+        NSColor(srgbRed: 7.0 / 255.0, green: 10.0 / 255.0, blue: 18.0 / 255.0, alpha: 1.0)
+    }
+
+    public static func visualSpotlightScrim(for scheme: ColorScheme, opacity: Double) -> Color {
+        let clamped = FocusIntelligenceConfigurationRecord.clampSpotlightOpacity(opacity)
+        if scheme == .dark {
+            return Color(red: 7.0 / 255.0, green: 10.0 / 255.0, blue: 18.0 / 255.0).opacity(clamped)
+        }
+        return Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0).opacity(clamped)
+    }
+
+    public struct SRGBTriple: Sendable, Equatable {
+        public let r: Double
+        public let g: Double
+        public let b: Double
+
+        public init(_ r255: Double, _ g255: Double, _ b255: Double) {
+            self.r = r255 / 255.0
+            self.g = g255 / 255.0
+            self.b = b255 / 255.0
+        }
+
+        public init(unitR: Double, unitG: Double, unitB: Double) {
+            self.r = unitR
+            self.g = unitG
+            self.b = unitB
+        }
+
+        public var color: Color {
+            Color(red: r, green: g, blue: b)
+        }
+
+        public var nsColor: NSColor {
+            NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+        }
+
+        public func composited(alpha: Double, over background: SRGBTriple) -> SRGBTriple {
+            let a = min(max(0.0, alpha), 1.0)
+            return SRGBTriple(
+                unitR: a * r + (1.0 - a) * background.r,
+                unitG: a * g + (1.0 - a) * background.g,
+                unitB: a * b + (1.0 - a) * background.b
+            )
+        }
+    }
+
+    public struct CurtainThemeContrastAudit: Sendable, Equatable {
+        public let primaryOnDeepBase: Double
+        public let secondaryOnDeepBase: Double
+        public let onAccentOnAccent: Double
+    }
+
+    private struct CurtainThemePaletteSpec: Sendable {
+        let deepBase: SRGBTriple
+        let primaryText: SRGBTriple
+        let secondaryText: SRGBTriple
+        let accent: SRGBTriple
+        let onAccent: SRGBTriple
+        let accentText: SRGBTriple
+        let sleepTop: (SRGBTriple, Double)
+        let sleepGlow: (SRGBTriple, Double)
+        let exerciseTop: (SRGBTriple, Double)
+        let exerciseGlow: (SRGBTriple, Double)
+        let warmBreakTop: (SRGBTriple, Double)
+        let warmBreakGlow: (SRGBTriple, Double)
+    }
+
+    private static func curtainPaletteSpec(for scheme: ColorScheme, theme: CurtainThemeID) -> CurtainThemePaletteSpec {
+        let isDark = (scheme == .dark)
+        switch (theme, isDark) {
+        case (.nocturnalAmber, true):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(10, 11, 15),
+                primaryText: SRGBTriple(241, 235, 224),
+                secondaryText: SRGBTriple(196, 182, 162),
+                accent: SRGBTriple(230, 168, 92),
+                onAccent: SRGBTriple(14, 12, 10),
+                accentText: SRGBTriple(242, 186, 110),
+                sleepTop: (SRGBTriple(62, 36, 18), 0.56),
+                sleepGlow: (SRGBTriple(230, 148, 72), 0.18),
+                exerciseTop: (SRGBTriple(13, 52, 44), 0.56),
+                exerciseGlow: (SRGBTriple(34, 197, 142), 0.18),
+                warmBreakTop: (SRGBTriple(54, 38, 20), 0.52),
+                warmBreakGlow: (SRGBTriple(224, 174, 92), 0.16)
+            )
+        case (.nocturnalAmber, false):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(246, 242, 234),
+                primaryText: SRGBTriple(36, 28, 22),
+                secondaryText: SRGBTriple(92, 76, 58),
+                accent: SRGBTriple(146, 84, 22),
+                onAccent: SRGBTriple(255, 255, 255),
+                accentText: SRGBTriple(117, 58, 10),
+                sleepTop: (SRGBTriple(242, 223, 194), 0.54),
+                sleepGlow: (SRGBTriple(217, 146, 64), 0.14),
+                exerciseTop: (SRGBTriple(211, 239, 229), 0.54),
+                exerciseGlow: (SRGBTriple(16, 148, 102), 0.12),
+                warmBreakTop: (SRGBTriple(242, 228, 206), 0.52),
+                warmBreakGlow: (SRGBTriple(186, 132, 48), 0.12)
+            )
+
+        case (.alpineAurora, true):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(7, 18, 17),
+                primaryText: SRGBTriple(232, 246, 242),
+                secondaryText: SRGBTriple(164, 199, 190),
+                accent: SRGBTriple(52, 211, 153),
+                onAccent: SRGBTriple(5, 35, 26),
+                accentText: SRGBTriple(110, 231, 183),
+                sleepTop: (SRGBTriple(14, 59, 51), 0.54),
+                sleepGlow: (SRGBTriple(44, 200, 150), 0.16),
+                exerciseTop: (SRGBTriple(16, 68, 56), 0.56),
+                exerciseGlow: (SRGBTriple(52, 211, 153), 0.18),
+                warmBreakTop: (SRGBTriple(20, 56, 52), 0.50),
+                warmBreakGlow: (SRGBTriple(74, 204, 168), 0.15)
+            )
+        case (.alpineAurora, false):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(238, 246, 243),
+                primaryText: SRGBTriple(17, 40, 34),
+                secondaryText: SRGBTriple(53, 89, 80),
+                accent: SRGBTriple(14, 111, 82),
+                onAccent: SRGBTriple(255, 255, 255),
+                accentText: SRGBTriple(9, 82, 59),
+                sleepTop: (SRGBTriple(203, 232, 222), 0.52),
+                sleepGlow: (SRGBTriple(16, 148, 102), 0.12),
+                exerciseTop: (SRGBTriple(196, 234, 220), 0.54),
+                exerciseGlow: (SRGBTriple(20, 156, 110), 0.13),
+                warmBreakTop: (SRGBTriple(212, 235, 227), 0.50),
+                warmBreakGlow: (SRGBTriple(26, 142, 106), 0.12)
+            )
+
+        case (.frostMist, true):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(10, 17, 26),
+                primaryText: SRGBTriple(237, 244, 250),
+                secondaryText: SRGBTriple(169, 192, 214),
+                accent: SRGBTriple(96, 184, 240),
+                onAccent: SRGBTriple(7, 26, 43),
+                accentText: SRGBTriple(138, 208, 250),
+                sleepTop: (SRGBTriple(22, 44, 70), 0.54),
+                sleepGlow: (SRGBTriple(86, 180, 233), 0.16),
+                exerciseTop: (SRGBTriple(18, 52, 72), 0.56),
+                exerciseGlow: (SRGBTriple(72, 194, 224), 0.16),
+                warmBreakTop: (SRGBTriple(26, 46, 68), 0.50),
+                warmBreakGlow: (SRGBTriple(108, 182, 232), 0.15)
+            )
+        case (.frostMist, false):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(239, 244, 249),
+                primaryText: SRGBTriple(18, 33, 51),
+                secondaryText: SRGBTriple(58, 81, 107),
+                accent: SRGBTriple(18, 92, 148),
+                onAccent: SRGBTriple(255, 255, 255),
+                accentText: SRGBTriple(12, 69, 112),
+                sleepTop: (SRGBTriple(210, 227, 244), 0.52),
+                sleepGlow: (SRGBTriple(43, 123, 185), 0.12),
+                exerciseTop: (SRGBTriple(204, 230, 242), 0.54),
+                exerciseGlow: (SRGBTriple(32, 132, 176), 0.12),
+                warmBreakTop: (SRGBTriple(216, 230, 244), 0.50),
+                warmBreakGlow: (SRGBTriple(52, 128, 184), 0.12)
+            )
+
+        case (.deepIndigo, true):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(12, 11, 26),
+                primaryText: SRGBTriple(240, 239, 252),
+                secondaryText: SRGBTriple(183, 179, 218),
+                accent: SRGBTriple(165, 153, 255),
+                onAccent: SRGBTriple(17, 13, 46),
+                accentText: SRGBTriple(196, 188, 255),
+                sleepTop: (SRGBTriple(35, 30, 79), 0.54),
+                sleepGlow: (SRGBTriple(139, 124, 246), 0.16),
+                exerciseTop: (SRGBTriple(30, 38, 84), 0.56),
+                exerciseGlow: (SRGBTriple(124, 140, 248), 0.16),
+                warmBreakTop: (SRGBTriple(42, 32, 76), 0.50),
+                warmBreakGlow: (SRGBTriple(154, 132, 242), 0.15)
+            )
+        case (.deepIndigo, false):
+            return CurtainThemePaletteSpec(
+                deepBase: SRGBTriple(242, 241, 250),
+                primaryText: SRGBTriple(26, 23, 56),
+                secondaryText: SRGBTriple(72, 67, 112),
+                accent: SRGBTriple(67, 56, 168),
+                onAccent: SRGBTriple(255, 255, 255),
+                accentText: SRGBTriple(49, 38, 133),
+                sleepTop: (SRGBTriple(220, 217, 244), 0.52),
+                sleepGlow: (SRGBTriple(91, 79, 207), 0.12),
+                exerciseTop: (SRGBTriple(215, 221, 246), 0.54),
+                exerciseGlow: (SRGBTriple(79, 98, 204), 0.12),
+                warmBreakTop: (SRGBTriple(224, 219, 244), 0.50),
+                warmBreakGlow: (SRGBTriple(102, 86, 202), 0.12)
+            )
+        }
+    }
+
+    public static func curtainDeepBase(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).deepBase.color
+    }
+
+    public static func curtainAtmosphereTop(
+        for scheme: ColorScheme,
+        theme: CurtainThemeID,
+        tone: CurtainAtmosphereTone
+    ) -> Color {
+        let spec = curtainPaletteSpec(for: scheme, theme: theme)
+        let pair: (SRGBTriple, Double) = {
+            switch tone {
+            case .sleep: return spec.sleepTop
+            case .exercise: return spec.exerciseTop
+            case .warmBreak: return spec.warmBreakTop
+            }
+        }()
+        return pair.0.color.opacity(pair.1)
+    }
+
+    public static func curtainHorizonGlow(
+        for scheme: ColorScheme,
+        theme: CurtainThemeID,
+        tone: CurtainAtmosphereTone
+    ) -> Color {
+        let spec = curtainPaletteSpec(for: scheme, theme: theme)
+        let pair: (SRGBTriple, Double) = {
+            switch tone {
+            case .sleep: return spec.sleepGlow
+            case .exercise: return spec.exerciseGlow
+            case .warmBreak: return spec.warmBreakGlow
+            }
+        }()
+        return pair.0.color.opacity(pair.1)
+    }
+
+    public static func curtainPrimaryText(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).primaryText.color
+    }
+
+    public static func curtainSecondaryText(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).secondaryText.color
+    }
+
+    public static func curtainAccent(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).accent.color
+    }
+
+    public static func curtainOnAccent(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).onAccent.color
+    }
+
+    public static func curtainAccentText(for scheme: ColorScheme, theme: CurtainThemeID) -> Color {
+        curtainPaletteSpec(for: scheme, theme: theme).accentText.color
+    }
+
+    public static func curtainPrimaryNSColor(isDark: Bool, theme: CurtainThemeID) -> NSColor {
+        curtainPaletteSpec(for: isDark ? .dark : .light, theme: theme).primaryText.nsColor
+    }
+
+    public static func curtainThemeContrastAudit(
+        for scheme: ColorScheme,
+        theme: CurtainThemeID
+    ) -> CurtainThemeContrastAudit {
+        let spec = curtainPaletteSpec(for: scheme, theme: theme)
+        let primary = wcagContrastRatio(
+            r1: spec.primaryText.r, g1: spec.primaryText.g, b1: spec.primaryText.b,
+            r2: spec.deepBase.r, g2: spec.deepBase.g, b2: spec.deepBase.b
+        )
+        let secondary = wcagContrastRatio(
+            r1: spec.secondaryText.r, g1: spec.secondaryText.g, b1: spec.secondaryText.b,
+            r2: spec.deepBase.r, g2: spec.deepBase.g, b2: spec.deepBase.b
+        )
+        let onAccent = wcagContrastRatio(
+            r1: spec.onAccent.r, g1: spec.onAccent.g, b1: spec.onAccent.b,
+            r2: spec.accent.r, g2: spec.accent.g, b2: spec.accent.b
+        )
+        return CurtainThemeContrastAudit(
+            primaryOnDeepBase: primary,
+            secondaryOnDeepBase: secondary,
+            onAccentOnAccent: onAccent
+        )
+    }
+
+    public static func curtainAccentTextOnGlowPeakContrast(
+        for scheme: ColorScheme,
+        theme: CurtainThemeID,
+        tone: CurtainAtmosphereTone
+    ) -> Double {
+        let spec = curtainPaletteSpec(for: scheme, theme: theme)
+        let topPair: (SRGBTriple, Double)
+        let glowPair: (SRGBTriple, Double)
+        switch tone {
+        case .sleep:
+            topPair = spec.sleepTop
+            glowPair = spec.sleepGlow
+        case .exercise:
+            topPair = spec.exerciseTop
+            glowPair = spec.exerciseGlow
+        case .warmBreak:
+            topPair = spec.warmBreakTop
+            glowPair = spec.warmBreakGlow
+        }
+        let afterTop = topPair.0.composited(alpha: topPair.1, over: spec.deepBase)
+        let glowPeak = glowPair.0.composited(alpha: glowPair.1, over: afterTop)
+        return wcagContrastRatio(
+            r1: spec.accentText.r, g1: spec.accentText.g, b1: spec.accentText.b,
+            r2: glowPeak.r, g2: glowPeak.g, b2: glowPeak.b
         )
     }
 }

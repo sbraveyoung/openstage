@@ -4,6 +4,31 @@ import OpenStageCore
 import OpenStagePersistence
 import SwiftUI
 
+public struct StageIntentionCardPayload: Sendable, Equatable {
+    public let stageID: UUID
+    public let stageName: String
+    public let principles: [String]
+    public let elapsedMinutesToday: Int
+    public let softDailyBudgetMinutes: Int?
+    public let isSoftBudgetExceeded: Bool
+
+    public init(
+        stageID: UUID,
+        stageName: String,
+        principles: [String],
+        elapsedMinutesToday: Int,
+        softDailyBudgetMinutes: Int?,
+        isSoftBudgetExceeded: Bool
+    ) {
+        self.stageID = stageID
+        self.stageName = stageName
+        self.principles = principles
+        self.elapsedMinutesToday = max(0, elapsedMinutesToday)
+        self.softDailyBudgetMinutes = softDailyBudgetMinutes
+        self.isSoftBudgetExceeded = isSoftBudgetExceeded
+    }
+}
+
 @MainActor
 @Observable
 public final class MorningHandoffViewModel {
@@ -24,6 +49,9 @@ public final class MorningHandoffViewModel {
     public var showDeepWorkBreakPrompt: Bool = false
     public var currentSnack: ExerciseSnackRecord?
     public var snackLoggedFlash: Bool = false
+    public var stageIntentionCard: StageIntentionCardPayload?
+    public var dailyWrapUpSummary: DailyWrapUpSummary?
+    public var isDailyWrapUpPreview: Bool = false
 
     public var sleepOnsetEase: Int = 3
     public var morningEnergy: Int = 3
@@ -55,6 +83,8 @@ public final class MorningHandoffController {
     public var onDismissDeepWorkBreak: (() -> Void)?
     public var onCompleteExerciseSnack: ((ExerciseSnackRecord?) -> Void)?
     public var onShuffleExerciseSnack: (() -> Void)?
+    public var onDismissStageIntentionCard: (() -> Void)?
+    public var onDismissDailyWrapUp: (() -> Void)?
 
     public var panelCanBecomeKey: Bool { panel?.canBecomeKey ?? false }
 
@@ -80,6 +110,9 @@ public final class MorningHandoffController {
         upcomingBreakEndsAt: Date? = nil,
         showDeepWorkBreakPrompt: Bool = false,
         currentSnack: ExerciseSnackRecord? = nil,
+        stageIntentionCard: StageIntentionCardPayload? = nil,
+        dailyWrapUpSummary: DailyWrapUpSummary? = nil,
+        isDailyWrapUpPreview: Bool = false,
         language: AppLanguage
     ) {
         viewModel.note = note
@@ -98,6 +131,9 @@ public final class MorningHandoffController {
         viewModel.upcomingBreakEndsAt = upcomingBreakEndsAt
         viewModel.showDeepWorkBreakPrompt = showDeepWorkBreakPrompt
         viewModel.currentSnack = currentSnack
+        viewModel.stageIntentionCard = stageIntentionCard
+        viewModel.dailyWrapUpSummary = dailyWrapUpSummary
+        viewModel.isDailyWrapUpPreview = isDailyWrapUpPreview
         viewModel.language = language
 
         let hasAnyContent = note != nil
@@ -107,6 +143,8 @@ public final class MorningHandoffController {
             || lockStagesBannerBlock != nil
             || upcomingBreakBlock != nil
             || showDeepWorkBreakPrompt
+            || stageIntentionCard != nil
+            || dailyWrapUpSummary != nil
 
         guard hasAnyContent else {
             dismiss()
@@ -125,6 +163,10 @@ public final class MorningHandoffController {
                 guard let self else { return }
                 if self.viewModel.isGentleReminderPreview || self.viewModel.isLockStagesPreview {
                     self.onClosePreview?()
+                } else if self.viewModel.dailyWrapUpSummary != nil {
+                    self.onDismissDailyWrapUp?()
+                } else if self.viewModel.stageIntentionCard != nil {
+                    self.onDismissStageIntentionCard?()
                 } else if self.viewModel.isDryRunSession
                     && (self.viewModel.gentleReminderBlock != nil || self.viewModel.lockStagesBannerBlock != nil) {
                     self.onDismissEarly?()
@@ -156,7 +198,9 @@ public final class MorningHandoffController {
                 onCompleteSnack: { [weak self] in
                     self?.handleCompleteSnack()
                 },
-                onShuffleSnack: { [weak self] in self?.onShuffleExerciseSnack?() }
+                onShuffleSnack: { [weak self] in self?.onShuffleExerciseSnack?() },
+                onDismissStageIntention: { [weak self] in self?.onDismissStageIntentionCard?() },
+                onDismissDailyWrapUp: { [weak self] in self?.onDismissDailyWrapUp?() }
             )
             p.setSwiftUIContent(root)
             panel = p
@@ -171,6 +215,8 @@ public final class MorningHandoffController {
                 if lockStagesBannerBlock != nil { h += 175 }
                 if upcomingBreakBlock != nil { h += 100 }
                 if showDeepWorkBreakPrompt { h += 165 }
+                if stageIntentionCard != nil { h += 165 }
+                if dailyWrapUpSummary != nil { h += 260 }
                 if activeNudge != nil { h += 115 }
                 if note != nil { h += 175 }
                 if showCheckIn { h += 315 }
@@ -238,6 +284,8 @@ private struct MorningHandoffView: View {
     let onDismissDeepWorkBreak: () -> Void
     let onCompleteSnack: () -> Void
     let onShuffleSnack: () -> Void
+    let onDismissStageIntention: () -> Void
+    let onDismissDailyWrapUp: () -> Void
 
     private var language: AppLanguage { viewModel.language }
 
@@ -255,6 +303,12 @@ private struct MorningHandoffView: View {
                 }
                 if viewModel.showDeepWorkBreakPrompt {
                     deepWorkBreakCard
+                }
+                if let intention = viewModel.stageIntentionCard {
+                    stageIntentionCard(intention)
+                }
+                if let wrapUp = viewModel.dailyWrapUpSummary {
+                    dailyWrapUpCard(wrapUp)
                 }
                 if let nudge = viewModel.activeNudge {
                     nudgeCard(nudge)
@@ -470,6 +524,185 @@ private struct MorningHandoffView: View {
             }
         }
         .glassCard(cornerRadius: 8, padding: 12)
+    }
+
+    private func stageIntentionCard(_ payload: StageIntentionCardPayload) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label(
+                    String(
+                        format: L10n.string("focus_intel.principles.card_title_fmt", language: language),
+                        payload.stageName
+                    ),
+                    systemImage: payload.isSoftBudgetExceeded ? "hourglass.bottomhalf.filled" : "checklist"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(
+                    payload.isSoftBudgetExceeded
+                        ? ObsidianTheme.warning(for: colorScheme)
+                        : ObsidianTheme.primaryAccent(for: colorScheme)
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if let budget = payload.softDailyBudgetMinutes {
+                    GlassStatusBadge(
+                        String(
+                            format: L10n.string("focus_intel.principles.budget_usage_fmt", language: language),
+                            payload.elapsedMinutesToday,
+                            budget
+                        ),
+                        tone: payload.isSoftBudgetExceeded ? .warning : .info,
+                        compact: true
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if payload.isSoftBudgetExceeded {
+                Text(L10n.string("focus_intel.principles.budget_reached", language: language))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ObsidianTheme.warningBadgeText(for: colorScheme))
+            }
+
+            if !payload.principles.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(payload.principles.enumerated()), id: \.offset) { idx, rule in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("\(idx + 1).")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                            Text(rule)
+                                .font(.caption)
+                                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                actionSecondaryButton(L10n.string("common.close", language: language)) {
+                    onDismissStageIntention()
+                }
+                .accessibilityLabel(L10n.string("common.close", language: language))
+            }
+        }
+        .glassCard(
+            cornerRadius: 8,
+            padding: 12,
+            tint: payload.isSoftBudgetExceeded ? ObsidianTheme.warning(for: colorScheme) : nil
+        )
+    }
+
+    private func dailyWrapUpCard(_ summary: DailyWrapUpSummary) -> some View {
+        let maxMinutes = max(1, summary.topStageDurations.map(\.minutes).max() ?? 1)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Label(
+                    L10n.string("focus_intel.wrapup.title", language: language),
+                    systemImage: "sparkles"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ObsidianTheme.sleepCalmAccent(for: colorScheme))
+
+                if viewModel.isDailyWrapUpPreview {
+                    GlassStatusBadge(
+                        L10n.string("daily_rhythm.dry_run.preview_badge", language: language),
+                        tone: .info,
+                        compact: true
+                    )
+                }
+                Spacer()
+                Text(summary.cycleKey)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+            }
+
+            if !summary.hasAnyActivity {
+                Text(L10n.string("focus_intel.wrapup.empty", language: language))
+                    .font(.caption)
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+            } else {
+                HStack(spacing: 8) {
+                    GlassStatusBadge(
+                        String(format: L10n.string("focus_intel.wrapup.deep_work_fmt", language: language), summary.totalDeepWorkMinutes),
+                        tone: .info,
+                        compact: true
+                    )
+                    GlassStatusBadge(
+                        String(format: L10n.string("focus_intel.wrapup.exercise_fmt", language: language), summary.exerciseSets),
+                        tone: .success,
+                        compact: true
+                    )
+                    if summary.eyeCareBreaksCount > 0 {
+                        GlassStatusBadge(
+                            String(format: L10n.string("focus_intel.wrapup.eyecare_fmt", language: language), summary.eyeCareBreaksCount),
+                            tone: .neutral,
+                            compact: true
+                        )
+                    }
+                }
+
+                if !summary.topStageDurations.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(L10n.string("focus_intel.wrapup.stages_title", language: language))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                        ForEach(summary.topStageDurations) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(item.stageName)
+                                        .font(.caption)
+                                        .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(String(format: L10n.string("focus_intel.wrapup.stage_minutes_fmt", language: language), item.minutes))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                                }
+                                GeometryReader { geo in
+                                    let ratio = min(1.0, max(0.08, Double(item.minutes) / Double(maxMinutes)))
+                                    ZStack(alignment: .leading) {
+                                        Capsule(style: .continuous)
+                                            .fill(ObsidianTheme.wellBackground(for: colorScheme))
+                                        Capsule(style: .continuous)
+                                            .fill(ObsidianTheme.primaryAccent(for: colorScheme))
+                                            .frame(width: geo.size.width * ratio)
+                                    }
+                                }
+                                .frame(height: 4)
+                            }
+                        }
+                    }
+                }
+
+                if !summary.exerciseRepsSummary.isEmpty {
+                    Text(summary.exerciseRepsSummary)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                }
+
+                if !summary.todayOneWin.isEmpty {
+                    Text("\(L10n.string("focus_intel.wrapup.win_prefix", language: language)) \(summary.todayOneWin)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack {
+                Spacer()
+                actionPrimaryButton(L10n.string("focus_intel.wrapup.done", language: language)) {
+                    onDismissDailyWrapUp()
+                }
+                .accessibilityLabel(L10n.string("focus_intel.wrapup.done", language: language))
+            }
+        }
+        .glassCard(cornerRadius: 8, padding: 12, tint: ObsidianTheme.sleepCalmAccent(for: colorScheme))
     }
 
     private func nudgeCard(_ nudge: ScheduledCircadianNudge) -> some View {

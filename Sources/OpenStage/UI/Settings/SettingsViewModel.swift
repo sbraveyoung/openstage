@@ -100,6 +100,21 @@ public final class SettingsViewModel {
     @ObservationIgnored
     public var onLanguageChanged: ((AppLanguage) -> Void)?
 
+    // MARK: - Focus Intelligence & Habit Radar (Feature 005 Wave 3)
+    @ObservationIgnored
+    public var focusTracker: StageFocusTimeTracker?
+    @ObservationIgnored
+    public var ambientSoundscape: (any AmbientSoundscapeSynthesizing)?
+    @ObservationIgnored
+    public var onFocusIntelligenceChanged: (() -> Void)?
+    @ObservationIgnored
+    public var onPreviewDailyWrapUp: (() -> Void)?
+    @ObservationIgnored
+    public var onPreviewStagePrinciples: ((UUID) -> Void)?
+    @ObservationIgnored
+    public var onPerformFocusSafeRecovery: (() -> Void)?
+    public var isAmbientSoundscapePlaying: Bool = false
+
     // MARK: - UI Observable Mirrors / Drafts
     public var launchAtLoginEnabled: Bool = false
     public var apiKeyInput: String = ""

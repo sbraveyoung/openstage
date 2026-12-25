@@ -1354,6 +1354,69 @@ public struct DailyComplianceRecord: Codable, Sendable, Equatable {
     }
 }
 
+public struct DeepWorkSessionLogRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var cycleKey: String
+    public var startedAt: Date
+    public var endedAt: Date
+    public var durationMinutes: Int
+    public var completedNaturally: Bool
+    public var focusLabel: String
+
+    public init(
+        id: UUID = UUID(),
+        cycleKey: String,
+        startedAt: Date,
+        endedAt: Date,
+        durationMinutes: Int,
+        completedNaturally: Bool,
+        focusLabel: String = ""
+    ) {
+        self.id = id
+        self.cycleKey = cycleKey
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.durationMinutes = max(0, durationMinutes)
+        self.completedNaturally = completedNaturally
+        self.focusLabel = focusLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.cycleKey = try c.decode(String.self, forKey: .cycleKey)
+        self.startedAt = try c.decode(Date.self, forKey: .startedAt)
+        self.endedAt = try c.decode(Date.self, forKey: .endedAt)
+        self.durationMinutes = max(0, try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0)
+        self.completedNaturally = try c.decodeIfPresent(Bool.self, forKey: .completedNaturally) ?? false
+        self.focusLabel = (try c.decodeIfPresent(String.self, forKey: .focusLabel) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public struct EyeCareBreakLogRecord: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var cycleKey: String
+    public var completedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        cycleKey: String,
+        completedAt: Date = Date()
+    ) {
+        self.id = id
+        self.cycleKey = cycleKey
+        self.completedAt = completedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.cycleKey = try c.decode(String.self, forKey: .cycleKey)
+        self.completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt) ?? Date()
+    }
+}
+
 public struct DailyRhythmJournalRecord: SchemaVersioned, Equatable {
     public static let currentSchemaVersion: Int = 1
 
@@ -1364,6 +1427,8 @@ public struct DailyRhythmJournalRecord: SchemaVersioned, Equatable {
     public var morningCheckIns: [MorningCheckInRecord]
     public var complianceHistory: [DailyComplianceRecord]
     public var exerciseSnackLogs: [ExerciseSnackLogRecord]
+    public var deepWorkSessionLogs: [DeepWorkSessionLogRecord]
+    public var eyeCareBreakLogs: [EyeCareBreakLogRecord]
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -1372,7 +1437,9 @@ public struct DailyRhythmJournalRecord: SchemaVersioned, Equatable {
         emergencyPasses: [EmergencyPassRecord] = [],
         morningCheckIns: [MorningCheckInRecord] = [],
         complianceHistory: [DailyComplianceRecord] = [],
-        exerciseSnackLogs: [ExerciseSnackLogRecord] = []
+        exerciseSnackLogs: [ExerciseSnackLogRecord] = [],
+        deepWorkSessionLogs: [DeepWorkSessionLogRecord] = [],
+        eyeCareBreakLogs: [EyeCareBreakLogRecord] = []
     ) {
         self.schemaVersion = schemaVersion
         self.shutdownNotes = shutdownNotes
@@ -1381,6 +1448,8 @@ public struct DailyRhythmJournalRecord: SchemaVersioned, Equatable {
         self.morningCheckIns = morningCheckIns
         self.complianceHistory = complianceHistory
         self.exerciseSnackLogs = exerciseSnackLogs
+        self.deepWorkSessionLogs = deepWorkSessionLogs
+        self.eyeCareBreakLogs = eyeCareBreakLogs
     }
 
     public init(from decoder: Decoder) throws {
@@ -1392,6 +1461,8 @@ public struct DailyRhythmJournalRecord: SchemaVersioned, Equatable {
         self.morningCheckIns = try c.decodeIfPresent([MorningCheckInRecord].self, forKey: .morningCheckIns) ?? []
         self.complianceHistory = try c.decodeIfPresent([DailyComplianceRecord].self, forKey: .complianceHistory) ?? []
         self.exerciseSnackLogs = try c.decodeIfPresent([ExerciseSnackLogRecord].self, forKey: .exerciseSnackLogs) ?? []
+        self.deepWorkSessionLogs = try c.decodeIfPresent([DeepWorkSessionLogRecord].self, forKey: .deepWorkSessionLogs) ?? []
+        self.eyeCareBreakLogs = try c.decodeIfPresent([EyeCareBreakLogRecord].self, forKey: .eyeCareBreakLogs) ?? []
     }
 
     public static let empty = DailyRhythmJournalRecord()

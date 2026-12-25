@@ -155,6 +155,8 @@ public final class DailyRhythmManager {
     @ObservationIgnored
     public let audioGuide: any SleepAudioGuiding
     @ObservationIgnored
+    public let ambientSoundscape: (any AmbientSoundscapeSynthesizing)?
+    @ObservationIgnored
     public let lockController: any SystemLockAndWakeControlling
     @ObservationIgnored
     public let phoneStatusServer: any PhoneStatusServing
@@ -205,6 +207,8 @@ public final class DailyRhythmManager {
     public var onStageSwitchBlocked: (@MainActor (StageID, RhythmBlockRecord?) -> Void)?
     @ObservationIgnored
     public var onForceReCoverCurtain: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onDeepWorkStateChanged: (@MainActor (Bool) -> Void)?
 
     public var isDryRunActive: Bool {
         configuration.dryRunModeEnabled
@@ -306,6 +310,7 @@ public final class DailyRhythmManager {
         shortcutRunner: any SystemShortcutRunning = NoOpSystemShortcutRunner(),
         remoteController: any RemoteEntrypointControlling = NoOpRemoteEntrypointController(),
         audioGuide: any SleepAudioGuiding = NoOpSleepAudioGuide(),
+        ambientSoundscape: (any AmbientSoundscapeSynthesizing)? = nil,
         lockController: any SystemLockAndWakeControlling = NoOpSystemLockAndWakeController(),
         phoneStatusServer: any PhoneStatusServing = NoOpPhoneStatusServer(),
         sleepSettleDelayOverrideSeconds: TimeInterval? = nil,
@@ -318,7 +323,12 @@ public final class DailyRhythmManager {
         self.ddcController = ddcController
         self.shortcutRunner = shortcutRunner
         self.remoteController = remoteController
-        self.audioGuide = audioGuide
+        self.ambientSoundscape = ambientSoundscape
+        if let ambientSoundscape {
+            self.audioGuide = SleepAudioMutexGuide(wrapped: audioGuide, soundscape: ambientSoundscape)
+        } else {
+            self.audioGuide = audioGuide
+        }
         self.lockController = lockController
         self.phoneStatusServer = phoneStatusServer
         self.sleepSettleDelayOverrideSeconds = sleepSettleDelayOverrideSeconds
@@ -338,6 +348,14 @@ public final class DailyRhythmManager {
             .nilIfEmpty
         self.currentPhase = runtimeResult.value.phase
         self.currentExerciseSnack = configResult.value.exerciseSnacks.first(where: \.enabled)
+        if let mutexGuide = self.audioGuide as? SleepAudioMutexGuide {
+            mutexGuide.setOnDidFadeOutSoundscape { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.revision &+= 1
+                    self?.onPresentationStateChanged?()
+                }
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -404,6 +422,7 @@ public final class DailyRhythmManager {
         phoneStatusState = .stopped
         remoteController.stopRelaunchObserver()
         audioGuide.stopAll()
+        ambientSoundscape?.stopImmediately()
         flushRuntimeState()
     }
 
@@ -428,6 +447,7 @@ public final class DailyRhythmManager {
         phoneStatusState = .stopped
         remoteController.stopRelaunchObserver()
         audioGuide.stopAll()
+        ambientSoundscape?.stopImmediately()
         flushRuntimeState()
     }
 
@@ -588,6 +608,9 @@ public final class DailyRhythmManager {
                         warmTintOpacity = 0.0
                     }
                     if previousPhase != .active || cycleChanged || !hasEnforcedCurrentActiveCycle {
+                        if block.category == .sleep, ambientSoundscape?.isPlaying == true {
+                            ambientSoundscape?.fadeOutAndStop(fadeOutSeconds: 1.5)
+                        }
                         if block.category == .sleep, configuration.circadianDisplay.ddcDimmingEnabled {
                             await captureAndDimExternalDisplays()
                         }
@@ -1174,7 +1197,21 @@ public final class DailyRhythmManager {
     }
 
     public func triggerEyeCareBreakPreview() {
-        startEyeCareBreakWindow()
+        startEyeCareBreakWindow(isPreview: true)
+    }
+
+    public func recordEyeCareBreakCompleted(at date: Date? = nil) throws {
+        let now = date ?? nowProvider()
+        let cycleKey = DailyRhythmScheduler.cycleKey(for: now, calendar: calendar)
+        journal.eyeCareBreakLogs.append(
+            EyeCareBreakLogRecord(cycleKey: cycleKey, completedAt: now)
+        )
+        if journal.eyeCareBreakLogs.count > 400 {
+            journal.eyeCareBreakLogs.removeFirst(journal.eyeCareBreakLogs.count - 400)
+        }
+        try store.saveJournal(journal)
+        revision &+= 1
+        onPresentationStateChanged?()
     }
 
     public func dismissEyeCareBorder() {
@@ -1215,6 +1252,7 @@ public final class DailyRhythmManager {
             _ = try? await stageManager.switchToStageBypassingGuard(safeStage.id, reason: .continuity)
         }
         scheduleDeepWorkTimerIfNeeded()
+        onDeepWorkStateChanged?(true)
         revision &+= 1
         onPresentationStateChanged?()
     }
@@ -1222,13 +1260,40 @@ public final class DailyRhythmManager {
     public func stopDeepWorkShield(completedNaturally: Bool = false) async {
         deepWorkTimerTask?.cancel()
         deepWorkTimerTask = nil
-        let hadSession = (runtimeState.activeDeepWorkSession != nil)
+        let previousSession = runtimeState.activeDeepWorkSession
+        let hadSession = (previousSession != nil)
         runtimeState.activeDeepWorkSession = nil
+        if let session = previousSession {
+            let now = nowProvider()
+            let endedAt = completedNaturally ? session.endsAt : now
+            let rawMinutes = Int((endedAt.timeIntervalSince(session.startedAt) / 60.0).rounded())
+            let loggedMinutes = completedNaturally ? max(1, rawMinutes) : max(0, rawMinutes)
+            if completedNaturally || loggedMinutes >= 1 {
+                let cycleKey = DailyRhythmScheduler.cycleKey(for: endedAt, calendar: calendar)
+                journal.deepWorkSessionLogs.append(
+                    DeepWorkSessionLogRecord(
+                        cycleKey: cycleKey,
+                        startedAt: session.startedAt,
+                        endedAt: endedAt,
+                        durationMinutes: loggedMinutes,
+                        completedNaturally: completedNaturally,
+                        focusLabel: session.focusLabel
+                    )
+                )
+                if journal.deepWorkSessionLogs.count > 200 {
+                    journal.deepWorkSessionLogs.removeFirst(journal.deepWorkSessionLogs.count - 200)
+                }
+                try? store.saveJournal(journal)
+            }
+        }
         if hadSession && completedNaturally && configuration.deepWorkDefaults.offerBreakOnComplete {
             shuffleExerciseSnack()
             deepWorkCompletionPromptActive = true
         }
         try? store.saveRuntimeState(runtimeState)
+        if hadSession {
+            onDeepWorkStateChanged?(false)
+        }
         revision &+= 1
         onPresentationStateChanged?()
     }
@@ -1461,6 +1526,7 @@ public final class DailyRhythmManager {
         await phoneStatusServer.stop()
         phoneStatusState = .stopped
         audioGuide.stopAll()
+        ambientSoundscape?.stopImmediately()
         remoteController.stopRelaunchObserver()
         updateBlockedBundleIDs([])
         stageManager?.restoreCurfewStashedWindows()
@@ -2235,13 +2301,13 @@ public final class DailyRhythmManager {
                 try? await Task.sleep(for: .seconds(intervalSeconds))
                 guard let self, !Task.isCancelled, self.configuration.eyeCare202020.enabled else { return }
                 if !self.shouldShowFullScreenOverlay && !self.isEyeCareBorderActive {
-                    self.startEyeCareBreakWindow()
+                    self.startEyeCareBreakWindow(isPreview: false)
                 }
             }
         }
     }
 
-    private func startEyeCareBreakWindow() {
+    private func startEyeCareBreakWindow(isPreview: Bool = false) {
         eyeCareCountdownTask?.cancel()
         let seconds = max(10, configuration.eyeCare202020.breakSeconds)
         isEyeCareBorderActive = true
@@ -2257,7 +2323,11 @@ public final class DailyRhythmManager {
                 self.revision &+= 1
                 self.onPresentationStateChanged?()
             }
-            self?.dismissEyeCareBorder()
+            guard let self, !Task.isCancelled else { return }
+            if !isPreview {
+                try? self.recordEyeCareBreakCompleted()
+            }
+            self.dismissEyeCareBorder()
         }
     }
 
