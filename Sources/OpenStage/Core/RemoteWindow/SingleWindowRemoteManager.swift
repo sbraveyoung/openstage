@@ -75,6 +75,8 @@ public final class SingleWindowRemoteManager {
         guard !isSystemPaused else { return .forbidden(reason: "system_paused") }
         guard currentIsInteractive() else { return .forbidden(reason: "not_interactive") }
         guard authorizedTargetContext() != nil else { return .forbidden(reason: "no_active_window") }
+        guard !validatedPNG.isEmpty else { return .invalidImage }
+        guard validatedPNG.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes else { return .payloadTooLarge }
         Task { @MainActor [weak self] in
             _ = await self?.enqueueClipboardImagePaste(validatedPNG: validatedPNG, waitForCompletion: false)
         }
@@ -90,6 +92,8 @@ public final class SingleWindowRemoteManager {
         guard !isSystemPaused else { return .forbidden(reason: "system_paused") }
         guard currentIsInteractive() else { return .forbidden(reason: "not_interactive") }
         guard let target = authorizedTargetContext() else { return .forbidden(reason: "no_active_window") }
+        guard !validatedPNG.isEmpty else { return .invalidImage }
+        guard validatedPNG.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes else { return .payloadTooLarge }
 
         touchHeartbeat()
         let expectedEpoch = clientEventEpoch.withLock { $0 }
@@ -1149,10 +1153,11 @@ public final class SingleWindowRemoteManager {
             Task { @MainActor in
                 _ = await customHook(target.windowID, frame)
             }
-        }
-        let injector = inputInjector
-        inputDispatchQueue.async {
-            _ = injector.setTargetWindowFrame(frame, target: target)
+        } else {
+            let injector = inputInjector
+            inputDispatchQueue.async {
+                _ = injector.setTargetWindowFrame(frame, target: target)
+            }
         }
     }
 

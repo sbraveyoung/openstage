@@ -435,10 +435,12 @@ public enum PhoneStatusHTTPCodec: Sendable {
           color: var(--muted);
         }
         .link-pill {
-          display: inline-flex;
+          display: none;
           align-items: center;
           justify-content: center;
           min-height: 44px;
+          min-width: 44px;
+          max-width: 100%;
           margin-top: 18px;
           padding: 10px 18px;
           border-radius: 999px;
@@ -552,6 +554,7 @@ public enum PhoneStatusHTTPCodec: Sendable {
             document.getElementById('countdown').textContent = latestEndsAtMs ? fmtCountdown(latestEndsAtMs - Date.now()) : '--:--';
           } catch (_) {
             document.getElementById('subMeta').textContent = copy.subError;
+            document.getElementById('remoteLink').style.display = 'none';
           }
         }
         setInterval(() => {

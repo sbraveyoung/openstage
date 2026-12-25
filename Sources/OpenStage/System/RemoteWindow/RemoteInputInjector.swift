@@ -75,6 +75,7 @@ public struct RemoteTargetWindowContext: Sendable, Equatable {
 /// (stripping EXIF metadata and rejecting non-image payloads or decompression bombs).
 public enum RemoteClipboardImageValidator: Sendable {
     public static let maxInputBytes: Int = 1_500_000
+    public static let maxNormalizedPNGBytes: Int = 16_777_216
     public static let maxPixelDimension: Int = 4096
     private static let allowedUTTypes: Set<String> = [
         "public.png",
@@ -94,25 +95,22 @@ public enum RemoteClipboardImageValidator: Sendable {
               allowedUTTypes.contains(utType) else {
             return nil
         }
-        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
-            if let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-               pw < 1 || pw > maxPixelDimension {
-                return nil
-            }
-            if let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-               ph < 1 || ph > maxPixelDimension {
-                return nil
-            }
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options as CFDictionary) as? [CFString: Any],
+              let pixelW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let pixelH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              (1...maxPixelDimension).contains(pixelW),
+              (1...maxPixelDimension).contains(pixelH) else {
+            return nil
         }
         guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary),
-              cgImage.width >= 1,
-              cgImage.height >= 1,
-              cgImage.width <= maxPixelDimension,
-              cgImage.height <= maxPixelDimension else {
+              (1...maxPixelDimension).contains(cgImage.width),
+              (1...maxPixelDimension).contains(cgImage.height) else {
             return nil
         }
         let rep = NSBitmapImageRep(cgImage: cgImage)
-        guard let png = rep.representation(using: .png, properties: [:]), !png.isEmpty else {
+        guard let png = rep.representation(using: .png, properties: [:]),
+              !png.isEmpty,
+              png.count <= maxNormalizedPNGBytes else {
             return nil
         }
         return png
@@ -393,7 +391,7 @@ public final class NoOpRemoteInputInjector: RemoteInputInjecting, @unchecked Sen
     @discardableResult
     public func injectClipboardImage(_ pngData: Data, target: RemoteTargetWindowContext) async -> Bool {
         guard !pngData.isEmpty,
-              pngData.count <= RemoteClipboardImageValidator.maxInputBytes,
+              pngData.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes,
               target.pid > 0 else {
             return false
         }
@@ -584,7 +582,7 @@ public final class LiveRemoteInputInjector: RemoteInputInjecting, @unchecked Sen
         guard accessibilityTrustedProvider(),
               target.pid > 0,
               !pngData.isEmpty,
-              pngData.count <= RemoteClipboardImageValidator.maxInputBytes,
+              pngData.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes,
               !Task.isCancelled else {
             return false
         }

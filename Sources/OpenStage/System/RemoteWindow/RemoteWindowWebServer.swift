@@ -723,8 +723,10 @@ public enum RemoteWindowHTTPCodec: Sendable {
         .btn.active-toggle { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
         .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); width: 100%; }
         .error { color: var(--danger); font-size: 13px; min-height: 20px; margin-top: 8px; }
-        .topbar { display: flex; align-items: center; gap: 8px; padding: 8px 0 12px; flex-shrink: 0; }
-        .topbar-title { flex: 1; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0 12px; width: 100%; flex-shrink: 0; }
+        #pickerScreen .topbar { max-width: 640px; margin: 0 auto; }
+        .topbar-title { flex: 1 1 140px; min-width: 120px; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .topbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
         .list { display: flex; flex-direction: column; gap: 10px; max-width: 640px; width: 100%; margin: 0 auto; overflow-y: auto; }
         .win-item { display: flex; align-items: center; justify-content: space-between; text-align: left; width: 100%;
           min-height: 60px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border);
@@ -735,7 +737,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
         .pill { font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
         .pill.ok { color: var(--ok); }
         .pill.warn { color: var(--warn); }
-        .link-pill { min-height: 44px; display: inline-flex; align-items: center; text-decoration: none; color: var(--text); background: var(--surface); padding: 0 12px; }
+        .link-pill { min-height: 44px; min-width: 44px; max-width: 100%; display: inline-flex; align-items: center; justify-content: center; text-decoration: none; color: var(--text); background: var(--surface); padding: 0 12px; overflow: hidden; text-overflow: ellipsis; }
         #viewerScreen { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); overflow: hidden; }
         #viewerBar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
         #windowSwitchBtn { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -791,9 +793,11 @@ public enum RemoteWindowHTTPCodec: Sendable {
       <section id="pickerScreen" class="screen">
         <div class="topbar">
           <div id="pickerTitle" class="topbar-title"></div>
-          <a id="rhythmPill" class="pill link-pill" href="../rhythm/">—</a>
-          <button id="refreshBtn" class="btn" type="button"></button>
-          <button id="logoutBtn" class="btn" type="button"></button>
+          <div class="topbar-actions">
+            <a id="rhythmPill" class="pill link-pill" href="../rhythm/">—</a>
+            <button id="refreshBtn" class="btn" type="button"></button>
+            <button id="logoutBtn" class="btn" type="button"></button>
+          </div>
         </div>
         <div id="windowList" class="list"></div>
         <p id="emptyMsg" class="muted" style="text-align:center;margin-top:24px;display:none;"></p>
@@ -840,8 +844,10 @@ public enum RemoteWindowHTTPCodec: Sendable {
         <div id="switcherCard">
           <div class="topbar" style="padding:0;">
             <div id="switcherTitle" class="topbar-title"></div>
-            <a id="switcherRhythmPill" class="pill link-pill" href="../rhythm/">—</a>
-            <button id="switcherCloseBtn" class="btn" type="button"></button>
+            <div class="topbar-actions">
+              <a id="switcherRhythmPill" class="pill link-pill" href="../rhythm/">—</a>
+              <button id="switcherCloseBtn" class="btn" type="button"></button>
+            </div>
           </div>
           <div id="switcherList"></div>
         </div>
@@ -1169,6 +1175,11 @@ public enum RemoteWindowHTTPCodec: Sendable {
             }
           }
 
+          function cancelReconnect() {
+            clearReconnectTimer();
+            reconnectAttempts = 0;
+          }
+
           function enterLocked(data) {
             closeWS();
             el('switcherSheet').classList.remove('open');
@@ -1196,8 +1207,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           function closeWS() {
             intentionalWSClose = true;
-            clearReconnectTimer();
-            reconnectAttempts = 0;
+            cancelReconnect();
             phoneFitEnabled = false;
             updatePhoneFitBtn();
             cancelActiveGesture();
@@ -1270,7 +1280,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
             try {
               const res = await fetch('./api/windows', { cache: 'no-store' });
               if (res.status === 403) { enterLocked(await res.json()); return; }
-              if (res.status === 401) { show('pairScreen'); return; }
+              if (res.status === 401) { closeWS(); show('pairScreen'); return; }
               const data = await res.json();
               isInteractive = !!data.interactive;
               const items = Array.isArray(data.windows) ? data.windows : [];
@@ -1287,7 +1297,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
             try {
               const res = await fetch('./api/windows', { cache: 'no-store' });
               if (res.status === 403) { enterLocked(await res.json()); return; }
-              if (res.status === 401) { show('pairScreen'); return; }
+              if (res.status === 401) { el('switcherSheet').classList.remove('open'); closeWS(); show('pairScreen'); return; }
               const data = await res.json();
               const items = Array.isArray(data.windows) ? data.windows : [];
               renderWindowItems(el('switcherList'), items, (w) => {
@@ -1378,7 +1388,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           function scheduleReconnect() {
             clearReconnectTimer();
-            if (intentionalWSClose || activeWindowID === null || !el('viewerScreen').classList.contains('active')) {
+            if (intentionalWSClose || activeWindowID === null || !document.getElementById('viewerScreen').classList.contains('active')) {
               return;
             }
             if (reconnectAttempts >= maxReconnectAttempts) {
@@ -1393,7 +1403,10 @@ public enum RemoteWindowHTTPCodec: Sendable {
             reconnectAttempts += 1;
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              if (!intentionalWSClose && document.visibilityState === 'visible' && activeWindowID !== null) {
+              if (!intentionalWSClose
+                  && document.visibilityState === 'visible'
+                  && activeWindowID !== null
+                  && document.getElementById('viewerScreen').classList.contains('active')) {
                 connectViewerWS();
               }
             }, delayMs);
@@ -1502,6 +1515,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
               }
             };
             sock.onclose = (ev) => {
+              if (ws !== null && ws !== sock) return;
               if (ws === sock) ws = null;
               if (heartbeatTimer !== null) {
                 clearInterval(heartbeatTimer);
@@ -1511,9 +1525,14 @@ public enum RemoteWindowHTTPCodec: Sendable {
               closeDecoder();
               phoneFitEnabled = false;
               updatePhoneFitBtn();
-              if (ev.code === 4403) { clearReconnectTimer(); reconnectAttempts = 0; loadState(); return; }
-              if (ev.code === 4401) { clearReconnectTimer(); reconnectAttempts = 0; show('pairScreen'); return; }
-              if (ev.code === 4409) { clearReconnectTimer(); reconnectAttempts = 0; showBanner(T.replaced); return; }
+              if (ev.code === 4401 || ev.code === 4403 || ev.code === 4409) {
+                intentionalWSClose = true;
+                cancelReconnect();
+                if (ev.code === 4403) { loadState(); return; }
+                if (ev.code === 4401) { show('pairScreen'); return; }
+                showBanner(T.replaced);
+                return;
+              }
               if (intentionalWSClose) return;
               scheduleReconnect();
             };
@@ -1528,6 +1547,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
             phoneFitEnabled = false;
             cursorNX = 0.5;
             cursorNY = 0.5;
+            lastTrackpadTapAt = 0;
             el('windowSwitchBtn').textContent = w.appName || 'Window';
             resetZoom();
             applyControlsVisibility();
@@ -1554,6 +1574,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           function cancelActiveGesture() {
             clearLongPress();
+            lastTrackpadTapAt = 0;
             if (gState && gState.dragging) {
               const rx = pointerMode === 'trackpad' ? cursorNX : gState.lastNX;
               const ry = pointerMode === 'trackpad' ? cursorNY : gState.lastNY;
@@ -1616,6 +1637,8 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 lastNX: pt ? pt.nx : cursorNX,
                 lastNY: pt ? pt.ny : cursorNY,
                 dragging: false,
+                trackpadMoved: false,
+                trackpadMovePending: false,
                 longPressed: false,
                 doubleTapHold: (pointerMode === 'trackpad' && (nowMs - lastTrackpadTapAt <= 320))
               };
@@ -1692,10 +1715,14 @@ public enum RemoteWindowHTTPCodec: Sendable {
                     sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: 1 });
                   }
                   advanceTrackpad(dxStep, dyStep);
+                  gState.trackpadMoved = true;
                   const nowMs = Date.now();
                   if (nowMs - lastMoveSentAt >= 16) {
                     lastMoveSentAt = nowMs;
+                    gState.trackpadMovePending = false;
                     sendJSON({ type: 'pointerMove', nx: cursorNX, ny: cursorNY });
+                  } else {
+                    gState.trackpadMovePending = true;
                   }
                 }
               } else {
@@ -1744,6 +1771,11 @@ public enum RemoteWindowHTTPCodec: Sendable {
             if (gState.mode === 'one' && ev.touches.length === 0 && isInteractive && !gState.longPressed) {
               if (pointerMode === 'trackpad') {
                 if (gState.dragging) {
+                  if (gState.trackpadMovePending) {
+                    lastMoveSentAt = nowMs;
+                    gState.trackpadMovePending = false;
+                    sendJSON({ type: 'pointerMove', nx: cursorNX, ny: cursorNY });
+                  }
                   sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: 1 });
                 } else if (gState.movedMax < 10 && (nowMs - gState.startAt) < 280) {
                   const isDouble = (nowMs - lastTrackpadTapAt <= 320);
@@ -1751,6 +1783,12 @@ public enum RemoteWindowHTTPCodec: Sendable {
                   lastTrackpadTapAt = isDouble ? 0 : nowMs;
                   sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: clicks });
                   sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: clicks });
+                } else if (gState.trackpadMoved && !gState.dragging) {
+                  if (gState.trackpadMovePending) {
+                    lastMoveSentAt = nowMs;
+                    gState.trackpadMovePending = false;
+                    sendJSON({ type: 'pointerMove', nx: cursorNX, ny: cursorNY });
+                  }
                 }
               } else if (pointerMode === 'touch') {
                 if (gState.dragging) {
@@ -1892,7 +1930,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
               });
               const data = await res.json().catch(() => ({}));
               if (res.status === 403 && data.locked) { enterLocked(data); return; }
-              if (res.status === 401) { show('pairScreen'); return; }
+              if (res.status === 401) { closeWS(); show('pairScreen'); return; }
               if (!res.ok) { showBanner(T.imageFailed); return; }
               showBanner(T.imageSent);
               setTimeout(() => {
@@ -1905,9 +1943,13 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           el('phoneFitBtn').addEventListener('click', () => {
             if (!isInteractive) return;
-            phoneFitEnabled = !phoneFitEnabled;
-            updatePhoneFitBtn();
-            sendJSON({ type: 'togglePhoneFit', enabled: phoneFitEnabled });
+            const nextEnabled = !phoneFitEnabled;
+            if (sendJSON({ type: 'togglePhoneFit', enabled: nextEnabled })) {
+              phoneFitEnabled = nextEnabled;
+              updatePhoneFitBtn();
+            } else {
+              showBanner(T.disconnected);
+            }
           });
 
           document.querySelectorAll('.key-btn').forEach((btn) => {
