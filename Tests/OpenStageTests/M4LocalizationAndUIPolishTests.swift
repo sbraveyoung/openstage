@@ -237,26 +237,299 @@ struct M4LocalizationAndUIPolishTests {
         static func extractSwiftStringLiterals(from utf8Bytes: UnsafeBufferPointer<UInt8>, into out: inout Set<String>) {
             let count = utf8Bytes.count
             let maxKeyBytes = 200
+            let maxEscapedSingleLineBytes = maxKeyBytes * 4
+            let maxMultilineDecodeBytes = 4096
 
-            func parseSingleLineString(from index: Int) -> Int {
+            func hasMatchingHashes(at index: Int, hashes: Int) -> Bool {
+                guard hashes > 0 else { return true }
+                guard index + hashes <= count else { return false }
+                for offset in 0..<hashes where utf8Bytes[index + offset] != 0x23 {
+                    return false
+                }
+                return true
+            }
+
+            func multilineContentStart(quoteIndex: Int) -> Int? {
+                guard quoteIndex + 2 < count,
+                      utf8Bytes[quoteIndex] == 0x22,
+                      utf8Bytes[quoteIndex + 1] == 0x22,
+                      utf8Bytes[quoteIndex + 2] == 0x22 else {
+                    return nil
+                }
+                var k = quoteIndex + 3
+                while k < count, (utf8Bytes[k] == 0x20 || utf8Bytes[k] == 0x09) {
+                    k += 1
+                }
+                if k < count {
+                    if utf8Bytes[k] == 0x0D {
+                        return (k + 1 < count && utf8Bytes[k + 1] == 0x0A) ? (k + 2) : (k + 1)
+                    } else if utf8Bytes[k] == 0x0A {
+                        return k + 1
+                    }
+                }
+                return nil
+            }
+
+            func unescapeBytes(
+                _ slice: UnsafeBufferPointer<UInt8>,
+                hashes: Int,
+                isMultiline: Bool
+            ) -> [UInt8] {
+                var decoded: [UInt8] = []
+                decoded.reserveCapacity(slice.count)
+                let n = slice.count
+                var i = 0
+                while i < n {
+                    let b = slice[i]
+                    if b == 0x5C { // \
+                        var matched = (i + 1 + hashes < n)
+                        if matched && hashes > 0 {
+                            for offset in 0..<hashes where slice[i + 1 + offset] != 0x23 {
+                                matched = false
+                                break
+                            }
+                        }
+                        if matched {
+                            let escIdx = i + 1 + hashes
+                            let esc = slice[escIdx]
+                            switch esc {
+                            case 0x30: // \0
+                                decoded.append(0x00)
+                                i = escIdx + 1
+                                continue
+                            case 0x5C: // \\
+                                decoded.append(0x5C)
+                                i = escIdx + 1
+                                continue
+                            case 0x74: // \t
+                                decoded.append(0x09)
+                                i = escIdx + 1
+                                continue
+                            case 0x6E: // \n
+                                decoded.append(0x0A)
+                                i = escIdx + 1
+                                continue
+                            case 0x72: // \r
+                                decoded.append(0x0D)
+                                i = escIdx + 1
+                                continue
+                            case 0x22: // \"
+                                decoded.append(0x22)
+                                i = escIdx + 1
+                                continue
+                            case 0x27: // \'
+                                decoded.append(0x27)
+                                i = escIdx + 1
+                                continue
+                            case 0x75: // \u{...}
+                                if escIdx + 2 < n, slice[escIdx + 1] == 0x7B {
+                                    var j = escIdx + 2
+                                    var scalarVal: UInt32 = 0
+                                    var digits = 0
+                                    while j < n, slice[j] != 0x7D, digits < 8 {
+                                        let c = slice[j]
+                                        let hex: UInt32
+                                        if c >= 0x30 && c <= 0x39 {
+                                            hex = UInt32(c - 0x30)
+                                        } else if c >= 0x41 && c <= 0x46 {
+                                            hex = UInt32(c - 0x41 + 10)
+                                        } else if c >= 0x61 && c <= 0x66 {
+                                            hex = UInt32(c - 0x61 + 10)
+                                        } else {
+                                            break
+                                        }
+                                        scalarVal = (scalarVal << 4) | hex
+                                        digits += 1
+                                        j += 1
+                                    }
+                                    if digits > 0, j < n, slice[j] == 0x7D, let scalar = Unicode.Scalar(scalarVal) {
+                                        decoded.append(contentsOf: String(scalar).utf8)
+                                        i = j + 1
+                                        continue
+                                    }
+                                }
+                            case 0x20, 0x09, 0x0A, 0x0D:
+                                if isMultiline {
+                                    var k = escIdx
+                                    while k < n, (slice[k] == 0x20 || slice[k] == 0x09) {
+                                        k += 1
+                                    }
+                                    if k < n, slice[k] == 0x0D {
+                                        i = (k + 1 < n && slice[k + 1] == 0x0A) ? (k + 2) : (k + 1)
+                                        continue
+                                    } else if k < n, slice[k] == 0x0A {
+                                        i = k + 1
+                                        continue
+                                    }
+                                }
+                            default:
+                                break
+                            }
+                        }
+                    }
+                    decoded.append(b)
+                    i += 1
+                }
+                return decoded
+            }
+
+            func emitMultilineLiteral(
+                contentStart: Int,
+                contentEnd: Int,
+                hashes: Int,
+                hasEscape: Bool
+            ) {
+                guard contentEnd > contentStart, (contentEnd - contentStart) <= maxMultilineDecodeBytes else {
+                    return
+                }
+                // Identify closing-delimiter indentation on the final line before closing """
+                var closingLineStart = contentEnd
+                while closingLineStart > contentStart,
+                      utf8Bytes[closingLineStart - 1] != 0x0A,
+                      utf8Bytes[closingLineStart - 1] != 0x0D {
+                    closingLineStart -= 1
+                }
+                var closingLineIsWhitespaceOnly = true
+                for idx in closingLineStart..<contentEnd {
+                    if utf8Bytes[idx] != 0x20 && utf8Bytes[idx] != 0x09 {
+                        closingLineIsWhitespaceOnly = false
+                        break
+                    }
+                }
+
+                let indentStart: Int
+                let indentCount: Int
+                let bodyEnd: Int
+                if closingLineIsWhitespaceOnly {
+                    if closingLineStart == contentStart {
+                        // Empty multi-line literal containing only closing-line whitespace
+                        return
+                    }
+                    indentStart = closingLineStart
+                    indentCount = contentEnd - closingLineStart
+                    var trimEnd = closingLineStart - 1
+                    if utf8Bytes[trimEnd] == 0x0A, trimEnd > contentStart, utf8Bytes[trimEnd - 1] == 0x0D {
+                        trimEnd -= 1
+                    }
+                    bodyEnd = trimEnd
+                } else {
+                    indentStart = contentEnd
+                    indentCount = 0
+                    bodyEnd = contentEnd
+                }
+
+                var unindented: [UInt8] = []
+                unindented.reserveCapacity(max(0, bodyEnd - contentStart))
+                var lineStart = contentStart
+                var cursor = contentStart
+                while true {
+                    let atEnd = (cursor >= bodyEnd)
+                    let isLF = (!atEnd && utf8Bytes[cursor] == 0x0A)
+                    let isCR = (!atEnd && utf8Bytes[cursor] == 0x0D)
+                    if atEnd || isLF || isCR {
+                        let lineEnd = cursor
+                        if lineEnd > lineStart {
+                            var stripStart = lineStart
+                            if indentCount > 0, (lineEnd - lineStart) >= indentCount {
+                                var matchesIndent = true
+                                for offset in 0..<indentCount where utf8Bytes[lineStart + offset] != utf8Bytes[indentStart + offset] {
+                                    matchesIndent = false
+                                    break
+                                }
+                                if matchesIndent {
+                                    stripStart = lineStart + indentCount
+                                } else {
+                                    var allHorizontalWS = true
+                                    for idx in lineStart..<lineEnd where utf8Bytes[idx] != 0x20 && utf8Bytes[idx] != 0x09 {
+                                        allHorizontalWS = false
+                                        break
+                                    }
+                                    if allHorizontalWS {
+                                        stripStart = lineEnd
+                                    }
+                                }
+                            } else if indentCount > 0 {
+                                var allHorizontalWS = true
+                                for idx in lineStart..<lineEnd where utf8Bytes[idx] != 0x20 && utf8Bytes[idx] != 0x09 {
+                                    allHorizontalWS = false
+                                    break
+                                }
+                                if allHorizontalWS {
+                                    stripStart = lineEnd
+                                }
+                            }
+                            if stripStart < lineEnd {
+                                unindented.append(contentsOf: utf8Bytes[stripStart..<lineEnd])
+                            }
+                        }
+                        if atEnd {
+                            break
+                        }
+                        unindented.append(0x0A)
+                        if isCR, cursor + 1 < bodyEnd, utf8Bytes[cursor + 1] == 0x0A {
+                            cursor += 2
+                        } else {
+                            cursor += 1
+                        }
+                        lineStart = cursor
+                    } else {
+                        cursor += 1
+                    }
+                }
+
+                let finalBytes: [UInt8]
+                if hasEscape {
+                    finalBytes = unindented.withUnsafeBufferPointer { buf in
+                        unescapeBytes(buf, hashes: hashes, isMultiline: true)
+                    }
+                } else {
+                    finalBytes = unindented
+                }
+                if !finalBytes.isEmpty, finalBytes.count <= maxKeyBytes {
+                    out.insert(String(decoding: finalBytes, as: UTF8.self))
+                }
+            }
+
+            func parseSingleLineString(from index: Int, hashes: Int) -> Int {
                 var i = index
                 let start = i
                 var hasEscape = false
+                var hasInterpolation = false
                 while i < count {
                     let b = utf8Bytes[i]
-                    if b == 0x22 { // "
-                        if !hasEscape, i > start, (i - start) <= maxKeyBytes {
-                            let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
-                            out.insert(String(decoding: slice, as: UTF8.self))
+                    if b == 0x22, hasMatchingHashes(at: i + 1, hashes: hashes) { // closing " + hashes #
+                        if !hasInterpolation, i > start {
+                            if !hasEscape {
+                                if (i - start) <= maxKeyBytes {
+                                    let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
+                                    out.insert(String(decoding: slice, as: UTF8.self))
+                                }
+                            } else if (i - start) <= maxEscapedSingleLineBytes {
+                                let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
+                                let decoded = unescapeBytes(slice, hashes: hashes, isMultiline: false)
+                                if !decoded.isEmpty, decoded.count <= maxKeyBytes {
+                                    out.insert(String(decoding: decoded, as: UTF8.self))
+                                }
+                            }
                         }
-                        return i + 1
-                    } else if b == 0x5C { // \
-                        hasEscape = true
-                        i += 1
-                        if i < count, utf8Bytes[i] == 0x28 { // (
-                            i = parseCode(from: i + 1, stopAtClosingParen: true)
-                        } else if i < count {
-                            i += 1
+                        return i + 1 + hashes
+                    } else if b == 0x5C, hasMatchingHashes(at: i + 1, hashes: hashes) { // \ + hashes #
+                        let afterHashes = i + 1 + hashes
+                        if afterHashes < count {
+                            let next = utf8Bytes[afterHashes]
+                            if next == 0x28 { // (
+                                hasInterpolation = true
+                                i = parseCode(from: afterHashes + 1, stopAtClosingParen: true)
+                                continue
+                            } else if next == 0x0A || next == 0x0D {
+                                return afterHashes + 1
+                            } else {
+                                hasEscape = true
+                                i = afterHashes + 1
+                                continue
+                            }
+                        } else {
+                            return count
                         }
                     } else if b == 0x0A || b == 0x0D {
                         return i + 1
@@ -267,21 +540,46 @@ struct M4LocalizationAndUIPolishTests {
                 return i
             }
 
-            func parseMultilineString(from index: Int) -> Int {
-                var i = index
+            func parseMultilineString(contentStart: Int, hashes: Int) -> Int {
+                var i = contentStart
+                var hasEscape = false
+                var hasInterpolation = false
                 while i < count {
-                    if i + 2 < count,
-                       utf8Bytes[i] == 0x22,
-                       utf8Bytes[i + 1] == 0x22,
-                       utf8Bytes[i + 2] == 0x22 {
-                        return i + 3
-                    }
-                    if utf8Bytes[i] == 0x5C {
-                        i += 1
-                        if i < count, utf8Bytes[i] == 0x28 {
-                            i = parseCode(from: i + 1, stopAtClosingParen: true)
-                        } else if i < count {
-                            i += 1
+                    let b = utf8Bytes[i]
+                    if b == 0x22 {
+                        var runEnd = i
+                        while runEnd < count, utf8Bytes[runEnd] == 0x22 {
+                            runEnd += 1
+                        }
+                        let quoteCount = runEnd - i
+                        if quoteCount >= 3, hasMatchingHashes(at: runEnd, hashes: hashes) {
+                            let contentEnd = runEnd - 3
+                            if !hasInterpolation {
+                                emitMultilineLiteral(
+                                    contentStart: contentStart,
+                                    contentEnd: contentEnd,
+                                    hashes: hashes,
+                                    hasEscape: hasEscape
+                                )
+                            }
+                            return runEnd + hashes
+                        }
+                        i = runEnd
+                        continue
+                    } else if b == 0x5C, hasMatchingHashes(at: i + 1, hashes: hashes) {
+                        let afterHashes = i + 1 + hashes
+                        if afterHashes < count {
+                            if utf8Bytes[afterHashes] == 0x28 { // (
+                                hasInterpolation = true
+                                i = parseCode(from: afterHashes + 1, stopAtClosingParen: true)
+                                continue
+                            } else {
+                                hasEscape = true
+                                i = afterHashes + 1
+                                continue
+                            }
+                        } else {
+                            return count
                         }
                     } else {
                         i += 1
@@ -290,40 +588,11 @@ struct M4LocalizationAndUIPolishTests {
                 return i
             }
 
-            func hasMatchingHashes(at index: Int, hashes: Int) -> Bool {
-                guard index + hashes <= count else { return false }
-                for offset in 0..<hashes where utf8Bytes[index + offset] != 0x23 {
-                    return false
+            func parseString(quoteIndex: Int, hashes: Int) -> Int {
+                if let contentStart = multilineContentStart(quoteIndex: quoteIndex) {
+                    return parseMultilineString(contentStart: contentStart, hashes: hashes)
                 }
-                return true
-            }
-
-            func parseRawString(quoteIndex: Int, hashes: Int) -> Int {
-                let isMultiline = (quoteIndex + 2 < count
-                    && utf8Bytes[quoteIndex + 1] == 0x22
-                    && utf8Bytes[quoteIndex + 2] == 0x22)
-                var i = quoteIndex + (isMultiline ? 3 : 1)
-                let start = i
-                while i < count {
-                    if utf8Bytes[i] == 0x22 {
-                        if isMultiline {
-                            if i + 2 < count,
-                               utf8Bytes[i + 1] == 0x22,
-                               utf8Bytes[i + 2] == 0x22,
-                               hasMatchingHashes(at: i + 3, hashes: hashes) {
-                                return i + 3 + hashes
-                            }
-                        } else if hasMatchingHashes(at: i + 1, hashes: hashes) {
-                            if i > start, (i - start) <= maxKeyBytes {
-                                let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
-                                out.insert(String(decoding: slice, as: UTF8.self))
-                            }
-                            return i + 1 + hashes
-                        }
-                    }
-                    i += 1
-                }
-                return i
+                return parseSingleLineString(from: quoteIndex + 1, hashes: hashes)
             }
 
             func parseCode(from startIndex: Int, stopAtClosingParen: Bool) -> Int {
@@ -353,6 +622,9 @@ struct M4LocalizationAndUIPolishTests {
                                     i += 1
                                 }
                             }
+                            if commentDepth > 0 {
+                                i = count
+                            }
                             continue
                         }
                     } else if b == 0x23 { // #
@@ -361,15 +633,13 @@ struct M4LocalizationAndUIPolishTests {
                             j += 1
                         }
                         if j < count, utf8Bytes[j] == 0x22 {
-                            i = parseRawString(quoteIndex: j, hashes: j - i)
+                            i = parseString(quoteIndex: j, hashes: j - i)
                             continue
                         }
+                        i = j
+                        continue
                     } else if b == 0x22 { // "
-                        if i + 2 < count, utf8Bytes[i + 1] == 0x22, utf8Bytes[i + 2] == 0x22 {
-                            i = parseMultilineString(from: i + 3)
-                        } else {
-                            i = parseSingleLineString(from: i + 1)
-                        }
+                        i = parseString(quoteIndex: i, hashes: 0)
                         continue
                     } else if stopAtClosingParen {
                         if b == 0x28 { // (
@@ -448,18 +718,66 @@ struct M4LocalizationAndUIPolishTests {
         )
 
         let sampleFixtureLiterals = LocalizationKeyUsageMatcher.extractSwiftStringLiterals(
-            from: """
+            from: ###"""
             // "commented.out.dead.key"
             /* "block.commented.dead.key" */
             let active = L10n.string("real.direct.key", "Fallback")
-            let nested = "\\(flag ? "nested.interp.key_a" : "nested.interp.key_b")"
-            """
+            let nested = "\(flag ? "nested.interp.key_a" : "nested.interp.key_b")"
+            let rawQuote = #"""#
+            let afterRawQuote = L10n.string("after.single_raw_quote.key", "Fallback")
+            let rawInterp = ##"\##(L10n.string("raw.double_hash_interp.key", "Fallback"))"##
+            let rawInterpWithInnerQuoteHash = #"\#(flag ? "#" : L10n.string("raw.inner_quote_hash.key", "Fallback"))"#
+            let rawMultiline = #"""
+                raw.multiline.key
+                """#
+            let rawMultilineInnerTriples = #"""
+                raw.with.""".inside
+                """#
+            let rawMultilineInterp = #"""
+                prefix \#(L10n.string("raw.multiline.interp.key", "Fallback"))
+                """#
+            let multilineDirect = L10n.string(
+                """
+                multiline.indented.key
+                """,
+                "Fallback"
+            )
+            let multilineContinuation = """
+                multi.\
+                line.\u{6B}ey
+                """
+            let fourClosingQuotes = """
+            hello "world"""" + L10n.string("after.four_closing_quotes.key", "Fallback") // odd " quote "comment.leaked.orphan.key"
+            let fiveClosingQuotes = """
+            hello ""world""""" + L10n.string("after.five_closing_quotes.key", "Fallback") // odd " quote "comment.five_leaked.orphan.key"
+            let escapedQuote = "escaped.\"quote\".key"
+            let escapedUnicode = "unicode.\u{6B}ey"
+            let escapedChars = "esc.\\slash.\t.\n.\r.\0.\'end"
+            let rawEscapedQuote = #"\#"raw.escaped.quote\#""#
+            """###
         )
         #expect(sampleFixtureLiterals.contains("real.direct.key"))
         #expect(sampleFixtureLiterals.contains("nested.interp.key_a"))
         #expect(sampleFixtureLiterals.contains("nested.interp.key_b"))
+        #expect(sampleFixtureLiterals.contains("\""))
+        #expect(sampleFixtureLiterals.contains("after.single_raw_quote.key"))
+        #expect(sampleFixtureLiterals.contains("raw.double_hash_interp.key"))
+        #expect(sampleFixtureLiterals.contains("raw.inner_quote_hash.key"))
+        #expect(sampleFixtureLiterals.contains("raw.multiline.key"))
+        #expect(sampleFixtureLiterals.contains("raw.with.\"\"\".inside"))
+        #expect(sampleFixtureLiterals.contains("raw.multiline.interp.key"))
+        #expect(sampleFixtureLiterals.contains("multiline.indented.key"))
+        #expect(sampleFixtureLiterals.contains("multi.line.key"))
+        #expect(sampleFixtureLiterals.contains("after.four_closing_quotes.key"))
+        #expect(sampleFixtureLiterals.contains("after.five_closing_quotes.key"))
+        #expect(sampleFixtureLiterals.contains("escaped.\"quote\".key"))
+        #expect(sampleFixtureLiterals.contains("unicode.key"))
+        #expect(sampleFixtureLiterals.contains("esc.\\slash.\t.\n.\r.\0.'end"))
+        #expect(sampleFixtureLiterals.contains("\"raw.escaped.quote\""))
         #expect(!sampleFixtureLiterals.contains("commented.out.dead.key"))
         #expect(!sampleFixtureLiterals.contains("block.commented.dead.key"))
+        #expect(!sampleFixtureLiterals.contains("comment.leaked.orphan.key"))
+        #expect(!sampleFixtureLiterals.contains("comment.five_leaked.orphan.key"))
     }
 
     // MARK: - 4. Static UI Hardcoded String & Brand Audit
