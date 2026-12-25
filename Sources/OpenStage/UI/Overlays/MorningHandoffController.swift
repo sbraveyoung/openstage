@@ -29,6 +29,25 @@ public struct StageIntentionCardPayload: Sendable, Equatable {
     }
 }
 
+public struct UltradianStretchNudgePayload: Sendable, Equatable {
+    public let continuousWorkMinutes: Int
+    public let thresholdMinutes: Int
+    public let suggestedBreakMinutes: Int
+    public let triggeredAt: Date
+
+    public init(
+        continuousWorkMinutes: Int,
+        thresholdMinutes: Int,
+        suggestedBreakMinutes: Int = 5,
+        triggeredAt: Date = Date()
+    ) {
+        self.continuousWorkMinutes = max(1, continuousWorkMinutes)
+        self.thresholdMinutes = max(1, thresholdMinutes)
+        self.suggestedBreakMinutes = max(1, suggestedBreakMinutes)
+        self.triggeredAt = triggeredAt
+    }
+}
+
 @MainActor
 @Observable
 public final class MorningHandoffViewModel {
@@ -52,6 +71,7 @@ public final class MorningHandoffViewModel {
     public var stageIntentionCard: StageIntentionCardPayload?
     public var dailyWrapUpSummary: DailyWrapUpSummary?
     public var isDailyWrapUpPreview: Bool = false
+    public var ultradianStretchNudge: UltradianStretchNudgePayload?
 
     public var sleepOnsetEase: Int = 3
     public var morningEnergy: Int = 3
@@ -85,6 +105,8 @@ public final class MorningHandoffController {
     public var onShuffleExerciseSnack: (() -> Void)?
     public var onDismissStageIntentionCard: (() -> Void)?
     public var onDismissDailyWrapUp: (() -> Void)?
+    public var onStartUltradianBreak: ((Int) -> Void)?
+    public var onDismissUltradianNudge: (() -> Void)?
 
     public var panelCanBecomeKey: Bool { panel?.canBecomeKey ?? false }
 
@@ -113,6 +135,7 @@ public final class MorningHandoffController {
         stageIntentionCard: StageIntentionCardPayload? = nil,
         dailyWrapUpSummary: DailyWrapUpSummary? = nil,
         isDailyWrapUpPreview: Bool = false,
+        ultradianStretchNudge: UltradianStretchNudgePayload? = nil,
         language: AppLanguage
     ) {
         viewModel.note = note
@@ -134,6 +157,7 @@ public final class MorningHandoffController {
         viewModel.stageIntentionCard = stageIntentionCard
         viewModel.dailyWrapUpSummary = dailyWrapUpSummary
         viewModel.isDailyWrapUpPreview = isDailyWrapUpPreview
+        viewModel.ultradianStretchNudge = ultradianStretchNudge
         viewModel.language = language
 
         let hasAnyContent = note != nil
@@ -145,6 +169,7 @@ public final class MorningHandoffController {
             || showDeepWorkBreakPrompt
             || stageIntentionCard != nil
             || dailyWrapUpSummary != nil
+            || ultradianStretchNudge != nil
 
         guard hasAnyContent else {
             dismiss()
@@ -165,6 +190,8 @@ public final class MorningHandoffController {
                     self.onClosePreview?()
                 } else if self.viewModel.dailyWrapUpSummary != nil {
                     self.onDismissDailyWrapUp?()
+                } else if self.viewModel.ultradianStretchNudge != nil {
+                    self.onDismissUltradianNudge?()
                 } else if self.viewModel.stageIntentionCard != nil {
                     self.onDismissStageIntentionCard?()
                 } else if self.viewModel.isDryRunSession
@@ -200,7 +227,9 @@ public final class MorningHandoffController {
                 },
                 onShuffleSnack: { [weak self] in self?.onShuffleExerciseSnack?() },
                 onDismissStageIntention: { [weak self] in self?.onDismissStageIntentionCard?() },
-                onDismissDailyWrapUp: { [weak self] in self?.onDismissDailyWrapUp?() }
+                onDismissDailyWrapUp: { [weak self] in self?.onDismissDailyWrapUp?() },
+                onStartUltradianBreak: { [weak self] minutes in self?.onStartUltradianBreak?(minutes) },
+                onDismissUltradianNudge: { [weak self] in self?.onDismissUltradianNudge?() }
             )
             p.setSwiftUIContent(root)
             panel = p
@@ -217,6 +246,7 @@ public final class MorningHandoffController {
                 if showDeepWorkBreakPrompt { h += 165 }
                 if stageIntentionCard != nil { h += 165 }
                 if dailyWrapUpSummary != nil { h += 260 }
+                if ultradianStretchNudge != nil { h += 160 }
                 if activeNudge != nil { h += 115 }
                 if note != nil { h += 175 }
                 if showCheckIn { h += 315 }
@@ -271,6 +301,7 @@ public final class MorningHandoffController {
 
 private struct MorningHandoffView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var viewModel: MorningHandoffViewModel
     let onDismissNote: () -> Void
     let onSubmitCheckIn: () -> Void
@@ -286,6 +317,8 @@ private struct MorningHandoffView: View {
     let onShuffleSnack: () -> Void
     let onDismissStageIntention: () -> Void
     let onDismissDailyWrapUp: () -> Void
+    let onStartUltradianBreak: (Int) -> Void
+    let onDismissUltradianNudge: () -> Void
 
     private var language: AppLanguage { viewModel.language }
 
@@ -303,6 +336,9 @@ private struct MorningHandoffView: View {
                 }
                 if viewModel.showDeepWorkBreakPrompt {
                     deepWorkBreakCard
+                }
+                if let ultradian = viewModel.ultradianStretchNudge {
+                    ultradianStretchNudgeCard(ultradian)
                 }
                 if let intention = viewModel.stageIntentionCard {
                     stageIntentionCard(intention)
@@ -524,6 +560,62 @@ private struct MorningHandoffView: View {
             }
         }
         .glassCard(cornerRadius: 8, padding: 12)
+    }
+
+    private func ultradianStretchNudgeCard(_ payload: UltradianStretchNudgePayload) -> some View {
+        let startLabel = String(
+            format: L10n.string("context_trigger.ultradian.start_break_fmt", language: language),
+            payload.suggestedBreakMinutes
+        )
+        let dismissLabel = L10n.string("context_trigger.ultradian.dismiss", language: language)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label(
+                    L10n.string("context_trigger.ultradian.nudge_title", language: language),
+                    systemImage: "figure.walk"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ObsidianTheme.primaryAccent(for: colorScheme))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                GlassStatusBadge(
+                    String(
+                        format: L10n.string("context_trigger.ultradian.elapsed_fmt", language: language),
+                        payload.continuousWorkMinutes
+                    ),
+                    tone: .info,
+                    compact: true
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Text(L10n.string("context_trigger.ultradian.nudge_body", language: language))
+                .font(.caption)
+                .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                actionPrimaryButton(startLabel) {
+                    withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
+                        onStartUltradianBreak(payload.suggestedBreakMinutes)
+                    }
+                }
+                .accessibilityLabel(startLabel)
+
+                Spacer()
+
+                actionSecondaryButton(dismissLabel) {
+                    withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
+                        onDismissUltradianNudge()
+                    }
+                }
+                .accessibilityLabel(dismissLabel)
+            }
+        }
+        .glassCard(cornerRadius: 8, padding: 12, tint: ObsidianTheme.primaryAccent(for: colorScheme))
     }
 
     private func stageIntentionCard(_ payload: StageIntentionCardPayload) -> some View {

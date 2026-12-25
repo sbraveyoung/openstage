@@ -884,6 +884,7 @@ struct Tier1Wave3F17F18Tests {
                 stageID: stage1.id
             ),
             .tileBalance(stageID: stage1.id, stageName: nil, displayKey: primary.stableKey),
+            .gatherFloatingWindows(stageID: stage1.id, stageName: nil),
             .snapWindow(
                 windowID: w1.windowID,
                 appBundleID: nil,
@@ -894,6 +895,9 @@ struct Tier1Wave3F17F18Tests {
             .focusWindow(windowID: w2.windowID, appBundleID: nil, windowTitle: nil),
             .toggleTileIgnore(windowID: w2.windowID, appBundleID: nil, windowTitle: nil, enabled: true),
             .toggleWindowFloat(windowID: w1.windowID, appBundleID: nil, windowTitle: nil, enabled: true),
+            .applyDisplayWarmPreset(preset: .eveningWarm, displayKey: primary.stableKey),
+            .startDeepWork(durationMinutes: 45, focusLabel: "E2E Focus"),
+            .stopDeepWork,
             .minimizeWindow(windowID: w4.windowID, appBundleID: nil, windowTitle: nil),
             .closeWindow(windowID: w5.windowID, appBundleID: nil, windowTitle: nil),
             .launchApp(bundleIdentifier: "com.apple.Music", targetStageID: stage1.id, targetStageName: nil),
@@ -901,22 +905,22 @@ struct Tier1Wave3F17F18Tests {
         ]
 
         #expect(Set(all15Actions.map(\.kind)) == Set(AIStagingActionKind.allCases))
-        #expect(AIStagingActionKind.allCases.count == 15)
+        #expect(AIStagingActionKind.allCases.count == 19)
 
         try harness.byoTransport.saveAPIKey("sk-openai-all15-key", for: .openAI)
         let responseBody = try Self.makeOpenAICompletionResponseJSON(
-            summary: "Execute all 15 AI staging actions",
+            summary: "Execute all 19 AI staging actions",
             actions: all15Actions
         )
         try harness.httpTransport.enqueueResponse(statusCode: 200, jsonObject: responseBody)
 
-        let reviewPlan = try await harness.aiManager.preparePlan(prompt: "Execute full 15-action organization plan")
-        #expect(reviewPlan.steps.count == 15)
+        let reviewPlan = try await harness.aiManager.preparePlan(prompt: "Execute full 19-action organization plan")
+        #expect(reviewPlan.steps.count == 19)
         #expect(reviewPlan.steps.allSatisfy { $0.validation.isValid })
-        #expect(reviewPlan.selectedValidStepCount == 15)
+        #expect(reviewPlan.selectedValidStepCount == 19)
 
         let execResult = try await harness.aiManager.confirmAndExecutePendingPlan()
-        #expect(execResult.executedSteps.count == 15)
+        #expect(execResult.executedSteps.count == 19)
         #expect(execResult.skippedStepCount == 0)
         #expect(execResult.executedSteps.allSatisfy { $0.applied })
         #expect(Set(execResult.executedSteps.map(\.kind)) == Set(AIStagingActionKind.allCases))

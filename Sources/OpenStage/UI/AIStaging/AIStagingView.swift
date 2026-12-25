@@ -75,13 +75,21 @@ public struct AIStagingView: View {
                 )
                 .frame(maxWidth: 210, alignment: .leading)
 
-            GlassStatusBadge(
-                viewModel.hasStoredAPIKey
-                    ? L10n.string("aistaging.badge.keychain_ready", fallback: "Keychain Ready")
-                    : L10n.string("aistaging.badge.no_key", fallback: "No Key"),
-                tone: viewModel.hasStoredAPIKey ? .success : .warning,
-                compact: true
-            )
+            if viewModel.isOnDeviceProviderSelected {
+                GlassStatusBadge(
+                    L10n.string("ai_v2.badge.on_device", fallback: "On-Device"),
+                    tone: viewModel.onDeviceModelAvailability.isAvailable ? .success : .warning,
+                    compact: true
+                )
+            } else {
+                GlassStatusBadge(
+                    viewModel.hasStoredAPIKey
+                        ? L10n.string("aistaging.badge.keychain_ready", fallback: "Keychain Ready")
+                        : L10n.string("aistaging.badge.no_key", fallback: "No Key"),
+                    tone: viewModel.hasStoredAPIKey ? .success : .warning,
+                    compact: true
+                )
+            }
 
             if viewModel.chatTurnCount > 0 {
                 GlassStatusBadge(
@@ -263,97 +271,119 @@ public struct AIStagingView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 170)
+                    .frame(width: 210)
+
+                    if !viewModel.isOnDeviceProviderSelected {
+                        TextField(
+                            L10n.string("aistaging.placeholder.model", fallback: "Model (e.g. gpt-4o)"),
+                            text: $viewModel.modelIdentifier
+                        )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { viewModel.saveProviderSettings() }
+
+                        Menu(L10n.string("settings.ai_staging.catalog_preset", fallback: "Provider Catalog")) {
+                            ForEach(ModelsDevCatalog.providers(prioritizing: viewModel.endpointRegion)) { descriptor in
+                                Button("\(descriptor.displayName) (\(descriptor.defaultModel))") {
+                                    viewModel.applyCatalogProvider(descriptor)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Spacer()
+                        Button {
+                            connectionTestTask?.cancel()
+                            connectionTestTask = Task {
+                                _ = await viewModel.testConnection()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if viewModel.isTestingConnection {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(L10n.string("ai_v2.on_device.check_availability", fallback: "Check Availability"))
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(viewModel.isTestingConnection)
+                    }
+                }
+
+                if !viewModel.isOnDeviceProviderSelected {
+                    HStack(spacing: 8) {
+                        Text(L10n.string("settings.ai_staging.endpoint_region", fallback: "Endpoint Region"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker(
+                            L10n.string("settings.ai_staging.endpoint_region", fallback: "Endpoint Region"),
+                            selection: Binding(
+                                get: { viewModel.endpointRegion },
+                                set: { viewModel.selectEndpointRegion($0) }
+                            )
+                        ) {
+                            Text(L10n.string("settings.ai_staging.region.international", fallback: "International"))
+                                .tag(AIEndpointRegionPreset.international)
+                            Text(L10n.string("settings.ai_staging.region.domestic", fallback: "Domestic (CN)"))
+                                .tag(AIEndpointRegionPreset.domestic)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 260)
+                        Spacer()
+                    }
 
                     TextField(
-                        L10n.string("aistaging.placeholder.model", fallback: "Model (e.g. gpt-4o)"),
-                        text: $viewModel.modelIdentifier
+                        L10n.string(
+                            "aistaging.placeholder.endpoint",
+                            fallback: "Endpoint URL (optional for OpenAI/Anthropic; required for OpenAI-Compatible)"
+                        ),
+                        text: $viewModel.endpointURLString
                     )
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { viewModel.saveProviderSettings() }
 
-                    Menu(L10n.string("settings.ai_staging.catalog_preset", fallback: "Provider Catalog")) {
-                        ForEach(ModelsDevCatalog.providers(prioritizing: viewModel.endpointRegion)) { descriptor in
-                            Button("\(descriptor.displayName) (\(descriptor.defaultModel))") {
-                                viewModel.applyCatalogProvider(descriptor)
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                }
-
-                HStack(spacing: 8) {
-                    Text(L10n.string("settings.ai_staging.endpoint_region", fallback: "Endpoint Region"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        L10n.string("settings.ai_staging.endpoint_region", fallback: "Endpoint Region"),
-                        selection: Binding(
-                            get: { viewModel.endpointRegion },
-                            set: { viewModel.selectEndpointRegion($0) }
+                    HStack(spacing: 8) {
+                        SecureField(
+                            L10n.string("aistaging.placeholder.api_key", fallback: "API Key"),
+                            text: $viewModel.apiKeyInput
                         )
-                    ) {
-                        Text(L10n.string("settings.ai_staging.region.international", fallback: "International"))
-                            .tag(AIEndpointRegionPreset.international)
-                        Text(L10n.string("settings.ai_staging.region.domestic", fallback: "Domestic (CN)"))
-                            .tag(AIEndpointRegionPreset.domestic)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 260)
-                    Spacer()
-                }
-
-                TextField(
-                    L10n.string(
-                        "aistaging.placeholder.endpoint",
-                        fallback: "Endpoint URL (optional for OpenAI/Anthropic; required for OpenAI-Compatible)"
-                    ),
-                    text: $viewModel.endpointURLString
-                )
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { viewModel.saveProviderSettings() }
-
-                HStack(spacing: 8) {
-                    SecureField(
-                        L10n.string("aistaging.placeholder.api_key", fallback: "API Key"),
-                        text: $viewModel.apiKeyInput
-                    )
-                        .textFieldStyle(.roundedBorder)
-                    Button(L10n.string("aistaging.action.save_key", fallback: "Save Key")) {
-                        viewModel.saveAPIKey(viewModel.apiKeyInput)
-                    }
-                    .controlSize(.small)
-                    .disabled(viewModel.apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if viewModel.hasStoredAPIKey {
-                        Button(L10n.string("aistaging.action.clear_key", fallback: "Clear Key"), role: .destructive) {
-                            viewModel.deleteAPIKey()
+                            .textFieldStyle(.roundedBorder)
+                        Button(L10n.string("aistaging.action.save_key", fallback: "Save Key")) {
+                            viewModel.saveAPIKey(viewModel.apiKeyInput)
                         }
                         .controlSize(.small)
-                    }
+                        .disabled(viewModel.apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button(L10n.string("aistaging.action.save_config", fallback: "Save Config")) {
-                        viewModel.saveProviderSettings()
-                    }
-                    .controlSize(.small)
-
-                    Button {
-                        connectionTestTask?.cancel()
-                        connectionTestTask = Task {
-                            _ = await viewModel.testConnection()
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if viewModel.isTestingConnection {
-                                ProgressView()
-                                    .controlSize(.mini)
+                        if viewModel.hasStoredAPIKey {
+                            Button(L10n.string("aistaging.action.clear_key", fallback: "Clear Key"), role: .destructive) {
+                                viewModel.deleteAPIKey()
                             }
-                            Text(L10n.string("settings.ai_staging.test_connection", fallback: "Test Connection"))
+                            .controlSize(.small)
                         }
+
+                        Button(L10n.string("aistaging.action.save_config", fallback: "Save Config")) {
+                            viewModel.saveProviderSettings()
+                        }
+                        .controlSize(.small)
+
+                        Button {
+                            connectionTestTask?.cancel()
+                            connectionTestTask = Task {
+                                _ = await viewModel.testConnection()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if viewModel.isTestingConnection {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(L10n.string("settings.ai_staging.test_connection", fallback: "Test Connection"))
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(viewModel.isTestingConnection)
                     }
-                    .controlSize(.small)
-                    .disabled(viewModel.isTestingConnection)
                 }
 
                 if let testMsg = viewModel.connectionTestMessage {

@@ -1688,3 +1688,29 @@
 "focus_intel.wrapup.win_prefix" = "Win:";
 "focus_intel.wrapup.empty" = "No focus sessions or breaks recorded yet today.";
 "focus_intel.wrapup.done" = "Close Day";
+
+/* MARK: - AI Staging 2.0 & Smart Context Triggers */
+"ai_v2.badge.on_device" = "On-Device";
+"ai_v2.on_device.status_label" = "Model Status";
+"ai_v2.on_device.check_availability" = "Check Availability";
+"ai_v2.on_device.ready" = "On-device Apple Intelligence is ready.";
+"ai_v2.on_device.unavailable_os" = "Requires macOS 26.0 or newer.";
+"ai_v2.on_device.unavailable_device" = "This Mac cannot run on-device Apple Intelligence.";
+"ai_v2.on_device.unavailable_disabled" = "Enable Apple Intelligence in System Settings.";
+"ai_v2.on_device.unavailable_not_ready" = "Apple Intelligence model is preparing.";
+"ai_v2.on_device.unavailable_generic" = "On-device Apple Intelligence is unavailable.";
+"context_trigger.section.title" = "Smart Context Triggers";
+"context_trigger.display.connect_preset" = "External Monitor Warm Preset";
+"context_trigger.display.preset_off" = "None";
+"context_trigger.display.auto_rebalance" = "Rebalance layout on display change";
+"context_trigger.meeting.shield_toggle" = "Meeting Shield";
+"context_trigger.meeting.active_badge" = "Call Active";
+"context_trigger.meeting.apps_label" = "Meeting App Bundle IDs";
+"context_trigger.ultradian.toggle" = "Ultradian Rhythm Coach";
+"context_trigger.ultradian.threshold_fmt" = "Work Threshold: %d min";
+"context_trigger.ultradian.idle_reset_fmt" = "Idle Reset: %d min";
+"context_trigger.ultradian.nudge_title" = "Time for a Short Stretch";
+"context_trigger.ultradian.elapsed_fmt" = "%d min active";
+"context_trigger.ultradian.nudge_body" = "Step away for a brief stretch and look into the distance.";
+"context_trigger.ultradian.start_break_fmt" = "Start %dm Break";
+"context_trigger.ultradian.dismiss" = "Dismiss";

@@ -164,7 +164,7 @@ public struct AIStagingTransportResponse: Sendable, Equatable {
     }
 }
 
-/// Errors produced by `BYOAIStagingTransport`.
+/// Errors produced by `BYOAIStagingTransport` and `AppleFoundationModelsTransport`.
 public enum AIStagingTransportError: Error, Sendable, Equatable, LocalizedError {
     case missingAPIKey(AIProviderKind)
     case invalidEndpoint(String)
@@ -172,6 +172,7 @@ public enum AIStagingTransportError: Error, Sendable, Equatable, LocalizedError 
     case httpError(statusCode: Int, message: String)
     case invalidResponseFormat(String)
     case networkError(String)
+    case onDeviceModelUnavailable(OnDeviceModelUnavailableReason)
 
     public var errorDescription: String? {
         switch self {
@@ -187,6 +188,8 @@ public enum AIStagingTransportError: Error, Sendable, Equatable, LocalizedError 
             return "AI response could not be parsed as an AIStagingPlanPayload: \(reason)"
         case let .networkError(reason):
             return "AI network request failed: \(reason)"
+        case let .onDeviceModelUnavailable(reason):
+            return reason.defaultDescription
         }
     }
 }
@@ -198,10 +201,11 @@ public protocol AIStagingTransporting: Sendable {
 
 /// Provider metadata helpers without retroactive `CaseIterable` conformance on `AIProviderKind`.
 public enum AIProviderMetadata {
-    public static let supportedProviders: [AIProviderKind] = [.openAI, .anthropic, .openAICompatible]
+    public static let supportedProviders: [AIProviderKind] = [.appleIntelligence, .openAI, .anthropic, .openAICompatible]
 
     public static func displayName(for provider: AIProviderKind) -> String {
         switch provider {
+        case .appleIntelligence: return "Apple Intelligence (On-Device)"
         case .openAI: return "OpenAI"
         case .anthropic: return "Anthropic Claude"
         case .openAICompatible: return "OpenAI-Compatible"
@@ -210,6 +214,7 @@ public enum AIProviderMetadata {
 
     public static func defaultModel(for provider: AIProviderKind) -> String {
         switch provider {
+        case .appleIntelligence: return "apple-on-device"
         case .openAI: return "gpt-4o"
         case .anthropic: return "claude-3-7-sonnet-latest"
         case .openAICompatible: return "local-model"
@@ -218,10 +223,15 @@ public enum AIProviderMetadata {
 
     public static func defaultEndpoint(for provider: AIProviderKind) -> String {
         switch provider {
+        case .appleIntelligence: return ""
         case .openAI: return "https://api.openai.com/v1/chat/completions"
         case .anthropic: return "https://api.anthropic.com/v1/messages"
         case .openAICompatible: return "http://127.0.0.1:11434/v1/chat/completions"
         }
+    }
+
+    public static func isOnDevice(_ provider: AIProviderKind) -> Bool {
+        provider == .appleIntelligence
     }
 }
 
@@ -233,17 +243,20 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
 
     public let secretStore: any SecretStoring
     public let httpTransport: any HTTPTransporting
+    public let onDeviceTransport: AppleFoundationModelsTransport
     public let requestTimeoutSeconds: TimeInterval
     public let allowUnauthenticatedLocalEndpoint: Bool
 
     public init(
         secretStore: any SecretStoring = KeychainSecretStore(),
         httpTransport: any HTTPTransporting = URLSessionHTTPTransport(),
+        onDeviceTransport: AppleFoundationModelsTransport = AppleFoundationModelsTransport(),
         requestTimeoutSeconds: TimeInterval = 45.0,
         allowUnauthenticatedLocalEndpoint: Bool = true
     ) {
         self.secretStore = secretStore
         self.httpTransport = httpTransport
+        self.onDeviceTransport = onDeviceTransport
         self.requestTimeoutSeconds = max(5.0, requestTimeoutSeconds)
         self.allowUnauthenticatedLocalEndpoint = allowUnauthenticatedLocalEndpoint
     }
@@ -292,6 +305,10 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     // MARK: - Request Execution
 
     public func sendStagingRequest(_ request: AIStagingTransportRequest) async throws -> AIStagingTransportResponse {
+        if request.provider == .appleIntelligence {
+            return try await onDeviceTransport.sendStagingRequest(request)
+        }
+
         let model = request.modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else {
             throw AIStagingTransportError.emptyModelIdentifier
@@ -381,6 +398,9 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     ) throws -> URL {
         let raw = endpointURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch provider {
+        case .appleIntelligence:
+            throw AIStagingTransportError.invalidEndpoint("appleIntelligence")
+
         case .openAI:
             if let raw, !raw.isEmpty {
                 guard let url = URL(string: raw), isValidHTTPURL(url) else {
@@ -438,6 +458,9 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
 
         let payload: [String: Any]
         switch provider {
+        case .appleIntelligence:
+            throw AIStagingTransportError.invalidEndpoint("appleIntelligence")
+
         case .openAI, .openAICompatible:
             if let apiKey {
                 urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -502,6 +525,9 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
         let isReasoning = Self.isReasoningModel(model)
         let bodyObject: [String: Any]
         switch request.provider {
+        case .appleIntelligence:
+            throw AIStagingTransportError.invalidEndpoint("appleIntelligence")
+
         case .openAI:
             if let apiKey {
                 urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -677,6 +703,9 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
         }
 
         switch request.provider {
+        case .appleIntelligence:
+            throw AIStagingTransportError.invalidResponseFormat("On-device requests do not use HTTP response extraction.")
+
         case .anthropic:
             guard let contentArray = root["content"] as? [[String: Any]] else {
                 throw AIStagingTransportError.invalidResponseFormat("Anthropic response missing 'content' array.")

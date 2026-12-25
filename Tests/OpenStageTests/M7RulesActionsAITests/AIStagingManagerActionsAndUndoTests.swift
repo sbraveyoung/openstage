@@ -15,9 +15,9 @@ struct AIStagingManagerActionsAndUndoTests {
         return dir
     }
 
-    @Test("All 15 AIStagingAction kinds encode and decode cleanly with 'type' and 'action' discriminators")
+    @Test("All 19 AIStagingAction kinds encode and decode cleanly with 'type' and 'action' discriminators")
     func allFifteenActionKindsCodecRoundTrip() throws {
-        #expect(AIStagingActionKind.allCases.count == 15)
+        #expect(AIStagingActionKind.allCases.count == 19)
 
         let stageID = StageID()
         let stageID2 = StageID()
@@ -38,10 +38,14 @@ struct AIStagingManagerActionsAndUndoTests {
             .tileBalance(stageID: stageID, stageName: nil, displayKey: "D1"),
             .launchApp(bundleIdentifier: "com.apple.Terminal", targetStageID: stageID, targetStageName: nil),
             .toggleTileIgnore(windowID: WindowID(101), appBundleID: nil, windowTitle: nil, enabled: true),
-            .toggleWindowFloat(windowID: WindowID(101), appBundleID: nil, windowTitle: nil, enabled: false)
+            .toggleWindowFloat(windowID: WindowID(101), appBundleID: nil, windowTitle: nil, enabled: false),
+            .applyDisplayWarmPreset(preset: .eveningWarm, displayKey: "D1"),
+            .startDeepWork(durationMinutes: 45, focusLabel: "Focus"),
+            .stopDeepWork,
+            .gatherFloatingWindows(stageID: stageID, stageName: nil)
         ]
 
-        #expect(Set(samples.map(\.kind)).count == 15)
+        #expect(Set(samples.map(\.kind)).count == 19)
 
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
@@ -127,7 +131,7 @@ struct AIStagingManagerActionsAndUndoTests {
         try await harness.stageHarness.manager.switchToStage(mainStage.id, reason: .userAction)
         harness.stageHarness.windowAccessibility.clear()
 
-        // Plan covering all 15 action kinds!
+        // Plan covering all 19 action kinds!
         let allActions: [AIStagingAction] = [
             .createStage(name: "DeepWork", mode: .bentoBox, displayKey: monitor.stableKey, switchToStage: false),
             .renameStage(stageID: mainStage.id, stageName: nil, newName: "MainRenamed"),
@@ -143,17 +147,21 @@ struct AIStagingManagerActionsAndUndoTests {
             .launchApp(bundleIdentifier: "com.apple.Music", targetStageID: nil, targetStageName: "DeepWork"),
             .toggleTileIgnore(windowID: w2.windowID, appBundleID: nil, windowTitle: nil, enabled: true),
             .toggleWindowFloat(windowID: w1.windowID, appBundleID: nil, windowTitle: nil, enabled: true),
+            .applyDisplayWarmPreset(preset: .eveningWarm, displayKey: monitor.stableKey),
+            .startDeepWork(durationMinutes: 45, focusLabel: "Sprint"),
+            .stopDeepWork,
+            .gatherFloatingWindows(stageID: mainStage.id, stageName: nil),
             .closeWindow(windowID: w4.windowID, appBundleID: nil, windowTitle: nil)
         ]
-        #expect(Set(allActions.map(\.kind)).count == 15)
+        #expect(Set(allActions.map(\.kind)).count == 19)
 
-        harness.fakeTransport.enqueuePlan(AIStagingPlanPayload(summary: "Full 15-action test", actions: allActions))
-        let plan = try await harness.aiManager.preparePlan(prompt: "Execute all 15 operations")
-        #expect(plan.steps.count == 15)
+        harness.fakeTransport.enqueuePlan(AIStagingPlanPayload(summary: "Full 19-action test", actions: allActions))
+        let plan = try await harness.aiManager.preparePlan(prompt: "Execute all 19 operations")
+        #expect(plan.steps.count == 19)
         #expect(plan.steps.allSatisfy { $0.validation.isValid })
 
         let execResult = try await harness.aiManager.confirmAndExecutePendingPlan()
-        #expect(execResult.executedSteps.count == 15)
+        #expect(execResult.executedSteps.count == 19)
         #expect(harness.aiManager.canUndo)
         #expect(harness.stageHarness.manager.stage(for: mainStage.id)?.name == "MainRenamed")
         #expect(harness.stageHarness.manager.stage(for: mainStage.id)?.mode == .bentoBox)

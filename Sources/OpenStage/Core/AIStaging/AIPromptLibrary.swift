@@ -807,6 +807,7 @@ public final class AIPromptLibrary: @unchecked Sendable {
 
     private static func defaultModel(for provider: AIProviderKind) -> String {
         switch provider {
+        case .appleIntelligence: return "apple-on-device"
         case .openAI: return "gpt-4o"
         case .anthropic: return "claude-3-7-sonnet-latest"
         case .openAICompatible: return "local-model"

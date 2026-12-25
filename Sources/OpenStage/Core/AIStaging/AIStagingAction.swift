@@ -2,7 +2,7 @@ import OpenStageLayout
 import OpenStagePersistence
 import Foundation
 
-/// All 15 discrete AI Staging action kinds supported by `AIStagingAction` and `AIStagingManager`.
+/// All 19 discrete AI Staging action kinds supported by `AIStagingAction` and `AIStagingManager`.
 public enum AIStagingActionKind: String, Codable, Sendable, CaseIterable, Hashable {
     case createStage
     case renameStage
@@ -19,6 +19,10 @@ public enum AIStagingActionKind: String, Codable, Sendable, CaseIterable, Hashab
     case launchApp
     case toggleTileIgnore
     case toggleWindowFloat
+    case applyDisplayWarmPreset
+    case startDeepWork
+    case stopDeepWork
+    case gatherFloatingWindows
 }
 
 /// Validation result for an `AIStagingAction` against a workspace snapshot.
@@ -37,7 +41,7 @@ public enum AIStagingActionValidation: Sendable, Equatable {
     }
 }
 
-/// Discriminated action union covering all 15 AI Staging window & stage operations.
+/// Discriminated action union covering all 19 AI Staging window, stage, and ergonomic operations.
 public enum AIStagingAction: Codable, Sendable, Equatable {
     case createStage(name: String, mode: DefaultWindowMode?, displayKey: String?, switchToStage: Bool?)
     case renameStage(stageID: StageID?, stageName: String?, newName: String)
@@ -73,6 +77,10 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
     case launchApp(bundleIdentifier: String, targetStageID: StageID?, targetStageName: String?)
     case toggleTileIgnore(windowID: WindowID?, appBundleID: String?, windowTitle: String?, enabled: Bool?)
     case toggleWindowFloat(windowID: WindowID?, appBundleID: String?, windowTitle: String?, enabled: Bool?)
+    case applyDisplayWarmPreset(preset: DisplayWarmPreset, displayKey: String?)
+    case startDeepWork(durationMinutes: Int?, focusLabel: String?)
+    case stopDeepWork
+    case gatherFloatingWindows(stageID: StageID?, stageName: String?)
 
     public var kind: AIStagingActionKind {
         switch self {
@@ -91,6 +99,10 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
         case .launchApp: return .launchApp
         case .toggleTileIgnore: return .toggleTileIgnore
         case .toggleWindowFloat: return .toggleWindowFloat
+        case .applyDisplayWarmPreset: return .applyDisplayWarmPreset
+        case .startDeepWork: return .startDeepWork
+        case .stopDeepWork: return .stopDeepWork
+        case .gatherFloatingWindows: return .gatherFloatingWindows
         }
     }
 
@@ -159,6 +171,23 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
                 return (enabled ? "Float" : "Unfloat") + " \(win)"
             }
             return "Toggle float on \(win)"
+        case let .applyDisplayWarmPreset(preset, displayKey):
+            let trimmedDisplay = displayKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let trimmedDisplay, !trimmedDisplay.isEmpty {
+                return "Apply display warm preset '\(preset.rawValue)' on \(trimmedDisplay)"
+            }
+            return "Apply display warm preset '\(preset.rawValue)' across displays"
+        case let .startDeepWork(durationMinutes, focusLabel):
+            let clamped = min(max(15, durationMinutes ?? 45), 180)
+            let trimmedLabel = focusLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedLabel.isEmpty {
+                return "Start Deep Work (\(clamped)m — \(trimmedLabel))"
+            }
+            return "Start Deep Work (\(clamped)m)"
+        case .stopDeepWork:
+            return "Stop active Deep Work session"
+        case let .gatherFloatingWindows(stageID, stageName):
+            return "Gather floating windows in \(describeStage(stageID: stageID, stageName: stageName, in: snapshot))"
         }
     }
 
@@ -453,6 +482,35 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
             return resolveSnapshotWindow(windowID: windowID, appBundleID: appBundleID, windowTitle: windowTitle, in: snapshot) != nil
                 ? .valid
                 : .invalid(reason: "Target window for toggleWindowFloat was not found.")
+
+        case let .applyDisplayWarmPreset(_, displayKey):
+            guard !snapshot.displays.isEmpty else {
+                return .invalid(reason: "No connected display available for applyDisplayWarmPreset.")
+            }
+            if let rawDisplay = displayKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDisplay.isEmpty {
+                let matched = snapshot.displays.contains {
+                    $0.stableKey.caseInsensitiveCompare(rawDisplay) == .orderedSame
+                        || $0.name.caseInsensitiveCompare(rawDisplay) == .orderedSame
+                }
+                guard matched else {
+                    return .invalid(reason: "Target display '\(rawDisplay)' for applyDisplayWarmPreset was not found.")
+                }
+            }
+            return .valid
+
+        case .startDeepWork:
+            return .valid
+
+        case .stopDeepWork:
+            return .valid
+
+        case let .gatherFloatingWindows(stageID, stageName):
+            guard !snapshot.displays.isEmpty else {
+                return .invalid(reason: "No connected display available for gatherFloatingWindows.")
+            }
+            return stageExists(stageID: stageID, stageName: stageName, snapshot: snapshot, projection: projection, allowActiveFallback: true)
+                ? .valid
+                : .invalid(reason: "Target Stage for gatherFloatingWindows was not found.")
         }
     }
 
@@ -632,6 +690,9 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
         case ratio
         case bundleIdentifier
         case enabled
+        case preset
+        case durationMinutes
+        case focusLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -758,6 +819,23 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
                 windowTitle: try container.decodeIfPresent(String.self, forKey: .windowTitle),
                 enabled: try container.decodeIfPresent(Bool.self, forKey: .enabled)
             )
+        case .applyDisplayWarmPreset:
+            self = .applyDisplayWarmPreset(
+                preset: try container.decode(DisplayWarmPreset.self, forKey: .preset),
+                displayKey: try container.decodeIfPresent(String.self, forKey: .displayKey)
+            )
+        case .startDeepWork:
+            self = .startDeepWork(
+                durationMinutes: try container.decodeIfPresent(Int.self, forKey: .durationMinutes),
+                focusLabel: try container.decodeIfPresent(String.self, forKey: .focusLabel)
+            )
+        case .stopDeepWork:
+            self = .stopDeepWork
+        case .gatherFloatingWindows:
+            self = .gatherFloatingWindows(
+                stageID: try Self.decodeOptionalStageID(container, forKey: .stageID),
+                stageName: try container.decodeIfPresent(String.self, forKey: .stageName)
+            )
         }
     }
 
@@ -837,6 +915,17 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
             try container.encodeIfPresent(appBundleID, forKey: .appBundleID)
             try container.encodeIfPresent(windowTitle, forKey: .windowTitle)
             try container.encodeIfPresent(enabled, forKey: .enabled)
+        case let .applyDisplayWarmPreset(preset, displayKey):
+            try container.encode(preset, forKey: .preset)
+            try container.encodeIfPresent(displayKey, forKey: .displayKey)
+        case let .startDeepWork(durationMinutes, focusLabel):
+            try container.encodeIfPresent(durationMinutes, forKey: .durationMinutes)
+            try container.encodeIfPresent(focusLabel, forKey: .focusLabel)
+        case .stopDeepWork:
+            break
+        case let .gatherFloatingWindows(stageID, stageName):
+            try container.encodeIfPresent(stageID, forKey: .stageID)
+            try container.encodeIfPresent(stageName, forKey: .stageName)
         }
     }
 
@@ -891,7 +980,11 @@ public enum AIStagingAction: Codable, Sendable, Equatable {
             { "type": "tileBalance", "stageID": "UUID?", "stageName": "String?", "displayKey": "String?" },
             { "type": "launchApp", "bundleIdentifier": "com.example.app", "targetStageID": "UUID?", "targetStageName": "String?" },
             { "type": "toggleTileIgnore", "windowID": 123, "appBundleID": "String?", "windowTitle": "String?", "enabled": true },
-            { "type": "toggleWindowFloat", "windowID": 123, "appBundleID": "String?", "windowTitle": "String?", "enabled": true }
+            { "type": "toggleWindowFloat", "windowID": 123, "appBundleID": "String?", "windowTitle": "String?", "enabled": true },
+            { "type": "applyDisplayWarmPreset", "preset": "daylight|eveningWarm|nightCandle", "displayKey": "String?" },
+            { "type": "startDeepWork", "durationMinutes": 45, "focusLabel": "String?" },
+            { "type": "stopDeepWork" },
+            { "type": "gatherFloatingWindows", "stageID": "UUID?", "stageName": "String?" }
           ]
         }
         """

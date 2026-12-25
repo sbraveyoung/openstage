@@ -869,6 +869,7 @@ public final class AppContainer: URLRouteHandling {
     public let dailyRhythmStore: DailyRhythmStore
     public let dailyRhythmManager: DailyRhythmManager
     public let focusIntelligenceCoordinator: FocusIntelligenceCoordinator
+    public let smartContextTriggerCoordinator: SmartContextTriggerCoordinator
     public let singleWindowRemoteManager: SingleWindowRemoteManager
     public let circadianWarmTintOverlayController: CircadianWarmTintOverlayController
     public let displayControlHUDController: DisplayControlHUDController
@@ -3667,6 +3668,14 @@ public final class AppContainer: URLRouteHandling {
             durableFile: durableFile,
             orderPanelsOnScreen: orderPanels
         )
+        let contextTriggerStore = ContextTriggerStore(paths: paths, durableFile: durableFile)
+        self.smartContextTriggerCoordinator = SmartContextTriggerCoordinator(
+            store: contextTriggerStore,
+            topologyProvider: resolvedMonitorManager,
+            soundscapeEngine: self.focusIntelligenceCoordinator.soundscapeEngine,
+            observeWorkspaceNotifications: runtimeConfiguration.observeSystemNotifications,
+            startUltradianTimer: runtimeConfiguration.observeSystemNotifications
+        )
         self.dailyRhythmManager = DailyRhythmManager(
             store: drStore,
             stageManager: resolvedStageManager,
@@ -4313,6 +4322,42 @@ public final class AppContainer: URLRouteHandling {
                 await weakBox.container?.retileActiveStage(recordUndo: false)
             }
         }
+        self.aiStagingManager.currentDisplayWarmPresetProvider = { [weakBox] displayKey in
+            weakBox.container?.displayControlCoordinator.configuration
+                .preference(forDisplayKey: displayKey)
+                .warmPreset ?? .daylight
+        }
+        self.aiStagingManager.onApplyDisplayWarmPreset = { [weakBox] preset, displayKey in
+            weakBox.container?.displayControlCoordinator.setWarmPreset(preset, forDisplayKey: displayKey)
+        }
+        self.aiStagingManager.isDeepWorkActiveProvider = { [weakBox] in
+            weakBox.container?.dailyRhythmManager.isDeepWorkActive ?? false
+        }
+        self.aiStagingManager.activeDeepWorkSessionProvider = { [weakBox] in
+            guard let manager = weakBox.container?.dailyRhythmManager,
+                  let session = manager.runtimeState.activeDeepWorkSession,
+                  manager.isDeepWorkActive else {
+                return nil
+            }
+            let remaining = max(15, Int((session.endsAt.timeIntervalSinceNow / 60.0).rounded(.up)))
+            return (durationMinutes: min(180, remaining), focusLabel: session.focusLabel)
+        }
+        self.aiStagingManager.onStartDeepWork = { [weakBox] durationMinutes, focusLabel in
+            guard let container = weakBox.container else { return }
+            let activeID = container.stageManager.activeStageID?.rawValue
+            let defaults = container.dailyRhythmManager.configuration.deepWorkDefaults
+            let shielded = defaults.shieldedStageIDs.isEmpty
+                ? container.stageManager.stages.filter { $0.id.rawValue != activeID }.map(\.id.rawValue)
+                : defaults.shieldedStageIDs
+            await container.dailyRhythmManager.startDeepWorkShield(
+                durationMinutes: durationMinutes,
+                shieldedStageIDs: shielded,
+                focusLabel: focusLabel ?? ""
+            )
+        }
+        self.aiStagingManager.onStopDeepWork = { [weakBox] in
+            await weakBox.container?.dailyRhythmManager.stopDeepWorkShield(completedNaturally: false)
+        }
 
         self.aiStagingPanelController.viewModel.endpointRegion = preferencesStore.aiEndpointRegion
         self.aiStagingPanelController.viewModel.onEndpointRegionChanged = { [weakBox] region in
@@ -4579,6 +4624,7 @@ public final class AppContainer: URLRouteHandling {
                 await self?.dailyRhythmManager.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
                 await self?.singleWindowRemoteManager.handleSystemLifecycleEvent(event)
                 self?.focusIntelligenceCoordinator.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
+                self?.smartContextTriggerCoordinator.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
             }
         }
 
@@ -4746,6 +4792,7 @@ public final class AppContainer: URLRouteHandling {
         await singleWindowRemoteManager.start()
         displayControlCoordinator.start(probeHardwareImmediately: runtimeConfiguration.orderPanelsOnScreen)
         focusIntelligenceCoordinator.start(container: self)
+        smartContextTriggerCoordinator.start()
         syncDailyRhythmPresentation()
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
@@ -5020,6 +5067,7 @@ public final class AppContainer: URLRouteHandling {
         dailyRhythmManager.shutdown()
         displayControlCoordinator.shutdown()
         focusIntelligenceCoordinator.shutdown()
+        smartContextTriggerCoordinator.shutdown()
         if runtimeConfiguration.orderPanelsOnScreen {
             singleWindowRemoteManager.shutdownWithBoundedCleanup(timeoutSeconds: 1.2)
         } else {

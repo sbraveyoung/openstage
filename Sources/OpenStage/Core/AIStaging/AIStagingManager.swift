@@ -199,6 +199,18 @@ public struct AIStagingUndoTransaction: Sendable, Equatable {
         public let assignedPresetID: UUID?
     }
 
+    public struct CapturedDeepWorkState: Sendable, Equatable {
+        public let wasActive: Bool
+        public let remainingMinutes: Int
+        public let focusLabel: String
+
+        public init(wasActive: Bool, remainingMinutes: Int = 45, focusLabel: String = "") {
+            self.wasActive = wasActive
+            self.remainingMinutes = min(max(15, remainingMinutes), 180)
+            self.focusLabel = focusLabel
+        }
+    }
+
     public let id: UUID
     public let capturedAt: Date
     public let stages: [CapturedStageState]
@@ -209,6 +221,9 @@ public struct AIStagingUndoTransaction: Sendable, Equatable {
     public var runtimeTileIgnoredOverrides: [WindowID: Bool]
     public var createdStageIDs: [StageID]
     public var minimizedWindowIDs: [WindowID]
+    public var priorDisplayWarmPresetsByDisplayKey: [String: DisplayWarmPreset]
+    public let initialDeepWorkState: CapturedDeepWorkState
+    public var mutatedDeepWorkState: Bool
     public var nonReversibleNotes: [String]
 }
 
@@ -310,6 +325,12 @@ public final class AIStagingManager {
     public var onDidApplyBentoPreset: (@MainActor (_ stageID: StageID, _ displayKey: String, _ preset: BentoPreset, _ paneStates: [UUID: BentoPaneRuntimeState]) -> Void)?
     public var onDidApplyTileTree: (@MainActor (_ stageID: StageID, _ displayKey: String, _ tree: TileTreeRoot) -> Void)?
     public var onDidCompleteLayoutMutation: (@MainActor () -> Void)?
+    public var currentDisplayWarmPresetProvider: (@MainActor (_ displayKey: String) -> DisplayWarmPreset)?
+    public var onApplyDisplayWarmPreset: (@MainActor (_ preset: DisplayWarmPreset, _ displayKey: String) -> Void)?
+    public var isDeepWorkActiveProvider: (@MainActor () -> Bool)?
+    public var activeDeepWorkSessionProvider: (@MainActor () -> (durationMinutes: Int, focusLabel: String)?)?
+    public var onStartDeepWork: (@MainActor (_ durationMinutes: Int, _ focusLabel: String?) async -> Void)?
+    public var onStopDeepWork: (@MainActor () async -> Void)?
 
     private let maxUndoHistory: Int
     private let now: @Sendable () -> Date
@@ -1028,6 +1049,114 @@ public final class AIStagingManager {
                 _ = behaviorRules.toggleWindowFloat(window.windowID)
             }
             return "Updated float for #\(window.windowID.rawValue)"
+
+        case let .applyDisplayWarmPreset(preset, displayKey):
+            let targetKeys: [String]
+            if let rawDisplay = displayKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDisplay.isEmpty {
+                guard let monitor = resolveMonitor(forKey: rawDisplay) else {
+                    throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "Target display '\(rawDisplay)' not found.")
+                }
+                targetKeys = [monitor.stableKey]
+            } else {
+                let connected = topologyProvider.connectedMonitors()
+                let nonMirrored = connected.filter { !$0.isMirrored }
+                let resolved = nonMirrored.isEmpty ? connected : nonMirrored
+                guard !resolved.isEmpty else {
+                    throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "No connected display available for applyDisplayWarmPreset.")
+                }
+                targetKeys = resolved.map(\.stableKey)
+            }
+            for key in targetKeys {
+                if transaction.priorDisplayWarmPresetsByDisplayKey[key] == nil {
+                    transaction.priorDisplayWarmPresetsByDisplayKey[key] = currentDisplayWarmPresetProvider?(key) ?? .daylight
+                }
+                onApplyDisplayWarmPreset?(preset, key)
+            }
+            return "Applied warm preset '\(preset.rawValue)' to \(targetKeys.count) display(s)"
+
+        case let .startDeepWork(durationMinutes, focusLabel):
+            let clamped = min(max(15, durationMinutes ?? 45), 180)
+            let cleanedLabel = focusLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            await onStartDeepWork?(clamped, (cleanedLabel?.isEmpty == false) ? cleanedLabel : nil)
+            transaction.mutatedDeepWorkState = true
+            return "Started Deep Work (\(clamped)m)"
+
+        case .stopDeepWork:
+            await onStopDeepWork?()
+            transaction.mutatedDeepWorkState = true
+            return "Stopped Deep Work session"
+
+        case let .gatherFloatingWindows(stageID, stageName):
+            guard let stage = resolveLiveStage(stageID: stageID, stageName: stageName) else {
+                throw StageManagerError.stageNotFound(stageID ?? StageID())
+            }
+            guard let monitor = resolveMonitor(forKey: stage.primaryDisplayKey) else {
+                throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "No target monitor found for gatherFloatingWindows.")
+            }
+
+            let safeArea = monitor.safeAreaFrame
+            let candidates = stage.windows.compactMap { windowTracker.window(for: $0) }.filter {
+                !$0.isMinimized && !$0.isFullscreen && !$0.isHiddenByApp
+            }
+
+            let floatingOrStranded = candidates.filter { tracked in
+                let candidate = WindowLayoutCandidate(trackedWindow: tracked)
+                let decision = behaviorRules.evaluate(candidate, stageMode: stage.mode, displayStableKey: tracked.displayStableKey)
+                let isFloating = (decision.disposition == .float)
+                let isStranded = !safeArea.contains(tracked.frame)
+                return isFloating || isStranded
+            }
+            let targets: [TrackedWindow]
+            if !floatingOrStranded.isEmpty {
+                targets = floatingOrStranded
+            } else if stage.mode == .native {
+                targets = candidates
+            } else {
+                targets = []
+            }
+
+            guard !targets.isEmpty else {
+                return "No floating or stranded windows to gather in \(stage.name)"
+            }
+
+            let insetX = min(24.0, safeArea.width * 0.08)
+            let insetY = min(24.0, safeArea.height * 0.08)
+            let usable = safeArea.insetBy(dx: insetX, dy: insetY)
+            let step: CGFloat = 28.0
+            let count = targets.count
+            let maxCascadeSpan = CGFloat(max(0, count - 1)) * step
+
+            var mutations: [WindowFrameMutation] = []
+            mutations.reserveCapacity(count)
+
+            for (idx, tracked) in targets.enumerated() {
+                let targetWidth = min(max(240.0, tracked.frame.width), max(240.0, usable.width - min(maxCascadeSpan, usable.width * 0.25)))
+                let targetHeight = min(max(180.0, tracked.frame.height), max(180.0, usable.height - min(maxCascadeSpan, usable.height * 0.25)))
+                let groupWidth = min(usable.width, targetWidth + maxCascadeSpan)
+                let groupHeight = min(usable.height, targetHeight + maxCascadeSpan)
+                let originX = usable.minX + max(0, (usable.width - groupWidth) * 0.5) + CGFloat(idx) * step
+                let originY = usable.minY + max(0, (usable.height - groupHeight) * 0.5) + CGFloat(idx) * step
+                let clampedX = min(max(safeArea.minX, originX), max(safeArea.minX, safeArea.maxX - targetWidth))
+                let clampedY = min(max(safeArea.minY, originY), max(safeArea.minY, safeArea.maxY - targetHeight))
+                let gatheredFrame = CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: targetWidth.rounded(), height: targetHeight.rounded())
+                mutations.append(WindowFrameMutation(windowID: tracked.windowID, frame: gatheredFrame, animated: false))
+            }
+
+            let liveMutations = mutations.filter {
+                stageManager.isStageVisibleOnAnyDisplay(stage.id) || !stageManager.isWindowStashedOrHidden($0.windowID)
+            }
+            if !liveMutations.isEmpty {
+                _ = try await stageManager.windowAccessibility.applyBatchFrames(liveMutations)
+            }
+            for mutation in mutations {
+                stageManager.updateWindowFrameRecord(
+                    mutation.windowID,
+                    inStageID: stage.id,
+                    frame: PersistedRect(mutation.frame),
+                    displayKey: monitor.stableKey
+                )
+            }
+            return "Gathered \(mutations.count) floating window(s) in \(stage.name)"
         }
     }
 
@@ -1091,6 +1220,13 @@ public final class AIStagingManager {
             windowTracker.windows.map(\.windowID).filter { stageManager.isWindowShownInAllStages($0) }
         )
 
+        let activeDeepWork = activeDeepWorkSessionProvider?()
+        let initialDeepWorkState = AIStagingUndoTransaction.CapturedDeepWorkState(
+            wasActive: (isDeepWorkActiveProvider?() ?? false) || (activeDeepWork != nil),
+            remainingMinutes: activeDeepWork?.durationMinutes ?? 45,
+            focusLabel: activeDeepWork?.focusLabel ?? ""
+        )
+
         return AIStagingUndoTransaction(
             id: UUID(),
             capturedAt: now(),
@@ -1102,6 +1238,9 @@ public final class AIStagingManager {
             runtimeTileIgnoredOverrides: [:],
             createdStageIDs: [],
             minimizedWindowIDs: [],
+            priorDisplayWarmPresetsByDisplayKey: [:],
+            initialDeepWorkState: initialDeepWorkState,
+            mutatedDeepWorkState: false,
             nonReversibleNotes: []
         )
     }
@@ -1219,6 +1358,28 @@ public final class AIStagingManager {
                 if miniaturizer.unminiaturize(windowID: wid) {
                     unminiaturizedCount += 1
                 }
+            }
+        }
+
+        // 8b. Restore display warm presets mutated by `applyDisplayWarmPreset`.
+        for displayKey in transaction.priorDisplayWarmPresetsByDisplayKey.keys.sorted() {
+            if let previousPreset = transaction.priorDisplayWarmPresetsByDisplayKey[displayKey] {
+                onApplyDisplayWarmPreset?(previousPreset, displayKey)
+            }
+        }
+
+        // 8c. Restore Deep Work state mutated by `startDeepWork` / `stopDeepWork`.
+        if transaction.mutatedDeepWorkState {
+            if transaction.initialDeepWorkState.wasActive {
+                if isDeepWorkActiveProvider?() != true {
+                    let restoredLabel = transaction.initialDeepWorkState.focusLabel
+                    await onStartDeepWork?(
+                        transaction.initialDeepWorkState.remainingMinutes,
+                        restoredLabel.isEmpty ? nil : restoredLabel
+                    )
+                }
+            } else {
+                await onStopDeepWork?()
             }
         }
 
