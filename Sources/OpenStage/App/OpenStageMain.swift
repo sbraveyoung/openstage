@@ -22,6 +22,10 @@ struct OpenStageMain {
             }
             return
         }
+        if arguments.contains("--cli") {
+            let exitCode = OpenStageCLIEntryHandler.run(arguments: arguments)
+            Foundation.exit(exitCode)
+        }
 
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)

@@ -286,6 +286,38 @@ public final class StageFocusTimeTracker {
         persistAndNotify()
     }
 
+    /// Synchronously validates, persists, and replaces the full Focus Intelligence configuration
+    /// (used by SettingsBackup import/rollback and reset-to-defaults).
+    public func applyConfiguration(_ rawConfig: FocusIntelligenceConfigurationRecord) throws {
+        let sanitized = FocusIntelligenceConfigurationRecord(
+            schemaVersion: rawConfig.schemaVersion,
+            visualSpotlightEnabled: rawConfig.visualSpotlightEnabled,
+            visualSpotlightOpacity: rawConfig.visualSpotlightOpacity,
+            soundscape: AmbientSoundscapeConfigRecord(
+                selectedKind: rawConfig.soundscape.selectedKind,
+                volume: rawConfig.soundscape.volume,
+                autoPlayWithDeepWork: rawConfig.soundscape.autoPlayWithDeepWork,
+                fadeInSeconds: rawConfig.soundscape.fadeInSeconds,
+                fadeOutSeconds: rawConfig.soundscape.fadeOutSeconds
+            ),
+            selectedCurtainTheme: rawConfig.selectedCurtainTheme,
+            breadcrumbsByStageID: rawConfig.breadcrumbsByStageID,
+            intentionRulesByStageID: rawConfig.intentionRulesByStageID,
+            dailyStageFocusLedger: rawConfig.dailyStageFocusLedger
+        )
+        try store.saveConfiguration(sanitized)
+        cancelSoftBudgetDeadline()
+        firedSoftBudgetKeys.removeAll()
+        configuration = sanitized
+        let now = nowProvider()
+        if !isPaused, activeStageID != nil {
+            segmentStartedAt = now
+        }
+        rescheduleSoftBudgetDeadline(at: now)
+        revision &+= 1
+        onConfigurationChanged?()
+    }
+
     // MARK: - Private Ledger & One-Shot Budget Deadline Helpers
 
     private func pauseAccumulation(at timestamp: Date) {

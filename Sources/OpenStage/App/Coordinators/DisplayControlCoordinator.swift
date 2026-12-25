@@ -506,6 +506,50 @@ public final class DisplayControlCoordinator {
         onStateChanged?()
     }
 
+    /// Synchronously persists and applies a validated Display Control configuration snapshot
+    /// (used by SettingsBackup import/rollback and reset-to-defaults).
+    public func applyConfiguration(_ rawConfig: DisplayControlConfigurationRecord) throws {
+        let sanitized = DisplayControlConfigurationRecord(
+            schemaVersion: rawConfig.schemaVersion,
+            nativeKeyTakeoverEnabled: rawConfig.nativeKeyTakeoverEnabled,
+            restoreLayoutOnReconnect: rawConfig.restoreLayoutOnReconnect,
+            perDisplayPreferences: rawConfig.perDisplayPreferences,
+            savedArrangements: rawConfig.savedArrangements
+        )
+        try store.saveConfiguration(sanitized)
+        configuration = sanitized
+        lastLoadWarning = nil
+        syncSavedArrangementsSnapshot()
+        monitorManager.setRestoreLayoutOnReconnect(configuration.restoreLayoutOnReconnect)
+        eventTapThread?.setNativeKeyTakeoverEnabled(configuration.nativeKeyTakeoverEnabled)
+
+        var refreshedStates: [String: SettingsViewModel.ExternalDisplayControlMonitorState] = [:]
+        for monitor in monitorManager.connectedMonitors() {
+            let existing = statesByDisplayKey[monitor.stableKey]
+            let pref = configuration.preference(forDisplayKey: monitor.stableKey)
+            refreshedStates[monitor.stableKey] = SettingsViewModel.ExternalDisplayControlMonitorState(
+                displayKey: monitor.stableKey,
+                ddcSupported: existing?.ddcSupported ?? false,
+                ddcStatusReason: existing?.ddcStatusReason,
+                brightness: existing?.brightness ?? 75,
+                brightnessMaximum: existing?.brightnessMaximum ?? 100,
+                contrast: pref.lastKnownContrast ?? existing?.contrast ?? 75,
+                contrastMaximum: existing?.contrastMaximum ?? 100,
+                volume: pref.lastKnownVolume ?? existing?.volume ?? 50,
+                volumeMaximum: existing?.volumeMaximum ?? 100,
+                inputSource: pref.lastInputSourceCode.flatMap(DisplayInputSourcePreset.init(rawValue:)),
+                softwareDimOpacity: pref.softwareDimOpacity,
+                warmPreset: pref.warmPreset,
+                warmTintOpacity: pref.warmTintOpacity,
+                availableModes: modeController.availableModes(forDisplayID: monitor.displayID),
+                currentMode: modeController.currentMode(forDisplayID: monitor.displayID)
+            )
+        }
+        statesByDisplayKey = refreshedStates
+        applyPerDisplayOverlays()
+        onStateChanged?()
+    }
+
     // MARK: - Media Key Step Routing
 
     public func handleSystemMediaKey(_ event: SystemDefinedKeyEvent, targetMonitor: MonitorSnapshot) {

@@ -242,6 +242,52 @@ public final class SingleWindowRemoteManager {
         }
     }
 
+    /// Synchronously validates, persists, and updates non-secret configuration (used by SettingsBackup import/rollback/reset).
+    /// Strictly preserves Keychain pairing PIN hash/salt and HMAC signing secrets untouched.
+    public func applyConfigurationSynchronously(
+        _ rawConfig: RemoteWindowControlConfigRecord,
+        reconcileServer: Bool = true
+    ) throws {
+        let next = RemoteWindowControlConfigRecord(
+            schemaVersion: rawConfig.schemaVersion,
+            enabled: rawConfig.enabled,
+            preferredPort: rawConfig.preferredPort,
+            registerWithDevgate: rawConfig.registerWithDevgate,
+            serviceName: rawConfig.serviceName,
+            idleTimeoutMinutes: rawConfig.idleTimeoutMinutes,
+            qualityPreset: rawConfig.qualityPreset,
+            allowInputControl: rawConfig.allowInputControl,
+            excludedBundleIDs: rawConfig.excludedBundleIDs
+        )
+        let needsRestart = (next.preferredPort != configuration.preferredPort)
+            || (next.registerWithDevgate != configuration.registerWithDevgate)
+            || (next.serviceName != configuration.serviceName)
+            || (next.enabled != configuration.enabled)
+
+        try store.saveConfiguration(next)
+        configuration = next
+        bumpRevision()
+
+        if !next.enabled {
+            updateStatus(.disabled)
+        } else {
+            refreshInteractiveFlag()
+        }
+
+        guard reconcileServer else { return }
+        if !next.enabled {
+            Task { @MainActor [weak self] in
+                guard let self, !self.configuration.enabled else { return }
+                await self.stopServerAndCapture(nextPhase: .disabled)
+            }
+        } else if needsRestart {
+            Task { @MainActor [weak self] in
+                guard let self, self.configuration.enabled else { return }
+                await self.startServerForCurrentConfig()
+            }
+        }
+    }
+
     @discardableResult
     public func rotatePairingPIN() throws -> String {
         clientEventEpoch.withLock { $0 &+= 1 }

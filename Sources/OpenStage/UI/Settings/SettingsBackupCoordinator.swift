@@ -4,13 +4,15 @@ import OpenStagePersistence
 import OpenStageSystem
 import Foundation
 
-/// Snapshots live configuration across M0–M8 stores into `SettingsBackupDocument`
+/// Snapshots live configuration across M0–M8 + Features 004–006 stores into `SettingsBackupDocument`
 /// and atomically validates + applies imported backups back into live stores.
 ///
 /// Security invariants:
-/// - Never reads, exports, or overwrites `SecretStoring` (Keychain BYOAI API keys).
-/// - Never exports or imports ephemeral runtime journals/locks (`openstage.lock`, `ipc.sock`,
-///   `window-stash.journal.json*`, `stage-store.journal.json`, `workspace-checkpoint.json`).
+/// - Never reads, exports, or overwrites `SecretStoring` (Keychain BYOAI API keys,
+///   Remote Window pairing PIN hash/salt, or HMAC session signing keys).
+/// - Never exports or imports ephemeral runtime journals/locks/sockets (`openstage.lock`, `ipc.sock`,
+///   `cli.sock`, `window-stash.journal.json*`, `stage-store.journal.json`, `workspace-checkpoint.json`,
+///   `daily-rhythm-runtime.json`, `daily-rhythm-journal.json`, `shutdown-notes.md`, `night-brain-dump.md`).
 @MainActor
 public final class SettingsBackupCoordinator {
     public let backupService: SettingsBackupService
@@ -30,6 +32,17 @@ public final class SettingsBackupCoordinator {
     public let aiPromptLibrary: AIPromptLibrary
     public let savedSetupLibrary: SavedSetupLibrary
     public let aiStagingManager: AIStagingManager?
+    public let dailyRhythmStore: (any DailyRhythmStoring)?
+    public let dailyRhythmManager: DailyRhythmManager?
+    public let remoteWindowControlStore: (any RemoteWindowControlStoring)?
+    public let singleWindowRemoteManager: SingleWindowRemoteManager?
+    public let displayControlStore: (any DisplayControlStoring)?
+    public let focusIntelligenceStore: (any FocusIntelligenceStoring)?
+    public let focusTimeTracker: StageFocusTimeTracker?
+    public let displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)?
+    public let onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)?
+    public let onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)?
+    public let onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)?
     public let callbacks: SettingsCallbacks?
 
     public init(
@@ -50,6 +63,17 @@ public final class SettingsBackupCoordinator {
         aiPromptLibrary: AIPromptLibrary,
         savedSetupLibrary: SavedSetupLibrary,
         aiStagingManager: AIStagingManager? = nil,
+        dailyRhythmStore: (any DailyRhythmStoring)? = nil,
+        dailyRhythmManager: DailyRhythmManager? = nil,
+        remoteWindowControlStore: (any RemoteWindowControlStoring)? = nil,
+        singleWindowRemoteManager: SingleWindowRemoteManager? = nil,
+        displayControlStore: (any DisplayControlStoring)? = nil,
+        focusIntelligenceStore: (any FocusIntelligenceStoring)? = nil,
+        focusTimeTracker: StageFocusTimeTracker? = nil,
+        displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)? = nil,
+        onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)? = nil,
+        onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)? = nil,
+        onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)? = nil,
         callbacks: SettingsCallbacks? = nil
     ) {
         self.backupService = backupService
@@ -69,6 +93,17 @@ public final class SettingsBackupCoordinator {
         self.aiPromptLibrary = aiPromptLibrary
         self.savedSetupLibrary = savedSetupLibrary
         self.aiStagingManager = aiStagingManager
+        self.dailyRhythmStore = dailyRhythmStore
+        self.dailyRhythmManager = dailyRhythmManager
+        self.remoteWindowControlStore = remoteWindowControlStore
+        self.singleWindowRemoteManager = singleWindowRemoteManager
+        self.displayControlStore = displayControlStore
+        self.focusIntelligenceStore = focusIntelligenceStore
+        self.focusTimeTracker = focusTimeTracker
+        self.displayControlConfigProvider = displayControlConfigProvider
+        self.onDailyRhythmConfigApplied = onDailyRhythmConfigApplied
+        self.onDisplayControlConfigApplied = onDisplayControlConfigApplied
+        self.onFocusIntelligenceConfigApplied = onFocusIntelligenceConfigApplied
         self.callbacks = callbacks
     }
 
@@ -110,6 +145,11 @@ public final class SettingsBackupCoordinator {
             enabledModules: preferencesStore.menuBarConfiguration.enabledModules.map(\.rawValue).sorted(),
             stageIndexStyleRawValue: preferencesStore.menuBarConfiguration.stageIndexStyle.rawValue
         )
+
+        let dailyRhythmRecord = dailyRhythmManager?.configuration ?? dailyRhythmStore?.loadConfiguration().value
+        let remoteControlRecord = singleWindowRemoteManager?.configuration ?? remoteWindowControlStore?.loadConfiguration().value
+        let displayControlRecord = displayControlConfigProvider?() ?? displayControlStore?.loadConfiguration().configuration
+        let focusIntelligenceRecord = focusTimeTracker?.configuration ?? focusIntelligenceStore?.loadConfiguration().value
 
         return SettingsBackupDocument(
             schemaVersion: SettingsBackupDocument.currentSchemaVersion,
@@ -160,7 +200,11 @@ public final class SettingsBackupCoordinator {
             aiEndpointRegionRawValue: preferencesStore.aiEndpointRegion.rawValue,
             updateChannelRawValue: preferencesStore.updateChannel.rawValue,
             skippedUpdateIdentifier: preferencesStore.skippedUpdateIdentifier,
-            presetApplyTargetModeRawValue: preferencesStore.presetApplyTargetMode.rawValue
+            presetApplyTargetModeRawValue: preferencesStore.presetApplyTargetMode.rawValue,
+            dailyRhythmConfig: dailyRhythmRecord,
+            remoteWindowControlConfig: remoteControlRecord,
+            displayControlConfig: displayControlRecord,
+            focusIntelligenceConfig: focusIntelligenceRecord
         )
     }
 
@@ -281,6 +325,18 @@ public final class SettingsBackupCoordinator {
         if let actionsRecord = sanitized.userActions {
             for action in actionsRecord.actions {
                 _ = try UserActionLibrary.validateAndSanitize(action)
+            }
+        }
+
+        if let dailyRhythm = sanitized.dailyRhythmConfig {
+            let validationErrors = DailyRhythmScheduler().validateConfiguration(
+                dailyRhythm,
+                protectedIdentifiers: RemoteEntrypointSafetyDenylist.protectedIdentifiers()
+            )
+            if !validationErrors.isEmpty {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "dailyRhythmConfig validation failed (\(validationErrors.count) error(s))."
+                )
             }
         }
 
@@ -481,6 +537,65 @@ public final class SettingsBackupCoordinator {
             try savedSetupLibrary.save(setup)
         }
 
+        // 11. Daily Rhythm configuration (excludes runtime state, journals & private markdown notes)
+        if let dailyRhythmConfig = document.dailyRhythmConfig {
+            if let onDailyRhythmConfigApplied {
+                try onDailyRhythmConfigApplied(dailyRhythmConfig, notifyCallbacks)
+            } else if let dailyRhythmManager {
+                let errors = try dailyRhythmManager.applyConfiguration(dailyRhythmConfig)
+                if !errors.isEmpty {
+                    throw SettingsBackupError.invalidDocument(
+                        reason: "dailyRhythmConfig validation failed during live apply."
+                    )
+                }
+            } else if let dailyRhythmStore {
+                try dailyRhythmStore.saveConfiguration(dailyRhythmConfig)
+            }
+        }
+
+        // 12. Single-Window Remote Control non-secret configuration (strictly preserves Keychain PIN & signing secrets)
+        if let remoteConfig = document.remoteWindowControlConfig {
+            let clamped = RemoteWindowControlConfigRecord(
+                schemaVersion: remoteConfig.schemaVersion,
+                enabled: remoteConfig.enabled,
+                preferredPort: remoteConfig.preferredPort,
+                registerWithDevgate: remoteConfig.registerWithDevgate,
+                serviceName: remoteConfig.serviceName,
+                idleTimeoutMinutes: remoteConfig.idleTimeoutMinutes,
+                qualityPreset: remoteConfig.qualityPreset,
+                allowInputControl: remoteConfig.allowInputControl,
+                excludedBundleIDs: remoteConfig.excludedBundleIDs
+            )
+            if let singleWindowRemoteManager {
+                try singleWindowRemoteManager.applyConfigurationSynchronously(
+                    clamped,
+                    reconcileServer: notifyCallbacks
+                )
+            } else if let remoteWindowControlStore {
+                try remoteWindowControlStore.saveConfiguration(clamped)
+            }
+        }
+
+        // 13. External Display Control configuration
+        if let displayConfig = document.displayControlConfig {
+            if let onDisplayControlConfigApplied {
+                try onDisplayControlConfigApplied(displayConfig, notifyCallbacks)
+            } else if let displayControlStore {
+                try displayControlStore.saveConfiguration(displayConfig)
+            }
+        }
+
+        // 14. Focus Intelligence configuration
+        if let focusConfig = document.focusIntelligenceConfig {
+            if let onFocusIntelligenceConfigApplied {
+                try onFocusIntelligenceConfigApplied(focusConfig, notifyCallbacks)
+            } else if let focusTimeTracker {
+                try focusTimeTracker.applyConfiguration(focusConfig)
+            } else if let focusIntelligenceStore {
+                try focusIntelligenceStore.saveConfiguration(focusConfig)
+            }
+        }
+
         guard notifyCallbacks else { return }
         // Notify live UI / engine listeners
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
@@ -550,6 +665,31 @@ public final class SettingsBackupCoordinator {
         }
         for key in monitorNicknameStore.allNicknames().keys {
             try monitorNicknameStore.setNickname(nil, forStableKey: key)
+        }
+        // Reset Features 004-006 configurations to defaults (without disturbing Keychain secrets)
+        if let onDailyRhythmConfigApplied {
+            try onDailyRhythmConfigApplied(.default, true)
+        } else if let dailyRhythmManager {
+            _ = try dailyRhythmManager.applyConfiguration(.default)
+        } else if let dailyRhythmStore {
+            try dailyRhythmStore.saveConfiguration(.default)
+        }
+        if let singleWindowRemoteManager {
+            try singleWindowRemoteManager.applyConfigurationSynchronously(.default, reconcileServer: true)
+        } else if let remoteWindowControlStore {
+            try remoteWindowControlStore.saveConfiguration(.default)
+        }
+        if let onDisplayControlConfigApplied {
+            try onDisplayControlConfigApplied(.default, true)
+        } else if let displayControlStore {
+            try displayControlStore.saveConfiguration(.default)
+        }
+        if let onFocusIntelligenceConfigApplied {
+            try onFocusIntelligenceConfigApplied(.default, true)
+        } else if let focusTimeTracker {
+            try focusTimeTracker.applyConfiguration(.default)
+        } else if let focusIntelligenceStore {
+            try focusIntelligenceStore.saveConfiguration(.default)
         }
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)

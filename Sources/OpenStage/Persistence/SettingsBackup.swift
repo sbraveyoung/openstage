@@ -634,7 +634,7 @@ public struct AppRoutingRuleExtraRecord: Codable, Sendable, Equatable {
 /// Schema-versioned configuration export/import envelope (`SettingsBackupDocument`).
 /// Strictly excludes Keychain secrets (BYOAI API keys) and ephemeral runtime journals/locks.
 public struct SettingsBackupDocument: SchemaMigratable, Equatable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public var schemaVersion: Int
     public var exportedAt: Date
@@ -665,6 +665,10 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
     public var updateChannelRawValue: String?
     public var skippedUpdateIdentifier: String?
     public var presetApplyTargetModeRawValue: String?
+    public var dailyRhythmConfig: DailyRhythmConfigurationRecord?
+    public var remoteWindowControlConfig: RemoteWindowControlConfigRecord?
+    public var displayControlConfig: DisplayControlConfigurationRecord?
+    public var focusIntelligenceConfig: FocusIntelligenceConfigurationRecord?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAt, appVersion, generalPreferences
@@ -675,6 +679,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         case appRoutingRules, appRoutingRuleExtras, userActions, aiPrompts, savedSetups
         case mouseBindings, shortcutKeyboardFlavorRawValue, menuBarConfig, aiEndpointRegionRawValue
         case updateChannelRawValue, skippedUpdateIdentifier, presetApplyTargetModeRawValue
+        case dailyRhythmConfig, remoteWindowControlConfig, displayControlConfig, focusIntelligenceConfig
     }
 
     public init(from decoder: Decoder) throws {
@@ -708,6 +713,10 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.updateChannelRawValue = try c.decodeIfPresent(String.self, forKey: .updateChannelRawValue)
         self.skippedUpdateIdentifier = try c.decodeIfPresent(String.self, forKey: .skippedUpdateIdentifier)
         self.presetApplyTargetModeRawValue = try c.decodeIfPresent(String.self, forKey: .presetApplyTargetModeRawValue)
+        self.dailyRhythmConfig = try c.decodeIfPresent(DailyRhythmConfigurationRecord.self, forKey: .dailyRhythmConfig)
+        self.remoteWindowControlConfig = try c.decodeIfPresent(RemoteWindowControlConfigRecord.self, forKey: .remoteWindowControlConfig)
+        self.displayControlConfig = try c.decodeIfPresent(DisplayControlConfigurationRecord.self, forKey: .displayControlConfig)
+        self.focusIntelligenceConfig = try c.decodeIfPresent(FocusIntelligenceConfigurationRecord.self, forKey: .focusIntelligenceConfig)
     }
 
     public init(
@@ -739,7 +748,11 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         aiEndpointRegionRawValue: String? = nil,
         updateChannelRawValue: String? = nil,
         skippedUpdateIdentifier: String? = nil,
-        presetApplyTargetModeRawValue: String? = nil
+        presetApplyTargetModeRawValue: String? = nil,
+        dailyRhythmConfig: DailyRhythmConfigurationRecord? = nil,
+        remoteWindowControlConfig: RemoteWindowControlConfigRecord? = nil,
+        displayControlConfig: DisplayControlConfigurationRecord? = nil,
+        focusIntelligenceConfig: FocusIntelligenceConfigurationRecord? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -770,11 +783,17 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.updateChannelRawValue = updateChannelRawValue
         self.skippedUpdateIdentifier = skippedUpdateIdentifier
         self.presetApplyTargetModeRawValue = presetApplyTargetModeRawValue
+        self.dailyRhythmConfig = dailyRhythmConfig
+        self.remoteWindowControlConfig = remoteWindowControlConfig
+        self.displayControlConfig = displayControlConfig
+        self.focusIntelligenceConfig = focusIntelligenceConfig
     }
 
     public static func migrate(from version: Int, data: Data, decoder: JSONDecoder) throws -> Self {
-        if version == currentSchemaVersion {
-            return try decoder.decode(Self.self, from: data)
+        if version == 1 || version == currentSchemaVersion {
+            var decoded = try decoder.decode(Self.self, from: data)
+            decoded.schemaVersion = currentSchemaVersion
+            return decoded
         }
         throw SchemaError.legacyVersionRequiresMigration(found: version, current: currentSchemaVersion)
     }
@@ -816,10 +835,15 @@ public struct SettingsBackupService: Sendable {
     public static let ephemeralRuntimeFilenames: Set<String> = [
         "openstage.lock",
         "ipc.sock",
+        "cli.sock",
         "window-stash.journal.json",
         "window-stash.journal.json.lock",
         "stage-store.journal.json",
-        "workspace-checkpoint.json"
+        "workspace-checkpoint.json",
+        "daily-rhythm-runtime.json",
+        "daily-rhythm-journal.json",
+        "shutdown-notes.md",
+        "night-brain-dump.md"
     ]
 
     public static let forbiddenSecretKeys: Set<String> = [
@@ -840,7 +864,19 @@ public struct SettingsBackupService: Sendable {
         "clientsecret",
         "client_secret",
         "password",
-        "authorization"
+        "authorization",
+        "pinhash",
+        "pin_hash",
+        "pinsalt",
+        "pin_salt",
+        "signingkey",
+        "signing_key",
+        "pairingpin",
+        "pairing_pin",
+        "sessiontoken",
+        "session_token",
+        "hmackey",
+        "hmac_key"
     ]
 
     private static let forbiddenSecretKeyTokens: [String] = [
@@ -852,7 +888,13 @@ public struct SettingsBackupService: Sendable {
         "privatekey",
         "password",
         "clientsecret",
-        "authorization"
+        "authorization",
+        "pinhash",
+        "pinsalt",
+        "signingkey",
+        "pairingpin",
+        "sessiontoken",
+        "hmackey"
     ]
 
     private static let secretTokenValuePattern = #"(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}"#
@@ -1026,7 +1068,249 @@ public struct SettingsBackupService: Sendable {
         }
         try Self.validateSavedSetups(document.savedSetups)
 
+        if let dailyRhythm = document.dailyRhythmConfig {
+            copy.dailyRhythmConfig = try Self.validateAndSanitizeDailyRhythm(dailyRhythm)
+        }
+        if let remoteConfig = document.remoteWindowControlConfig {
+            copy.remoteWindowControlConfig = try Self.validateAndSanitizeRemoteWindowControl(remoteConfig)
+        }
+        if let displayControl = document.displayControlConfig {
+            copy.displayControlConfig = try Self.validateAndSanitizeDisplayControl(displayControl)
+        }
+        if let focusConfig = document.focusIntelligenceConfig {
+            copy.focusIntelligenceConfig = try Self.validateAndSanitizeFocusIntelligence(focusConfig)
+        }
+
         return copy
+    }
+
+    private static func validateAndSanitizeDailyRhythm(
+        _ record: DailyRhythmConfigurationRecord
+    ) throws -> DailyRhythmConfigurationRecord {
+        guard record.schemaVersion >= 1 && record.schemaVersion <= DailyRhythmConfigurationRecord.currentSchemaVersion else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "dailyRhythmConfig.schemaVersion \(record.schemaVersion) is unsupported."
+            )
+        }
+        guard record.circadianDisplay.warmOverlayMaxOpacity.isFinite,
+              record.audioGuide.pacerVolume.isFinite else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "dailyRhythmConfig contains non-finite numeric values."
+            )
+        }
+        for block in record.blocks {
+            guard !block.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "dailyRhythmConfig block \(block.id.uuidString) has empty name."
+                )
+            }
+            guard block.effectiveStartMinutes != block.effectiveEndMinutes else {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "dailyRhythmConfig block '\(block.name)' cannot have zero duration."
+                )
+            }
+            guard !block.activeWeekdays.isEmpty,
+                  block.activeWeekdays.allSatisfy({ (1...7).contains($0) }) else {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "dailyRhythmConfig block '\(block.name)' has invalid activeWeekdays."
+                )
+            }
+            guard (0...60).contains(block.windDownMinutes) else {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "dailyRhythmConfig block '\(block.name)' has out-of-range windDownMinutes."
+                )
+            }
+            if let plan = block.gradualPlan, plan.enabled {
+                guard (5...60).contains(plan.stepMinutes), plan.advanceThreshold >= 1 else {
+                    throw SettingsBackupError.invalidDocument(
+                        reason: "dailyRhythmConfig block '\(block.name)' has invalid gradualPlan."
+                    )
+                }
+            }
+            for rawShortcut in [block.onWindDownStartShortcutName, block.onStartShortcutName, block.onEndShortcutName] {
+                if let trimmed = rawShortcut?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmed.isEmpty,
+                   (trimmed.hasPrefix("-") || trimmed.contains("\0")) {
+                    throw SettingsBackupError.invalidDocument(
+                        reason: "dailyRhythmConfig block '\(block.name)' has unsafe shortcut name '\(trimmed)'."
+                    )
+                }
+            }
+        }
+        var sanitized = record
+        sanitized.circadianDisplay = CircadianDisplayConfigRecord(
+            ddcDimmingEnabled: record.circadianDisplay.ddcDimmingEnabled,
+            targetBrightnessPercent: record.circadianDisplay.targetBrightnessPercent,
+            warmOverlayEnabled: record.circadianDisplay.warmOverlayEnabled,
+            warmOverlayMaxOpacity: record.circadianDisplay.warmOverlayMaxOpacity
+        )
+        sanitized.audioGuide = SleepAudioConfigRecord(
+            pacerSoundEnabled: record.audioGuide.pacerSoundEnabled,
+            pacerVolume: record.audioGuide.pacerVolume,
+            localAudioFilePath: record.audioGuide.localAudioFilePath
+        )
+        sanitized.circadianNudges = CircadianNudgeConfigRecord(
+            morningSunlightEnabled: record.circadianNudges.morningSunlightEnabled,
+            caffeineCutoffEnabled: record.circadianNudges.caffeineCutoffEnabled,
+            caffeineLeadMinutes: record.circadianNudges.caffeineLeadMinutes,
+            warmBathEnabled: record.circadianNudges.warmBathEnabled,
+            warmBathLeadMinutes: record.circadianNudges.warmBathLeadMinutes,
+            noNewBigTaskEnabled: record.circadianNudges.noNewBigTaskEnabled,
+            noNewBigTaskLeadMinutes: record.circadianNudges.noNewBigTaskLeadMinutes
+        )
+        sanitized.eyeCare202020 = EyeCare202020ConfigRecord(
+            enabled: record.eyeCare202020.enabled,
+            intervalMinutes: record.eyeCare202020.intervalMinutes,
+            breakSeconds: record.eyeCare202020.breakSeconds
+        )
+        sanitized.deepWorkDefaults = DeepWorkShieldConfigRecord(
+            defaultDurationMinutes: record.deepWorkDefaults.defaultDurationMinutes,
+            shieldedStageIDs: record.deepWorkDefaults.shieldedStageIDs,
+            offerBreakOnComplete: record.deepWorkDefaults.offerBreakOnComplete
+        )
+        sanitized.curtainLockPolicy = CurtainLockPolicyRecord(
+            keepAwakeDuringBreak: record.curtainLockPolicy.keepAwakeDuringBreak,
+            autoActionOnSleepSettle: record.curtainLockPolicy.autoActionOnSleepSettle,
+            settleDelayMinutes: record.curtainLockPolicy.settleDelayMinutes,
+            reCoverOnUnlock: record.curtainLockPolicy.reCoverOnUnlock
+        )
+        sanitized.phoneStatusBridge = PhoneStatusBridgeConfigRecord(
+            enabled: record.phoneStatusBridge.enabled,
+            preferredPort: record.phoneStatusBridge.preferredPort,
+            registerWithDevgate: record.phoneStatusBridge.registerWithDevgate,
+            serviceName: record.phoneStatusBridge.serviceName
+        )
+        return sanitized
+    }
+
+    private static func validateAndSanitizeRemoteWindowControl(
+        _ record: RemoteWindowControlConfigRecord
+    ) throws -> RemoteWindowControlConfigRecord {
+        guard record.schemaVersion >= 1 && record.schemaVersion <= RemoteWindowControlConfigRecord.currentSchemaVersion else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "remoteWindowControlConfig.schemaVersion \(record.schemaVersion) is unsupported."
+            )
+        }
+        return RemoteWindowControlConfigRecord(
+            schemaVersion: record.schemaVersion,
+            enabled: record.enabled,
+            preferredPort: record.preferredPort,
+            registerWithDevgate: record.registerWithDevgate,
+            serviceName: record.serviceName,
+            idleTimeoutMinutes: record.idleTimeoutMinutes,
+            qualityPreset: record.qualityPreset,
+            allowInputControl: record.allowInputControl,
+            excludedBundleIDs: record.excludedBundleIDs
+        )
+    }
+
+    private static func validateAndSanitizeDisplayControl(
+        _ record: DisplayControlConfigurationRecord
+    ) throws -> DisplayControlConfigurationRecord {
+        guard record.schemaVersion >= 1 && record.schemaVersion <= DisplayControlConfigurationRecord.currentSchemaVersion else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "displayControlConfig.schemaVersion \(record.schemaVersion) is unsupported."
+            )
+        }
+        var cleanPrefs: [String: PerDisplayControlPreferenceRecord] = [:]
+        for (rawKey, pref) in record.perDisplayPreferences {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            guard pref.softwareDimOpacity.isFinite, pref.warmTintOpacity.isFinite else {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "displayControlConfig.perDisplayPreferences['\(key)'] contains non-finite opacity."
+                )
+            }
+            cleanPrefs[key] = PerDisplayControlPreferenceRecord(
+                displayKey: key,
+                softwareDimOpacity: pref.softwareDimOpacity,
+                warmPreset: pref.warmPreset,
+                warmTintOpacity: pref.warmTintOpacity,
+                lastKnownContrast: pref.lastKnownContrast,
+                lastKnownVolume: pref.lastKnownVolume,
+                lastInputSourceCode: pref.lastInputSourceCode
+            )
+        }
+        var cleanArrangements: [String: SavedDisplayArrangementRecord] = [:]
+        for (rawKey, arrangement) in record.savedArrangements {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            if let res = arrangement.preferredResolution, !res.refreshRateHz.isFinite {
+                throw SettingsBackupError.invalidDocument(
+                    reason: "displayControlConfig.savedArrangements['\(key)'] has non-finite refreshRateHz."
+                )
+            }
+            cleanArrangements[key] = SavedDisplayArrangementRecord(
+                displayKey: key,
+                originX: arrangement.originX,
+                originY: arrangement.originY,
+                preferredResolution: arrangement.preferredResolution,
+                updatedAt: arrangement.updatedAt
+            )
+        }
+        return DisplayControlConfigurationRecord(
+            schemaVersion: record.schemaVersion,
+            nativeKeyTakeoverEnabled: record.nativeKeyTakeoverEnabled,
+            restoreLayoutOnReconnect: record.restoreLayoutOnReconnect,
+            perDisplayPreferences: cleanPrefs,
+            savedArrangements: cleanArrangements
+        )
+    }
+
+    private static func validateAndSanitizeFocusIntelligence(
+        _ record: FocusIntelligenceConfigurationRecord
+    ) throws -> FocusIntelligenceConfigurationRecord {
+        guard record.schemaVersion >= 1 && record.schemaVersion <= FocusIntelligenceConfigurationRecord.currentSchemaVersion else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "focusIntelligenceConfig.schemaVersion \(record.schemaVersion) is unsupported."
+            )
+        }
+        guard record.visualSpotlightOpacity.isFinite,
+              record.soundscape.volume.isFinite,
+              record.soundscape.fadeInSeconds.isFinite,
+              record.soundscape.fadeOutSeconds.isFinite else {
+            throw SettingsBackupError.invalidDocument(
+                reason: "focusIntelligenceConfig contains non-finite numeric values."
+            )
+        }
+        let sanitizedSoundscape = AmbientSoundscapeConfigRecord(
+            selectedKind: record.soundscape.selectedKind,
+            volume: record.soundscape.volume,
+            autoPlayWithDeepWork: record.soundscape.autoPlayWithDeepWork,
+            fadeInSeconds: record.soundscape.fadeInSeconds,
+            fadeOutSeconds: record.soundscape.fadeOutSeconds
+        )
+        let sanitizedBreadcrumbs = record.breadcrumbsByStageID.mapValues { note in
+            StageBreadcrumbNoteRecord(
+                stageID: note.stageID,
+                noteText: note.noteText,
+                updatedAt: note.updatedAt
+            )
+        }
+        let sanitizedRules = record.intentionRulesByStageID.mapValues { rule in
+            StageIntentionRuleRecord(
+                stageID: rule.stageID,
+                principles: rule.principles,
+                softDailyBudgetMinutes: rule.softDailyBudgetMinutes,
+                showOnEntry: rule.showOnEntry
+            )
+        }
+        let sanitizedLedger = record.dailyStageFocusLedger.map { entry in
+            StageDailyFocusRecord(
+                cycleKey: entry.cycleKey,
+                secondsByStageID: entry.secondsByStageID
+            )
+        }
+        return FocusIntelligenceConfigurationRecord(
+            schemaVersion: record.schemaVersion,
+            visualSpotlightEnabled: record.visualSpotlightEnabled,
+            visualSpotlightOpacity: record.visualSpotlightOpacity,
+            soundscape: sanitizedSoundscape,
+            selectedCurtainTheme: record.selectedCurtainTheme,
+            breadcrumbsByStageID: sanitizedBreadcrumbs,
+            intentionRulesByStageID: sanitizedRules,
+            dailyStageFocusLedger: sanitizedLedger
+        )
     }
 
     private static func validateGeneralPreferences(_ prefs: GeneralPreferencesRecord) throws {

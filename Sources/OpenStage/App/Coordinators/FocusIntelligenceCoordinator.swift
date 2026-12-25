@@ -280,6 +280,10 @@ public final class FocusIntelligenceCoordinator {
         container?.syncDailyRhythmPresentation()
     }
 
+    public func syncAfterBackupRestore() {
+        handleConfigurationMutated()
+    }
+
     public func shutdown() {
         focusTracker.shutdown()
         cancellables.removeAll()

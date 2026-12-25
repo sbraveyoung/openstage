@@ -20,6 +20,7 @@ public struct AppRuntimeConfiguration: Sendable, Equatable {
     public var enableDisplayLink: Bool
     public var observeSystemNotifications: Bool
     public var installStatusItem: Bool
+    public var enableCLISocketServer: Bool
 
     public init(
         orderPanelsOnScreen: Bool = true,
@@ -27,7 +28,8 @@ public struct AppRuntimeConfiguration: Sendable, Equatable {
         enableLiveInputHooks: Bool = true,
         enableDisplayLink: Bool = true,
         observeSystemNotifications: Bool = true,
-        installStatusItem: Bool = true
+        installStatusItem: Bool = true,
+        enableCLISocketServer: Bool? = nil
     ) {
         self.orderPanelsOnScreen = orderPanelsOnScreen
         self.forceVisualEffectFallback = forceVisualEffectFallback
@@ -35,6 +37,7 @@ public struct AppRuntimeConfiguration: Sendable, Equatable {
         self.enableDisplayLink = enableDisplayLink
         self.observeSystemNotifications = observeSystemNotifications
         self.installStatusItem = installStatusItem
+        self.enableCLISocketServer = enableCLISocketServer ?? orderPanelsOnScreen
     }
 
     public static let live = AppRuntimeConfiguration()
@@ -45,7 +48,8 @@ public struct AppRuntimeConfiguration: Sendable, Equatable {
         enableLiveInputHooks: false,
         enableDisplayLink: false,
         observeSystemNotifications: false,
-        installStatusItem: false
+        installStatusItem: false,
+        enableCLISocketServer: false
     )
 }
 
@@ -777,6 +781,8 @@ public final class AppContainer: URLRouteHandling {
     public let permissionsManager: PermissionsManager
     public let launchAtLoginManager: LaunchAtLoginManager
     public let singleInstanceCoordinator: SingleInstanceCoordinator
+    public let cliSocketURL: URL
+    public let cliSocketServer: OpenStageCLISocketServer
 
     // MARK: - System Subsystems
     public let skyLightBridge: any SkyLightBridging
@@ -2697,7 +2703,8 @@ public final class AppContainer: URLRouteHandling {
         desktopExposureMonitor: DesktopExposureMonitor? = nil,
         releaseHTTPFetcher: (any ReleaseHTTPFetching)? = nil,
         releaseBuildStamp: BuildVersionStamp = .current(),
-        releaseURLOpener: (@MainActor (URL) -> Bool)? = nil
+        releaseURLOpener: (@MainActor (URL) -> Bool)? = nil,
+        cliSocketURL: URL? = nil
     ) {
         self.paths = paths
         self.durableFile = durableFile
@@ -2743,6 +2750,11 @@ public final class AppContainer: URLRouteHandling {
         self.permissionsManager = resolvedPermissions
         let resolvedLaunchAtLogin = launchAtLoginManager ?? LaunchAtLoginManager()
         self.launchAtLoginManager = resolvedLaunchAtLogin
+        let resolvedCLISocketURL = UnixSocketSingleInstanceTransport.resolvedSocketURL(
+            preferred: cliSocketURL ?? paths.cliSocketURL
+        )
+        self.cliSocketURL = resolvedCLISocketURL
+        self.cliSocketServer = OpenStageCLISocketServer(socketURL: resolvedCLISocketURL)
 
         let heartbeat = self.mainThreadHeartbeat
         if let singleInstanceCoordinator {
@@ -3866,6 +3878,41 @@ public final class AppContainer: URLRouteHandling {
             aiPromptLibrary: aiPromptLibrary,
             savedSetupLibrary: savedSetupLibrary,
             aiStagingManager: aiStagingManager,
+            dailyRhythmStore: drStore,
+            dailyRhythmManager: self.dailyRhythmManager,
+            remoteWindowControlStore: remoteStore,
+            singleWindowRemoteManager: self.singleWindowRemoteManager,
+            displayControlStore: displayControlStore,
+            focusIntelligenceStore: self.focusIntelligenceCoordinator.store,
+            focusTimeTracker: self.focusIntelligenceCoordinator.focusTracker,
+            displayControlConfigProvider: { [box] in
+                box.container?.displayControlCoordinator.configuration
+            },
+            onDailyRhythmConfigApplied: { [box] config, notify in
+                guard let container = box.container else { return }
+                let errors = try container.dailyRhythmManager.applyConfiguration(config)
+                if !errors.isEmpty {
+                    throw SettingsBackupError.invalidDocument(
+                        reason: "dailyRhythmConfig validation failed during live apply."
+                    )
+                }
+                if notify {
+                    container.syncDailyRhythmPresentation()
+                    Task { @MainActor [weak container] in
+                        await container?.dailyRhythmManager.reconcileNow()
+                    }
+                }
+            },
+            onDisplayControlConfigApplied: { [box] config, _ in
+                try box.container?.displayControlCoordinator.applyConfiguration(config)
+            },
+            onFocusIntelligenceConfigApplied: { [box] config, notify in
+                guard let container = box.container else { return }
+                try container.focusIntelligenceCoordinator.focusTracker.applyConfiguration(config)
+                if notify {
+                    container.focusIntelligenceCoordinator.syncAfterBackupRestore()
+                }
+            },
             callbacks: settingsCallbacks
         )
         let settingsVM = SettingsViewModel(
@@ -4748,6 +4795,25 @@ public final class AppContainer: URLRouteHandling {
         focusIntelligenceCoordinator.start(container: self)
         syncDailyRhythmPresentation()
         isStarted = true
+        OpenStageAppIntentsRegistry.shared.register(self)
+        if runtimeConfiguration.enableCLISocketServer {
+            do {
+                try cliSocketServer.startListening { [weak self] request in
+                    await Task { @MainActor [weak self] () -> OpenStageCLIResponse in
+                        guard let self, self.isStarted, !self.isShutDown else {
+                            return OpenStageCLIResponse.failure(
+                                exitCode: .runtimeError,
+                                errorCode: "not_running",
+                                message: "OpenStage is not running."
+                            )
+                        }
+                        return await OpenStageCLIDispatcher.dispatch(request, container: self)
+                    }.value
+                }
+            } catch {
+                OpenStageLog.app.warning("Failed to start local CLI Unix socket server: \(error.localizedDescription)")
+            }
+        }
         OpenStageLog.app.info("OpenStage AppContainer started.")
     }
 
@@ -5036,6 +5102,8 @@ public final class AppContainer: URLRouteHandling {
         onboardingWindowController.teardown()
 
         singleInstanceCoordinator.release()
+        cliSocketServer.stopListening()
+        OpenStageAppIntentsRegistry.shared.unregister(self)
         OpenStageLog.flushDiagnosticLog()
         OpenStageLog.app.info("OpenStage AppContainer shut down.")
     }

@@ -190,12 +190,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return args
     }
 
+    internal nonisolated static func isAuxiliaryChildArguments(_ args: [String]) -> Bool {
+        args.contains("--watchdog") || args.contains("--cli")
+    }
+
     internal nonisolated static func isWatchdogProcess(pid: pid_t) -> Bool {
         guard let args = processArguments(pid: pid) else {
             // Fail safe: if process arguments cannot be inspected, avoid killing a sibling blindly.
             return true
         }
-        return args.contains("--watchdog")
+        return isAuxiliaryChildArguments(args)
     }
 
     private func handleSingleInstanceMessage(_ message: SingleInstanceMessage) {
