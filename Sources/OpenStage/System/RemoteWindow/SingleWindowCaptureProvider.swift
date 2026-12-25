@@ -173,6 +173,9 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         var lastCodecConfigAvcC: Data?
         var lastJPEGUptime: TimeInterval = 0
         var onEvent: (@Sendable (RemoteCaptureEvent) -> Void)?
+        var testStreamConfigUpdater: (@Sendable (Int, Int, Int) async throws -> Void)?
+        var testEncoderInvalidatedHook: (@Sendable (ObjectIdentifier) -> Void)?
+        var testEncoderPropertyHook: (@Sendable (ObjectIdentifier, Int, Int) -> Void)?
     }
 
     private let outputQueue = DispatchQueue(label: "com.openstage.remote-window.capture", qos: .userInteractive)
@@ -332,12 +335,20 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         try? await fallbackStream.stopCapture()
     }
 
+    private func invalidateCompressionSession(_ encoder: VTCompressionSession, completeFrames: Bool) {
+        if completeFrames {
+            VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid)
+        }
+        VTCompressionSessionInvalidate(encoder)
+        let hook = stateLock.withLock { $0.testEncoderInvalidatedHook }
+        hook?(ObjectIdentifier(encoder as AnyObject))
+    }
+
     private func invalidateEncoderOnOutputQueue(_ encoder: VTCompressionSession) async {
         let box = EncoderBox(value: encoder)
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             outputQueue.async {
-                VTCompressionSessionCompleteFrames(box.value, untilPresentationTimeStamp: .invalid)
-                VTCompressionSessionInvalidate(box.value)
+                self.invalidateCompressionSession(box.value, completeFrames: true)
                 cont.resume()
             }
         }
@@ -356,6 +367,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
             s.lastCodecConfigAvcC = nil
             s.forceNextKeyframe = true
             s.onEvent = nil
+            s.testStreamConfigUpdater = nil
             return CaptureStopResult(stream: oldStream, encoder: oldEncoder)
         }
         if let encoder = stopped.encoder {
@@ -370,11 +382,88 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         stateLock.withLock { $0.forceNextKeyframe = true }
     }
 
+    func installSyntheticSessionForTesting(
+        windowFrame: CGRect,
+        preset: RemoteVideoQualityPreset = .auto,
+        preferJPEG: Bool = false,
+        onUpdateConfig: @escaping @Sendable (Int, Int, Int) async throws -> Void,
+        onEncoderInvalidated: (@Sendable (ObjectIdentifier) -> Void)? = nil,
+        onEncoderPropertyUpdated: (@Sendable (ObjectIdentifier, Int, Int) -> Void)? = nil
+    ) -> ObjectIdentifier? {
+        let pixelSize = Self.evenScaledPixelSize(
+            windowFrame: windowFrame,
+            maxEdge: RemoteAdaptiveQualityTier.high.resolvedMaxEdgePx(for: preset)
+        )
+        let encoder: VTCompressionSession? = preferJPEG
+            ? nil
+            : Self.createH264Encoder(width: pixelSize.width, height: pixelSize.height, preset: preset)
+        let encoderBox = encoder.map(EncoderBox.init(value:))
+        let encoderID = encoder.map { ObjectIdentifier($0 as AnyObject) }
+        stateLock.withLock { s in
+            s.generation &+= 1
+            s.stream = nil
+            s.encoder = encoderBox?.value
+            s.windowID = 42
+            s.width = pixelSize.width
+            s.height = pixelSize.height
+            s.sourceWindowFrame = windowFrame
+            s.preset = preset
+            s.qualityTier = .high
+            s.preferJPEG = (encoderBox == nil) ? true : preferJPEG
+            s.forceNextKeyframe = true
+            s.lastCodecConfigAvcC = nil
+            s.testStreamConfigUpdater = onUpdateConfig
+            s.testEncoderInvalidatedHook = onEncoderInvalidated
+            s.testEncoderPropertyHook = onEncoderPropertyUpdated
+        }
+        return encoderID
+    }
+
+    func debugSessionSnapshotForTesting() -> (
+        generation: UInt64,
+        qualityTier: RemoteAdaptiveQualityTier,
+        width: Int,
+        height: Int,
+        encoderID: ObjectIdentifier?,
+        preferJPEG: Bool
+    ) {
+        stateLock.withLock { s in
+            (
+                generation: s.generation,
+                qualityTier: s.qualityTier,
+                width: s.width,
+                height: s.height,
+                encoderID: s.encoder.map { ObjectIdentifier($0 as AnyObject) },
+                preferJPEG: s.preferJPEG
+            )
+        }
+    }
+
+    func flushOutputQueueForTesting() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            outputQueue.async {
+                cont.resume()
+            }
+        }
+    }
+
+    func holdOutputQueueForTesting(_ body: @escaping @Sendable () -> Void) {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        outputQueue.async {
+            entered.signal()
+            release.wait()
+        }
+        entered.wait()
+        body()
+        release.signal()
+    }
+
     public func applyAdaptiveQualityTier(_ tier: RemoteAdaptiveQualityTier) {
         struct UpdatePlan: @unchecked Sendable {
             let generation: UInt64
             let stream: SCStream?
-            let encoder: VTCompressionSession?
+            let testUpdater: (@Sendable (Int, Int, Int) async throws -> Void)?
             let preset: RemoteVideoQualityPreset
             let previousTier: RemoteAdaptiveQualityTier
             let preferJPEG: Bool
@@ -383,14 +472,16 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
             let height: Int
         }
         let plan = stateLock.withLock { s -> UpdatePlan? in
-            guard s.stream != nil, s.preset == .auto, s.qualityTier != tier else { return nil }
+            guard (s.stream != nil || s.testStreamConfigUpdater != nil),
+                  s.preset == .auto,
+                  s.qualityTier != tier else { return nil }
             let prev = s.qualityTier
             s.qualityTier = tier
             s.forceNextKeyframe = true
             return UpdatePlan(
                 generation: s.generation,
                 stream: s.stream,
-                encoder: s.encoder,
+                testUpdater: s.testStreamConfigUpdater,
                 preset: s.preset,
                 previousTier: prev,
                 preferJPEG: s.preferJPEG,
@@ -408,8 +499,9 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         )
         let sizeChanged = (plan.width != pixelSize.width || plan.height != pixelSize.height)
 
-        guard let stream = plan.stream else { return }
-        let streamBox = StreamBox(value: stream)
+        let streamBox = plan.stream.map(StreamBox.init(value:))
+        let testUpdater = plan.testUpdater
+        guard streamBox != nil || testUpdater != nil else { return }
         let config = SCStreamConfiguration()
         config.width = pixelSize.width
         config.height = pixelSize.height
@@ -422,15 +514,21 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         config.preservesAspectRatio = true
         struct ConfigBox: @unchecked Sendable { let value: SCStreamConfiguration }
         let cfgBox = ConfigBox(value: config)
-        let oldEncoderBox = plan.encoder.map(EncoderBox.init(value:))
 
         if sizeChanged, !plan.preferJPEG {
             // Update SCStream first; only recreate/swap VTCompressionSession on success,
             // and revert qualityTier if updateConfiguration fails so frames never drop on mismatch.
             Task.detached(priority: .userInitiated) { [weak self] in
-                guard let self, self.stateLock.withLock({ $0.generation == plan.generation }) else { return }
+                guard let self,
+                      self.stateLock.withLock({ $0.generation == plan.generation && $0.qualityTier == tier }) else {
+                    return
+                }
                 do {
-                    try await streamBox.value.updateConfiguration(cfgBox.value)
+                    if let streamBox {
+                        try await streamBox.value.updateConfiguration(cfgBox.value)
+                    } else if let testUpdater {
+                        try await testUpdater(cfgBox.value.width, cfgBox.value.height, targetFPS)
+                    }
                 } catch {
                     self.stateLock.withLock { s in
                         if s.generation == plan.generation, s.qualityTier == tier {
@@ -440,10 +538,18 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                     return
                 }
                 self.outputQueue.async { [weak self] in
-                    guard let self, self.stateLock.withLock({ $0.generation == plan.generation }) else { return }
-                    if let old = oldEncoderBox?.value {
-                        VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
-                        VTCompressionSessionInvalidate(old)
+                    guard let self else { return }
+                    let detached = self.stateLock.withLock { s -> (proceed: Bool, oldEncoder: EncoderBox?) in
+                        guard s.generation == plan.generation, s.qualityTier == tier else {
+                            return (false, nil)
+                        }
+                        let currentEncoder = s.encoder.map(EncoderBox.init(value:))
+                        s.encoder = nil
+                        return (true, currentEncoder)
+                    }
+                    guard detached.proceed else { return }
+                    if let old = detached.oldEncoder?.value {
+                        self.invalidateCompressionSession(old, completeFrames: true)
                     }
                     let replacement = Self.createH264Encoder(
                         width: pixelSize.width,
@@ -455,7 +561,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                     )
                     let box = replacement.map(EncoderBox.init(value:))
                     let installed = self.stateLock.withLock { s -> Bool in
-                        guard s.generation == plan.generation else { return false }
+                        guard s.generation == plan.generation, s.qualityTier == tier else { return false }
                         s.encoder = box?.value
                         s.width = pixelSize.width
                         s.height = pixelSize.height
@@ -467,23 +573,40 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                         return true
                     }
                     if !installed, let replacement {
-                        VTCompressionSessionInvalidate(replacement)
+                        self.invalidateCompressionSession(replacement, completeFrames: false)
                     }
                 }
             }
         } else {
-            if let oldEncoderBox {
-                outputQueue.async { [weak self] in
-                    guard let self, self.stateLock.withLock({ $0.generation == plan.generation }) else { return }
-                    VTSessionSetProperty(oldEncoderBox.value, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
-                    VTSessionSetProperty(oldEncoderBox.value, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: max(15, targetFPS * 2)))
-                    VTSessionSetProperty(oldEncoderBox.value, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrateKbps * 1000))
+            outputQueue.async { [weak self] in
+                guard let self,
+                      let activeEncoder = self.stateLock.withLock({ s -> EncoderBox? in
+                          guard s.generation == plan.generation,
+                                s.qualityTier == tier,
+                                let encoder = s.encoder else {
+                              return nil
+                          }
+                          return EncoderBox(value: encoder)
+                      }) else {
+                    return
                 }
+                VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFPS))
+                VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: max(15, targetFPS * 2)))
+                VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: targetBitrateKbps * 1000))
+                let propHook = self.stateLock.withLock { $0.testEncoderPropertyHook }
+                propHook?(ObjectIdentifier(activeEncoder.value as AnyObject), targetFPS, targetBitrateKbps)
             }
             Task.detached(priority: .userInitiated) { [weak self] in
-                guard let self, self.stateLock.withLock({ $0.generation == plan.generation }) else { return }
+                guard let self,
+                      self.stateLock.withLock({ $0.generation == plan.generation && $0.qualityTier == tier }) else {
+                    return
+                }
                 do {
-                    try await streamBox.value.updateConfiguration(cfgBox.value)
+                    if let streamBox {
+                        try await streamBox.value.updateConfiguration(cfgBox.value)
+                    } else if let testUpdater {
+                        try await testUpdater(cfgBox.value.width, cfgBox.value.height, targetFPS)
+                    }
                 } catch {
                     self.stateLock.withLock { s in
                         if s.generation == plan.generation, s.qualityTier == tier {

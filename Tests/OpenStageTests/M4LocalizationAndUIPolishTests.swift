@@ -219,13 +219,200 @@ struct M4LocalizationAndUIPolishTests {
 
     // MARK: - 3. Zero Orphaned / Unused Keys
 
+    private struct LocalizationKeyUsageMatcher {
+        let referencedLiterals: Set<String>
+        let expectedDynamicKeys: Set<String>
+        let allowlistedKeys: Set<String>
+
+        func isKeyUsed(_ key: String) -> Bool {
+            expectedDynamicKeys.contains(key)
+                || allowlistedKeys.contains(key)
+                || referencedLiterals.contains(key)
+        }
+
+        func unusedKeys<S: Sequence>(in keys: S) -> [String] where S.Element == String {
+            keys.sorted().filter { !isKeyUsed($0) }
+        }
+
+        static func extractSwiftStringLiterals(from utf8Bytes: UnsafeBufferPointer<UInt8>, into out: inout Set<String>) {
+            let count = utf8Bytes.count
+            let maxKeyBytes = 200
+
+            func parseSingleLineString(from index: Int) -> Int {
+                var i = index
+                let start = i
+                var hasEscape = false
+                while i < count {
+                    let b = utf8Bytes[i]
+                    if b == 0x22 { // "
+                        if !hasEscape, i > start, (i - start) <= maxKeyBytes {
+                            let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
+                            out.insert(String(decoding: slice, as: UTF8.self))
+                        }
+                        return i + 1
+                    } else if b == 0x5C { // \
+                        hasEscape = true
+                        i += 1
+                        if i < count, utf8Bytes[i] == 0x28 { // (
+                            i = parseCode(from: i + 1, stopAtClosingParen: true)
+                        } else if i < count {
+                            i += 1
+                        }
+                    } else if b == 0x0A || b == 0x0D {
+                        return i + 1
+                    } else {
+                        i += 1
+                    }
+                }
+                return i
+            }
+
+            func parseMultilineString(from index: Int) -> Int {
+                var i = index
+                while i < count {
+                    if i + 2 < count,
+                       utf8Bytes[i] == 0x22,
+                       utf8Bytes[i + 1] == 0x22,
+                       utf8Bytes[i + 2] == 0x22 {
+                        return i + 3
+                    }
+                    if utf8Bytes[i] == 0x5C {
+                        i += 1
+                        if i < count, utf8Bytes[i] == 0x28 {
+                            i = parseCode(from: i + 1, stopAtClosingParen: true)
+                        } else if i < count {
+                            i += 1
+                        }
+                    } else {
+                        i += 1
+                    }
+                }
+                return i
+            }
+
+            func hasMatchingHashes(at index: Int, hashes: Int) -> Bool {
+                guard index + hashes <= count else { return false }
+                for offset in 0..<hashes where utf8Bytes[index + offset] != 0x23 {
+                    return false
+                }
+                return true
+            }
+
+            func parseRawString(quoteIndex: Int, hashes: Int) -> Int {
+                let isMultiline = (quoteIndex + 2 < count
+                    && utf8Bytes[quoteIndex + 1] == 0x22
+                    && utf8Bytes[quoteIndex + 2] == 0x22)
+                var i = quoteIndex + (isMultiline ? 3 : 1)
+                let start = i
+                while i < count {
+                    if utf8Bytes[i] == 0x22 {
+                        if isMultiline {
+                            if i + 2 < count,
+                               utf8Bytes[i + 1] == 0x22,
+                               utf8Bytes[i + 2] == 0x22,
+                               hasMatchingHashes(at: i + 3, hashes: hashes) {
+                                return i + 3 + hashes
+                            }
+                        } else if hasMatchingHashes(at: i + 1, hashes: hashes) {
+                            if i > start, (i - start) <= maxKeyBytes {
+                                let slice = UnsafeBufferPointer(rebasing: utf8Bytes[start..<i])
+                                out.insert(String(decoding: slice, as: UTF8.self))
+                            }
+                            return i + 1 + hashes
+                        }
+                    }
+                    i += 1
+                }
+                return i
+            }
+
+            func parseCode(from startIndex: Int, stopAtClosingParen: Bool) -> Int {
+                var i = startIndex
+                var parenDepth = 1
+                while i < count {
+                    let b = utf8Bytes[i]
+                    if b == 0x2F, i + 1 < count { // /
+                        let next = utf8Bytes[i + 1]
+                        if next == 0x2F { // //
+                            i += 2
+                            while i < count, utf8Bytes[i] != 0x0A {
+                                i += 1
+                            }
+                            continue
+                        } else if next == 0x2A { // /*
+                            i += 2
+                            var commentDepth = 1
+                            while i + 1 < count, commentDepth > 0 {
+                                if utf8Bytes[i] == 0x2F, utf8Bytes[i + 1] == 0x2A {
+                                    commentDepth += 1
+                                    i += 2
+                                } else if utf8Bytes[i] == 0x2A, utf8Bytes[i + 1] == 0x2F {
+                                    commentDepth -= 1
+                                    i += 2
+                                } else {
+                                    i += 1
+                                }
+                            }
+                            continue
+                        }
+                    } else if b == 0x23 { // #
+                        var j = i
+                        while j < count, utf8Bytes[j] == 0x23 {
+                            j += 1
+                        }
+                        if j < count, utf8Bytes[j] == 0x22 {
+                            i = parseRawString(quoteIndex: j, hashes: j - i)
+                            continue
+                        }
+                    } else if b == 0x22 { // "
+                        if i + 2 < count, utf8Bytes[i + 1] == 0x22, utf8Bytes[i + 2] == 0x22 {
+                            i = parseMultilineString(from: i + 3)
+                        } else {
+                            i = parseSingleLineString(from: i + 1)
+                        }
+                        continue
+                    } else if stopAtClosingParen {
+                        if b == 0x28 { // (
+                            parenDepth += 1
+                        } else if b == 0x29 { // )
+                            parenDepth -= 1
+                            if parenDepth == 0 {
+                                return i + 1
+                            }
+                        }
+                    }
+                    i += 1
+                }
+                return i
+            }
+
+            _ = parseCode(from: 0, stopAtClosingParen: false)
+        }
+
+        static func extractSwiftStringLiterals(from source: String) -> Set<String> {
+            var out = Set<String>()
+            var copy = source
+            copy.withUTF8 { buffer in
+                extractSwiftStringLiterals(from: buffer, into: &out)
+            }
+            return out
+        }
+    }
+
     @Test("Zero orphaned or unused keys in Localizable.strings outside explicit E2E contract allowlist")
     func zeroUnusedKeysOutsideAllowlist() throws {
+        let scanStartUptime = ProcessInfo.processInfo.systemUptime
         let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [Self.localizationsDirURL]))
         let sourcesDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage", isDirectory: true)
-        let combinedSources = try Self.swiftFiles(under: sourcesDir)
-            .map { try String(contentsOf: $0, encoding: .utf8) }
-            .joined(separator: "\n")
+
+        var referencedLiterals = Set<String>(minimumCapacity: 4096)
+        for fileURL in try Self.swiftFiles(under: sourcesDir) {
+            let data = try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+            data.withUnsafeBytes { rawBuffer in
+                let bytes = rawBuffer.bindMemory(to: UInt8.self)
+                LocalizationKeyUsageMatcher.extractSwiftStringLiterals(from: bytes, into: &referencedLiterals)
+            }
+        }
 
         var expectedDynamicKeys = Set<String>()
         for action in ShortcutAction.allCases { expectedDynamicKeys.insert("shortcut.action.\(action.rawValue)") }
@@ -238,16 +425,41 @@ struct M4LocalizationAndUIPolishTests {
         // Pinned by read-only Tests/OpenStageE2ETests/Phase1RenameAndCoexistenceE2ETests.swift:142
         let e2eContractAllowlist: Set<String> = ["error.invalid_url"]
 
-        var unusedKeys: [String] = []
-        for key in enTable.keys.sorted() {
-            if expectedDynamicKeys.contains(key) || e2eContractAllowlist.contains(key) {
-                continue
-            }
-            if !combinedSources.contains("\"\(key)\"") {
-                unusedKeys.append(key)
-            }
-        }
+        let matcher = LocalizationKeyUsageMatcher(
+            referencedLiterals: referencedLiterals,
+            expectedDynamicKeys: expectedDynamicKeys,
+            allowlistedKeys: e2eContractAllowlist
+        )
+
+        let unusedKeys = matcher.unusedKeys(in: enTable.keys)
+        let elapsedSeconds = ProcessInfo.processInfo.systemUptime - scanStartUptime
         #expect(unusedKeys.isEmpty, "Unexpected unused localization keys: \(unusedKeys)")
+        #expect(elapsedSeconds < 2.5, "Single-pass orphan localization scan took \(elapsedSeconds)s (expected < 2.5s)")
+
+        // Self-test assertions proving the single-pass matcher catches synthetic orphan keys
+        // (both static keys and stale dynamic-prefix keys) and ignores commented-out dead keys.
+        let syntheticStaticOrphan = "__synthetic.unused.orphan_key_probe__"
+        let syntheticEnumOrphan = "shortcut.action.__synthetic_deleted_enum_case__"
+        #expect(matcher.isKeyUsed(syntheticStaticOrphan) == false)
+        #expect(matcher.isKeyUsed(syntheticEnumOrphan) == false)
+        #expect(
+            matcher.unusedKeys(in: Array(enTable.keys) + [syntheticStaticOrphan, syntheticEnumOrphan])
+                == [syntheticStaticOrphan, syntheticEnumOrphan].sorted()
+        )
+
+        let sampleFixtureLiterals = LocalizationKeyUsageMatcher.extractSwiftStringLiterals(
+            from: """
+            // "commented.out.dead.key"
+            /* "block.commented.dead.key" */
+            let active = L10n.string("real.direct.key", "Fallback")
+            let nested = "\\(flag ? "nested.interp.key_a" : "nested.interp.key_b")"
+            """
+        )
+        #expect(sampleFixtureLiterals.contains("real.direct.key"))
+        #expect(sampleFixtureLiterals.contains("nested.interp.key_a"))
+        #expect(sampleFixtureLiterals.contains("nested.interp.key_b"))
+        #expect(!sampleFixtureLiterals.contains("commented.out.dead.key"))
+        #expect(!sampleFixtureLiterals.contains("block.commented.dead.key"))
     }
 
     // MARK: - 4. Static UI Hardcoded String & Brand Audit
