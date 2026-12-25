@@ -226,6 +226,7 @@ public struct RemoteSessionStatus: Sendable, Equatable {
     public var activeWindowID: UInt32?
     public var activeAppName: String?
     public var isInteractive: Bool
+    public var isPhoneFitActive: Bool
     public var transportMode: RemoteTransportMode
     public var connectedSince: Date?
     public var lastHeartbeatAt: Date?
@@ -239,6 +240,7 @@ public struct RemoteSessionStatus: Sendable, Equatable {
         activeWindowID: UInt32? = nil,
         activeAppName: String? = nil,
         isInteractive: Bool = false,
+        isPhoneFitActive: Bool = false,
         transportMode: RemoteTransportMode = .none,
         connectedSince: Date? = nil,
         lastHeartbeatAt: Date? = nil
@@ -251,6 +253,7 @@ public struct RemoteSessionStatus: Sendable, Equatable {
         self.activeWindowID = activeWindowID
         self.activeAppName = activeAppName
         self.isInteractive = isInteractive
+        self.isPhoneFitActive = isPhoneFitActive
         self.transportMode = transportMode
         self.connectedSince = connectedSince
         self.lastHeartbeatAt = lastHeartbeatAt
@@ -313,4 +316,13 @@ public struct RemoteCurfewLockState: Codable, Sendable, Equatable {
     }
 
     public static let unlocked = RemoteCurfewLockState()
+}
+
+/// Outcome of a one-way Phone -> Mac clipboard image push (`Wave C`).
+public enum RemoteClipboardImagePushOutcome: Sendable, Equatable {
+    case accepted
+    case curfewLocked(RemoteCurfewLockState)
+    case forbidden(reason: String)
+    case invalidImage
+    case payloadTooLarge
 }

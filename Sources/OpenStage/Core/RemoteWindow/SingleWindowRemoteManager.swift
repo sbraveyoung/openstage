@@ -35,10 +35,99 @@ public final class SingleWindowRemoteManager {
     public private(set) var activePairingPIN: String?
     public private(set) var lastLoadWarning: String?
     public private(set) var curfewState: RemoteCurfewLockState = .unlocked
+    public private(set) var rhythmSnapshot: PhoneStatusSnapshot = .idle
     public private(set) var currentQualityTier: RemoteAdaptiveQualityTier = .high
     public private(set) var revision: UInt64 = 0
 
     @ObservationIgnored public var onStatusChanged: (@MainActor (RemoteSessionStatus) -> Void)?
+    @ObservationIgnored public var onApplyWindowFrame: (@MainActor (_ windowID: UInt32, _ frame: CGRect) async -> Bool)?
+
+    @ObservationIgnored private var prePhoneFitContextByWindowID: [UInt32: RemoteTargetWindowContext] = [:]
+
+    public var prePhoneFitFrames: [UInt32: CGRect] {
+        prePhoneFitContextByWindowID.mapValues(\.frame)
+    }
+
+    public func updateRhythmSnapshot(_ snapshot: PhoneStatusSnapshot) {
+        rhythmSnapshot = snapshot
+        callbackBridge.setRhythmSnapshot(snapshot)
+        bumpRevision()
+    }
+
+    /// One-way Phone -> Mac clipboard image push: validates image headers, checks live interactive guards,
+    /// snapshots the Mac clipboard, pastes `Cmd+V` into the active window, and restores the prior clipboard.
+    public func pushClipboardImage(_ rawOrPNGData: Data) async -> RemoteClipboardImagePushOutcome {
+        guard configuration.enabled else { return .forbidden(reason: "disabled") }
+        if curfewState.isLocked { return .curfewLocked(curfewState) }
+        guard !isSystemPaused else { return .forbidden(reason: "system_paused") }
+        guard currentIsInteractive() else { return .forbidden(reason: "not_interactive") }
+        guard authorizedTargetContext() != nil else { return .forbidden(reason: "no_active_window") }
+        guard rawOrPNGData.count <= RemoteClipboardImageValidator.maxInputBytes else { return .payloadTooLarge }
+        guard let normalizedPNG = RemoteClipboardImageValidator.normalizeToPNGData(rawOrPNGData) else {
+            return .invalidImage
+        }
+        return await enqueueClipboardImagePaste(validatedPNG: normalizedPNG, waitForCompletion: true)
+    }
+
+    internal func enqueueClipboardImageFromHTTP(_ validatedPNG: Data) -> RemoteClipboardImagePushOutcome {
+        guard configuration.enabled else { return .forbidden(reason: "disabled") }
+        if curfewState.isLocked { return .curfewLocked(curfewState) }
+        guard !isSystemPaused else { return .forbidden(reason: "system_paused") }
+        guard currentIsInteractive() else { return .forbidden(reason: "not_interactive") }
+        guard authorizedTargetContext() != nil else { return .forbidden(reason: "no_active_window") }
+        guard !validatedPNG.isEmpty else { return .invalidImage }
+        guard validatedPNG.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes else { return .payloadTooLarge }
+        Task { @MainActor [weak self] in
+            _ = await self?.enqueueClipboardImagePaste(validatedPNG: validatedPNG, waitForCompletion: false)
+        }
+        return .accepted
+    }
+
+    private func enqueueClipboardImagePaste(
+        validatedPNG: Data,
+        waitForCompletion: Bool
+    ) async -> RemoteClipboardImagePushOutcome {
+        guard configuration.enabled else { return .forbidden(reason: "disabled") }
+        if curfewState.isLocked { return .curfewLocked(curfewState) }
+        guard !isSystemPaused else { return .forbidden(reason: "system_paused") }
+        guard currentIsInteractive() else { return .forbidden(reason: "not_interactive") }
+        guard let target = authorizedTargetContext() else { return .forbidden(reason: "no_active_window") }
+        guard !validatedPNG.isEmpty else { return .invalidImage }
+        guard validatedPNG.count <= RemoteClipboardImageValidator.maxNormalizedPNGBytes else { return .payloadTooLarge }
+
+        touchHeartbeat()
+        let expectedEpoch = clientEventEpoch.withLock { $0 }
+        let expectedWindowID = target.windowID
+        let priorTask = textInjectionTask
+        let injector = inputInjector
+        let resultBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let task = Task { @MainActor [weak self] in
+            await priorTask?.value
+            guard let self else { return }
+            let queue = self.inputDispatchQueue
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async { cont.resume() }
+            }
+            guard !Task.isCancelled,
+                  self.clientEventEpoch.withLock({ $0 }) == expectedEpoch,
+                  self.configuration.enabled,
+                  !self.curfewState.isLocked,
+                  !self.isSystemPaused,
+                  self.currentIsInteractive(),
+                  self.status.activeWindowID == expectedWindowID,
+                  let liveTarget = self.authorizedTargetContext() else {
+                return
+            }
+            let ok = await injector.injectClipboardImage(validatedPNG, target: liveTarget)
+            resultBox.withLock { $0 = ok }
+        }
+        textInjectionTask = task
+        if waitForCompletion {
+            await task.value
+            return resultBox.withLock { $0 } ? .accepted : .forbidden(reason: "paste_failed")
+        }
+        return .accepted
+    }
 
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     @ObservationIgnored private var stoppedGeneration: UInt64 = 0
@@ -245,6 +334,7 @@ public final class SingleWindowRemoteManager {
         captureEventEpoch.withLock { $0 &+= 1 }
         clientConnected = false
         preferJPEG = false
+        resetWaveBTransientState()
         cancelIdleTask()
         cancelCaptureStartTask()
         if let liveServer = webServer as? LiveRemoteWindowWebServer {
@@ -266,6 +356,7 @@ public final class SingleWindowRemoteManager {
         captureEventEpoch.withLock { $0 &+= 1 }
         clientConnected = false
         preferJPEG = false
+        resetWaveBTransientState()
         cancelIdleTask()
         cancelCaptureStartTask()
         if let liveServer = webServer as? LiveRemoteWindowWebServer {
@@ -274,7 +365,11 @@ public final class SingleWindowRemoteManager {
         let sem = DispatchSemaphore(value: 0)
         let capture = captureProvider
         let server = webServer
+        let dispatchQueue = inputDispatchQueue
         Task.detached(priority: .userInitiated) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                dispatchQueue.async { cont.resume() }
+            }
             await capture.stopCapture()
             await server.stop()
             sem.signal()
@@ -289,8 +384,13 @@ public final class SingleWindowRemoteManager {
         captureEventEpoch.withLock { $0 &+= 1 }
         clientConnected = false
         preferJPEG = false
+        resetWaveBTransientState()
         cancelIdleTask()
         cancelCaptureStartTask()
+        let dispatchQueue = inputDispatchQueue
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            dispatchQueue.async { cont.resume() }
+        }
         await captureProvider.stopCapture()
         await webServer.stop()
     }
@@ -583,6 +683,40 @@ public final class SingleWindowRemoteManager {
                 _ = await injector.injectText(value, target: liveTarget)
             }
 
+        case "togglePhoneFit":
+            guard let target = authorizedTargetContext(),
+                  let enabled = Self.strictBool(object["enabled"]) else {
+                return
+            }
+            if enabled {
+                let baseContext = prePhoneFitContextByWindowID[target.windowID] ?? target
+                guard let portraitFrame = RemoteCoordinateMapper.ergonomicPhoneFitFrame(for: baseContext.frame) else {
+                    return
+                }
+                if prePhoneFitContextByWindowID[target.windowID] == nil {
+                    prePhoneFitContextByWindowID[target.windowID] = target
+                }
+                dispatchWindowFrameChange(portraitFrame, target: baseContext)
+                captureProvider.requestKeyframe()
+                var updated = status
+                updated.isPhoneFitActive = true
+                updateStatus(updated)
+                sendPhoneFitJSON(
+                    enabled: true,
+                    width: Int(portraitFrame.width.rounded()),
+                    height: Int(portraitFrame.height.rounded())
+                )
+            } else {
+                if let saved = prePhoneFitContextByWindowID.removeValue(forKey: target.windowID) {
+                    dispatchWindowFrameChange(saved.frame, target: saved)
+                    captureProvider.requestKeyframe()
+                }
+                var updated = status
+                updated.isPhoneFitActive = !prePhoneFitContextByWindowID.isEmpty
+                updateStatus(updated)
+                sendPhoneFitJSON(enabled: false)
+            }
+
         default:
             break
         }
@@ -840,12 +974,14 @@ public final class SingleWindowRemoteManager {
     private func handleCaptureWindowClosed(epoch: UInt64) {
         guard epoch == captureEventEpoch.withLock({ $0 }) else { return }
         captureEventEpoch.withLock { $0 &+= 1 }
+        resetWaveBTransientState()
         cancelCaptureStartTask()
         sendStatusJSON(state: "windowClosed", reason: "window_closed")
         var updated = status
         updated.phase = curfewState.isLocked ? .curfewLocked : (isSystemPaused ? .paused(reason: "system_paused") : .ready)
         updated.activeWindowID = nil
         updated.activeAppName = nil
+        updated.isPhoneFitActive = false
         updated.transportMode = .none
         updateStatus(updated)
     }
@@ -853,6 +989,7 @@ public final class SingleWindowRemoteManager {
     private func handleCapturePermissionMissing(epoch: UInt64) {
         guard epoch == captureEventEpoch.withLock({ $0 }) else { return }
         captureEventEpoch.withLock { $0 &+= 1 }
+        resetWaveBTransientState()
         cancelCaptureStartTask()
         sendStatusJSON(state: "permissionMissing", reason: "screen_recording_missing")
         var updated = status
@@ -860,6 +997,7 @@ public final class SingleWindowRemoteManager {
         updated.phase = curfewState.isLocked ? .curfewLocked : (isSystemPaused ? .paused(reason: "system_paused") : .ready)
         updated.activeWindowID = nil
         updated.activeAppName = nil
+        updated.isPhoneFitActive = false
         updated.transportMode = .none
         updateStatus(updated)
     }
@@ -867,12 +1005,14 @@ public final class SingleWindowRemoteManager {
     private func handleCaptureFailure(_ reason: String, epoch: UInt64) {
         guard epoch == captureEventEpoch.withLock({ $0 }) else { return }
         captureEventEpoch.withLock { $0 &+= 1 }
+        resetWaveBTransientState()
         cancelCaptureStartTask()
         var updated = status
         updated.warning = reason
         updated.phase = curfewState.isLocked ? .curfewLocked : (isSystemPaused ? .paused(reason: "system_paused") : .ready)
         updated.activeWindowID = nil
         updated.activeAppName = nil
+        updated.isPhoneFitActive = false
         updated.transportMode = .none
         updateStatus(updated)
     }
@@ -922,6 +1062,7 @@ public final class SingleWindowRemoteManager {
             try? await Task.sleep(for: .seconds(timeoutSeconds))
             guard let self, !Task.isCancelled else { return }
             self.clientConnected = false
+            self.resetWaveBTransientState()
             self.cancelCaptureStartTask()
             await self.captureProvider.stopCapture()
             self.webServer.closeActiveClient(
@@ -933,6 +1074,7 @@ public final class SingleWindowRemoteManager {
                 updated.phase = self.curfewState.isLocked ? .curfewLocked : .ready
                 updated.activeWindowID = nil
                 updated.activeAppName = nil
+                updated.isPhoneFitActive = false
                 updated.connectedSince = nil
                 updated.transportMode = .none
                 self.updateStatus(updated)
@@ -955,8 +1097,15 @@ public final class SingleWindowRemoteManager {
     }
 
     private func refreshInteractiveFlag() {
+        let interactive = currentIsInteractive()
+        if !interactive {
+            restoreAllPhoneFitWindows()
+        }
         var updated = status
-        updated.isInteractive = currentIsInteractive()
+        updated.isInteractive = interactive
+        if !interactive {
+            updated.isPhoneFitActive = false
+        }
         updateStatus(updated)
     }
 
@@ -994,8 +1143,47 @@ public final class SingleWindowRemoteManager {
 
     private func resetWaveBTransientState() {
         releaseActiveDragIfNeeded()
+        restoreAllPhoneFitWindows()
         latestRequestedCaptureWindowID = nil
         resetAdaptiveQualityState()
+    }
+
+    private func dispatchWindowFrameChange(_ frame: CGRect, target: RemoteTargetWindowContext) {
+        if let customHook = onApplyWindowFrame {
+            Task { @MainActor in
+                _ = await customHook(target.windowID, frame)
+            }
+        } else {
+            let injector = inputInjector
+            inputDispatchQueue.async {
+                _ = injector.setTargetWindowFrame(frame, target: target)
+            }
+        }
+    }
+
+    private func restoreAllPhoneFitWindows() {
+        if !prePhoneFitContextByWindowID.isEmpty {
+            let entries = prePhoneFitContextByWindowID
+            prePhoneFitContextByWindowID.removeAll()
+            for (_, saved) in entries {
+                dispatchWindowFrameChange(saved.frame, target: saved)
+            }
+        }
+        if status.isPhoneFitActive {
+            var updated = status
+            updated.isPhoneFitActive = false
+            status = updated
+        }
+    }
+
+    private func sendPhoneFitJSON(enabled: Bool, width: Int? = nil, height: Int? = nil) {
+        var obj: [String: Any] = ["type": "phoneFit", "enabled": enabled]
+        if let width { obj["width"] = width }
+        if let height { obj["height"] = height }
+        if let data = try? JSONSerialization.data(withJSONObject: obj),
+           let text = String(data: data, encoding: .utf8) {
+            webServer.sendTextMessage(text)
+        }
     }
 
     private func releaseActiveDragIfNeeded() {
@@ -1022,6 +1210,14 @@ public final class SingleWindowRemoteManager {
             return nil
         }
         return num
+    }
+
+    private static func strictBool(_ raw: Any?) -> Bool? {
+        guard let num = raw as? NSNumber,
+              CFGetTypeID(num) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return num.boolValue
     }
 
     private func resetAdaptiveQualityState() {
@@ -1060,6 +1256,7 @@ public final class SingleWindowRemoteManager {
         let bridge = callbackBridge
         bridge.attach(manager: self)
         bridge.setCurfewState(curfewState)
+        bridge.setRhythmSnapshot(rhythmSnapshot)
         return RemoteWindowWebServerCallbacks(
             curfewState: { bridge.latestCurfewState() },
             cooldownSeconds: { auth.currentCooldownSeconds() },
@@ -1110,16 +1307,21 @@ public final class SingleWindowRemoteManager {
                 Task { @MainActor [weak self] in
                     self?.reportVideoBackpressure(droppedFrames: droppedCount)
                 }
+            },
+            rhythmSnapshot: { bridge.latestRhythmSnapshot() },
+            onPushClipboardImage: { validatedPNG in
+                bridge.pushClipboardImage(validatedPNG)
             }
         )
     }
 }
 
-/// Thread-safe bridge exposing lock-free curfew state and bounded-timeout eligible window queries
+/// Thread-safe bridge exposing lock-free curfew/rhythm state and bounded-timeout MainActor queries
 /// to `NWListener`'s background queue without ever blocking the main thread.
 private final class RemoteCallbackBridge: @unchecked Sendable {
     private struct BoxState: @unchecked Sendable {
         var curfew: RemoteCurfewLockState = .unlocked
+        var rhythm: PhoneStatusSnapshot = .idle
         weak var manager: SingleWindowRemoteManager?
     }
 
@@ -1135,6 +1337,42 @@ private final class RemoteCallbackBridge: @unchecked Sendable {
 
     func latestCurfewState() -> RemoteCurfewLockState {
         lock.withLock { $0.curfew }
+    }
+
+    func setRhythmSnapshot(_ snapshot: PhoneStatusSnapshot) {
+        lock.withLock { $0.rhythm = snapshot }
+    }
+
+    func latestRhythmSnapshot() -> PhoneStatusSnapshot {
+        lock.withLock { $0.rhythm }
+    }
+
+    func pushClipboardImage(_ validatedPNG: Data) -> RemoteClipboardImagePushOutcome {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                guard let manager = lock.withLock({ $0.manager }) else {
+                    return .forbidden(reason: "unavailable")
+                }
+                return manager.enqueueClipboardImageFromHTTP(validatedPNG)
+            }
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let resultBox = OSAllocatedUnfairLock<RemoteClipboardImagePushOutcome>(
+            initialState: .forbidden(reason: "timeout")
+        )
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                if let manager = self?.lock.withLock({ $0.manager }) {
+                    let outcome = manager.enqueueClipboardImageFromHTTP(validatedPNG)
+                    resultBox.withLock { $0 = outcome }
+                } else {
+                    resultBox.withLock { $0 = .forbidden(reason: "unavailable") }
+                }
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + .milliseconds(500))
+        return resultBox.withLock { $0 }
     }
 
     func fetchEligibleWindows() -> (windows: [EligibleWindowDescriptor], interactive: Bool) {

@@ -136,8 +136,10 @@ extension AppContainer {
         menuBarManager.isDeepWorkActive = dailyRhythmManager.isDeepWorkActive
         menuBarManager.deepWorkDurationMinutes = dailyRhythmManager.configuration.deepWorkDefaults.defaultDurationMinutes
 
-        // 7. Push privacy-safe read-only snapshot to private Phone Live Status server
+        // 7. Push privacy-safe read-only snapshot to private Phone Live Status server & Single-Window Remote companion
+        let phoneSnapshot = dailyRhythmManager.buildPhoneStatusSnapshot()
         dailyRhythmManager.pushPhoneStatusSnapshot()
+        singleWindowRemoteManager.updateRhythmSnapshot(phoneSnapshot)
 
         // 8. Enforce Sleep Strict Curfew & locked-Stage filter on Single-Window Phone Remote
         let isoFormatter = ISO8601DateFormatter()
