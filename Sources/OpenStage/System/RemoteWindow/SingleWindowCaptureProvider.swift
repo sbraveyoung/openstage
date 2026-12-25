@@ -184,6 +184,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         var testEncoderInvalidatedHook: (@Sendable (ObjectIdentifier) -> Void)?
         var testEncoderPropertyHook: (@Sendable (ObjectIdentifier, Int, Int) -> Void)?
         var testBeforeCreateEncoderHook: (@Sendable (Int, Int) -> Void)?
+        var testAfterSetEncoderPropertiesHook: (@Sendable (Int, Int) -> Void)?
         var testDrainSettleWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
@@ -407,6 +408,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
             s.onEvent = nil
             s.testStreamConfigUpdater = nil
             s.testBeforeCreateEncoderHook = nil
+            s.testAfterSetEncoderPropertiesHook = nil
             return (CaptureStopResult(stream: oldStream, encoder: oldEncoder), pendingWaiters)
         }
         for waiter in waiters {
@@ -432,7 +434,8 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
         onUpdateConfig: @escaping @Sendable (Int, Int, Int) async throws -> Void,
         onEncoderInvalidated: (@Sendable (ObjectIdentifier) -> Void)? = nil,
         onEncoderPropertyUpdated: (@Sendable (ObjectIdentifier, Int, Int) -> Void)? = nil,
-        onBeforeCreateEncoder: (@Sendable (Int, Int) -> Void)? = nil
+        onBeforeCreateEncoder: (@Sendable (Int, Int) -> Void)? = nil,
+        onAfterSetEncoderProperties: (@Sendable (Int, Int) -> Void)? = nil
     ) -> ObjectIdentifier? {
         let pixelSize = Self.evenScaledPixelSize(
             windowFrame: windowFrame,
@@ -473,6 +476,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
             s.testEncoderInvalidatedHook = onEncoderInvalidated
             s.testEncoderPropertyHook = onEncoderPropertyUpdated
             s.testBeforeCreateEncoderHook = onBeforeCreateEncoder
+            s.testAfterSetEncoderPropertiesHook = onAfterSetEncoderProperties
             return waiters
         }
         for waiter in staleWaiters {
@@ -502,6 +506,51 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                 encoderID: s.encoder.map { ObjectIdentifier($0 as AnyObject) },
                 preferJPEG: s.preferJPEG
             )
+        }
+    }
+
+    func debugEncoderAppliedPropertiesForTesting() async -> (
+        cachedFPS: Int,
+        cachedBitrateKbps: Int,
+        liveFPS: Int?,
+        liveBitrateKbps: Int?
+    ) {
+        await withCheckedContinuation { cont in
+            outputQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: (0, 0, nil, nil))
+                    return
+                }
+                let snap = self.stateLock.withLock { s -> (Int, Int, EncoderBox?) in
+                    (s.encoderAppliedFPS, s.encoderAppliedBitrateKbps, s.encoder.map(EncoderBox.init(value:)))
+                }
+                var liveFPS: Int?
+                var liveBitrateKbps: Int?
+                if let encoder = snap.2?.value {
+                    func copyNumberProperty(_ key: CFString) -> NSNumber? {
+                        let ptr = UnsafeMutablePointer<Unmanaged<CFTypeRef>?>.allocate(capacity: 1)
+                        ptr.initialize(to: nil)
+                        defer { ptr.deallocate() }
+                        let status = VTSessionCopyProperty(
+                            encoder,
+                            key: key,
+                            allocator: kCFAllocatorDefault,
+                            valueOut: UnsafeMutableRawPointer(ptr)
+                        )
+                        guard status == noErr, let unmanaged = ptr.move() else {
+                            return nil
+                        }
+                        return unmanaged.takeRetainedValue() as? NSNumber
+                    }
+                    if let num = copyNumberProperty(kVTCompressionPropertyKey_ExpectedFrameRate) {
+                        liveFPS = num.intValue
+                    }
+                    if let num = copyNumberProperty(kVTCompressionPropertyKey_AverageBitRate) {
+                        liveBitrateKbps = num.intValue / 1000
+                    }
+                }
+                cont.resume(returning: (snap.0, snap.1, liveFPS, liveBitrateKbps))
+            }
         }
     }
 
@@ -733,12 +782,13 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                         recreate: Bool,
                         activeEncoder: EncoderBox?,
                         beforeCreateHook: (@Sendable (Int, Int) -> Void)?,
+                        afterSetPropsHook: (@Sendable (Int, Int) -> Void)?,
                         propHook: (@Sendable (ObjectIdentifier, Int, Int) -> Void)?
                     ) in
                         guard s.generation == generation,
                               s.qualityTier == step.targetTier,
                               !s.preferJPEG else {
-                            return (false, false, nil, nil, nil)
+                            return (false, false, nil, nil, nil, nil)
                         }
                         let needsCreate = (
                             s.encoder == nil
@@ -750,6 +800,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                             needsCreate,
                             s.encoder.map(EncoderBox.init(value:)),
                             s.testBeforeCreateEncoderHook,
+                            s.testAfterSetEncoderPropertiesHook,
                             s.testEncoderPropertyHook
                         )
                     }
@@ -796,9 +847,9 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                         VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: step.targetFPS))
                         VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: max(15, step.targetFPS * 2)))
                         VTSessionSetProperty(activeEncoder.value, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: step.targetBitrateKbps * 1000))
-                        let updated = self.stateLock.withLock { s -> Bool in
+                        precheck.afterSetPropsHook?(step.targetFPS, step.targetBitrateKbps)
+                        let recorded = self.stateLock.withLock { s -> Bool in
                             guard s.generation == generation,
-                                  s.qualityTier == step.targetTier,
                                   let current = s.encoder,
                                   ObjectIdentifier(current as AnyObject) == ObjectIdentifier(activeEncoder.value as AnyObject) else {
                                 return false
@@ -807,7 +858,7 @@ public final class LiveSingleWindowCaptureProvider: NSObject, SingleWindowCaptur
                             s.encoderAppliedBitrateKbps = step.targetBitrateKbps
                             return true
                         }
-                        if updated {
+                        if recorded {
                             precheck.propHook?(ObjectIdentifier(activeEncoder.value as AnyObject), step.targetFPS, step.targetBitrateKbps)
                         }
                     }

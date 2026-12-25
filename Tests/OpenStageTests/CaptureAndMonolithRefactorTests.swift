@@ -240,6 +240,59 @@ struct CaptureAndMonolithRefactorTests {
         await recoveryProvider.stopCapture()
     }
 
+    @Test("LiveSingleWindowCaptureProvider non-resize tier bounce .high -> .medium -> .high mid-VTSessionSetProperty restores .high FPS and bitrate")
+    func nonResizeTierBounceMidPropertyUpdateRestoresHighBitrateAndFPS() async {
+        // [R2-P2-1] On a non-resizing 640x480 window (320x240 @ 2x across all tiers), bouncing .high -> .medium -> .high
+        // right after VTSessionSetProperty mutates the active encoder to .medium must still record the applied .medium
+        // properties so the next drain iteration restores .high (30 fps / 2500 kbps) onto the live VTCompressionSession.
+        let provider = LiveSingleWindowCaptureProvider()
+        let propertyUpdatesLock = OSAllocatedUnfairLock(initialState: [(fps: Int, bitrateKbps: Int)]())
+        let bouncedOnceLock = OSAllocatedUnfairLock(initialState: false)
+        let highFPS = RemoteAdaptiveQualityTier.high.resolvedTargetFPS(for: .auto)
+        let highBitrate = RemoteAdaptiveQualityTier.high.resolvedBitrateKbps(for: .auto)
+        let mediumFPS = RemoteAdaptiveQualityTier.medium.resolvedTargetFPS(for: .auto)
+
+        _ = provider.installSyntheticSessionForTesting(
+            windowFrame: CGRect(x: 0, y: 0, width: 320, height: 240),
+            preset: .auto,
+            preferJPEG: false,
+            onUpdateConfig: { _, _, _ in },
+            onEncoderPropertyUpdated: { _, fps, bitrate in
+                propertyUpdatesLock.withLock { $0.append((fps: fps, bitrateKbps: bitrate)) }
+            },
+            onAfterSetEncoderProperties: { fps, _ in
+                guard fps == mediumFPS else { return }
+                let shouldBounce = bouncedOnceLock.withLock { already in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldBounce {
+                    provider.applyAdaptiveQualityTier(.high)
+                }
+            }
+        )
+
+        provider.applyAdaptiveQualityTier(.medium)
+        await provider.waitForAdaptiveTierUpdatesToSettleForTesting()
+        await provider.flushOutputQueueForTesting()
+
+        let snap = provider.debugSessionSnapshotForTesting()
+        let encoderProps = await provider.debugEncoderAppliedPropertiesForTesting()
+        let updates = propertyUpdatesLock.withLock { $0 }
+
+        #expect(snap.qualityTier == .high)
+        #expect(snap.width == 640 && snap.height == 480)
+        #expect(snap.encoderID != nil && snap.preferJPEG == false)
+        #expect(encoderProps.cachedFPS == highFPS)
+        #expect(encoderProps.cachedBitrateKbps == highBitrate)
+        #expect(encoderProps.liveFPS == highFPS)
+        #expect(encoderProps.liveBitrateKbps == highBitrate)
+        #expect(updates.last?.fps == highFPS)
+        #expect(updates.last?.bitrateKbps == highBitrate)
+        await provider.stopCapture()
+    }
+
     @Test("LiveSingleWindowCaptureProvider serializes out-of-order stream reconfigurations, preserves active encoder on mid-creation tier bounce, and converges on failed overlapping resize")
     func serializedStreamUpdatesPreventOutOfOrderDimensionDesyncAndFailedOverlapDrop() async {
         // 1. [P1-2] Out-of-order stream update: .medium suspends before configuring stream while .low requests next;
