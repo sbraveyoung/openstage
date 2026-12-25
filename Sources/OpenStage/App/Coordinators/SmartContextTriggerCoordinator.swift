@@ -6,6 +6,7 @@ import OpenStageCore
 import OpenStagePersistence
 import OpenStageSystem
 import OpenStageUI
+import os
 
 // MARK: - Injectable Providers for Deterministic Testing & Privacy-First Telemetry
 
@@ -60,13 +61,78 @@ public struct LiveSystemIdleTimeProvider: SystemIdleTimeProviding, Sendable {
     }
 }
 
+// MARK: - Lock-Protected Teardown Resources (Safe for nonisolated `deinit`)
+
+private struct WorkspaceObserverBox: @unchecked Sendable {
+    let token: NSObjectProtocol
+}
+
+private final class SmartContextTriggerTeardownResources: @unchecked Sendable {
+    private struct State: Sendable {
+        var topologyDebounceTask: Task<Void, Never>?
+        var ultradianTimerTask: Task<Void, Never>?
+        var workspaceObservers: [WorkspaceObserverBox] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var hasUltradianTimer: Bool {
+        lock.withLock { $0.ultradianTimerTask != nil }
+    }
+
+    var hasTopologyDebounce: Bool {
+        lock.withLock { $0.topologyDebounceTask != nil }
+    }
+
+    func setTopologyDebounceTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.topologyDebounceTask
+            state.topologyDebounceTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func setUltradianTimerTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.ultradianTimerTask
+            state.ultradianTimerTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func replaceWorkspaceObservers(_ observers: [NSObjectProtocol]) -> [NSObjectProtocol] {
+        let boxed = observers.map(WorkspaceObserverBox.init(token:))
+        let previousBoxed: [WorkspaceObserverBox] = lock.withLock { state in
+            let previous = state.workspaceObservers
+            state.workspaceObservers = boxed
+            return previous
+        }
+        return previousBoxed.map(\.token)
+    }
+
+    func takeAllForTeardown() -> (
+        topologyDebounceTask: Task<Void, Never>?,
+        ultradianTimerTask: Task<Void, Never>?,
+        workspaceObservers: [WorkspaceObserverBox]
+    ) {
+        lock.withLock { state in
+            let taken = (state.topologyDebounceTask, state.ultradianTimerTask, state.workspaceObservers)
+            state = State()
+            return taken
+        }
+    }
+}
+
 // MARK: - SmartContextTriggerCoordinator
 
 /// Coordinates opt-in Smart Context Triggers & the 90-Minute Ultradian Cadence Coach:
 /// 1. External monitor dock/undock warm-preset & optional layout rebalance (500ms settle debounce).
-/// 2. Meeting/call shield auto-pausing ambient soundscape & warm tint during active calls and restoring cleanly.
-/// 3. Zero-keylogging 90-minute continuous-work Ultradian stretch coach with idle reset, meeting/curfew suppression,
-///    and single-click break/dismiss controls.
+/// 2. Meeting/call shield auto-pausing ambient soundscape & warm tint during active calls (honoring Sleep Curfew)
+///    and restoring cleanly on call end.
+/// 3. Zero-keylogging 90-minute continuous-work Ultradian stretch coach with idle reset, lock/sleep pause,
+///    meeting/curfew suppression, and single-click break/dismiss controls.
 @MainActor
 public final class SmartContextTriggerCoordinator {
     private struct SuspendedMeetingState: Equatable {
@@ -91,13 +157,22 @@ public final class SmartContextTriggerCoordinator {
     public private(set) var activeUltradianNudge: UltradianStretchNudgePayload?
     public private(set) var activeBreakEndsAt: Date?
 
+    public var hasActiveUltradianTimer: Bool {
+        resources.hasUltradianTimer
+    }
+
+    public var hasPendingTopologyDebounce: Bool {
+        resources.hasTopologyDebounce
+    }
+
     // Injectable callbacks wired to AppContainer (or fakes in unit tests)
     public var currentWarmPresetsProvider: (() -> [String: DisplayWarmPreset])?
     public var currentSoundscapeConfigProvider: (() -> AmbientSoundscapeConfigRecord)?
     public var onApplyWarmPreset: ((DisplayWarmPreset, String) -> Void)?
     public var onRebalanceWorkspace: (() async -> Void)?
+    public var isSleepCurfewActiveProvider: (() -> Bool)?
     public var shouldRestoreSoundscapeAfterMeetingProvider: (() -> Bool)?
-    public var shouldRestoreWarmPresetAfterMeetingProvider: (() -> Bool)?
+    public var onDidRestoreSoundscape: (() -> Void)?
     public var isInBreakOrCurfewProvider: (() -> Bool)?
     public var onStartUltradianBreak: ((Int) -> Void)?
     public var onStateChanged: (() -> Void)?
@@ -108,10 +183,8 @@ public final class SmartContextTriggerCoordinator {
     private let shouldRunUltradianTimer: Bool
     private let nowProvider: @Sendable () -> Date
 
+    private let resources = SmartContextTriggerTeardownResources()
     private var cancellables: Set<AnyCancellable> = []
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var topologyDebounceTask: Task<Void, Never>?
-    private var ultradianTimerTask: Task<Void, Never>?
     private var knownExternalDisplayKeys: Set<String> = []
     private var suspendedMeetingState: SuspendedMeetingState?
     private var lastUltradianSampleDate: Date?
@@ -141,6 +214,28 @@ public final class SmartContextTriggerCoordinator {
         self.observeWorkspaceNotifications = observeWorkspaceNotifications
         self.shouldRunUltradianTimer = startUltradianTimer
         self.nowProvider = nowProvider
+    }
+
+    deinit {
+        let taken = resources.takeAllForTeardown()
+        taken.topologyDebounceTask?.cancel()
+        taken.ultradianTimerTask?.cancel()
+        if !taken.workspaceObservers.isEmpty {
+            let tokens = taken.workspaceObservers
+            if Thread.isMainThread {
+                let center = NSWorkspace.shared.notificationCenter
+                for boxed in tokens {
+                    center.removeObserver(boxed.token)
+                }
+            } else {
+                Task { @MainActor in
+                    let center = NSWorkspace.shared.notificationCenter
+                    for boxed in tokens {
+                        center.removeObserver(boxed.token)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -190,7 +285,10 @@ public final class SmartContextTriggerCoordinator {
         let now = nowProvider()
         switch event {
         case .screenLocked, .willSleep, .screensDidSleep:
-            pausedForSleepOrLockAt = now
+            // Preserve the earliest lock/sleep start so lock -> sleep does not undercount away time.
+            if pausedForSleepOrLockAt == nil {
+                pausedForSleepOrLockAt = now
+            }
             lastUltradianSampleDate = nil
         case .screenUnlocked, .didWake, .screensDidWake:
             guard !isCurrentlyLocked else { return }
@@ -209,11 +307,11 @@ public final class SmartContextTriggerCoordinator {
         }
     }
 
+    /// Stops all active timers/tasks, restores any suspended meeting-shield state, and clears
+    /// active ultradian nudges cleanly without respawning background timers.
     public func performSafeRecovery() {
-        topologyDebounceTask?.cancel()
-        topologyDebounceTask = nil
-        ultradianTimerTask?.cancel()
-        ultradianTimerTask = nil
+        resources.setTopologyDebounceTask(nil)
+        resources.setUltradianTimerTask(nil)
 
         if isMeetingShieldActive {
             restoreMeetingShieldState(forceWarmRestore: true)
@@ -224,19 +322,13 @@ public final class SmartContextTriggerCoordinator {
         hasNudgedForCurrentCycle = false
         lastUltradianSampleDate = nil
         pausedForSleepOrLockAt = nil
-
-        if isStarted {
-            reconcileUltradianTimer()
-        }
         onStateChanged?()
     }
 
     public func shutdown() {
         isStarted = false
-        topologyDebounceTask?.cancel()
-        topologyDebounceTask = nil
-        ultradianTimerTask?.cancel()
-        ultradianTimerTask = nil
+        resources.setTopologyDebounceTask(nil)
+        resources.setUltradianTimerTask(nil)
         cancellables.removeAll()
         removeWorkspaceObservers()
 
@@ -265,15 +357,16 @@ public final class SmartContextTriggerCoordinator {
     }
 
     private func scheduleTopologyChangeEvaluation(_ change: DisplayTopologyChange) {
-        topologyDebounceTask?.cancel()
         let debounceNS = topologyDebounceNanoseconds
-        topologyDebounceTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             if debounceNS > 0 {
                 try? await Task.sleep(nanoseconds: debounceNS)
             }
             guard let self, !Task.isCancelled else { return }
+            self.resources.setTopologyDebounceTask(nil)
             await self.handleSettledTopologyChange(change)
         }
+        resources.setTopologyDebounceTask(task)
     }
 
     public func handleSettledTopologyChange(_ change: DisplayTopologyChange) async {
@@ -284,9 +377,11 @@ public final class SmartContextTriggerCoordinator {
         let topologyChanged = (currentExternalKeys != knownExternalDisplayKeys) || !change.events.isEmpty
         knownExternalDisplayKeys = currentExternalKeys
 
+        let sleepCurfewActive = isSleepCurfewActiveProvider?() ?? false
         if !newlyConnectedExternalKeys.isEmpty,
            let warmPreset = configuration.applyWarmPresetOnExternalConnect,
-           !isMeetingShieldActive {
+           !isMeetingShieldActive,
+           !sleepCurfewActive {
             for displayKey in newlyConnectedExternalKeys.sorted() {
                 onApplyWarmPreset?(warmPreset, displayKey)
             }
@@ -337,12 +432,15 @@ public final class SmartContextTriggerCoordinator {
             soundscapeEngine.fadeOutAndStop(fadeOutSeconds: min(0.8, soundCfg.fadeOutSeconds))
         }
 
-        let currentPresets = currentWarmPresetsProvider?() ?? [:]
+        // Never strip Sleep Curfew / Wind-Down warm dimming to .daylight.
         var suspendedWarmPresets: [String: DisplayWarmPreset] = [:]
-        for displayKey in currentPresets.keys.sorted() {
-            if let preset = currentPresets[displayKey], preset != .daylight {
-                suspendedWarmPresets[displayKey] = preset
-                onApplyWarmPreset?(.daylight, displayKey)
+        if isSleepCurfewActiveProvider?() != true {
+            let currentPresets = currentWarmPresetsProvider?() ?? [:]
+            for displayKey in currentPresets.keys.sorted() {
+                if let preset = currentPresets[displayKey], preset != .daylight {
+                    suspendedWarmPresets[displayKey] = preset
+                    onApplyWarmPreset?(.daylight, displayKey)
+                }
             }
         }
 
@@ -370,7 +468,18 @@ public final class SmartContextTriggerCoordinator {
 
         guard let saved else { return }
 
+        // Always restore any non-daylight warm presets captured before the call so ending a call
+        // during Sleep Curfew never leaves displays permanently stuck on .daylight.
+        for displayKey in saved.priorWarmPresetsByDisplayKey.keys.sorted() {
+            if let preset = saved.priorWarmPresetsByDisplayKey[displayKey] {
+                onApplyWarmPreset?(preset, displayKey)
+            }
+        }
+
+        // Block soundscape restoration during Sleep Curfew, Wind-Down, full-screen break, or safe recovery.
+        let sleepCurfewActive = isSleepCurfewActiveProvider?() ?? false
         let shouldRestoreSound = !forceWarmRestore
+            && !sleepCurfewActive
             && saved.wasSoundscapePlaying
             && (shouldRestoreSoundscapeAfterMeetingProvider?() ?? true)
         if shouldRestoreSound {
@@ -379,16 +488,7 @@ public final class SmartContextTriggerCoordinator {
                 volume: saved.soundscapeVolume,
                 fadeInSeconds: saved.soundscapeFadeInSeconds
             )
-        }
-
-        let shouldRestoreWarm = forceWarmRestore
-            || (shouldRestoreWarmPresetAfterMeetingProvider?() ?? true)
-        if shouldRestoreWarm {
-            for displayKey in saved.priorWarmPresetsByDisplayKey.keys.sorted() {
-                if let preset = saved.priorWarmPresetsByDisplayKey[displayKey] {
-                    onApplyWarmPreset?(preset, displayKey)
-                }
-            }
+            onDidRestoreSoundscape?()
         }
 
         OpenStageLog.app.info("Meeting Shield deactivated and prior workspace state restored.")
@@ -404,6 +504,11 @@ public final class SmartContextTriggerCoordinator {
                 activeUltradianNudge = nil
                 onStateChanged?()
             }
+            return
+        }
+
+        // Do not accumulate work time or fire stretch nudges while the Mac is locked or asleep.
+        if pausedForSleepOrLockAt != nil {
             return
         }
 
@@ -493,8 +598,7 @@ public final class SmartContextTriggerCoordinator {
     }
 
     private func reconcileUltradianTimer() {
-        ultradianTimerTask?.cancel()
-        ultradianTimerTask = nil
+        resources.setUltradianTimerTask(nil)
 
         guard configuration.ultradianCoachEnabled else {
             continuousWorkSeconds = 0
@@ -509,41 +613,47 @@ public final class SmartContextTriggerCoordinator {
             lastUltradianSampleDate = nowProvider()
         }
         let interval = ultradianSampleIntervalSeconds
-        ultradianTimerTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard let self, !Task.isCancelled else { return }
                 self.evaluateUltradianTick()
             }
         }
+        resources.setUltradianTimerTask(task)
     }
 
     // MARK: - Workspace Observers & Persistence
 
     private func installWorkspaceObservers() {
-        removeWorkspaceObservers()
         let center = NSWorkspace.shared.notificationCenter
         let names: [Notification.Name] = [
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didLaunchApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification
         ]
+        var nextTokens: [NSObjectProtocol] = []
+        nextTokens.reserveCapacity(names.count)
         for name in names {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.evaluateMeetingShield()
                 }
             }
-            workspaceObservers.append(token)
+            nextTokens.append(token)
+        }
+        let previousTokens = resources.replaceWorkspaceObservers(nextTokens)
+        for old in previousTokens {
+            center.removeObserver(old)
         }
     }
 
     private func removeWorkspaceObservers() {
         let center = NSWorkspace.shared.notificationCenter
-        for token in workspaceObservers {
+        let oldTokens = resources.replaceWorkspaceObservers([])
+        for token in oldTokens {
             center.removeObserver(token)
         }
-        workspaceObservers.removeAll()
     }
 
     private func persistConfigurationFailSoft() {
@@ -584,18 +694,31 @@ extension SmartContextTriggerCoordinator {
             await container?.retileActiveStage(recordUndo: false)
         }
 
+        isSleepCurfewActiveProvider = { [weak container] in
+            guard let dm = container?.dailyRhythmManager else { return false }
+            return !dm.isDryRunActive
+                && dm.activeBlock?.category == .sleep
+                && (dm.currentPhase == .active || dm.currentPhase == .windDown)
+        }
+
         shouldRestoreSoundscapeAfterMeetingProvider = { [weak container] in
             guard let container else { return false }
+            let dm = container.dailyRhythmManager
+            let isFormalSleepActive = !dm.isDryRunActive
+                && dm.activeBlock?.category == .sleep
+                && dm.currentPhase == .active
+            if isFormalSleepActive || dm.shouldShowFullScreenOverlay {
+                return false
+            }
             let soundCfg = container.focusIntelligenceCoordinator.focusTracker.configuration.soundscape
             if soundCfg.autoPlayWithDeepWork {
-                return container.dailyRhythmManager.isDeepWorkActive
+                return dm.isDeepWorkActive
             }
             return true
         }
 
-        shouldRestoreWarmPresetAfterMeetingProvider = { [weak container] in
-            guard let container else { return false }
-            return !container.dailyRhythmManager.shouldShowFullScreenOverlay
+        onDidRestoreSoundscape = { [weak container] in
+            container?.focusIntelligenceCoordinator.markSoundscapeAutoStartedIfDeepWorkActive()
         }
 
         isInBreakOrCurfewProvider = { [weak container] in

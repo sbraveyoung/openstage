@@ -1491,6 +1491,11 @@ public final class SettingsViewModel {
     }
 
     public func saveAIAPIKey(_ key: String) {
+        guard activeAIProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         do {
             try byoAITransport.saveAPIKey(key, for: activeAIProvider)
             hasStoredAPIKey = byoAITransport.hasAPIKey(for: activeAIProvider)
@@ -1503,6 +1508,11 @@ public final class SettingsViewModel {
     }
 
     public func deleteAIAPIKey() {
+        guard activeAIProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         do {
             try byoAITransport.deleteAPIKey(for: activeAIProvider)
             hasStoredAPIKey = false
@@ -1666,11 +1676,14 @@ public final class SettingsViewModel {
         activeMeetingBundleID: String?,
         ultradianContinuousMinutes: Int
     ) {
+        let bundleIDsChanged = config.meetingAppBundleIDs != self.contextTriggerConfig.meetingAppBundleIDs
         self.contextTriggerConfig = config
         self.isMeetingShieldActive = isMeetingShieldActive
         self.activeMeetingBundleID = activeMeetingBundleID
         self.ultradianContinuousMinutes = max(0, ultradianContinuousMinutes)
-        self.meetingBundleIDsInput = config.meetingAppBundleIDs.joined(separator: ", ")
+        if bundleIDsChanged {
+            self.meetingBundleIDsInput = config.meetingAppBundleIDs.joined(separator: ", ")
+        }
         storeRevision &+= 1
     }
 

@@ -373,6 +373,11 @@ public final class AIStagingViewModel {
     }
 
     public func saveAPIKey(_ key: String) {
+        guard selectedProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         guard let byoTransport else {
             errorMessage = L10n.string(
                 "aistaging.error.keychain_unavailable",
@@ -399,6 +404,11 @@ public final class AIStagingViewModel {
     }
 
     public func deleteAPIKey() {
+        guard selectedProvider != .appleIntelligence else {
+            apiKeyInput = ""
+            hasStoredAPIKey = false
+            return
+        }
         guard let byoTransport else { return }
         do {
             try byoTransport.deleteAPIKey(for: selectedProvider)

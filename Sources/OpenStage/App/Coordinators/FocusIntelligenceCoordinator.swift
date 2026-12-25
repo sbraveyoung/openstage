@@ -79,10 +79,11 @@ public final class FocusIntelligenceCoordinator {
         soundscapeEngine.setOnPlaybackStateChanged { [weak self] isPlaying in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !isPlaying {
+                let livePlaying = self.soundscapeEngine.isPlaying
+                if !isPlaying && !livePlaying {
                     self.soundscapeAutoStartedByDeepWork = false
                 }
-                self.container?.settingsViewModel.isAmbientSoundscapePlaying = isPlaying
+                self.container?.settingsViewModel.isAmbientSoundscapePlaying = livePlaying
             }
         }
 
@@ -266,6 +267,16 @@ public final class FocusIntelligenceCoordinator {
             journal: container.dailyRhythmManager.journal,
             referenceDate: Date()
         )
+    }
+
+    public func markSoundscapeAutoStartedIfDeepWorkActive() {
+        guard let container,
+              focusTracker.configuration.soundscape.autoPlayWithDeepWork,
+              container.dailyRhythmManager.isDeepWorkActive,
+              soundscapeEngine.isPlaying else {
+            return
+        }
+        soundscapeAutoStartedByDeepWork = true
     }
 
     public func performSafeRecovery() {

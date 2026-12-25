@@ -191,6 +191,8 @@ public final class AppleFoundationModelsTransport: AIStagingTransporting, Sendab
                 temperature: request.temperature,
                 maxTokens: request.maxTokens
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let transportError as AIStagingTransportError {
             throw transportError
         } catch {

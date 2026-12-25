@@ -638,7 +638,7 @@ public final class AIPromptLibrary: @unchecked Sendable {
                 activeProvider: record.activeProvider,
                 endpointURLString: Self.trimOptional(record.endpointURLString),
                 modelIdentifier: record.modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "gpt-4o"
+                    ? Self.defaultModel(for: record.activeProvider)
                     : record.modelIdentifier,
                 prompts: merged,
                 updatedAt: record.updatedAt

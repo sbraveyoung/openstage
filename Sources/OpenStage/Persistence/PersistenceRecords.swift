@@ -1199,12 +1199,6 @@ public enum AIProviderKind: String, Codable, Sendable, Equatable {
     case openAI
     case anthropic
     case openAICompatible
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = try container.decode(String.self)
-        self = AIProviderKind(rawValue: raw) ?? .openAI
-    }
 }
 
 public struct AIPromptTemplateRecord: Codable, Sendable, Equatable {

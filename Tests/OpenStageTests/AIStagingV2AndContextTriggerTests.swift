@@ -14,6 +14,33 @@ import Testing
 
 // MARK: - Deterministic Test Doubles for Agent G
 
+private final class SpySecretStore: SecretStoring, @unchecked Sendable {
+    private let wrapped = InMemorySecretStore()
+    private let callCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    var totalSecretStoreCalls: Int { callCountLock.withLock { $0 } }
+
+    func saveSecret(_ data: Data, account: String) throws {
+        callCountLock.withLock { $0 += 1 }
+        try wrapped.saveSecret(data, account: account)
+    }
+
+    func loadSecret(account: String) throws -> Data? {
+        callCountLock.withLock { $0 += 1 }
+        return try wrapped.loadSecret(account: account)
+    }
+
+    func deleteSecret(account: String) throws {
+        callCountLock.withLock { $0 += 1 }
+        try wrapped.deleteSecret(account: account)
+    }
+
+    func hasSecret(account: String) -> Bool {
+        callCountLock.withLock { $0 += 1 }
+        return wrapped.hasSecret(account: account)
+    }
+}
+
 private final class FakeOnDeviceLanguageModelGenerator: OnDeviceLanguageModelGenerating, @unchecked Sendable {
     private struct State: Sendable {
         var availability: OnDeviceModelAvailability = .available
@@ -202,7 +229,10 @@ struct AIStagingV2AndContextTriggerTests {
         #expect(try decoder.decode(AIProviderKind.self, from: Data(#""openAI""#.utf8)) == .openAI)
         #expect(try decoder.decode(AIProviderKind.self, from: Data(#""anthropic""#.utf8)) == .anthropic)
         #expect(try decoder.decode(AIProviderKind.self, from: Data(#""openAICompatible""#.utf8)) == .openAICompatible)
-        #expect(try decoder.decode(AIProviderKind.self, from: Data(#""unknownFutureProvider""#.utf8)) == .openAI)
+        // P1-3: Unrecognized raw provider strings must throw DecodingError (never silently coerce to .openAI)
+        #expect(throws: DecodingError.self) {
+            _ = try decoder.decode(AIProviderKind.self, from: Data(#""unknownFutureProvider""#.utf8))
+        }
 
         let paths = AppSupportPaths(rootURL: tempDir)
         let library = AIPromptLibrary(paths: paths, durableFile: DurableFile(useFullFsync: false))
@@ -215,6 +245,22 @@ struct AIStagingV2AndContextTriggerTests {
         _ = try reloaded.load()
         #expect(reloaded.providerSettings().provider == .appleIntelligence)
         #expect(reloaded.providerSettings().modelIdentifier == "apple-on-device")
+
+        // P1-3: Corrupt activeProvider in ai-prompts.json triggers DurableFile quarantine instead of silent cloud fallback
+        let corruptProviderJSON = """
+        {
+          "schemaVersion": 1,
+          "updatedAt": "2026-12-25T00:00:00Z",
+          "activeProvider": "corruptProviderValue",
+          "modelIdentifier": "custom-model",
+          "prompts": []
+        }
+        """
+        try Data(corruptProviderJSON.utf8).write(to: paths.aiPromptsURL)
+        guard case .quarantined = try reloaded.load() else {
+            Issue.record("Expected corrupt activeProvider in ai-prompts.json to be quarantined")
+            return
+        }
     }
 
     @Test("G1: AppleFoundationModelsTransport runs zero-key offline via BYOAIStagingTransport & AIStagingManager and surfaces unavailability cleanly")
@@ -928,5 +974,556 @@ struct AIStagingV2AndContextTriggerTests {
         handoff.dismiss()
 
         coordinator.shutdown()
+    }
+
+    // MARK: - Review Remediation Regression Tests (P1-1..P1-5, P2-1..P2-4, P3-1)
+
+    @Test("P1-1: Meeting Shield preserves Sleep Curfew warm dimming on call start and restores warm preset without restarting soundscape when call ends during Sleep Curfew")
+    func p1_1_meetingShieldRespectsSleepCurfewOnStartAndEnd() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let builtIn = makeMonitor(displayID: 1, uuid: "BUILTIN-1", serial: "B1", index: 1, isBuiltIn: true)
+        let topology = FakeContextTopologyProvider(initialMonitors: [builtIn])
+        let soundscape = NoOpAmbientSoundscapeSynthesizer()
+        let detector = FakeMeetingDetector()
+        let store = ContextTriggerStore(paths: AppSupportPaths(rootURL: tempDir), durableFile: DurableFile(useFullFsync: false))
+
+        var warmPresetByDisplay: [String: DisplayWarmPreset] = [builtIn.stableKey: .nightCandle]
+        var sleepCurfewActive = true
+
+        let coordinator = SmartContextTriggerCoordinator(
+            store: store,
+            topologyProvider: topology,
+            soundscapeEngine: soundscape,
+            meetingDetector: detector,
+            idleTimeProvider: FakeSystemIdleTimeProvider(),
+            observeWorkspaceNotifications: false,
+            startUltradianTimer: false
+        )
+        coordinator.currentWarmPresetsProvider = { warmPresetByDisplay }
+        coordinator.onApplyWarmPreset = { preset, key in warmPresetByDisplay[key] = preset }
+        coordinator.isSleepCurfewActiveProvider = { sleepCurfewActive }
+        coordinator.start()
+        coordinator.updateConfiguration { $0.meetingShieldEnabled = true }
+
+        // Scenario A: Call starts while Sleep Curfew / Wind-Down is active -> MUST NOT strip .nightCandle to .daylight
+        detector.currentBundleID = "us.zoom.xos"
+        coordinator.evaluateMeetingShield()
+        #expect(coordinator.isMeetingShieldActive == true)
+        #expect(warmPresetByDisplay[builtIn.stableKey] == .nightCandle)
+        detector.currentBundleID = nil
+        coordinator.evaluateMeetingShield()
+        #expect(coordinator.isMeetingShieldActive == false)
+        #expect(warmPresetByDisplay[builtIn.stableKey] == .nightCandle)
+
+        // Scenario B: Call starts BEFORE Sleep Curfew (.eveningWarm + soundscape playing),
+        // Sleep Curfew activates mid-call, then call ends DURING Sleep Curfew ->
+        // warm preset MUST restore to .eveningWarm (never stuck on .daylight!), while soundscape MUST stay stopped!
+        sleepCurfewActive = false
+        warmPresetByDisplay[builtIn.stableKey] = .eveningWarm
+        soundscape.play(kind: .brownNoise, volume: 0.4, fadeInSeconds: 1.0)
+        #expect(soundscape.isPlaying == true)
+
+        detector.currentBundleID = "com.tencent.meeting"
+        coordinator.evaluateMeetingShield()
+        #expect(coordinator.isMeetingShieldActive == true)
+        #expect(warmPresetByDisplay[builtIn.stableKey] == .daylight)
+        #expect(soundscape.isPlaying == false)
+
+        sleepCurfewActive = true
+        detector.currentBundleID = nil
+        coordinator.evaluateMeetingShield()
+        #expect(coordinator.isMeetingShieldActive == false)
+        #expect(warmPresetByDisplay[builtIn.stableKey] == .eveningWarm)
+        #expect(soundscape.isPlaying == false)
+
+        coordinator.shutdown()
+    }
+
+    @Test("P1-2: performSafeRecovery keeps live ultradian timer stopped and deinit tears down tasks without leaks")
+    func p1_2_safeRecoveryStopsLiveUltradianTimerAndDeinitCancelsTasks() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let builtIn = makeMonitor(displayID: 1, uuid: "BUILTIN-1", serial: "B1", index: 1, isBuiltIn: true)
+        let external = makeMonitor(displayID: 2, uuid: "EXT-1", serial: "E1", index: 2, isMain: false, isBuiltIn: false)
+        let topology = FakeContextTopologyProvider(initialMonitors: [builtIn])
+        let store = ContextTriggerStore(paths: AppSupportPaths(rootURL: tempDir), durableFile: DurableFile(useFullFsync: false))
+
+        weak var weakCoordinator: SmartContextTriggerCoordinator?
+        do {
+            let coordinator = SmartContextTriggerCoordinator(
+                store: store,
+                topologyProvider: topology,
+                soundscapeEngine: NoOpAmbientSoundscapeSynthesizer(),
+                meetingDetector: FakeMeetingDetector(),
+                idleTimeProvider: FakeSystemIdleTimeProvider(),
+                topologyDebounceNanoseconds: 500_000_000,
+                ultradianSampleIntervalSeconds: 60.0,
+                observeWorkspaceNotifications: true,
+                startUltradianTimer: true
+            )
+            weakCoordinator = coordinator
+            coordinator.start()
+            coordinator.updateConfiguration { $0.ultradianCoachEnabled = true }
+            #expect(coordinator.hasActiveUltradianTimer == true)
+
+            // Safe Recovery MUST stop the live timer and MUST NOT respawn it!
+            coordinator.performSafeRecovery()
+            #expect(coordinator.hasActiveUltradianTimer == false)
+
+            // Re-enable timer & trigger a pending topology debounce, then drop reference WITHOUT shutdown() to test deinit cleanup
+            coordinator.updateConfiguration {
+                $0.ultradianCoachEnabled = true
+                $0.applyWarmPresetOnExternalConnect = .eveningWarm
+            }
+            #expect(coordinator.hasActiveUltradianTimer == true)
+            topology.setMonitors([builtIn, external], events: [.connected(external)])
+            await Task.yield()
+        }
+
+        await Task.yield()
+        #expect(weakCoordinator == nil)
+    }
+
+    @Test("P1-4: gatherFloatingWindows skips stashed/hidden/excluded/inactive windows and strictly contains negative-offset fractional safeArea")
+    func p1_4_gatherFloatingWindowsSkipsStashedExcludedInactiveAndClampsNegativeFractionalSafeArea() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Negative-offset multi-display fractional safeArea
+        let negativeSafe = CGRect(x: -1440.3, y: 24.6, width: 1439.4, height: 874.8)
+        let negativeMonitor = makeMonitor(
+            displayID: 2,
+            uuid: "NEG-DISP",
+            serial: "NEG-1",
+            index: 1,
+            frame: CGRect(x: -1440.3, y: 0.0, width: 1439.4, height: 900.0),
+            safeArea: negativeSafe,
+            isMain: true,
+            isBuiltIn: false
+        )
+
+        let floatingOversizedFrame = CGRect(x: 2500.0, y: -300.0, width: 2200.0, height: 1500.0)
+        let hiddenOrigFrame = CGRect(x: 2000.0, y: 2000.0, width: 500.0, height: 400.0)
+        let excludedOrigFrame = CGRect(x: 2100.0, y: 2100.0, width: 320.0, height: 220.0)
+        let inactiveOrigFrame = CGRect(x: 3000.0, y: 3000.0, width: 600.0, height: 450.0)
+
+        let wFloat = M7TestFixtures.makeTrackedWindow(
+            id: 401,
+            bundleIdentifier: "com.apple.Notes",
+            appName: "Notes",
+            title: "Oversized",
+            frame: floatingOversizedFrame,
+            displayStableKey: negativeMonitor.stableKey
+        )
+        let hiddenBase = M7TestFixtures.makeTrackedWindow(
+            id: 402,
+            bundleIdentifier: "com.apple.Safari",
+            appName: "Safari",
+            title: "Hidden",
+            frame: hiddenOrigFrame,
+            displayStableKey: negativeMonitor.stableKey
+        )
+        let wHidden = TrackedWindow(
+            windowID: hiddenBase.windowID,
+            pid: hiddenBase.pid,
+            bundleIdentifier: hiddenBase.bundleIdentifier,
+            appName: hiddenBase.appName,
+            title: hiddenBase.title,
+            frame: hiddenBase.frame,
+            displayStableKey: hiddenBase.displayStableKey,
+            displayID: hiddenBase.displayID,
+            isMinimized: false,
+            isFocused: false,
+            isMain: false,
+            isFullscreen: false,
+            isHiddenByApp: true,
+            fingerprint: hiddenBase.fingerprint,
+            lastSeenAt: hiddenBase.lastSeenAt
+        )
+        let wExcluded = M7TestFixtures.makeTrackedWindow(
+            id: 403,
+            bundleIdentifier: "com.apple.Spotlight",
+            appName: "Spotlight",
+            title: "Excluded Dialog",
+            frame: excludedOrigFrame,
+            displayStableKey: negativeMonitor.stableKey
+        )
+        let minimizedOrigFrame = CGRect(x: 2200.0, y: 2200.0, width: 420.0, height: 300.0)
+        let wMinimized = M7TestFixtures.makeTrackedWindow(
+            id: 405,
+            bundleIdentifier: "com.apple.TextEdit",
+            appName: "TextEdit",
+            title: "Minimized Doc",
+            frame: minimizedOrigFrame,
+            displayStableKey: negativeMonitor.stableKey,
+            isMinimized: true
+        )
+        let wInactive = M7TestFixtures.makeTrackedWindow(
+            id: 404,
+            bundleIdentifier: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "Background Stage",
+            frame: inactiveOrigFrame,
+            displayStableKey: negativeMonitor.stableKey
+        )
+
+        let harness = M7TestFixtures.makeAIStagingHarness(
+            tempDir: tempDir,
+            monitors: [negativeMonitor],
+            initialWindows: [wFloat, wHidden, wExcluded, wMinimized, wInactive],
+            focusedWindowID: wFloat.windowID
+        )
+        let activeStage = try await harness.stageHarness.manager.createStage(name: "Active", mode: .bentoBox, primaryDisplayKey: negativeMonitor.stableKey)
+        let inactiveStage = try await harness.stageHarness.manager.createStage(name: "Inactive", mode: .native, primaryDisplayKey: negativeMonitor.stableKey, switchToNewStage: false)
+        try await harness.stageHarness.manager.moveWindow(wFloat.windowID, toStageID: activeStage.id)
+        try await harness.stageHarness.manager.moveWindow(wHidden.windowID, toStageID: activeStage.id)
+        try await harness.stageHarness.manager.moveWindow(wExcluded.windowID, toStageID: activeStage.id)
+        try await harness.stageHarness.manager.moveWindow(wMinimized.windowID, toStageID: activeStage.id)
+        try await harness.stageHarness.manager.moveWindow(wInactive.windowID, toStageID: inactiveStage.id)
+        try await harness.stageHarness.manager.switchToStage(activeStage.id, reason: .userAction)
+        harness.behaviorRules.setWindowFloating(true, windowID: wFloat.windowID)
+        harness.behaviorRules.setStageExcludedBundleIDs(["com.apple.Spotlight"])
+        harness.stageHarness.windowAccessibility.clear()
+
+        // 1. Gather on active stage: only wFloat moves, strictly inside negativeSafe; wHidden and wExcluded untouched
+        harness.fakeTransport.enqueuePlan(
+            AIStagingPlanPayload(
+                summary: "Gather active stage",
+                actions: [
+                    .gatherFloatingWindows(stageID: activeStage.id, stageName: nil),
+                    .gatherFloatingWindows(stageID: inactiveStage.id, stageName: nil)
+                ]
+            )
+        )
+        _ = try await harness.aiManager.preparePlan(prompt: "Gather active and inactive")
+        _ = try await harness.aiManager.confirmAndExecutePendingPlan()
+
+        let appliedFrames: [WindowID: CGRect] = harness.stageHarness.windowAccessibility.operations.reduce(into: [:]) { acc, op in
+            if case let .applyFrame(wid, rect, _) = op { acc[wid] = rect }
+        }
+        let gatheredFloat = try #require(appliedFrames[wFloat.windowID])
+        #expect(negativeSafe.contains(gatheredFloat))
+        #expect(appliedFrames[wHidden.windowID] == nil)
+        #expect(appliedFrames[wExcluded.windowID] == nil)
+        #expect(appliedFrames[wMinimized.windowID] == nil)
+        #expect(appliedFrames[wInactive.windowID] == nil)
+
+        // Inactive stage persisted frame must NOT be overwritten either!
+        let inactiveStageSnapshot = harness.stageHarness.manager.stage(for: inactiveStage.id)
+        let inactiveRecord = inactiveStageSnapshot?.windowRecords[wInactive.windowID]
+        let inactivePersistedFrame: CGRect? = inactiveRecord?.lastKnownFrame?.cgRect
+        #expect(inactivePersistedFrame == inactiveOrigFrame)
+    }
+
+    @Test("P1-5: undoLastExecution restores an already-active Deep Work session overwritten by startDeepWork")
+    func p1_5_undoRestoresOverwrittenActiveDeepWorkSession() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let monitor = makeMonitor(displayID: 1, uuid: "UUID-1", serial: "S1", index: 1)
+        let harness = M7TestFixtures.makeAIStagingHarness(tempDir: tempDir, monitors: [monitor])
+        _ = try await harness.stageHarness.manager.createStage(name: "Main", mode: .native, primaryDisplayKey: monitor.stableKey)
+
+        var isDeepWorkActive = true
+        var activeMinutes = 40
+        var activeLabel = "Thesis"
+
+        harness.aiManager.isDeepWorkActiveProvider = { isDeepWorkActive }
+        harness.aiManager.activeDeepWorkSessionProvider = {
+            isDeepWorkActive ? (durationMinutes: activeMinutes, focusLabel: activeLabel) : nil
+        }
+        harness.aiManager.onStartDeepWork = { (mins: Int, label: String?) async in
+            isDeepWorkActive = true
+            activeMinutes = mins
+            activeLabel = label ?? ""
+        }
+        harness.aiManager.onStopDeepWork = {
+            isDeepWorkActive = false
+        }
+
+        harness.fakeTransport.enqueuePlan(
+            AIStagingPlanPayload(
+                summary: "Overwrite Deep Work",
+                actions: [.startDeepWork(durationMinutes: 90, focusLabel: "Email Triage")]
+            )
+        )
+        _ = try await harness.aiManager.preparePlan(prompt: "Start 90m Email Triage")
+        _ = try await harness.aiManager.confirmAndExecutePendingPlan()
+        #expect(isDeepWorkActive == true)
+        #expect(activeMinutes == 90)
+        #expect(activeLabel == "Email Triage")
+
+        _ = try await harness.aiManager.undoLastExecution()
+        #expect(isDeepWorkActive == true)
+        #expect(activeMinutes == 40)
+        #expect(activeLabel == "Thesis")
+    }
+
+    @Test("P2-1: applyDisplayWarmPreset fails explicitly when target displayKey disconnects instead of falling back to main display")
+    func p2_1_applyDisplayWarmPresetThrowsWhenExplicitDisplayMissing() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let builtIn = makeMonitor(displayID: 1, uuid: "BUILTIN-1", serial: "B1", index: 1, isMain: true, isBuiltIn: true)
+        let external = makeMonitor(displayID: 2, uuid: "EXT-1", serial: "E1", index: 2, isMain: false, isBuiltIn: false)
+        let topology = FakeContextTopologyProvider(initialMonitors: [builtIn, external])
+
+        let stageHarness = M2StageTestFixtures.makeStageHarness(tempDir: tempDir, monitors: [builtIn, external])
+        let paths = AppSupportPaths(rootURL: tempDir)
+        let fakeTransport = FakeAIStagingTransport()
+        let aiManager = AIStagingManager(
+            stageManager: stageHarness.manager,
+            windowTracker: stageHarness.windowTracker,
+            topologyProvider: topology,
+            presetStore: TabbedLayoutPresetStore(paths: paths, durableFile: DurableFile(useFullFsync: false)),
+            behaviorRules: WindowBehaviorRules(),
+            promptLibrary: AIPromptLibrary(paths: paths, durableFile: DurableFile(useFullFsync: false)),
+            transport: fakeTransport
+        )
+
+        var mutatedDisplays: [String] = []
+        aiManager.onApplyDisplayWarmPreset = { _, displayKey in
+            mutatedDisplays.append(displayKey)
+        }
+
+        fakeTransport.enqueuePlan(
+            AIStagingPlanPayload(
+                summary: "Warm external display",
+                actions: [.applyDisplayWarmPreset(preset: .nightCandle, displayKey: external.stableKey)]
+            )
+        )
+        let plan = try await aiManager.preparePlan(prompt: "Warm external display")
+        #expect(plan.steps[0].validation.isValid == true)
+
+        // External display disconnects between preparePlan and confirmAndExecutePendingPlan
+        topology.setMonitors([builtIn], events: [.disconnected(external)])
+
+        var threwExecutionError = false
+        do {
+            _ = try await aiManager.confirmAndExecutePendingPlan()
+        } catch let error as AIStagingManagerError {
+            if case .executionFailed = error { threwExecutionError = true }
+        }
+        #expect(threwExecutionError == true)
+        #expect(mutatedDisplays.isEmpty)
+    }
+
+    @Test("P2-2: .appleIntelligence makes zero Keychain calls, defaults empty modelIdentifier on load, and rethrows CancellationError")
+    func p2_2_appleIntelligenceZeroKeychainEmptyModelDefaultAndCancellationPassthrough() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let spySecrets = SpySecretStore()
+        let fakeGen = FakeOnDeviceLanguageModelGenerator()
+        let onDevice = AppleFoundationModelsTransport(generator: fakeGen)
+        let byo = BYOAIStagingTransport(
+            secretStore: spySecrets,
+            httpTransport: FakeHTTPTransport(),
+            onDeviceTransport: onDevice
+        )
+
+        // Zero SecretStoring calls across BYOAIStagingTransport + AIStagingViewModel when .appleIntelligence is selected
+        #expect(byo.hasAPIKey(for: .appleIntelligence) == false)
+        #expect(try byo.loadAPIKey(for: .appleIntelligence) == nil)
+        try byo.saveAPIKey("should-never-touch-keychain", for: .appleIntelligence)
+        try byo.deleteAPIKey(for: .appleIntelligence)
+
+        let vm = AIStagingViewModel(byoTransport: byo)
+        vm.selectedProvider = .appleIntelligence
+        vm.refreshKeychainStatus()
+        vm.saveAPIKey("should-never-touch-keychain")
+        vm.deleteAPIKey()
+        #expect(vm.hasStoredAPIKey == false)
+        #expect(spySecrets.totalSecretStoreCalls == 0)
+
+        // AIPromptLibrary.load() with empty modelIdentifier for .appleIntelligence defaults to "apple-on-device"
+        let paths = AppSupportPaths(rootURL: tempDir)
+        let emptyModelJSON = """
+        {
+          "schemaVersion": 1,
+          "updatedAt": "2026-12-25T00:00:00Z",
+          "activeProvider": "appleIntelligence",
+          "modelIdentifier": "",
+          "prompts": []
+        }
+        """
+        try Data(emptyModelJSON.utf8).write(to: paths.aiPromptsURL)
+        let library = AIPromptLibrary(paths: paths, durableFile: DurableFile(useFullFsync: false))
+        _ = try library.load()
+        #expect(library.providerSettings().provider == .appleIntelligence)
+        #expect(library.providerSettings().modelIdentifier == "apple-on-device")
+
+        // CancellationError propagates un-wrapped through AppleFoundationModelsTransport
+        fakeGen.enqueueError(CancellationError())
+        let snapshot = AIStagingSnapshot(
+            activeStageID: nil,
+            focusedWindowID: nil,
+            displays: [],
+            stages: [],
+            windows: [],
+            availablePresets: [],
+            runningAppBundleIDs: []
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await onDevice.sendStagingRequest(
+                AIStagingTransportRequest(
+                    provider: .appleIntelligence,
+                    modelIdentifier: "apple-on-device",
+                    userPrompt: "Cancel me",
+                    snapshot: snapshot
+                )
+            )
+        }
+    }
+
+    @Test("P2-3: Ultradian Coach pauses accumulation while screen-locked and preserves earliest lock timestamp across lock -> sleep -> unlock")
+    func p2_3_ultradianCoachPausesDuringScreenLockAndPreservesEarliestAwayDuration() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let builtIn = makeMonitor(displayID: 1, uuid: "BUILTIN-1", serial: "B1", index: 1, isBuiltIn: true)
+        let topology = FakeContextTopologyProvider(initialMonitors: [builtIn])
+        let idleProvider = FakeSystemIdleTimeProvider()
+        let store = ContextTriggerStore(paths: AppSupportPaths(rootURL: tempDir), durableFile: DurableFile(useFullFsync: false))
+
+        let clockLock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_760_000_000))
+        func nowDate() -> Date { clockLock.withLock { $0 } }
+        func advance(_ seconds: TimeInterval) { clockLock.withLock { $0 = $0.addingTimeInterval(seconds) } }
+
+        let coordinator = SmartContextTriggerCoordinator(
+            store: store,
+            topologyProvider: topology,
+            soundscapeEngine: NoOpAmbientSoundscapeSynthesizer(),
+            meetingDetector: FakeMeetingDetector(),
+            idleTimeProvider: idleProvider,
+            observeWorkspaceNotifications: false,
+            startUltradianTimer: false,
+            nowProvider: { clockLock.withLock { $0 } }
+        )
+        coordinator.start()
+        coordinator.updateConfiguration { config in
+            config.ultradianCoachEnabled = true
+            config.continuousWorkThresholdMinutes = 90
+            config.idleResetMinutes = 12
+        }
+
+        // Accumulate 50 minutes of work
+        idleProvider.setIdleSeconds(5)
+        coordinator.evaluateUltradianTick(at: nowDate())
+        advance(50 * 60)
+        coordinator.evaluateUltradianTick(at: nowDate())
+        #expect(coordinator.continuousWorkSeconds == 50 * 60)
+
+        // Lock screen at t=50m -> ticks while locked MUST NOT accumulate work or fire nudge
+        coordinator.handleSystemLifecycleEvent(.screenLocked, isCurrentlyLocked: true)
+        for _ in 0..<8 {
+            advance(60)
+            idleProvider.setIdleSeconds(10)
+            coordinator.evaluateUltradianTick(at: nowDate())
+        }
+        #expect(coordinator.continuousWorkSeconds == 50 * 60)
+        #expect(coordinator.activeUltradianNudge == nil)
+
+        // Display goes to sleep at t=58m (8m after lock) -> MUST preserve earliest lock start (t=50m)
+        coordinator.handleSystemLifecycleEvent(.screensDidSleep, isCurrentlyLocked: true)
+        advance(5 * 60) // t=63m -> 13m total away (>= 12m), only 5m since screensDidSleep!
+        coordinator.handleSystemLifecycleEvent(.screenUnlocked, isCurrentlyLocked: false)
+        #expect(coordinator.continuousWorkSeconds == 0)
+        #expect(coordinator.activeUltradianNudge == nil)
+
+        coordinator.shutdown()
+    }
+
+    @Test("P2-4: Meeting Shield mid-Deep-Work soundscape restore preserves automatic soundscape stop when Deep Work ends")
+    func p2_4_meetingShieldMidDeepWorkRestorePreservesDeepWorkAutoStop() async throws {
+        let harness = M8AppTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let focus = harness.container.focusIntelligenceCoordinator
+        let rhythm = harness.container.dailyRhythmManager
+        let triggers = harness.container.smartContextTriggerCoordinator
+
+        // Enable autoPlayWithDeepWork + start Deep Work -> soundscape starts
+        focus.focusTracker.updateSoundscapeConfig { cfg in
+            cfg.autoPlayWithDeepWork = true
+            cfg.selectedKind = .pinkNoise
+        }
+        await rhythm.startDeepWorkShield(durationMinutes: 30, shieldedStageIDs: [])
+        #expect(rhythm.isDeepWorkActive == true)
+        #expect(focus.soundscapeEngine.isPlaying == true)
+
+        // Simulate Meeting Shield pausing soundscape mid-Deep-Work, then ending call & restoring soundscape
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let detector = FakeMeetingDetector()
+        let standaloneTriggers = SmartContextTriggerCoordinator(
+            store: ContextTriggerStore(paths: AppSupportPaths(rootURL: tempDir), durableFile: DurableFile(useFullFsync: false)),
+            topologyProvider: harness.container.monitorManager,
+            soundscapeEngine: focus.soundscapeEngine,
+            meetingDetector: detector,
+            idleTimeProvider: FakeSystemIdleTimeProvider(),
+            observeWorkspaceNotifications: false,
+            startUltradianTimer: false
+        )
+        standaloneTriggers.wire(to: harness.container)
+        standaloneTriggers.start()
+        standaloneTriggers.updateConfiguration { $0.meetingShieldEnabled = true }
+
+        detector.currentBundleID = "us.zoom.xos"
+        standaloneTriggers.evaluateMeetingShield()
+        #expect(focus.soundscapeEngine.isPlaying == false)
+
+        // Wait one runloop hop for FocusIntelligenceCoordinator's playback callback, then end call
+        await Task.yield()
+        detector.currentBundleID = nil
+        standaloneTriggers.evaluateMeetingShield()
+        #expect(focus.soundscapeEngine.isPlaying == true)
+
+        // When Deep Work ends, soundscape MUST automatically stop!
+        await rhythm.stopDeepWorkShield(completedNaturally: false)
+        #expect(rhythm.isDeepWorkActive == false)
+        #expect(focus.soundscapeEngine.isPlaying == false)
+
+        _ = triggers
+        standaloneTriggers.shutdown()
+    }
+
+    @Test("P3-1: syncContextTriggerState preserves unsaved meetingBundleIDsInput draft when bundle IDs are unchanged")
+    func p3_1_syncContextTriggerStatePreservesUnsavedMeetingBundleIDsDraft() async {
+        let harness = M8AppTestHarness()
+        defer { harness.cleanup() }
+        await harness.container.start()
+
+        let vm = harness.container.settingsViewModel
+        let initialConfig = vm.contextTriggerConfig
+
+        // User starts typing an unsaved draft in Settings
+        vm.meetingBundleIDsInput = "us.zoom.xos, com.custom.draft"
+
+        // Unrelated trigger update (same bundle IDs) must NOT overwrite the user's unsaved draft
+        var toggledConfig = initialConfig
+        toggledConfig.ultradianCoachEnabled = true
+        vm.syncContextTriggerState(
+            config: toggledConfig,
+            isMeetingShieldActive: true,
+            activeMeetingBundleID: "us.zoom.xos",
+            ultradianContinuousMinutes: 15
+        )
+        #expect(vm.meetingBundleIDsInput == "us.zoom.xos, com.custom.draft")
+
+        // Explicit bundle IDs change DOES synchronize the field
+        var updatedAppsConfig = toggledConfig
+        updatedAppsConfig.meetingAppBundleIDs = ["us.zoom.xos", "com.apple.FaceTime"]
+        vm.syncContextTriggerState(
+            config: updatedAppsConfig,
+            isMeetingShieldActive: false,
+            activeMeetingBundleID: nil,
+            ultradianContinuousMinutes: 0
+        )
+        #expect(vm.meetingBundleIDsInput == "us.zoom.xos, com.apple.FaceTime")
     }
 }

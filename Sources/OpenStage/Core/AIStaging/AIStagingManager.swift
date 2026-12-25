@@ -1053,7 +1053,7 @@ public final class AIStagingManager {
         case let .applyDisplayWarmPreset(preset, displayKey):
             let targetKeys: [String]
             if let rawDisplay = displayKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDisplay.isEmpty {
-                guard let monitor = resolveMonitor(forKey: rawDisplay) else {
+                guard let monitor = resolveExplicitMonitor(forKey: rawDisplay) else {
                     throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "Target display '\(rawDisplay)' not found.")
                 }
                 targetKeys = [monitor.stableKey]
@@ -1090,27 +1090,50 @@ public final class AIStagingManager {
             guard let stage = resolveLiveStage(stageID: stageID, stageName: stageName) else {
                 throw StageManagerError.stageNotFound(stageID ?? StageID())
             }
+            guard stageManager.isStageVisibleOnAnyDisplay(stage.id) else {
+                return "Skipped gathering floating windows in inactive Stage \(stage.name)"
+            }
             guard let monitor = resolveMonitor(forKey: stage.primaryDisplayKey) else {
                 throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "No target monitor found for gatherFloatingWindows.")
             }
 
             let safeArea = monitor.safeAreaFrame
-            let candidates = stage.windows.compactMap { windowTracker.window(for: $0) }.filter {
-                !$0.isMinimized && !$0.isFullscreen && !$0.isHiddenByApp
+            guard safeArea.origin.x.isFinite, safeArea.origin.y.isFinite,
+                  safeArea.width.isFinite, safeArea.height.isFinite,
+                  safeArea.width >= 1.0, safeArea.height >= 1.0 else {
+                throw AIStagingManagerError.executionFailed(stepIndex: -1, reason: "Target display safeArea is invalid.")
             }
 
-            let floatingOrStranded = candidates.filter { tracked in
+            let evaluatedCandidates: [(tracked: TrackedWindow, disposition: WindowLayoutDisposition)] = stage.windows.compactMap { wid in
+                guard let tracked = windowTracker.window(for: wid),
+                      !tracked.isMinimized,
+                      !tracked.isFullscreen,
+                      !tracked.isHiddenByApp,
+                      !stageManager.isWindowStashedOrHidden(tracked.windowID) else {
+                    return nil
+                }
                 let candidate = WindowLayoutCandidate(trackedWindow: tracked)
                 let decision = behaviorRules.evaluate(candidate, stageMode: stage.mode, displayStableKey: tracked.displayStableKey)
-                let isFloating = (decision.disposition == .float)
-                let isStranded = !safeArea.contains(tracked.frame)
-                return isFloating || isStranded
+                guard decision.disposition != .exclude else {
+                    return nil
+                }
+                return (tracked, decision.disposition)
+            }
+
+            let floatingOrStranded = evaluatedCandidates.compactMap { entry -> TrackedWindow? in
+                let isFloating = (entry.disposition == .float)
+                let frame = entry.tracked.frame
+                let frameIsFinite = !frame.isNull && !frame.isInfinite
+                    && frame.origin.x.isFinite && frame.origin.y.isFinite
+                    && frame.width.isFinite && frame.height.isFinite
+                let isStranded = !frameIsFinite || !safeArea.contains(frame)
+                return (isFloating || isStranded) ? entry.tracked : nil
             }
             let targets: [TrackedWindow]
             if !floatingOrStranded.isEmpty {
                 targets = floatingOrStranded
             } else if stage.mode == .native {
-                targets = candidates
+                targets = evaluatedCandidates.map(\.tracked)
             } else {
                 targets = []
             }
@@ -1119,44 +1142,75 @@ public final class AIStagingManager {
                 return "No floating or stranded windows to gather in \(stage.name)"
             }
 
-            let insetX = min(24.0, safeArea.width * 0.08)
-            let insetY = min(24.0, safeArea.height * 0.08)
-            let usable = safeArea.insetBy(dx: insetX, dy: insetY)
+            let minXBound = ceil(safeArea.minX)
+            let minYBound = ceil(safeArea.minY)
+            let maxXBound = floor(safeArea.maxX)
+            let maxYBound = floor(safeArea.maxY)
+            let useIntegerBounds = (maxXBound - minXBound >= 1.0) && (maxYBound - minYBound >= 1.0)
+            let innerMinX = useIntegerBounds ? minXBound : safeArea.minX
+            let innerMinY = useIntegerBounds ? minYBound : safeArea.minY
+            let innerMaxX = useIntegerBounds ? maxXBound : safeArea.maxX
+            let innerMaxY = useIntegerBounds ? maxYBound : safeArea.maxY
+            let availWidth = max(1.0, innerMaxX - innerMinX)
+            let availHeight = max(1.0, innerMaxY - innerMinY)
+
+            let insetX = useIntegerBounds ? min(24.0, floor(availWidth * 0.08)) : 0.0
+            let insetY = useIntegerBounds ? min(24.0, floor(availHeight * 0.08)) : 0.0
+            let usableMinX = innerMinX + insetX
+            let usableMinY = innerMinY + insetY
+            let usableWidth = max(1.0, availWidth - insetX * 2.0)
+            let usableHeight = max(1.0, availHeight - insetY * 2.0)
+
             let step: CGFloat = 28.0
             let count = targets.count
             let maxCascadeSpan = CGFloat(max(0, count - 1)) * step
+            let minPreferredW = min(240.0, availWidth)
+            let minPreferredH = min(180.0, availHeight)
 
             var mutations: [WindowFrameMutation] = []
             mutations.reserveCapacity(count)
 
             for (idx, tracked) in targets.enumerated() {
-                let targetWidth = min(max(240.0, tracked.frame.width), max(240.0, usable.width - min(maxCascadeSpan, usable.width * 0.25)))
-                let targetHeight = min(max(180.0, tracked.frame.height), max(180.0, usable.height - min(maxCascadeSpan, usable.height * 0.25)))
-                let groupWidth = min(usable.width, targetWidth + maxCascadeSpan)
-                let groupHeight = min(usable.height, targetHeight + maxCascadeSpan)
-                let originX = usable.minX + max(0, (usable.width - groupWidth) * 0.5) + CGFloat(idx) * step
-                let originY = usable.minY + max(0, (usable.height - groupHeight) * 0.5) + CGFloat(idx) * step
-                let clampedX = min(max(safeArea.minX, originX), max(safeArea.minX, safeArea.maxX - targetWidth))
-                let clampedY = min(max(safeArea.minY, originY), max(safeArea.minY, safeArea.maxY - targetHeight))
-                let gatheredFrame = CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: targetWidth.rounded(), height: targetHeight.rounded())
+                let rawW = tracked.frame.width
+                let rawH = tracked.frame.height
+                let finiteW = (rawW.isFinite && rawW > 0) ? rawW : min(640.0, usableWidth)
+                let finiteH = (rawH.isFinite && rawH > 0) ? rawH : min(440.0, usableHeight)
+
+                let maxTargetW = max(minPreferredW, usableWidth - min(maxCascadeSpan, usableWidth * 0.25))
+                let maxTargetH = max(minPreferredH, usableHeight - min(maxCascadeSpan, usableHeight * 0.25))
+                let unclampedW = min(max(minPreferredW, finiteW), maxTargetW)
+                let unclampedH = min(max(minPreferredH, finiteH), maxTargetH)
+                let targetWidth = min(availWidth, useIntegerBounds ? max(1.0, floor(unclampedW)) : unclampedW)
+                let targetHeight = min(availHeight, useIntegerBounds ? max(1.0, floor(unclampedH)) : unclampedH)
+
+                let groupWidth = min(usableWidth, targetWidth + maxCascadeSpan)
+                let groupHeight = min(usableHeight, targetHeight + maxCascadeSpan)
+                let rawOriginX = usableMinX + max(0.0, (usableWidth - groupWidth) * 0.5) + CGFloat(idx) * step
+                let rawOriginY = usableMinY + max(0.0, (usableHeight - groupHeight) * 0.5) + CGFloat(idx) * step
+                let alignedX = useIntegerBounds ? floor(rawOriginX) : rawOriginX
+                let alignedY = useIntegerBounds ? floor(rawOriginY) : rawOriginY
+
+                let clampedX = min(max(innerMinX, alignedX), max(innerMinX, innerMaxX - targetWidth))
+                let clampedY = min(max(innerMinY, alignedY), max(innerMinY, innerMaxY - targetHeight))
+                let gatheredFrame = CGRect(x: clampedX, y: clampedY, width: targetWidth, height: targetHeight)
                 mutations.append(WindowFrameMutation(windowID: tracked.windowID, frame: gatheredFrame, animated: false))
             }
 
             let liveMutations = mutations.filter {
-                stageManager.isStageVisibleOnAnyDisplay(stage.id) || !stageManager.isWindowStashedOrHidden($0.windowID)
+                stageManager.isStageVisibleOnAnyDisplay(stage.id) && !stageManager.isWindowStashedOrHidden($0.windowID)
             }
             if !liveMutations.isEmpty {
                 _ = try await stageManager.windowAccessibility.applyBatchFrames(liveMutations)
+                for mutation in liveMutations {
+                    stageManager.updateWindowFrameRecord(
+                        mutation.windowID,
+                        inStageID: stage.id,
+                        frame: PersistedRect(mutation.frame),
+                        displayKey: monitor.stableKey
+                    )
+                }
             }
-            for mutation in mutations {
-                stageManager.updateWindowFrameRecord(
-                    mutation.windowID,
-                    inStageID: stage.id,
-                    frame: PersistedRect(mutation.frame),
-                    displayKey: monitor.stableKey
-                )
-            }
-            return "Gathered \(mutations.count) floating window(s) in \(stage.name)"
+            return "Gathered \(liveMutations.count) floating window(s) in \(stage.name)"
         }
     }
 
@@ -1371,14 +1425,12 @@ public final class AIStagingManager {
         // 8c. Restore Deep Work state mutated by `startDeepWork` / `stopDeepWork`.
         if transaction.mutatedDeepWorkState {
             if transaction.initialDeepWorkState.wasActive {
-                if isDeepWorkActiveProvider?() != true {
-                    let restoredLabel = transaction.initialDeepWorkState.focusLabel
-                    await onStartDeepWork?(
-                        transaction.initialDeepWorkState.remainingMinutes,
-                        restoredLabel.isEmpty ? nil : restoredLabel
-                    )
-                }
-            } else {
+                let restoredLabel = transaction.initialDeepWorkState.focusLabel
+                await onStartDeepWork?(
+                    transaction.initialDeepWorkState.remainingMinutes,
+                    restoredLabel.isEmpty ? nil : restoredLabel
+                )
+            } else if isDeepWorkActiveProvider?() != false {
                 await onStopDeepWork?()
             }
         }
@@ -1492,6 +1544,19 @@ public final class AIStagingManager {
             return bundleOK && titleOK
         }
         return matches.first(where: \.isFocused) ?? matches.first
+    }
+
+    private func resolveExplicitMonitor(forKey key: String) -> MonitorSnapshot? {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let monitors = topologyProvider.connectedMonitors()
+        if let exact = monitors.first(where: { $0.stableKey == trimmed }) {
+            return exact
+        }
+        return monitors.first(where: {
+            $0.stableKey.caseInsensitiveCompare(trimmed) == .orderedSame
+                || $0.displayName.caseInsensitiveCompare(trimmed) == .orderedSame
+        })
     }
 
     private func resolveMonitor(forKey key: String?) -> MonitorSnapshot? {

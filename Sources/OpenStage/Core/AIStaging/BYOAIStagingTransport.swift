@@ -268,6 +268,7 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     }
 
     public func saveAPIKey(_ apiKey: String, for provider: AIProviderKind) throws {
+        guard provider != .appleIntelligence else { return }
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let account = Self.keychainAccount(for: provider)
         if trimmed.isEmpty {
@@ -278,6 +279,7 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     }
 
     public func loadAPIKey(for provider: AIProviderKind) throws -> String? {
+        guard provider != .appleIntelligence else { return nil }
         guard let raw = try secretStore.loadStringSecret(account: Self.keychainAccount(for: provider)) else {
             return nil
         }
@@ -286,11 +288,13 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
     }
 
     public func deleteAPIKey(for provider: AIProviderKind) throws {
+        guard provider != .appleIntelligence else { return }
         try secretStore.deleteSecret(account: Self.keychainAccount(for: provider))
     }
 
     public func hasAPIKey(for provider: AIProviderKind) -> Bool {
-        secretStore.hasSecret(account: Self.keychainAccount(for: provider))
+        guard provider != .appleIntelligence else { return false }
+        return secretStore.hasSecret(account: Self.keychainAccount(for: provider))
     }
 
     public static func isReasoningModel(_ model: String) -> Bool {
