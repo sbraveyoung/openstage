@@ -61,7 +61,7 @@ public struct RemoteWindowControlStore: RemoteWindowControlStoring, Sendable {
     }
 
     public func saveConfiguration(_ config: RemoteWindowControlConfigRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(config, to: paths.remoteWindowControlConfigFile)
     }
 }

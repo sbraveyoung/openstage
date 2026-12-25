@@ -58,7 +58,7 @@ public struct DisplayControlStore: DisplayControlStoring, Sendable {
     }
 
     public func saveConfiguration(_ config: DisplayControlConfigurationRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(config, to: paths.displayControlConfigURL)
     }
 }

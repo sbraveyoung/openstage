@@ -46,7 +46,7 @@ public struct DailyRhythmStore: DailyRhythmStoring, Sendable {
     }
 
     public func saveConfiguration(_ config: DailyRhythmConfigurationRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(config, to: paths.dailyRhythmConfigURL)
     }
 
@@ -59,7 +59,7 @@ public struct DailyRhythmStore: DailyRhythmStoring, Sendable {
     }
 
     public func saveRuntimeState(_ state: DailyRhythmRuntimeStateRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(state, to: paths.dailyRhythmRuntimeURL)
     }
 
@@ -72,12 +72,12 @@ public struct DailyRhythmStore: DailyRhythmStoring, Sendable {
     }
 
     public func saveJournal(_ journal: DailyRhythmJournalRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(journal, to: paths.dailyRhythmJournalURL)
     }
 
     public func appendShutdownNoteMarkdown(_ note: ShutdownNoteRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureDailyRhythmDirectoryExists()
         let formatter = ISO8601DateFormatter()
         let stamp = formatter.string(from: note.createdAt)
         var tags: [String] = []
@@ -102,7 +102,7 @@ public struct DailyRhythmStore: DailyRhythmStoring, Sendable {
     }
 
     public func appendBrainDumpMarkdown(_ entry: NightBrainDumpEntryRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureDailyRhythmDirectoryExists()
         let formatter = ISO8601DateFormatter()
         let stamp = formatter.string(from: entry.createdAt)
         let cleaned = entry.text.replacingOccurrences(of: "\n", with: " ")

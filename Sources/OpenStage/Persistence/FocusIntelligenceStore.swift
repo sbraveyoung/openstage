@@ -59,7 +59,7 @@ public struct FocusIntelligenceStore: FocusIntelligenceStoring, Sendable {
     }
 
     public func saveConfiguration(_ config: FocusIntelligenceConfigurationRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(config, to: paths.focusIntelligenceConfigURL)
     }
 }

@@ -175,7 +175,7 @@ public struct ContextTriggerStore: ContextTriggerStoring, Sendable {
     }
 
     public func saveConfiguration(_ config: ContextTriggerConfigurationRecord) throws {
-        try paths.ensureDirectoriesExist()
+        try paths.ensureRootDirectoryExists()
         try durableFile.writeAtomically(config, to: paths.contextTriggersConfigURL)
     }
 }

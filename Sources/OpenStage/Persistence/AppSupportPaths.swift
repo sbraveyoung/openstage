@@ -127,8 +127,17 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("context-triggers.json", isDirectory: false)
     }
 
-    public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
+    public func ensureRootDirectoryExists(fileManager: FileManager = .default) throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    }
+
+    public func ensureDailyRhythmDirectoryExists(fileManager: FileManager = .default) throws {
+        try ensureRootDirectoryExists(fileManager: fileManager)
+        try fileManager.createDirectory(at: dailyRhythmDirectory, withIntermediateDirectories: true)
+    }
+
+    public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
+        try ensureRootDirectoryExists(fileManager: fileManager)
         try fileManager.createDirectory(at: savedSetupsDirectory, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: dailyRhythmDirectory, withIntermediateDirectories: true)
     }
