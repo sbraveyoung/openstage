@@ -20,7 +20,7 @@ OpenStage is designed from the ground up as a local-first, zero-telemetry macOS 
 
 ## Optional Loopback Phone Live Status (`127.0.0.1`)
 - When **Phone Live Status** is explicitly enabled in **Settings → Daily Rhythm**, OpenStage starts a read-only local HTTP listener bound strictly to the IPv4 loopback interface (`127.0.0.1`) for private Tailnet / local reverse-proxy viewing (`GET` / `HEAD` only; zero listeners run when disabled).
-- The status page and JSON snapshot expose **only** coarse rhythm timing metadata: active phase, block name, countdown expiry timestamp, Dry-Run flag, next scheduled block summary, and today's completed exercise sets.
+- The status page and JSON snapshot (`PhoneStatusSnapshot`) expose **only** coarse rhythm timing metadata: schema version, active phase (with localized EN/ZH phase labels), block name, Dry-Run flag (`isDryRun`), Deep Work active state (`isDeepWorkActive`), countdown expiry timestamp (`endsAtISO8601`) and remaining seconds (`remainingSeconds`), next scheduled block name and start timestamp (`nextBlockStartISO8601`), today's completed exercise sets (`todayExerciseSets`), and snapshot update timestamp (`updatedAtISO8601`).
 - **Zero private text leakage**: Shutdown Notes, Night Brain-Dump entries, Stage breadcrumb notes, window titles, and application lists are never included in Phone Live Status responses.
 
 ## Optional Loopback Single-Window Live Phone Remote (`127.0.0.1`)
