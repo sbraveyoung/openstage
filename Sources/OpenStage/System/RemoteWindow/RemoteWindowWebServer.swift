@@ -303,6 +303,8 @@ public struct RemoteWindowHTTPContext: Sendable {
     public let onPair: @Sendable (String) -> RemoteWindowAuthOutcome
     public let onLogout: @Sendable () -> Void
     public let onListWindows: @Sendable () -> (windows: [EligibleWindowDescriptor], interactive: Bool)
+    public let rhythmSnapshot: @Sendable () -> PhoneStatusSnapshot
+    public let onPushClipboardImage: @Sendable (Data) -> RemoteClipboardImagePushOutcome
 
     public init(
         curfewState: RemoteCurfewLockState,
@@ -312,7 +314,9 @@ public struct RemoteWindowHTTPContext: Sendable {
         cookiePath: String = "/",
         onPair: @escaping @Sendable (String) -> RemoteWindowAuthOutcome,
         onLogout: @escaping @Sendable () -> Void,
-        onListWindows: @escaping @Sendable () -> (windows: [EligibleWindowDescriptor], interactive: Bool)
+        onListWindows: @escaping @Sendable () -> (windows: [EligibleWindowDescriptor], interactive: Bool),
+        rhythmSnapshot: @escaping @Sendable () -> PhoneStatusSnapshot = { .idle },
+        onPushClipboardImage: @escaping @Sendable (Data) -> RemoteClipboardImagePushOutcome = { _ in .forbidden(reason: "unimplemented") }
     ) {
         self.curfewState = curfewState
         self.isAuthenticated = isAuthenticated
@@ -322,6 +326,8 @@ public struct RemoteWindowHTTPContext: Sendable {
         self.onPair = onPair
         self.onLogout = onLogout
         self.onListWindows = onListWindows
+        self.rhythmSnapshot = rhythmSnapshot
+        self.onPushClipboardImage = onPushClipboardImage
     }
 }
 
@@ -334,6 +340,8 @@ public enum RemoteWindowHTTPCodec: Sendable {
     public static let sessionCookieName = "os_wr_sess"
     public static let maxHeaderBytes: Int = 8192
     public static let maxPairingBodyBytes: Int = 256
+    public static let maxClipboardImageBodyBytes: Int = 2_097_152
+    public static let maxClipboardImageBase64Bytes: Int = 1_500_000
     public static let contentSecurityPolicy =
         "default-src 'none'; connect-src 'self' wss: ws:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; manifest-src 'self'; base-uri 'none'; form-action 'none'"
 
@@ -430,6 +438,65 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 body: request.method == "HEAD" ? Data() : manifest,
                 contentLength: manifest.count
             )
+
+        case ("GET", "/api/rhythm"), ("HEAD", "/api/rhythm"):
+            let snapshot = context.rhythmSnapshot()
+            let jsonData = (try? JSONEncoder().encode(snapshot)) ?? Data("{}".utf8)
+            return makeResponse(
+                status: 200,
+                reason: "OK",
+                contentType: "application/json; charset=utf-8",
+                body: request.method == "HEAD" ? Data() : jsonData,
+                contentLength: jsonData.count
+            )
+
+        case ("POST", "/api/clipboard-image"):
+            if context.curfewState.isLocked {
+                return makeJSONObjectResponse(status: 403, reason: "Forbidden", object: lockedPayload(context.curfewState))
+            }
+            guard context.isAuthenticated else {
+                return makeJSONResponse(status: 401, reason: "Unauthorized", json: #"{"error":"unauthorized"}"#)
+            }
+            if request.body.count > maxClipboardImageBodyBytes {
+                return makeJSONResponse(status: 413, reason: "Payload Too Large", json: #"{"error":"body_too_large"}"#)
+            }
+            guard let json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any],
+                  let rawBase64 = json["imageBase64"] as? String else {
+                return makeJSONResponse(status: 400, reason: "Bad Request", json: #"{"error":"invalid_image_payload"}"#)
+            }
+            let strippedBase64: String = {
+                let trimmed = rawBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("data:image/"),
+                   let comma = trimmed.firstIndex(of: ",") {
+                    return String(trimmed[trimmed.index(after: comma)...])
+                }
+                return trimmed
+            }()
+            guard !strippedBase64.isEmpty else {
+                return makeJSONResponse(status: 400, reason: "Bad Request", json: #"{"error":"empty_image"}"#)
+            }
+            if strippedBase64.utf8.count > maxClipboardImageBase64Bytes {
+                return makeJSONResponse(status: 413, reason: "Payload Too Large", json: #"{"error":"image_too_large"}"#)
+            }
+            guard let decodedBytes = Data(base64Encoded: strippedBase64, options: [.ignoreUnknownCharacters]),
+                  !decodedBytes.isEmpty else {
+                return makeJSONResponse(status: 400, reason: "Bad Request", json: #"{"error":"invalid_base64"}"#)
+            }
+            guard let normalizedPNG = RemoteClipboardImageValidator.normalizeToPNGData(decodedBytes) else {
+                return makeJSONResponse(status: 400, reason: "Bad Request", json: #"{"error":"invalid_image_data"}"#)
+            }
+            switch context.onPushClipboardImage(normalizedPNG) {
+            case .accepted:
+                return makeJSONResponse(status: 200, reason: "OK", json: #"{"ok":true}"#)
+            case let .curfewLocked(state):
+                return makeJSONObjectResponse(status: 403, reason: "Forbidden", object: lockedPayload(state))
+            case let .forbidden(reason):
+                return makeJSONObjectResponse(status: 403, reason: "Forbidden", object: ["error": reason])
+            case .invalidImage:
+                return makeJSONResponse(status: 400, reason: "Bad Request", json: #"{"error":"invalid_image_data"}"#)
+            case .payloadTooLarge:
+                return makeJSONResponse(status: 413, reason: "Payload Too Large", json: #"{"error":"image_too_large"}"#)
+            }
 
         case ("GET", "/api/state"):
             if context.curfewState.isLocked {
@@ -668,13 +735,20 @@ public enum RemoteWindowHTTPCodec: Sendable {
         .pill { font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; flex-shrink: 0; }
         .pill.ok { color: var(--ok); }
         .pill.warn { color: var(--warn); }
+        .link-pill { min-height: 44px; display: inline-flex; align-items: center; text-decoration: none; color: var(--text); background: var(--surface); padding: 0 12px; }
         #viewerScreen { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); overflow: hidden; }
         #viewerBar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
         #windowSwitchBtn { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         #zoomResetBtn { display: none; }
+        #phoneFitBtn { display: none; }
         #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden;
           background: #000000; position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
         #videoCanvas { display: block; transform-origin: 0 0; position: absolute; left: 0; top: 0; touch-action: none; }
+        #virtualCursor { position: absolute; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #FFFFFF;
+          background: rgba(95,168,255,0.32); box-shadow: 0 0 0 1.5px rgba(10,11,15,0.88);
+          transform: translate(-50%, -50%); pointer-events: none; display: none; z-index: 3; }
+        #virtualCursor::after { content: ""; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px;
+          border-radius: 50%; background: #FFFFFF; transform: translate(-50%, -50%); }
         #viewerBanner { position: absolute; bottom: 12px; left: 12px; right: 12px; text-align: center;
           background: rgba(10,11,15,0.9); color: #F2F4F8; padding: 10px 14px; border-radius: 10px; font-size: 13px; display: none; z-index: 4; }
         #controlsWrap { background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0; display: none; flex-direction: column; }
@@ -717,6 +791,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
       <section id="pickerScreen" class="screen">
         <div class="topbar">
           <div id="pickerTitle" class="topbar-title"></div>
+          <a id="rhythmPill" class="pill link-pill" href="../rhythm/">—</a>
           <button id="refreshBtn" class="btn" type="button"></button>
           <button id="logoutBtn" class="btn" type="button"></button>
         </div>
@@ -728,11 +803,13 @@ public enum RemoteWindowHTTPCodec: Sendable {
         <div id="viewerBar">
           <button id="backBtn" class="btn" type="button"></button>
           <button id="windowSwitchBtn" class="btn" type="button">Window</button>
+          <button id="phoneFitBtn" class="btn" type="button"></button>
           <button id="zoomResetBtn" class="btn" type="button">1×</button>
           <span id="modePill" class="pill">—</span>
         </div>
         <div id="stage">
           <canvas id="videoCanvas"></canvas>
+          <div id="virtualCursor"></div>
           <div id="viewerBanner"></div>
         </div>
         <div id="controlsWrap">
@@ -742,6 +819,8 @@ public enum RemoteWindowHTTPCodec: Sendable {
           </form>
           <div id="keyStrip">
             <button id="scrollModeBtn" class="btn" type="button"></button>
+            <button id="sendImageBtn" class="key-btn" type="button"></button>
+            <input id="imageUploadInput" type="file" accept="image/png,image/jpeg,image/webp" style="display:none;">
             <button class="key-btn" type="button" data-key="escape">Esc</button>
             <button class="key-btn" type="button" data-key="return">↩</button>
             <button class="key-btn" type="button" data-key="tab">Tab</button>
@@ -761,6 +840,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
         <div id="switcherCard">
           <div class="topbar" style="padding:0;">
             <div id="switcherTitle" class="topbar-title"></div>
+            <a id="switcherRhythmPill" class="pill link-pill" href="../rhythm/">—</a>
             <button id="switcherCloseBtn" class="btn" type="button"></button>
           </div>
           <div id="switcherList"></div>
@@ -789,13 +869,21 @@ public enum RemoteWindowHTTPCodec: Sendable {
             permMissing: 'Mac 端缺少屏幕录制权限，请在系统设置中授权。',
             replaced: '已在其他设备或标签页打开，当前会话已断开。',
             disconnected: '连接已断开，请重新配对或刷新。',
+            reconnecting: '正在重连…',
             front: '当前前置',
             active: '当前',
             networkError: '网络异常，请稍后重试。',
             send: '发送',
             inputPlaceholder: '输入中文或英文…',
-            scrollOff: '触控',
-            scrollOn: '滚动',
+            modeTouch: '触控',
+            modeTrackpad: '触控板',
+            modeScroll: '滚动',
+            sendImage: '传图',
+            imageUploading: '正在发送图片…',
+            imageSent: '图片已粘贴到窗口',
+            imageFailed: '图片发送失败，请重试。',
+            phoneFit: '竖屏',
+            rhythmIdle: '空闲',
             copy: '复制',
             paste: '粘贴',
             undo: '撤销',
@@ -822,13 +910,21 @@ public enum RemoteWindowHTTPCodec: Sendable {
             permMissing: 'Screen Recording permission is missing on your Mac.',
             replaced: 'Replaced by another session.',
             disconnected: 'Disconnected. Re-pair or refresh to reconnect.',
+            reconnecting: 'Reconnecting…',
             front: 'Front',
             active: 'Active',
             networkError: 'Network error. Please try again.',
             send: 'Send',
             inputPlaceholder: 'Type text…',
-            scrollOff: 'Touch',
-            scrollOn: 'Scroll',
+            modeTouch: 'Touch',
+            modeTrackpad: 'Trackpad',
+            modeScroll: 'Scroll',
+            sendImage: 'Image',
+            imageUploading: 'Sending image…',
+            imageSent: 'Image pasted to window',
+            imageFailed: 'Image upload failed. Try again.',
+            phoneFit: 'Fit',
+            rhythmIdle: 'Idle',
             copy: 'Copy',
             paste: 'Paste',
             undo: 'Undo',
@@ -857,7 +953,11 @@ public enum RemoteWindowHTTPCodec: Sendable {
           el('backBtn').textContent = T.back;
           el('sendTextBtn').textContent = T.send;
           el('textInput').placeholder = T.inputPlaceholder;
-          el('scrollModeBtn').textContent = T.scrollOff;
+          el('scrollModeBtn').textContent = T.modeTouch;
+          el('sendImageBtn').textContent = T.sendImage;
+          el('phoneFitBtn').textContent = T.phoneFit;
+          el('rhythmPill').textContent = T.rhythmIdle;
+          el('switcherRhythmPill').textContent = T.rhythmIdle;
           el('keyCopyBtn').textContent = T.copy;
           el('keyPasteBtn').textContent = T.paste;
           el('keyUndoBtn').textContent = T.undo;
@@ -866,14 +966,25 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           let ws = null;
           let heartbeatTimer = null;
+          let reconnectTimer = null;
+          let reconnectAttempts = 0;
+          const maxReconnectAttempts = 6;
+          let intentionalWSClose = false;
           let decoder = null;
           let decoderReady = false;
           let useJPEG = (typeof VideoDecoder === 'undefined');
           let lockEndsAtMs = null;
+          let rhythmPhaseText = T.rhythmIdle;
+          let rhythmEndsAtMs = null;
           let activeWindowID = null;
           let isInteractive = false;
+          let phoneFitEnabled = false;
           let qualityTier = 'high';
-          let scrollMode = false;
+          let pointerMode = 'touch';
+          const trackpadGain = 1.35;
+          let cursorNX = 0.5;
+          let cursorNY = 0.5;
+          let lastTrackpadTapAt = 0;
           let isComposing = false;
           let naturalW = 16;
           let naturalH = 10;
@@ -901,10 +1012,31 @@ public enum RemoteWindowHTTPCodec: Sendable {
             pill.className = 'pill ok';
           }
 
+          function updatePhoneFitBtn() {
+            const btn = el('phoneFitBtn');
+            btn.style.display = isInteractive ? 'inline-flex' : 'none';
+            btn.classList.toggle('active-toggle', isInteractive && phoneFitEnabled);
+          }
+
+          function updateVirtualCursor() {
+            const vc = el('virtualCursor');
+            if (!isInteractive || pointerMode !== 'trackpad' || baseW < 1 || baseH < 1) {
+              vc.style.display = 'none';
+              return;
+            }
+            const x = baseLeft + viewTX + cursorNX * baseW * viewScale;
+            const y = baseTop + viewTY + cursorNY * baseH * viewScale;
+            vc.style.left = `${x}px`;
+            vc.style.top = `${y}px`;
+            vc.style.display = 'block';
+          }
+
           function applyControlsVisibility() {
             el('controlsWrap').classList.toggle('visible', isInteractive);
+            updatePhoneFitBtn();
             updateModePill();
             layoutCanvas();
+            updateVirtualCursor();
           }
 
           function resetZoom() {
@@ -938,6 +1070,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
             canvas.style.height = `${baseH}px`;
             canvas.style.transform = `translate(${viewTX}px, ${viewTY}px) scale(${viewScale})`;
             el('zoomResetBtn').style.display = viewScale > 1.05 ? 'inline-flex' : 'none';
+            updateVirtualCursor();
           }
 
           function layoutCanvas() {
@@ -988,11 +1121,53 @@ public enum RemoteWindowHTTPCodec: Sendable {
             return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
           }
 
+          function renderRhythmPills() {
+            const text = rhythmEndsAtMs !== null
+              ? `${rhythmPhaseText} ${fmtCountdown(rhythmEndsAtMs - Date.now())}`
+              : rhythmPhaseText;
+            el('rhythmPill').textContent = text;
+            el('switcherRhythmPill').textContent = text;
+          }
+
+          async function refreshRhythm() {
+            try {
+              const res = await fetch('./api/rhythm', { cache: 'no-store' });
+              if (!res.ok) return;
+              const data = await res.json();
+              rhythmPhaseText = (isZH ? (data.phaseLabelZH || data.phaseLabelEN) : (data.phaseLabelEN || data.phaseLabelZH)) || T.rhythmIdle;
+              if (data.endsAtISO8601) {
+                const parsed = new Date(data.endsAtISO8601).getTime();
+                rhythmEndsAtMs = Number.isNaN(parsed) ? null : parsed;
+              } else if (Number.isFinite(data.remainingSeconds) && data.remainingSeconds > 0) {
+                rhythmEndsAtMs = Date.now() + data.remainingSeconds * 1000;
+              } else {
+                rhythmEndsAtMs = null;
+              }
+              renderRhythmPills();
+            } catch (_) {}
+          }
+
           setInterval(() => {
             if (lockEndsAtMs !== null) {
               el('lockCountdown').textContent = fmtCountdown(lockEndsAtMs - Date.now());
             }
+            if (rhythmEndsAtMs !== null) {
+              renderRhythmPills();
+            }
           }, 1000);
+
+          setInterval(() => {
+            if (document.visibilityState === 'visible') {
+              refreshRhythm();
+            }
+          }, 5000);
+
+          function clearReconnectTimer() {
+            if (reconnectTimer !== null) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = null;
+            }
+          }
 
           function enterLocked(data) {
             closeWS();
@@ -1020,6 +1195,11 @@ public enum RemoteWindowHTTPCodec: Sendable {
           }
 
           function closeWS() {
+            intentionalWSClose = true;
+            clearReconnectTimer();
+            reconnectAttempts = 0;
+            phoneFitEnabled = false;
+            updatePhoneFitBtn();
             cancelActiveGesture();
             if (heartbeatTimer !== null) {
               clearInterval(heartbeatTimer);
@@ -1027,8 +1207,10 @@ public enum RemoteWindowHTTPCodec: Sendable {
             }
             closeDecoder();
             if (ws) {
-              try { ws.close(1000, 'client_close'); } catch (_) {}
+              const closing = ws;
               ws = null;
+              closing.onclose = null;
+              try { closing.close(1000, 'client_close'); } catch (_) {}
             }
           }
 
@@ -1101,6 +1283,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
           }
 
           async function openSwitcherSheet() {
+            refreshRhythm();
             try {
               const res = await fetch('./api/windows', { cache: 'no-store' });
               if (res.status === 403) { enterLocked(await res.json()); return; }
@@ -1111,6 +1294,8 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 cancelActiveGesture();
                 el('switcherSheet').classList.remove('open');
                 activeWindowID = w.windowID;
+                phoneFitEnabled = false;
+                updatePhoneFitBtn();
                 naturalW = Math.max(1, w.width || naturalW);
                 naturalH = Math.max(1, w.height || naturalH);
                 el('windowSwitchBtn').textContent = w.appName || 'Window';
@@ -1191,30 +1376,62 @@ public enum RemoteWindowHTTPCodec: Sendable {
             }
           }
 
-          function openWindow(w) {
-            closeWS();
-            activeWindowID = w.windowID;
-            naturalW = Math.max(1, w.width || 16);
-            naturalH = Math.max(1, w.height || 10);
-            qualityTier = 'high';
-            el('windowSwitchBtn').textContent = w.appName || 'Window';
-            resetZoom();
-            applyControlsVisibility();
-            showBanner(T.connecting);
-            show('viewerScreen');
+          function scheduleReconnect() {
+            clearReconnectTimer();
+            if (intentionalWSClose || activeWindowID === null || !el('viewerScreen').classList.contains('active')) {
+              return;
+            }
+            if (reconnectAttempts >= maxReconnectAttempts) {
+              showBanner(T.disconnected);
+              return;
+            }
+            showBanner(T.reconnecting);
+            if (document.visibilityState !== 'visible') {
+              return;
+            }
+            const delayMs = Math.min(15000, 1000 * Math.pow(2, reconnectAttempts));
+            reconnectAttempts += 1;
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              if (!intentionalWSClose && document.visibilityState === 'visible' && activeWindowID !== null) {
+                connectViewerWS();
+              }
+            }, delayMs);
+          }
 
-            ws = new WebSocket(wsURL());
-            ws.binaryType = 'arraybuffer';
-            ws.onopen = () => {
+          function connectViewerWS() {
+            clearReconnectTimer();
+            if (heartbeatTimer !== null) {
+              clearInterval(heartbeatTimer);
+              heartbeatTimer = null;
+            }
+            closeDecoder();
+            if (ws) {
+              const prev = ws;
+              ws = null;
+              prev.onclose = null;
+              try { prev.close(1000, 'reconnect'); } catch (_) {}
+            }
+            intentionalWSClose = false;
+            const sock = new WebSocket(wsURL());
+            sock.binaryType = 'arraybuffer';
+            ws = sock;
+            sock.onopen = () => {
+              if (ws !== sock) return;
+              reconnectAttempts = 0;
+              clearReconnectTimer();
               if (useJPEG) sendJSON({ type: 'setMode', mode: 'jpeg' });
-              sendJSON({ type: 'selectWindow', windowID: activeWindowID });
+              if (activeWindowID !== null) {
+                sendJSON({ type: 'selectWindow', windowID: activeWindowID });
+              }
               heartbeatTimer = setInterval(() => {
                 if (document.visibilityState === 'visible') {
                   sendJSON({ type: 'ping', ts: Date.now() });
                 }
               }, 25000);
             };
-            ws.onmessage = async (ev) => {
+            sock.onmessage = async (ev) => {
+              if (ws !== sock) return;
               if (typeof ev.data === 'string') {
                 let msg;
                 try { msg = JSON.parse(ev.data); } catch (_) { return; }
@@ -1227,12 +1444,21 @@ public enum RemoteWindowHTTPCodec: Sendable {
                   configureDecoder(msg);
                 } else if (msg.type === 'windowMeta') {
                   isInteractive = !!msg.interactive;
+                  if (!isInteractive) phoneFitEnabled = false;
                   if (msg.appName) el('windowSwitchBtn').textContent = msg.appName;
                   if (msg.width > 0 && msg.height > 0) {
                     naturalW = msg.width;
                     naturalH = msg.height;
                   }
                   applyControlsVisibility();
+                } else if (msg.type === 'phoneFit') {
+                  phoneFitEnabled = !!msg.enabled;
+                  if (msg.width > 0 && msg.height > 0) {
+                    naturalW = msg.width;
+                    naturalH = msg.height;
+                    layoutCanvas();
+                  }
+                  updatePhoneFitBtn();
                 } else if (msg.type === 'status') {
                   if (msg.qualityTier) {
                     qualityTier = msg.qualityTier;
@@ -1240,9 +1466,9 @@ public enum RemoteWindowHTTPCodec: Sendable {
                   }
                   if (msg.state === 'streaming') showBanner('');
                   else if (msg.state === 'ready') showBanner('');
-                  else if (msg.state === 'windowClosed') showBanner(T.windowClosed);
+                  else if (msg.state === 'windowClosed') { phoneFitEnabled = false; updatePhoneFitBtn(); showBanner(T.windowClosed); }
                   else if (msg.state === 'permissionMissing') showBanner(T.permMissing);
-                  else if (msg.state === 'paused') showBanner(T.paused(msg.reason || ''));
+                  else if (msg.state === 'paused') { phoneFitEnabled = false; updatePhoneFitBtn(); showBanner(T.paused(msg.reason || '')); }
                   else if (msg.state === 'curfewLocked') enterLocked(msg);
                 }
                 return;
@@ -1275,16 +1501,39 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 }
               }
             };
-            ws.onclose = (ev) => {
+            sock.onclose = (ev) => {
+              if (ws === sock) ws = null;
               if (heartbeatTimer !== null) {
                 clearInterval(heartbeatTimer);
                 heartbeatTimer = null;
               }
-              if (ev.code === 4403) { loadState(); return; }
-              if (ev.code === 4401) { show('pairScreen'); return; }
-              if (ev.code === 4409) { showBanner(T.replaced); return; }
-              showBanner(T.disconnected);
+              cancelActiveGesture();
+              closeDecoder();
+              phoneFitEnabled = false;
+              updatePhoneFitBtn();
+              if (ev.code === 4403) { clearReconnectTimer(); reconnectAttempts = 0; loadState(); return; }
+              if (ev.code === 4401) { clearReconnectTimer(); reconnectAttempts = 0; show('pairScreen'); return; }
+              if (ev.code === 4409) { clearReconnectTimer(); reconnectAttempts = 0; showBanner(T.replaced); return; }
+              if (intentionalWSClose) return;
+              scheduleReconnect();
             };
+          }
+
+          function openWindow(w) {
+            closeWS();
+            activeWindowID = w.windowID;
+            naturalW = Math.max(1, w.width || 16);
+            naturalH = Math.max(1, w.height || 10);
+            qualityTier = 'high';
+            phoneFitEnabled = false;
+            cursorNX = 0.5;
+            cursorNY = 0.5;
+            el('windowSwitchBtn').textContent = w.appName || 'Window';
+            resetZoom();
+            applyControlsVisibility();
+            showBanner(T.connecting);
+            show('viewerScreen');
+            connectViewerWS();
           }
 
           // Touch / Drag / Long-Press / Scroll / Pinch-Zoom gestures
@@ -1306,9 +1555,19 @@ public enum RemoteWindowHTTPCodec: Sendable {
           function cancelActiveGesture() {
             clearLongPress();
             if (gState && gState.dragging) {
-              sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: 1 });
+              const rx = pointerMode === 'trackpad' ? cursorNX : gState.lastNX;
+              const ry = pointerMode === 'trackpad' ? cursorNY : gState.lastNY;
+              sendJSON({ type: 'pointerUp', nx: rx, ny: ry, button: 'left', clickCount: 1 });
             }
             gState = null;
+          }
+
+          function advanceTrackpad(dx, dy) {
+            const cw = Math.max(1, baseW * viewScale);
+            const ch = Math.max(1, baseH * viewScale);
+            cursorNX = clamp01(cursorNX + (dx * trackpadGain) / cw);
+            cursorNY = clamp01(cursorNY + (dy * trackpadGain) / ch);
+            updateVirtualCursor();
           }
 
           function touchDist(a, b) {
@@ -1321,12 +1580,15 @@ public enum RemoteWindowHTTPCodec: Sendable {
             clearLongPress();
             if (ev.touches.length === 2) {
               if (gState && gState.dragging) {
-                sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: 1 });
+                const rx = pointerMode === 'trackpad' ? cursorNX : gState.lastNX;
+                const ry = pointerMode === 'trackpad' ? cursorNY : gState.lastNY;
+                sendJSON({ type: 'pointerUp', nx: rx, ny: ry, button: 'left', clickCount: 1 });
               }
               const a = ev.touches[0];
               const b = ev.touches[1];
               gState = {
                 mode: 'two',
+                startAt: Date.now(),
                 startDist: Math.max(1, touchDist(a, b)),
                 startScale: viewScale,
                 startMidX: (a.clientX + b.clientX) / 2,
@@ -1334,25 +1596,37 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 startTX: viewTX,
                 startTY: viewTY,
                 lastMidX: (a.clientX + b.clientX) / 2,
-                lastMidY: (a.clientY + b.clientY) / 2
+                lastMidY: (a.clientY + b.clientY) / 2,
+                scrolledOrZoomed: false
               };
               return;
             }
             if (ev.touches.length === 1) {
               const t = ev.touches[0];
+              const nowMs = Date.now();
               const pt = normalizedCanvasPoint(t.clientX, t.clientY);
               gState = {
                 mode: 'one',
+                startAt: nowMs,
                 startX: t.clientX,
                 startY: t.clientY,
                 lastX: t.clientX,
                 lastY: t.clientY,
-                lastNX: pt ? pt.nx : 0.5,
-                lastNY: pt ? pt.ny : 0.5,
+                movedMax: 0,
+                lastNX: pt ? pt.nx : cursorNX,
+                lastNY: pt ? pt.ny : cursorNY,
                 dragging: false,
-                longPressed: false
+                longPressed: false,
+                doubleTapHold: (pointerMode === 'trackpad' && (nowMs - lastTrackpadTapAt <= 320))
               };
-              if (isInteractive && !scrollMode && pt) {
+              if (isInteractive && pointerMode === 'trackpad') {
+                longPressTimer = setTimeout(() => {
+                  if (!gState || gState.mode !== 'one' || gState.dragging || gState.movedMax >= 10) return;
+                  gState.longPressed = true;
+                  sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'right', clickCount: 1 });
+                  sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'right', clickCount: 1 });
+                }, 480);
+              } else if (isInteractive && pointerMode === 'touch' && pt) {
                 longPressTimer = setTimeout(() => {
                   if (!gState || gState.mode !== 'one' || gState.dragging) return;
                   gState.longPressed = true;
@@ -1373,7 +1647,9 @@ public enum RemoteWindowHTTPCodec: Sendable {
               const midX = (a.clientX + b.clientX) / 2;
               const midY = (a.clientY + b.clientY) / 2;
               const scaleDelta = Math.abs(dist / gState.startDist - 1.0);
-              if (scaleDelta > 0.06 || viewScale > 1.05 || !isInteractive) {
+              const midShift = Math.hypot(midX - gState.startMidX, midY - gState.startMidY);
+              if (scaleDelta > 0.06 || (pointerMode !== 'trackpad' && viewScale > 1.05) || !isInteractive) {
+                gState.scrolledOrZoomed = true;
                 const nextScale = Math.max(1.0, Math.min(4.0, gState.startScale * (dist / gState.startDist)));
                 const ratio = nextScale / gState.startScale;
                 const sRect = stage.getBoundingClientRect();
@@ -1383,13 +1659,16 @@ public enum RemoteWindowHTTPCodec: Sendable {
                 viewTX = anchorX - (anchorX - gState.startTX) * ratio + (midX - gState.startMidX);
                 viewTY = anchorY - (anchorY - gState.startTY) * ratio + (midY - gState.startMidY);
                 applyCanvasTransform();
-              } else if (isInteractive) {
-                const pt = normalizedCanvasPoint(midX, midY);
-                if (pt) {
+              } else if (isInteractive && midShift >= 6) {
+                gState.scrolledOrZoomed = true;
+                const anchor = pointerMode === 'trackpad'
+                  ? { nx: cursorNX, ny: cursorNY }
+                  : normalizedCanvasPoint(midX, midY);
+                if (anchor) {
                   const dx = Math.round((midX - gState.lastMidX) * 2.2);
                   const dy = Math.round((midY - gState.lastMidY) * 2.2);
                   if (dx !== 0 || dy !== 0) {
-                    sendJSON({ type: 'scroll', nx: pt.nx, ny: pt.ny, dx, dy });
+                    sendJSON({ type: 'scroll', nx: anchor.nx, ny: anchor.ny, dx, dy });
                   }
                 }
               }
@@ -1400,30 +1679,50 @@ public enum RemoteWindowHTTPCodec: Sendable {
             if (ev.touches.length === 1 && gState.mode === 'one') {
               const t = ev.touches[0];
               const moved = Math.hypot(t.clientX - gState.startX, t.clientY - gState.startY);
+              if (moved > gState.movedMax) gState.movedMax = moved;
               if (moved >= 10) clearLongPress();
-              const pt = normalizedCanvasPoint(t.clientX, t.clientY);
-              if (pt) { gState.lastNX = pt.nx; gState.lastNY = pt.ny; }
-              if (scrollMode && isInteractive && pt) {
-                const dx = Math.round((t.clientX - gState.lastX) * 2.2);
-                const dy = Math.round((t.clientY - gState.lastY) * 2.2);
-                if (dx !== 0 || dy !== 0) {
-                  sendJSON({ type: 'scroll', nx: pt.nx, ny: pt.ny, dx, dy });
+              const dxStep = t.clientX - gState.lastX;
+              const dyStep = t.clientY - gState.lastY;
+
+              if (pointerMode === 'trackpad' && isInteractive) {
+                if (!gState.longPressed && (moved >= 3 || gState.dragging)) {
+                  if (gState.doubleTapHold && !gState.dragging && moved >= 6) {
+                    gState.dragging = true;
+                    lastTrackpadTapAt = 0;
+                    sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: 1 });
+                  }
+                  advanceTrackpad(dxStep, dyStep);
+                  const nowMs = Date.now();
+                  if (nowMs - lastMoveSentAt >= 16) {
+                    lastMoveSentAt = nowMs;
+                    sendJSON({ type: 'pointerMove', nx: cursorNX, ny: cursorNY });
+                  }
                 }
-              } else if (isInteractive && !gState.longPressed && moved >= 10 && pt) {
-                if (!gState.dragging) {
-                  gState.dragging = true;
-                  const sp = normalizedCanvasPoint(gState.startX, gState.startY) || pt;
-                  sendJSON({ type: 'pointerDown', nx: sp.nx, ny: sp.ny, button: 'left', clickCount: 1 });
+              } else {
+                const pt = normalizedCanvasPoint(t.clientX, t.clientY);
+                if (pt) { gState.lastNX = pt.nx; gState.lastNY = pt.ny; }
+                if (pointerMode === 'scroll' && isInteractive && pt) {
+                  const dx = Math.round(dxStep * 2.2);
+                  const dy = Math.round(dyStep * 2.2);
+                  if (dx !== 0 || dy !== 0) {
+                    sendJSON({ type: 'scroll', nx: pt.nx, ny: pt.ny, dx, dy });
+                  }
+                } else if (pointerMode === 'touch' && isInteractive && !gState.longPressed && moved >= 10 && pt) {
+                  if (!gState.dragging) {
+                    gState.dragging = true;
+                    const sp = normalizedCanvasPoint(gState.startX, gState.startY) || pt;
+                    sendJSON({ type: 'pointerDown', nx: sp.nx, ny: sp.ny, button: 'left', clickCount: 1 });
+                  }
+                  const nowMs = Date.now();
+                  if (nowMs - lastMoveSentAt >= 16) {
+                    lastMoveSentAt = nowMs;
+                    sendJSON({ type: 'pointerMove', nx: pt.nx, ny: pt.ny });
+                  }
+                } else if (!isInteractive && viewScale > 1.05) {
+                  viewTX += dxStep;
+                  viewTY += dyStep;
+                  applyCanvasTransform();
                 }
-                const nowMs = Date.now();
-                if (nowMs - lastMoveSentAt >= 16) {
-                  lastMoveSentAt = nowMs;
-                  sendJSON({ type: 'pointerMove', nx: pt.nx, ny: pt.ny });
-                }
-              } else if (!isInteractive && viewScale > 1.05) {
-                viewTX += (t.clientX - gState.lastX);
-                viewTY += (t.clientY - gState.lastY);
-                applyCanvasTransform();
               }
               gState.lastX = t.clientX;
               gState.lastY = t.clientY;
@@ -1433,19 +1732,38 @@ public enum RemoteWindowHTTPCodec: Sendable {
           stage.addEventListener('touchend', (ev) => {
             clearLongPress();
             if (!gState) return;
-            if (gState.mode === 'one' && ev.touches.length === 0 && isInteractive && !scrollMode && !gState.longPressed) {
-              const moved = Math.hypot(gState.lastX - gState.startX, gState.lastY - gState.startY);
-              if (gState.dragging) {
-                sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: 1 });
-              } else if (moved < 10) {
-                const nowMs = Date.now();
-                const isDouble = (nowMs - lastTapAt <= 320) && (Math.hypot(gState.lastX - lastTapX, gState.lastY - lastTapY) <= 24);
-                const clicks = isDouble ? 2 : 1;
-                lastTapAt = isDouble ? 0 : nowMs;
-                lastTapX = gState.lastX;
-                lastTapY = gState.lastY;
-                sendJSON({ type: 'pointerDown', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: clicks });
-                sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: clicks });
+            const nowMs = Date.now();
+            if (gState.mode === 'two' && ev.touches.length === 0 && isInteractive && pointerMode === 'trackpad') {
+              if (!gState.scrolledOrZoomed && (nowMs - gState.startAt) < 300) {
+                sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'right', clickCount: 1 });
+                sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'right', clickCount: 1 });
+              }
+              gState = null;
+              return;
+            }
+            if (gState.mode === 'one' && ev.touches.length === 0 && isInteractive && !gState.longPressed) {
+              if (pointerMode === 'trackpad') {
+                if (gState.dragging) {
+                  sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: 1 });
+                } else if (gState.movedMax < 10 && (nowMs - gState.startAt) < 280) {
+                  const isDouble = (nowMs - lastTrackpadTapAt <= 320);
+                  const clicks = isDouble ? 2 : 1;
+                  lastTrackpadTapAt = isDouble ? 0 : nowMs;
+                  sendJSON({ type: 'pointerDown', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: clicks });
+                  sendJSON({ type: 'pointerUp', nx: cursorNX, ny: cursorNY, button: 'left', clickCount: clicks });
+                }
+              } else if (pointerMode === 'touch') {
+                if (gState.dragging) {
+                  sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: 1 });
+                } else if (gState.movedMax < 10) {
+                  const isDouble = (nowMs - lastTapAt <= 320) && (Math.hypot(gState.lastX - lastTapX, gState.lastY - lastTapY) <= 24);
+                  const clicks = isDouble ? 2 : 1;
+                  lastTapAt = isDouble ? 0 : nowMs;
+                  lastTapX = gState.lastX;
+                  lastTapY = gState.lastY;
+                  sendJSON({ type: 'pointerDown', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: clicks });
+                  sendJSON({ type: 'pointerUp', nx: gState.lastNX, ny: gState.lastNY, button: 'left', clickCount: clicks });
+                }
               }
             }
             if (ev.touches.length === 0) gState = null;
@@ -1457,7 +1775,7 @@ public enum RemoteWindowHTTPCodec: Sendable {
 
           // Desktop fallback mouse click for browser preview
           el('videoCanvas').addEventListener('click', (ev) => {
-            if (!isInteractive || scrollMode || 'ontouchstart' in window) return;
+            if (!isInteractive || pointerMode !== 'touch' || 'ontouchstart' in window) return;
             const pt = normalizedCanvasPoint(ev.clientX, ev.clientY);
             if (!pt) return;
             sendJSON({ type: 'pointerDown', nx: pt.nx, ny: pt.ny, button: 'left', clickCount: 1 });
@@ -1483,12 +1801,115 @@ public enum RemoteWindowHTTPCodec: Sendable {
             }
           });
 
-          // Utility key strip
+          // Utility key strip: 3-mode pointer toggle (Touch -> Trackpad -> Scroll) & image push
           el('scrollModeBtn').addEventListener('click', () => {
-            scrollMode = !scrollMode;
-            el('scrollModeBtn').textContent = scrollMode ? T.scrollOn : T.scrollOff;
-            el('scrollModeBtn').classList.toggle('active-toggle', scrollMode);
+            cancelActiveGesture();
+            pointerMode = pointerMode === 'touch' ? 'trackpad' : (pointerMode === 'trackpad' ? 'scroll' : 'touch');
+            const label = pointerMode === 'trackpad' ? T.modeTrackpad : (pointerMode === 'scroll' ? T.modeScroll : T.modeTouch);
+            el('scrollModeBtn').textContent = label;
+            el('scrollModeBtn').classList.toggle('active-toggle', pointerMode !== 'touch');
+            updateVirtualCursor();
           });
+
+          async function loadImageSource(file) {
+            if (typeof createImageBitmap === 'function') {
+              const bmp = await createImageBitmap(file);
+              return { source: bmp, width: bmp.width, height: bmp.height, close: () => bmp.close() };
+            }
+            const objURL = URL.createObjectURL(file);
+            try {
+              const img = await new Promise((resolve, reject) => {
+                const tag = new Image();
+                tag.onload = () => resolve(tag);
+                tag.onerror = () => reject(new Error('decode'));
+                tag.src = objURL;
+              });
+              return {
+                source: img,
+                width: img.naturalWidth || img.width,
+                height: img.naturalHeight || img.height,
+                close: () => URL.revokeObjectURL(objURL)
+              };
+            } catch (err) {
+              URL.revokeObjectURL(objURL);
+              throw err;
+            }
+          }
+
+          async function downscaleImageToBase64(file) {
+            const maxEdge = 1600;
+            const maxB64 = 1500000;
+            const decoded = await loadImageSource(file);
+            const srcW = Math.max(1, decoded.width);
+            const srcH = Math.max(1, decoded.height);
+            const strip = (url) => {
+              const idx = url.indexOf(',');
+              return idx >= 0 ? url.slice(idx + 1) : url;
+            };
+            try {
+              for (const edgeCap of [maxEdge, 1120]) {
+                const scale = Math.min(1, edgeCap / Math.max(srcW, srcH));
+                const outW = Math.max(1, Math.round(srcW * scale));
+                const outH = Math.max(1, Math.round(srcH * scale));
+                const off = document.createElement('canvas');
+                off.width = outW;
+                off.height = outH;
+                const ctx = off.getContext('2d');
+                if (ctx) ctx.drawImage(decoded.source, 0, 0, outW, outH);
+                if (edgeCap === maxEdge && file.type === 'image/png' && outW * outH <= 900000) {
+                  const pngB64 = strip(off.toDataURL('image/png'));
+                  if (pngB64.length <= maxB64) return pngB64;
+                }
+                for (const q of [0.84, 0.65]) {
+                  const jpgB64 = strip(off.toDataURL('image/jpeg', q));
+                  if (jpgB64.length <= maxB64) return jpgB64;
+                }
+              }
+              return null;
+            } finally {
+              decoded.close();
+            }
+          }
+
+          el('sendImageBtn').addEventListener('click', () => {
+            if (!isInteractive) return;
+            el('imageUploadInput').click();
+          });
+
+          el('imageUploadInput').addEventListener('change', async () => {
+            const input = el('imageUploadInput');
+            const file = input.files && input.files[0];
+            input.value = '';
+            if (!file || !isInteractive) return;
+            showBanner(T.imageUploading);
+            try {
+              const imageBase64 = await downscaleImageToBase64(file);
+              if (!imageBase64) { showBanner(T.imageFailed); return; }
+              const res = await fetch('./api/clipboard-image', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ imageBase64 })
+              });
+              const data = await res.json().catch(() => ({}));
+              if (res.status === 403 && data.locked) { enterLocked(data); return; }
+              if (res.status === 401) { show('pairScreen'); return; }
+              if (!res.ok) { showBanner(T.imageFailed); return; }
+              showBanner(T.imageSent);
+              setTimeout(() => {
+                if (el('viewerBanner').textContent === T.imageSent) showBanner('');
+              }, 1800);
+            } catch (_) {
+              showBanner(T.imageFailed);
+            }
+          });
+
+          el('phoneFitBtn').addEventListener('click', () => {
+            if (!isInteractive) return;
+            phoneFitEnabled = !phoneFitEnabled;
+            updatePhoneFitBtn();
+            sendJSON({ type: 'togglePhoneFit', enabled: phoneFitEnabled });
+          });
+
           document.querySelectorAll('.key-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
               if (!isInteractive) return;
@@ -1534,7 +1955,21 @@ public enum RemoteWindowHTTPCodec: Sendable {
             if (ev.target === el('switcherSheet')) el('switcherSheet').classList.remove('open');
           });
           el('zoomResetBtn').addEventListener('click', () => resetZoom());
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              refreshRhythm();
+              if (el('viewerScreen').classList.contains('active')
+                  && activeWindowID !== null
+                  && !intentionalWSClose
+                  && (!ws || ws.readyState === WebSocket.CLOSED)
+                  && reconnectTimer === null
+                  && reconnectAttempts < maxReconnectAttempts) {
+                scheduleReconnect();
+              }
+            }
+          });
           window.addEventListener('pagehide', () => closeWS());
+          refreshRhythm();
           loadState();
         })();
       </script>
@@ -1556,6 +1991,8 @@ public struct RemoteWindowWebServerCallbacks: Sendable {
     public let onClientDisconnected: @Sendable () -> Void
     public let onClientTextMessage: @Sendable (String) -> Void
     public let onVideoBackpressure: (@Sendable (Int) -> Void)?
+    public let rhythmSnapshot: @Sendable () -> PhoneStatusSnapshot
+    public let onPushClipboardImage: @Sendable (Data) -> RemoteClipboardImagePushOutcome
 
     public init(
         curfewState: @escaping @Sendable () -> RemoteCurfewLockState,
@@ -1567,7 +2004,9 @@ public struct RemoteWindowWebServerCallbacks: Sendable {
         onClientConnected: @escaping @Sendable () -> Void,
         onClientDisconnected: @escaping @Sendable () -> Void,
         onClientTextMessage: @escaping @Sendable (String) -> Void,
-        onVideoBackpressure: (@Sendable (Int) -> Void)? = nil
+        onVideoBackpressure: (@Sendable (Int) -> Void)? = nil,
+        rhythmSnapshot: @escaping @Sendable () -> PhoneStatusSnapshot = { .idle },
+        onPushClipboardImage: @escaping @Sendable (Data) -> RemoteClipboardImagePushOutcome = { _ in .forbidden(reason: "unimplemented") }
     ) {
         self.curfewState = curfewState
         self.cooldownSeconds = cooldownSeconds
@@ -1579,6 +2018,8 @@ public struct RemoteWindowWebServerCallbacks: Sendable {
         self.onClientDisconnected = onClientDisconnected
         self.onClientTextMessage = onClientTextMessage
         self.onVideoBackpressure = onVideoBackpressure
+        self.rhythmSnapshot = rhythmSnapshot
+        self.onPushClipboardImage = onPushClipboardImage
     }
 }
 
@@ -2048,7 +2489,7 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
         }
 
         let timeoutTask = Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(10))
             guard !Task.isCancelled else { return }
             cleanup()
         }
@@ -2069,8 +2510,8 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
         cleanup: @escaping @Sendable () -> Void,
         detachForWebSocket: @escaping @Sendable () -> Void
     ) {
-        let maxRead = RemoteWindowHTTPCodec.maxHeaderBytes + RemoteWindowHTTPCodec.maxPairingBodyBytes + 64
-        if accumulated.count > maxRead {
+        let hardCeiling = RemoteWindowHTTPCodec.maxHeaderBytes + RemoteWindowHTTPCodec.maxClipboardImageBodyBytes + 64
+        if accumulated.count > hardCeiling {
             let errResp = RemoteWindowHTTPCodec.makeErrorResponse(
                 status: 413,
                 reason: "Payload Too Large",
@@ -2080,7 +2521,7 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
             return
         }
 
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] content, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] content, _, isComplete, error in
             guard let self else {
                 cleanup()
                 return
@@ -2092,10 +2533,21 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
                 return
             }
             if let headerEnd = RemoteWindowHTTPCodec.headerTerminatorEndIndex(buffer) {
+                let headerByteCount = headerEnd - buffer.startIndex
+                if headerByteCount > RemoteWindowHTTPCodec.maxHeaderBytes {
+                    let errResp = RemoteWindowHTTPCodec.makeErrorResponse(
+                        status: 431,
+                        reason: "Request Header Fields Too Large",
+                        errorCode: "headers_too_large"
+                    )
+                    connection.send(content: errResp.serialized(), completion: .contentProcessed { _ in cleanup() })
+                    return
+                }
                 let headerText = String(data: buffer.subdata(in: buffer.startIndex..<headerEnd), encoding: .utf8) ?? ""
                 let expectedLength = Self.parseContentLength(from: headerText)
-                let bodyCount = buffer.count - (headerEnd - buffer.startIndex)
-                if expectedLength > RemoteWindowHTTPCodec.maxPairingBodyBytes {
+                let maxAllowedBody = Self.allowedBodyBytes(forHeaderText: headerText)
+                let bodyCount = buffer.count - headerByteCount
+                if expectedLength > maxAllowedBody || bodyCount > maxAllowedBody {
                     let errResp = RemoteWindowHTTPCodec.makeErrorResponse(
                         status: 413,
                         reason: "Payload Too Large",
@@ -2113,6 +2565,14 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
                     )
                     return
                 }
+            } else if buffer.count > RemoteWindowHTTPCodec.maxHeaderBytes {
+                let errResp = RemoteWindowHTTPCodec.makeErrorResponse(
+                    status: 431,
+                    reason: "Request Header Fields Too Large",
+                    errorCode: "headers_too_large"
+                )
+                connection.send(content: errResp.serialized(), completion: .contentProcessed { _ in cleanup() })
+                return
             } else if isComplete || error != nil {
                 cleanup()
                 return
@@ -2165,7 +2625,9 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
             cookiePath: resolvedCookiePath,
             onPair: callbacks.pairWithPIN,
             onLogout: callbacks.logout,
-            onListWindows: callbacks.listEligibleWindows
+            onListWindows: callbacks.listEligibleWindows,
+            rhythmSnapshot: callbacks.rhythmSnapshot,
+            onPushClipboardImage: callbacks.onPushClipboardImage
         )
         let response = RemoteWindowHTTPCodec.handle(request: request, context: ctx)
         if response.statusCode == 101 {
@@ -2303,5 +2765,19 @@ public final class LiveRemoteWindowWebServer: RemoteWindowWebServing, @unchecked
             }
         }
         return 0
+    }
+
+    private static func allowedBodyBytes(forHeaderText headerText: String) -> Int {
+        guard let requestLine = headerText.components(separatedBy: "\r\n").first else {
+            return RemoteWindowHTTPCodec.maxPairingBodyBytes
+        }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return RemoteWindowHTTPCodec.maxPairingBodyBytes }
+        let method = parts[0].uppercased()
+        let rawPath = parts[1].split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        if method == "POST" && rawPath == "/api/clipboard-image" {
+            return RemoteWindowHTTPCodec.maxClipboardImageBodyBytes
+        }
+        return RemoteWindowHTTPCodec.maxPairingBodyBytes
     }
 }

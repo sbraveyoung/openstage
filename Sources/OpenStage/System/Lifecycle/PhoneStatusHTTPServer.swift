@@ -434,6 +434,20 @@ public enum PhoneStatusHTTPCodec: Sendable {
           font-size: 11px;
           color: var(--muted);
         }
+        .link-pill {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-height: 44px;
+          margin-top: 18px;
+          padding: 10px 18px;
+          border-radius: 999px;
+          border: 1px solid var(--border);
+          color: var(--fg);
+          text-decoration: none;
+          font-size: 13px;
+          font-weight: 600;
+        }
       </style>
     </head>
     <body>
@@ -453,6 +467,7 @@ public enum PhoneStatusHTTPCodec: Sendable {
             <div class="tile-val" id="exerciseSets">—</div>
           </div>
         </div>
+        <a class="link-pill" id="remoteLink" href="../winremote/"></a>
         <div class="foot" id="updatedAt"></div>
       </main>
       <script>
@@ -470,7 +485,8 @@ public enum PhoneStatusHTTPCodec: Sendable {
           nextLabel: '下一日程',
           exerciseLabel: '今日微运动',
           setsSuffix: ' 组',
-          syncedPrefix: '更新于 '
+          syncedPrefix: '更新于 ',
+          remoteLink: '打开单窗远控'
         } : {
           title: 'OpenStage · Rhythm Status',
           dry: 'Dry-Run',
@@ -483,7 +499,8 @@ public enum PhoneStatusHTTPCodec: Sendable {
           nextLabel: 'Next Block',
           exerciseLabel: 'Today Exercise',
           setsSuffix: ' sets',
-          syncedPrefix: 'Updated '
+          syncedPrefix: 'Updated ',
+          remoteLink: 'Window Remote'
         };
         document.title = copy.title;
         document.getElementById('dryBadge').textContent = copy.dry;
@@ -492,6 +509,7 @@ public enum PhoneStatusHTTPCodec: Sendable {
         document.getElementById('nextLabel').textContent = copy.nextLabel;
         document.getElementById('exerciseLabel').textContent = copy.exerciseLabel;
         document.getElementById('exerciseSets').textContent = `0${copy.setsSuffix}`;
+        document.getElementById('remoteLink').textContent = copy.remoteLink;
         document.getElementById('updatedAt').textContent = '';
 
         let latestEndsAtMs = null;
@@ -524,6 +542,12 @@ public enum PhoneStatusHTTPCodec: Sendable {
             const nextText = data.nextBlockName ? `${data.nextBlockName} ${fmtLocalTime(data.nextBlockStartISO8601)}` : '—';
             document.getElementById('nextBlock').textContent = nextText;
             document.getElementById('exerciseSets').textContent = `${data.todayExerciseSets || 0}${copy.setsSuffix}`;
+            const isSleepCurfew = !data.isDryRun && data.phase === 'active' && (
+              data.phaseLabelEN === 'Sleep Sanctuary' ||
+              (data.phaseLabelZH || '').indexOf('睡眠') >= 0 ||
+              (data.phaseLabelEN || '').toLowerCase().indexOf('sleep') >= 0
+            );
+            document.getElementById('remoteLink').style.display = isSleepCurfew ? 'none' : 'inline-flex';
             document.getElementById('updatedAt').textContent = `${copy.syncedPrefix}${fmtLocalTime(data.updatedAtISO8601)}`;
             document.getElementById('countdown').textContent = latestEndsAtMs ? fmtCountdown(latestEndsAtMs - Date.now()) : '--:--';
           } catch (_) {

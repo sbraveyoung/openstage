@@ -35,6 +35,7 @@ public struct RemoteViewportTransform: Sendable, Equatable {
 /// Pure coordinate projection between mobile viewport touches and live Quartz window bounds.
 public enum RemoteCoordinateMapper: Sendable {
     public static let maxScrollDelta: Double = 1200.0
+    public static let defaultTrackpadGain: Double = 1.35
 
     /// Maps a client pointer event into normalized `[0, 1]` coordinates relative to the unzoomed
     /// aspect-fitted canvas rectangle, inverting any active zoom/pan transform.
@@ -90,5 +91,50 @@ public enum RemoteCoordinateMapper: Sendable {
     public static func clampScrollDelta(_ delta: Double) -> Double? {
         guard delta.isFinite else { return nil }
         return min(maxScrollDelta, max(-maxScrollDelta, delta))
+    }
+
+    /// Advances a normalized virtual trackpad cursor by relative touch deltas `(deltaX, deltaY)`
+    /// scaled by `gain` against `canvasSize`, clamping strictly into `[0, 1] × [0, 1]`.
+    public static func advanceTrackpadCursor(
+        current: RemotePointerPoint,
+        deltaX: Double,
+        deltaY: Double,
+        canvasSize: CGSize,
+        gain: Double = defaultTrackpadGain
+    ) -> RemotePointerPoint? {
+        guard deltaX.isFinite,
+              deltaY.isFinite,
+              gain.isFinite,
+              gain > 0,
+              canvasSize.width.isFinite,
+              canvasSize.height.isFinite,
+              canvasSize.width >= 1,
+              canvasSize.height >= 1 else {
+            return nil
+        }
+        let nextNX = current.nx + (deltaX * gain) / Double(canvasSize.width)
+        let nextNY = current.ny + (deltaY * gain) / Double(canvasSize.height)
+        return RemotePointerPoint(nx: nextNX, ny: nextNY)
+    }
+
+    /// Computes an ergonomic portrait-proportioned window frame anchored at `originalFrame.origin`
+    /// (`width = min(max(460, round(height * 0.52)), originalWidth)`), never widening narrow windows.
+    public static func ergonomicPhoneFitFrame(for originalFrame: CGRect) -> CGRect? {
+        guard originalFrame.origin.x.isFinite,
+              originalFrame.origin.y.isFinite,
+              originalFrame.width.isFinite,
+              originalFrame.height.isFinite,
+              originalFrame.width >= 80,
+              originalFrame.height >= 60 else {
+            return nil
+        }
+        let desiredWidth = max(460.0, (Double(originalFrame.height) * 0.52).rounded())
+        let fittedWidth = min(desiredWidth, Double(originalFrame.width))
+        return CGRect(
+            x: originalFrame.origin.x,
+            y: originalFrame.origin.y,
+            width: CGFloat(fittedWidth),
+            height: originalFrame.height
+        )
     }
 }

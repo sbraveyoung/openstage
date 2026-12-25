@@ -120,4 +120,85 @@ struct Feature006RemoteE2ETests {
         await remote.performSafeRecovery()
         #expect(remote.status.phase == .disabled)
     }
+
+    @Test("Wave C E2E: DailyRhythmCoordinator syncs privacy-safe rhythmSnapshot to SingleWindowRemoteManager with zero confidential note leakage")
+    func waveCUnifiedCompanionRhythmClipboardImageAndPhoneFitE2E() async throws {
+        let harness = E2EM8AppHarness(prefix: "f006-e2e-wavec")
+        defer { harness.teardown() }
+        await harness.start()
+
+        let rhythm = harness.container.dailyRhythmManager
+        let remote = harness.container.singleWindowRemoteManager
+
+        // Save confidential Shutdown Note + Brain Dump and activate a preview/Deep Work session
+        try rhythm.saveShutdownNote(
+            stoppedAt: "E2E_CONFIDENTIAL_STOP",
+            tomorrowFirstStep: "E2E_CONFIDENTIAL_NEXT",
+            todayOneWin: "E2E_CONFIDENTIAL_WIN",
+            strayThoughts: "E2E_CONFIDENTIAL_STRAY",
+            phoneParkedConfirmed: true,
+            manualLampDimmedConfirmed: true
+        )
+        try rhythm.appendNightBrainDump("E2E_CONFIDENTIAL_BRAIN_DUMP")
+        rhythm.openPreview(.focusedBreakOverlay, for: nil)
+        harness.container.syncDailyRhythmPresentation()
+
+        // Rhythm snapshot must be forwarded to SingleWindowRemoteManager with zero private strings
+        let snap = remote.rhythmSnapshot
+        #expect(snap.phase == .active)
+        #expect(snap.isDryRun == true)
+        let encoded = try JSONEncoder().encode(snap)
+        let jsonText = String(data: encoded, encoding: .utf8) ?? ""
+        for secret in [
+            "E2E_CONFIDENTIAL_STOP",
+            "E2E_CONFIDENTIAL_NEXT",
+            "E2E_CONFIDENTIAL_WIN",
+            "E2E_CONFIDENTIAL_STRAY",
+            "E2E_CONFIDENTIAL_BRAIN_DUMP"
+        ] {
+            #expect(!jsonText.contains(secret), "Leaked \(secret) in /api/rhythm snapshot")
+        }
+
+        rhythm.closeAllPreviews()
+        harness.container.syncDailyRhythmPresentation()
+
+        // Clipboard push rejected cleanly when disabled or without active window
+        let rejectedWhenDisabled = await remote.pushClipboardImage(Data([0x89, 0x50, 0x4E, 0x47]))
+        if case .forbidden = rejectedWhenDisabled {
+            // Expected
+        } else {
+            Issue.record("Expected .forbidden when remote disabled, got \(rejectedWhenDisabled)")
+        }
+
+        try await remote.setEnabled(true)
+        let rejectedWithoutWindow = await remote.pushClipboardImage(Data([0x89, 0x50, 0x4E, 0x47]))
+        if case .forbidden = rejectedWithoutWindow {
+            // Expected
+        } else {
+            Issue.record("Expected .forbidden without active window, got \(rejectedWithoutWindow)")
+        }
+
+        // Formal Sleep Strict Curfew also blocks pushClipboardImage with .curfewLocked
+        var sleep = RhythmBlockRecord.sleepTemplate()
+        sleep.gradualPlan = nil
+        sleep.startMinutes = 0
+        sleep.endMinutes = 60
+        var cfg = DailyRhythmConfigurationRecord.default
+        cfg.masterEnabled = true
+        cfg.dryRunModeEnabled = false
+        cfg.blocks = [sleep]
+        #expect(try rhythm.applyConfiguration(cfg).isEmpty)
+        rhythm.setTestingActivePhaseForQuitGuard(block: sleep, cycleKey: "2026-12-25")
+        harness.container.syncDailyRhythmPresentation()
+        let rejectedDuringCurfew = await remote.pushClipboardImage(Data([0x89, 0x50, 0x4E, 0x47]))
+        if case .curfewLocked = rejectedDuringCurfew {
+            // Expected
+        } else {
+            Issue.record("Expected .curfewLocked during Sleep Strict Curfew, got \(rejectedDuringCurfew)")
+        }
+
+        await remote.performSafeRecovery()
+        #expect(remote.status.phase == .disabled)
+        #expect(remote.prePhoneFitFrames.isEmpty)
+    }
 }
