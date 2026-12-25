@@ -226,12 +226,7 @@ public final class LiveDisplayModeController: DisplayModeControlling, @unchecked
             }
         }
 
-        let completeErr = CGCompleteDisplayConfiguration(config, .permanently)
-        if completeErr != .success {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        return true
+        return CGCompleteDisplayConfiguration(config, .permanently) == .success
     }
 
     /// Pure deterministic filter & deduplicator for usable desktop logical/HiDPI display modes.
@@ -353,12 +348,7 @@ public final class LiveDisplayModeController: DisplayModeControlling, @unchecked
             CGCancelDisplayConfiguration(config)
             return false
         }
-        let err = CGCompleteDisplayConfiguration(config, option)
-        if err != .success {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        return true
+        return CGCompleteDisplayConfiguration(config, option) == .success
     }
 }
 
@@ -397,23 +387,28 @@ public final class DisplayModeRevertManager {
         displayID: UInt32,
         revertDuration: Duration? = nil
     ) -> DisplayModeApplyToken? {
-        // If switching again on the same display while an unconfirmed token is active,
-        // preserve the last confirmed previousMode so reverting never strands on an unconfirmed step.
-        let preservedPreviousMode: DisplayResolutionPresetRecord?
-        if let existing = pendingToken, existing.displayID == displayID {
-            preservedPreviousMode = existing.previousMode
-        } else {
-            if pendingToken != nil {
-                _ = revertPendingModeNow()
-            }
-            preservedPreviousMode = nil
+        // Attempt the new mode FIRST so a failed switch never kills an active 15s revert guard.
+        let existing = pendingToken
+        guard let rawToken = modeController.applyMode(mode, displayID: displayID) else {
+            return nil
         }
 
         countdownTask?.cancel()
         countdownTask = nil
 
-        guard let rawToken = modeController.applyMode(mode, displayID: displayID) else {
-            return nil
+        // If switching again on the same display while an unconfirmed token is active,
+        // preserve the last confirmed previousMode so reverting never strands on an unconfirmed step.
+        // If switching a different display, cleanly revert the prior display's unconfirmed token.
+        let preservedPreviousMode: DisplayResolutionPresetRecord?
+        if let existing {
+            if existing.displayID == displayID {
+                preservedPreviousMode = existing.previousMode
+            } else {
+                _ = modeController.revertMode(existing)
+                preservedPreviousMode = nil
+            }
+        } else {
+            preservedPreviousMode = nil
         }
 
         let effectiveToken = DisplayModeApplyToken(

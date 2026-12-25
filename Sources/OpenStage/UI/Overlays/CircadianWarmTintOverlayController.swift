@@ -148,7 +148,7 @@ public final class CircadianWarmTintOverlayController {
     private func recomposite() {
         let resolved: [DisplayVeilCompositeState]
         if !perDisplaySpecs.isEmpty {
-            resolved = perDisplaySpecs.compactMap { spec in
+            var states: [DisplayVeilCompositeState] = perDisplaySpecs.compactMap { spec in
                 let dim = PerDisplayControlPreferenceRecord.clampOpacity(
                     spec.softwareDimOpacity,
                     max: PerDisplayControlPreferenceRecord.maxSoftwareDimOpacity
@@ -165,6 +165,22 @@ public final class CircadianWarmTintOverlayController {
                     warmTintOpacity: warm
                 )
             }
+            if dailyRhythmWarmOpacity > 0.005 {
+                for (index, frame) in dailyRhythmDisplayFrames.enumerated() {
+                    let isCovered = perDisplaySpecs.contains { Self.framesRepresentSameDisplay($0.frame, frame) }
+                    if !isCovered {
+                        states.append(
+                            DisplayVeilCompositeState(
+                                displayKey: "daily-rhythm-\(index)",
+                                frame: frame,
+                                softwareDimOpacity: 0.0,
+                                warmTintOpacity: dailyRhythmWarmOpacity
+                            )
+                        )
+                    }
+                }
+            }
+            resolved = states
         } else {
             guard dailyRhythmWarmOpacity > 0.005, !dailyRhythmDisplayFrames.isEmpty else {
                 closeAllWindows()
@@ -234,6 +250,20 @@ public final class CircadianWarmTintOverlayController {
                 window.orderFrontRegardless()
             }
         }
+    }
+
+    private static func framesRepresentSameDisplay(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        if abs(lhs.origin.x - rhs.origin.x) <= 2.0
+            && abs(lhs.origin.y - rhs.origin.y) <= 2.0
+            && abs(lhs.width - rhs.width) <= 2.0
+            && abs(lhs.height - rhs.height) <= 2.0 {
+            return true
+        }
+        let intersection = lhs.intersection(rhs)
+        guard !intersection.isNull, !intersection.isEmpty else { return false }
+        let rhsArea = rhs.width * rhs.height
+        guard rhsArea > 0 else { return false }
+        return (intersection.width * intersection.height) >= rhsArea * 0.5
     }
 
     private func closeAllWindows() {

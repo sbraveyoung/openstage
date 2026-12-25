@@ -237,17 +237,24 @@ public final class RecordingDisplayHardwareController: DisplayHardwareControllin
 
     public init(
         initialReadings: [String: DisplayBrightnessReading] = [:],
+        initialFeatureValues: [String: [DisplayVCPFeature: (current: Int, maximum: Int)]] = [:],
         debounceMilliseconds: Int = 120,
         unavailableReason: String? = nil
     ) {
         var initialValues: [String: [DisplayVCPFeature: (current: Int, maximum: Int)]] = [:]
         for (key, reading) in initialReadings {
-            initialValues[key] = [
+            var defaults: [DisplayVCPFeature: (current: Int, maximum: Int)] = [
                 .brightness: (reading.current, reading.maximum),
                 .contrast: (75, 100),
                 .speakerVolume: (50, 100),
                 .inputSource: (0x1B, 0xFFFF)
             ]
+            if let overrides = initialFeatureValues[key] {
+                for (feature, pair) in overrides {
+                    defaults[feature] = pair
+                }
+            }
+            initialValues[key] = defaults
         }
         self.lock = OSAllocatedUnfairLock(
             initialState: State(
@@ -398,8 +405,18 @@ public enum DisplayDDCPacketCodec: Sendable {
         guard bytes[10] == expectedChecksum else { return nil }
         let maxValue = (Int(bytes[6]) << 8) | Int(bytes[7])
         let curValue = (Int(bytes[8]) << 8) | Int(bytes[9])
+        if expectedCode == vcpInputSource {
+            // VCP 0x60 is Non-Continuous (NC): monitors may return MH/ML=0x0000 or flag bits in SH.
+            let sl = curValue & 0xFF
+            return (current: sl, maximum: max(maxValue, sl, 1))
+        }
         guard maxValue > 0 else { return nil }
         return (current: min(max(0, curValue), maxValue), maximum: maxValue)
+    }
+
+    public static func decodeVCPInputSourceReply(_ bytes: [UInt8]) -> UInt16? {
+        guard let decoded = decodeVCPReply(bytes, expectedCode: vcpInputSource) else { return nil }
+        return UInt16(clamping: decoded.current)
     }
 
     public static func decodeVCPReply(_ bytes: [UInt8], expectedFeature: DisplayVCPFeature) -> (current: Int, maximum: Int)? {
@@ -521,8 +538,8 @@ public final class LiveDisplayDDCBridge: DisplayHardwareControlling, @unchecked 
             feature: feature,
             value: value,
             maximum: maximum
-        ) { [self] latestValue, latestMax in
-            guard symbols.isAvailable else { return false }
+        ) { [weak self] latestValue, latestMax in
+            guard let self, self.symbols.isAvailable else { return false }
             let descriptors = Self.enumerateExternalAVServices()
             guard let descriptor = Self.resolveDescriptor(for: displayKey, in: descriptors) else {
                 return false

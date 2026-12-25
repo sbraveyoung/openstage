@@ -73,6 +73,12 @@ public struct DisplayResolutionPresetRecord: Codable, Sendable, Equatable, Hasha
         "\(displayKey)-\(logicalWidth)x\(logicalHeight)-\(pixelWidth)x\(pixelHeight)-\(Int(refreshRateHz.rounded()))-\(isHiDPI ? 1 : 0)"
     }
 
+    /// Canonical mode identity matching logical/pixel geometry, HiDPI flag, and rounded refresh rate
+    /// so fractional Hz variants (e.g. 59.94Hz vs 60Hz, 119.88Hz vs 120Hz) align cleanly in UI pickers.
+    public func matchesModeIdentity(_ other: DisplayResolutionPresetRecord) -> Bool {
+        id == other.id
+    }
+
     public var scaleFactor: Double {
         guard logicalWidth > 0 else { return 1.0 }
         return Double(pixelWidth) / Double(logicalWidth)

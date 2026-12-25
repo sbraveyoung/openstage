@@ -453,8 +453,9 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
             let changed = !events.isEmpty || previousMonitors != nextMonitors || forceBroadcast
 
             var restorePlan: (any DisplayModeControlling, [SavedDisplayArrangementRecord], [String: UInt32])?
+            let activeMonitors = nextMonitors.filter { !$0.isMirrored }
             let connectedSnapshots: [MonitorSnapshot] = events.compactMap { event in
-                if case let .connected(snapshot) = event {
+                if case let .connected(snapshot) = event, !snapshot.isMirrored {
                     return snapshot
                 }
                 return nil
@@ -468,7 +469,8 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
                let saved = state.savedArrangementsProvider?(),
                !saved.isEmpty {
                 let connectedByKey = Dictionary(
-                    uniqueKeysWithValues: nextMonitors.map { ($0.stableKey, $0) }
+                    activeMonitors.map { ($0.stableKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
                 )
                 let reconnectedKeys = Set(connectedSnapshots.map(\.stableKey))
                 let matchingSaved = saved.filter { connectedByKey[$0.displayKey] != nil }
@@ -489,7 +491,8 @@ public final class MonitorManager: DisplayTopologyProviding, @unchecked Sendable
                 }
                 if hasDriftedReconnect {
                     let displayIDByKey = Dictionary(
-                        uniqueKeysWithValues: nextMonitors.map { ($0.stableKey, $0.displayID) }
+                        activeMonitors.map { ($0.stableKey, $0.displayID) },
+                        uniquingKeysWith: { first, _ in first }
                     )
                     state.lastReconnectRestoreUptime = nowUptime
                     restorePlan = (controller, matchingSaved, displayIDByKey)

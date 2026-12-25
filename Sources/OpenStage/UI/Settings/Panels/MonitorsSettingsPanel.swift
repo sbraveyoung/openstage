@@ -351,10 +351,52 @@ public struct MonitorsSettingsPanel: View {
         }
     }
 
+    public static func shouldShowFallbackNotice(
+        isBuiltIn: Bool,
+        ddcSupported: Bool,
+        isProbing: Bool,
+        ddcStatusReason: String?
+    ) -> Bool {
+        guard !isBuiltIn, !ddcSupported else { return false }
+        if isProbing && ddcStatusReason == nil {
+            return false
+        }
+        return true
+    }
+
+    public static func resolvedResolutionPickerState(
+        availableModes: [DisplayResolutionPresetRecord],
+        currentMode: DisplayResolutionPresetRecord?
+    ) -> (modes: [DisplayResolutionPresetRecord], selectedID: String?) {
+        var seenIDs = Set<String>()
+        var deduplicated: [DisplayResolutionPresetRecord] = []
+        for mode in availableModes where seenIDs.insert(mode.id).inserted {
+            deduplicated.append(mode)
+        }
+        guard let currentMode else {
+            return (deduplicated, deduplicated.first?.id)
+        }
+        if let matched = deduplicated.first(where: { $0.id == currentMode.id }) {
+            return (deduplicated, matched.id)
+        }
+        let combined = [currentMode] + deduplicated
+        return (combined, currentMode.id)
+    }
+
     @ViewBuilder
     private func monitorDisplayControlCard(monitor: MonitorSnapshot) -> some View {
         let state = viewModel.displayControlState(forDisplayKey: monitor.stableKey)
         let dimPercent = Int((state.softwareDimOpacity * 100.0).rounded())
+        let isInitialProbe = !monitor.isBuiltIn
+            && !state.ddcSupported
+            && viewModel.isProbingExternalDisplays
+            && state.ddcStatusReason == nil
+        let showFallbackNotice = Self.shouldShowFallbackNotice(
+            isBuiltIn: monitor.isBuiltIn,
+            ddcSupported: state.ddcSupported,
+            isProbing: viewModel.isProbingExternalDisplays,
+            ddcStatusReason: state.ddcStatusReason
+        )
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -363,20 +405,28 @@ public struct MonitorsSettingsPanel: View {
                     .lineLimit(1)
                 Spacer()
                 if !monitor.isBuiltIn {
-                    GlassStatusBadge(
-                        L10n.string(
-                            state.ddcSupported
-                                ? "display_control.badge.ddc_ready"
-                                : "display_control.badge.software_fallback",
-                            language: language
-                        ),
-                        tone: state.ddcSupported ? .success : .neutral,
-                        compact: true
-                    )
+                    if isInitialProbe {
+                        GlassStatusBadge(
+                            L10n.string("display_control.probing", language: language),
+                            tone: .info,
+                            compact: true
+                        )
+                    } else {
+                        GlassStatusBadge(
+                            L10n.string(
+                                state.ddcSupported
+                                    ? "display_control.badge.ddc_ready"
+                                    : "display_control.badge.software_fallback",
+                                language: language
+                            ),
+                            tone: state.ddcSupported ? .success : .neutral,
+                            compact: true
+                        )
+                    }
                 }
             }
 
-            if !monitor.isBuiltIn && !state.ddcSupported {
+            if showFallbackNotice {
                 Text(L10n.string("display_control.fallback_notice", language: language))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -443,13 +493,19 @@ public struct MonitorsSettingsPanel: View {
                 LabeledContent(L10n.string("display_control.input_source", language: language)) {
                     Picker(
                         "",
-                        selection: Binding(
-                            get: { state.inputSource ?? .usbC },
-                            set: { viewModel.setDisplayControlInputSource($0, forDisplayKey: monitor.stableKey) }
+                        selection: Binding<DisplayInputSourcePreset?>(
+                            get: { state.inputSource },
+                            set: { chosen in
+                                guard let chosen else { return }
+                                viewModel.setDisplayControlInputSource(chosen, forDisplayKey: monitor.stableKey)
+                            }
                         )
                     ) {
+                        if state.inputSource == nil {
+                            Text("—").tag(DisplayInputSourcePreset?.none)
+                        }
                         ForEach(DisplayInputSourcePreset.allCases) { preset in
-                            Text(L10n.string(preset.localizationKey, language: language)).tag(preset)
+                            Text(L10n.string(preset.localizationKey, language: language)).tag(Optional(preset))
                         }
                     }
                     .labelsHidden()
@@ -491,26 +547,27 @@ public struct MonitorsSettingsPanel: View {
                 }
             }
 
-            if !state.availableModes.isEmpty {
-                let pickerModes: [DisplayResolutionPresetRecord] = {
-                    guard let current = state.currentMode else { return state.availableModes }
-                    if state.availableModes.contains(current) { return state.availableModes }
-                    return [current] + state.availableModes
-                }()
-                let selectedMode = state.currentMode ?? pickerModes[0]
+            let resolutionPicker = Self.resolvedResolutionPickerState(
+                availableModes: state.availableModes,
+                currentMode: state.currentMode
+            )
+            if !resolutionPicker.modes.isEmpty, let selectedID = resolutionPicker.selectedID {
                 LabeledContent(L10n.string("display_control.resolution", language: language)) {
                     Picker(
                         "",
-                        selection: Binding(
-                            get: { selectedMode },
-                            set: { chosen in
-                                guard chosen != selectedMode else { return }
+                        selection: Binding<String>(
+                            get: { selectedID },
+                            set: { chosenID in
+                                guard chosenID != selectedID,
+                                      let chosen = resolutionPicker.modes.first(where: { $0.id == chosenID }) else {
+                                    return
+                                }
                                 viewModel.selectDisplayControlResolution(chosen, forDisplayKey: monitor.stableKey)
                             }
                         )
                     ) {
-                        ForEach(pickerModes) { mode in
-                            Text(mode.label).tag(mode)
+                        ForEach(resolutionPicker.modes) { mode in
+                            Text(mode.label).tag(mode.id)
                         }
                     }
                     .labelsHidden()

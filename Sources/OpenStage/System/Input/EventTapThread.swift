@@ -616,12 +616,19 @@ public final class EventTapThread: EventTapManaging, @unchecked Sendable {
         }
 
         if type.rawValue == Self.systemDefinedEventTypeRawValue {
-            guard takeoverEnabled, hasMediaHandler, let nsEvent = NSEvent(cgEvent: event) else {
+            guard takeoverEnabled, hasMediaHandler else {
+                return Unmanaged.passUnretained(event)
+            }
+            let extracted: (subtype: Int16, data1: Int)? = autoreleasepool {
+                guard let nsEvent = NSEvent(cgEvent: event) else { return nil }
+                return (nsEvent.subtype.rawValue, nsEvent.data1)
+            }
+            guard let extracted else {
                 return Unmanaged.passUnretained(event)
             }
             let disposition = routeSystemDefinedEvent(
-                subtype: nsEvent.subtype.rawValue,
-                data1: nsEvent.data1,
+                subtype: extracted.subtype,
+                data1: extracted.data1,
                 modifiers: ShortcutModifiers(cgEventFlags: event.flags),
                 mouseLocation: event.location
             )

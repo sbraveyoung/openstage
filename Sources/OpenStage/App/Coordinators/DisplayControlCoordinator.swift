@@ -32,7 +32,9 @@ public final class DisplayControlCoordinator {
     private var ddcKeyByMonitorKey: [String: String] = [:]
     private var lastNonZeroVolumeByDisplayKey: [String: Int] = [:]
     private var latestFeatureTargetByKey: [String: (value: Int, maximum: Int)] = [:]
+    private var pendingHardwareWriteTasks: [String: Task<Void, Never>] = [:]
     private var probeTask: Task<Void, Never>?
+    private var probeGeneration: UInt64 = 0
 
     private let savedArrangementsLock = OSAllocatedUnfairLock<[SavedDisplayArrangementRecord]>(initialState: [])
     private let ddcSupportedMonitorKeysLock = OSAllocatedUnfairLock<Set<String>>(initialState: [])
@@ -107,8 +109,15 @@ public final class DisplayControlCoordinator {
     }
 
     public func performSafeRecovery() {
+        probeGeneration &+= 1
         probeTask?.cancel()
         probeTask = nil
+        isProbingExternalDisplays = false
+        latestFeatureTargetByKey.removeAll()
+        for task in pendingHardwareWriteTasks.values {
+            task.cancel()
+        }
+        pendingHardwareWriteTasks.removeAll()
 
         configuration.nativeKeyTakeoverEnabled = false
         eventTapThread?.setNativeKeyTakeoverEnabled(false)
@@ -134,8 +143,15 @@ public final class DisplayControlCoordinator {
     }
 
     public func shutdown() {
+        probeGeneration &+= 1
         probeTask?.cancel()
         probeTask = nil
+        isProbingExternalDisplays = false
+        latestFeatureTargetByKey.removeAll()
+        for task in pendingHardwareWriteTasks.values {
+            task.cancel()
+        }
+        pendingHardwareWriteTasks.removeAll()
         eventTapThread?.setNativeKeyTakeoverEnabled(false)
         eventTapThread?.setSystemMediaKeyHandler(nil)
         revertManager.cancelAndRevertIfNeeded()
@@ -144,25 +160,53 @@ public final class DisplayControlCoordinator {
 
     // MARK: - DDC/CI Hardware Probe & Feature Controls
 
+    public static func normalizedPercent(rawValue: Int, maximum: Int) -> Int {
+        let safeMax = max(1, maximum)
+        let clamped = min(max(0, rawValue), safeMax)
+        return Int((Double(clamped) / Double(safeMax) * 100.0).rounded())
+    }
+
+    public static func scaledHardwareValue(percent: Int, maximum: Int) -> Int {
+        let safeMax = max(1, maximum)
+        let clampedPct = min(max(0, percent), 100)
+        return safeMax == 100
+            ? clampedPct
+            : Int((Double(clampedPct) / 100.0 * Double(safeMax)).rounded())
+    }
+
+    public func refreshExternalDisplaysFromUI() async {
+        probeTask?.cancel()
+        probeTask = nil
+        await probeExternalDisplays()
+    }
+
     public func probeExternalDisplays() async {
+        probeGeneration &+= 1
+        let myGeneration = probeGeneration
         isProbingExternalDisplays = true
         onStateChanged?()
         defer {
-            isProbingExternalDisplays = false
-            onStateChanged?()
+            if probeGeneration == myGeneration {
+                isProbingExternalDisplays = false
+                onStateChanged?()
+            }
         }
 
-        let monitors = monitorManager.connectedMonitors()
+        let monitors = monitorManager.connectedMonitors().filter { !$0.isMirrored }
         let externalMonitors = monitors.filter { !$0.isBuiltIn }
         let probeStatus = await hardwareController.probeExternalDisplays()
+        guard !Task.isCancelled, probeGeneration == myGeneration else { return }
 
-        ddcKeyByMonitorKey.removeAll()
-        var supportedKeys = Set<String>()
+        var nextDDCKeyByMonitorKey: [String: String] = [:]
+        var nextSupportedKeys = Set<String>()
+        var nextStatesByKey = statesByDisplayKey
+        var nextLastNonZeroVolumes = lastNonZeroVolumeByDisplayKey
 
         switch probeStatus {
         case let .supported(readings):
             var unmatchedReadings = readings
             for monitor in externalMonitors {
+                guard !Task.isCancelled, probeGeneration == myGeneration else { return }
                 let matchedIndex = unmatchedReadings.firstIndex { reading in
                     reading.displayName.caseInsensitiveCompare(monitor.localizedName) == .orderedSame
                         || reading.displayName.localizedCaseInsensitiveContains(monitor.localizedName)
@@ -170,44 +214,60 @@ public final class DisplayControlCoordinator {
                 } ?? (externalMonitors.count == 1 && unmatchedReadings.count == 1 ? 0 : nil)
 
                 guard let idx = matchedIndex else {
-                    updateUnavailableState(for: monitor.stableKey, reason: "DDC/CI unavailable")
+                    var unavailable = nextStatesByKey[monitor.stableKey] ?? stateForDisplay(monitor.stableKey)
+                    unavailable.ddcSupported = false
+                    unavailable.ddcStatusReason = "DDC/CI unavailable"
+                    nextStatesByKey[monitor.stableKey] = unavailable
                     continue
                 }
                 let reading = unmatchedReadings.remove(at: idx)
-                ddcKeyByMonitorKey[monitor.stableKey] = reading.displayKey
-                supportedKeys.insert(monitor.stableKey)
+                nextDDCKeyByMonitorKey[monitor.stableKey] = reading.displayKey
+                nextSupportedKeys.insert(monitor.stableKey)
 
                 let contrastReading = await hardwareController.readFeature(.contrast, displayKey: reading.displayKey)
+                guard !Task.isCancelled, probeGeneration == myGeneration else { return }
                 let volumeReading = await hardwareController.readFeature(.speakerVolume, displayKey: reading.displayKey)
+                guard !Task.isCancelled, probeGeneration == myGeneration else { return }
                 let inputReading = await hardwareController.readFeature(.inputSource, displayKey: reading.displayKey)
+                guard !Task.isCancelled, probeGeneration == myGeneration else { return }
 
-                var state = stateForDisplay(monitor.stableKey)
+                var state = nextStatesByKey[monitor.stableKey] ?? stateForDisplay(monitor.stableKey)
                 state.ddcSupported = true
                 state.ddcStatusReason = nil
-                state.brightness = reading.current
                 state.brightnessMaximum = reading.maximum
+                state.brightness = Self.normalizedPercent(rawValue: reading.current, maximum: reading.maximum)
                 if let contrastReading {
-                    state.contrast = contrastReading.current
+                    state.contrastMaximum = contrastReading.maximum
+                    state.contrast = Self.normalizedPercent(rawValue: contrastReading.current, maximum: contrastReading.maximum)
                 }
                 if let volumeReading {
-                    state.volume = volumeReading.current
-                    if volumeReading.current > 0 {
-                        lastNonZeroVolumeByDisplayKey[monitor.stableKey] = volumeReading.current
+                    state.volumeMaximum = volumeReading.maximum
+                    let normalizedVol = Self.normalizedPercent(rawValue: volumeReading.current, maximum: volumeReading.maximum)
+                    state.volume = normalizedVol
+                    if normalizedVol > 0 {
+                        nextLastNonZeroVolumes[monitor.stableKey] = normalizedVol
                     }
                 }
                 if let inputReading,
-                   let preset = DisplayInputSourcePreset(rawValue: UInt16(clamping: inputReading.current)) {
+                   let preset = DisplayInputSourcePreset(rawValue: UInt16(clamping: inputReading.current & 0xFF)) {
                     state.inputSource = preset
                 }
-                statesByDisplayKey[monitor.stableKey] = state
+                nextStatesByKey[monitor.stableKey] = state
             }
         case let .unavailableFallbackToSoftware(reason):
             for monitor in externalMonitors {
-                updateUnavailableState(for: monitor.stableKey, reason: reason)
+                var unavailable = nextStatesByKey[monitor.stableKey] ?? stateForDisplay(monitor.stableKey)
+                unavailable.ddcSupported = false
+                unavailable.ddcStatusReason = reason
+                nextStatesByKey[monitor.stableKey] = unavailable
             }
         }
 
-        let supportedSnapshot = supportedKeys
+        guard !Task.isCancelled, probeGeneration == myGeneration else { return }
+        ddcKeyByMonitorKey = nextDDCKeyByMonitorKey
+        statesByDisplayKey = nextStatesByKey
+        lastNonZeroVolumeByDisplayKey = nextLastNonZeroVolumes
+        let supportedSnapshot = nextSupportedKeys
         ddcSupportedMonitorKeysLock.withLock { $0 = supportedSnapshot }
         refreshConnectedDisplayStates()
     }
@@ -221,7 +281,7 @@ public final class DisplayControlCoordinator {
         let monitor = monitorManager.connectedMonitors().first { $0.stableKey == displayKey }
         if state.ddcSupported, let ddcKey = ddcKeyByMonitorKey[displayKey] {
             let maxVal = state.brightnessMaximum
-            let scaled = maxVal == 100 ? clamped : Int((Double(clamped) / 100.0 * Double(maxVal)).rounded())
+            let scaled = Self.scaledHardwareValue(percent: clamped, maximum: maxVal)
             enqueueOrderedHardwareWrite(feature: .brightness, ddcKey: ddcKey, value: scaled, maximum: maxVal)
             if showHUD {
                 hudController.showLevel(
@@ -262,7 +322,9 @@ public final class DisplayControlCoordinator {
         persistConfigurationFailSoft()
 
         if state.ddcSupported, let ddcKey = ddcKeyByMonitorKey[displayKey] {
-            enqueueOrderedHardwareWrite(feature: .contrast, ddcKey: ddcKey, value: clamped, maximum: 100)
+            let maxVal = state.contrastMaximum
+            let scaled = Self.scaledHardwareValue(percent: clamped, maximum: maxVal)
+            enqueueOrderedHardwareWrite(feature: .contrast, ddcKey: ddcKey, value: scaled, maximum: maxVal)
         }
         onStateChanged?()
     }
@@ -282,7 +344,9 @@ public final class DisplayControlCoordinator {
         persistConfigurationFailSoft()
 
         if state.ddcSupported, let ddcKey = ddcKeyByMonitorKey[displayKey] {
-            enqueueOrderedHardwareWrite(feature: .speakerVolume, ddcKey: ddcKey, value: clamped, maximum: 100)
+            let maxVal = state.volumeMaximum
+            let scaled = Self.scaledHardwareValue(percent: clamped, maximum: maxVal)
+            enqueueOrderedHardwareWrite(feature: .speakerVolume, ddcKey: ddcKey, value: scaled, maximum: maxVal)
         }
         if showHUD {
             let monitor = monitorManager.connectedMonitors().first { $0.stableKey == displayKey }
@@ -484,6 +548,7 @@ public final class DisplayControlCoordinator {
         case .soundDown:
             setSpeakerVolume(state.volume - step, forDisplayKey: targetMonitor.stableKey, showHUD: true)
         case .soundMute:
+            guard !event.isAutoRepeat else { return }
             toggleSpeakerMute(forDisplayKey: targetMonitor.stableKey, showHUD: true)
         }
     }
@@ -525,6 +590,9 @@ public final class DisplayControlCoordinator {
         let monitorManagerRef = monitorManager
         let ddcSupportedLock = ddcSupportedMonitorKeysLock
         eventTapThread.setSystemMediaKeyHandler { [weak self] event in
+            // Preserve macOS modified media-key shortcuts (e.g. Option+Brightness/Volume -> System Settings).
+            guard event.modifiers.isEmpty else { return .passThrough }
+
             let monitors = monitorManagerRef.connectedMonitors()
             let externalMonitors = monitors.filter { !$0.isBuiltIn && !$0.isMirrored }
             guard !externalMonitors.isEmpty else { return .passThrough }
@@ -546,7 +614,8 @@ public final class DisplayControlCoordinator {
 
             if event.isKeyDown {
                 Task { @MainActor [weak self] in
-                    self?.handleSystemMediaKey(event, targetMonitor: resolvedTarget)
+                    guard let self, self.configuration.nativeKeyTakeoverEnabled else { return }
+                    self.handleSystemMediaKey(event, targetMonitor: resolvedTarget)
                 }
             }
             return .consume
@@ -569,13 +638,6 @@ public final class DisplayControlCoordinator {
         )
     }
 
-    private func updateUnavailableState(for displayKey: String, reason: String) {
-        var state = stateForDisplay(displayKey)
-        state.ddcSupported = false
-        state.ddcStatusReason = reason
-        statesByDisplayKey[displayKey] = state
-    }
-
     private func refreshConnectedDisplayStates() {
         let monitors = monitorManager.connectedMonitors()
         for monitor in monitors {
@@ -591,7 +653,7 @@ public final class DisplayControlCoordinator {
     }
 
     private func applyPerDisplayOverlays() {
-        let monitors = monitorManager.connectedMonitors()
+        let monitors = monitorManager.connectedMonitors().filter { !$0.isMirrored }
         guard !monitors.isEmpty else {
             warmTintOverlayController.clearPerDisplayOverrides()
             return
@@ -621,8 +683,9 @@ public final class DisplayControlCoordinator {
     ) {
         let tokenKey = "\(ddcKey)#\(feature.rawValue)"
         latestFeatureTargetByKey[tokenKey] = (value, maximum)
-        Task { @MainActor [weak self, hardwareController] in
-            guard let self, let latest = self.latestFeatureTargetByKey[tokenKey] else { return }
+        pendingHardwareWriteTasks[tokenKey]?.cancel()
+        pendingHardwareWriteTasks[tokenKey] = Task { @MainActor [weak self, hardwareController] in
+            guard let self, !Task.isCancelled, let latest = self.latestFeatureTargetByKey[tokenKey] else { return }
             if feature == .inputSource {
                 _ = await hardwareController.setInputSource(displayKey: ddcKey, code: UInt16(clamping: latest.value))
             } else {
@@ -658,7 +721,7 @@ extension AppContainer {
         }
 
         vm.onDisplayControlRefreshRequested = { [weak coordinator] in
-            await coordinator?.probeExternalDisplays()
+            await coordinator?.refreshExternalDisplaysFromUI()
         }
         vm.onDisplayControlBrightnessChanged = { [weak coordinator] displayKey, value in
             coordinator?.setBrightness(value, forDisplayKey: displayKey)

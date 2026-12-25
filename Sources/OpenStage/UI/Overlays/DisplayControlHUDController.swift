@@ -359,6 +359,27 @@ public final class DisplayControlHUDController {
     public func teardown() {
         dismissAll()
     }
+
+    public static func accessibilitySummary(
+        displayName: String,
+        kind: DisplayControlHUDKind,
+        percentage: Int,
+        detailText: String?,
+        language: AppLanguage
+    ) -> String {
+        let title = kind.localizedTitle(language: language)
+        let trimmedDetail = detailText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind == .inputSource {
+            if let trimmedDetail, !trimmedDetail.isEmpty {
+                return "\(displayName) \(title) \(trimmedDetail)"
+            }
+            return "\(displayName) \(title)"
+        }
+        if let trimmedDetail, !trimmedDetail.isEmpty {
+            return "\(displayName) \(trimmedDetail) \(percentage)%"
+        }
+        return "\(displayName) \(title) \(percentage)%"
+    }
 }
 
 // MARK: - HUD SwiftUI Content Views (Single-Layer, Zero Nested Glass)
@@ -427,7 +448,15 @@ private struct DisplayLevelHUDView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(displayName) \(kind.localizedTitle(language: language)) \(percentage)%")
+        .accessibilityLabel(
+            DisplayControlHUDController.accessibilitySummary(
+                displayName: displayName,
+                kind: kind,
+                percentage: percentage,
+                detailText: detailText,
+                language: language
+            )
+        )
     }
 }
 

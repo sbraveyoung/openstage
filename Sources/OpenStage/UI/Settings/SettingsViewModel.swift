@@ -132,7 +132,9 @@ public final class SettingsViewModel {
         public var brightness: Int
         public var brightnessMaximum: Int
         public var contrast: Int
+        public var contrastMaximum: Int
         public var volume: Int
+        public var volumeMaximum: Int
         public var inputSource: DisplayInputSourcePreset?
         public var softwareDimOpacity: Double
         public var warmPreset: DisplayWarmPreset
@@ -147,7 +149,9 @@ public final class SettingsViewModel {
             brightness: Int = 70,
             brightnessMaximum: Int = 100,
             contrast: Int = 75,
+            contrastMaximum: Int = 100,
             volume: Int = 50,
+            volumeMaximum: Int = 100,
             inputSource: DisplayInputSourcePreset? = nil,
             softwareDimOpacity: Double = 0.0,
             warmPreset: DisplayWarmPreset = .daylight,
@@ -158,10 +162,12 @@ public final class SettingsViewModel {
             self.displayKey = displayKey
             self.ddcSupported = ddcSupported
             self.ddcStatusReason = ddcStatusReason
-            self.brightness = brightness
+            self.brightness = min(max(0, brightness), 100)
             self.brightnessMaximum = max(1, brightnessMaximum)
-            self.contrast = contrast
-            self.volume = volume
+            self.contrast = min(max(0, contrast), 100)
+            self.contrastMaximum = max(1, contrastMaximum)
+            self.volume = min(max(0, volume), 100)
+            self.volumeMaximum = max(1, volumeMaximum)
             self.inputSource = inputSource
             self.softwareDimOpacity = PerDisplayControlPreferenceRecord.clampOpacity(
                 softwareDimOpacity,
