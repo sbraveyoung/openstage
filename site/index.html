@@ -4,21 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenStage v0.0.1 — 原生 macOS 多屏工作台与平铺窗口管理器</title>
-  <meta name="description" content="OpenStage (v0.0.1) 是一款免费、开源（GNU GPL-3.0）的原生 macOS 多屏工作台与平铺窗口管理器，支持 TabStack、NativeStack、矩形快捷面板（SnapDeck）、⌘Tab 切换器、Saved Workspaces 与 BYO-Key AI 编排。">
+  <meta name="description" content="OpenStage (v0.0.1) 是一款免费、开源（GNU GPL-3.0）的原生 macOS 多屏工作台与平铺窗口管理器，支持零闪烁多窗口 TabStack、NativeStack、三模式布局预设、矩形快捷面板（SnapDeck）、⌘Tab 切换器、每日节律与外接屏 DDC/CI 调光、私有网络单窗口手机实时远控与 BYO-Key AI 编排。">
   <meta name="theme-color" content="#07090e" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
   <meta property="og:type" content="website">
   <meta property="og:title" content="OpenStage v0.0.1 — Native macOS Multi-Display Stage & Window Manager">
-  <meta property="og:description" content="Free, open-source (GPL-3.0) native Swift macOS Stage, TabStack, NativeStack, SnapDeck, and ⌘Tab Switcher workspace manager.">
+  <meta property="og:description" content="Free, open-source (GPL-3.0) native Swift macOS Stage, zero-flash TabStack, cross-mode presets, SnapDeck, Daily Rhythm & DDC display dimming, and private Tailnet Single-Window Phone Remote.">
   <meta name="twitter:card" content="summary">
   <link rel="icon" type="image/svg+xml" href="assets/openstage-logo.svg">
   <script>
     (function(){try{var t=localStorage.getItem('openstage.site.theme');if(t==='auto'||t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);var q=new URLSearchParams(location.search).get('lang');var l=q||(localStorage.getItem('openstage.site.lang'));if(l==='en'||l==='zh-Hans')document.documentElement.setAttribute('lang',l);}catch(_){}})();
   </script>
-  <link rel="stylesheet" href="styles.css?v=20261207b">
-  <script defer src="i18n.js?v=20261207b"></script>
-  <script defer src="sandboxes.js?v=20261207b"></script>
-  <script defer src="app.js?v=20261207b"></script>
+  <link rel="stylesheet" href="styles.css?v=20261225">
+  <script defer src="i18n.js?v=20261225"></script>
+  <script defer src="sandboxes.js?v=20261225"></script>
+  <script defer src="app.js?v=20261225"></script>
 </head>
 <body data-page-title-key="doc.title.home">
   <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_content">跳至主要内容</a>
@@ -68,7 +68,7 @@
       <div class="hero-panel">
         <div class="hero-copy">
           <h1 class="hero-title" data-i18n="hero.title">为多屏 macOS 打造的精密工作台与光学玻璃窗口空间</h1>
-          <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置 TabStack 多应用分屏标签、NativeStack 浮动叠组、矩形快捷面板（SnapDeck）、Stage 感知 ⌘Tab 切换器与 BYO-Key / 本地 AI 编排。</p>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">OpenStage 将跨显示器窗口组织为命名工作台（Stages），零 Spaces 滑屏动画瞬间切换所有屏幕；内置零闪烁多窗口 TabStack、NativeStack 浮动叠组、三模式通用布局预设、矩形快捷面板（SnapDeck）、Stage 感知 ⌘Tab 切换器、每日节律与外接屏 DDC/CI 调光、私有网络单窗口手机实时远控以及 BYO-Key / 本地 AI 编排。</p>
           <div class="hero-actions">
             <a class="btn btn-primary btn-lg" href="https://github.com/sbraveyoung/openstage" target="_blank" rel="noopener noreferrer" data-i18n="hero.cta_github">GitHub 源码仓库</a>
             <a class="btn btn-lg" href="#hero-showcase" data-i18n="hero.cta_try">观看演示视频</a>
@@ -184,6 +184,74 @@
           <h3 data-i18n="ov.card3_t">三轨快捷键与中英文全同步</h3>
           <p data-i18n="ov.card3_d">单动作支持键盘、鼠标与 38 种触控板手势并行绑定；提供 Standard / European 预设，界面原生支持简体中文与英文。</p>
         </article>
+      </div>
+
+      <div id="shipped-capabilities" class="sub-section-block">
+        <div class="sub-section-head">
+          <h2 class="sub-section-title" data-i18n="ov.cap_title">最新特性聚焦：零闪烁多窗口、节律护眼与单窗口手机远控</h2>
+          <p class="sub-section-lead" data-i18n="ov.cap_lead">从合成器级同应用多窗口隔离、外接显示器 DDC/CI 生理节律调光，到基于私有 Tailnet 的单窗口实时投射与三模式布局预设，全部以零第三方依赖原生构建。</p>
+        </div>
+        <div class="cap-grid">
+          <article class="glass-card cap-card">
+            <div class="cap-card-top">
+              <div class="cap-card-head">
+                <h3 data-i18n="ov.cap1_t">零闪烁多窗口与辅助浮窗隔离</h3>
+                <span class="badge badge-accent" data-i18n="ov.cap1_badge">合成器批处理</span>
+              </div>
+              <p class="cap-card-body" data-i18n="ov.cap1_d">通过非共享屏幕外边缘停泊切换微信、预览、访达等同应用多窗口标签，消除程序坞缩放动画闪烁；小程序与文章浮窗保持自然尺寸置顶，跨工作台打开文档自动识别并分离原生窗口内标签页。</p>
+            </div>
+            <div class="cap-meta-list">
+              <span class="cap-meta-tag" data-i18n="ov.cap1_m1">零程序坞缩放闪烁</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap1_m2">浮窗 Z 序保护</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap1_m3">跨台原生标签分离</span>
+            </div>
+          </article>
+
+          <article class="glass-card cap-card">
+            <div class="cap-card-top">
+              <div class="cap-card-head">
+                <h3 data-i18n="ov.cap2_t">每日节律、外接屏 DDC 调光与睡眠幕布</h3>
+                <span class="badge badge-accent" data-i18n="ov.cap2_badge">DDC/CI + 锁屏联动</span>
+              </div>
+              <p class="cap-card-body" data-i18n="ov.cap2_d">内置三餐、午后运动、深度工作与渐进提前睡眠时段表，配合当日承诺锁与 60 秒紧急通行证；支持外接显示器 DDC/CI 硬件调光与暖色低蓝光滤镜、全屏休息幕布与系统锁屏联动，以及私有局域网手机实时倒计时页。</p>
+            </div>
+            <div class="cap-meta-list">
+              <span class="cap-meta-tag" data-i18n="ov.cap2_m1">渐进提前睡眠</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap2_m2">外接屏 DDC/CI 调光</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap2_m3">手机倒计时页</span>
+            </div>
+          </article>
+
+          <article class="glass-card cap-card">
+            <div class="cap-card-top">
+              <div class="cap-card-head">
+                <h3 data-i18n="ov.cap3_t">私有网络单窗口手机实时远控</h3>
+                <span class="badge badge-ok" data-i18n="ov.cap3_badge">H.264 / WebCodecs</span>
+              </div>
+              <p class="cap-card-body" data-i18n="ov.cap3_d">通过私有 Tailnet 实时投射所选单个 Mac 窗口（含静态帧自适应回退），支持直接触控与虚拟触控板光标、双指缩放、自动还原剪贴板的中英文与图片粘贴、快捷切窗栏，以及睡眠时段服务端自动熔断。</p>
+            </div>
+            <div class="cap-meta-list">
+              <span class="cap-meta-tag" data-i18n="ov.cap3_m1">触控 + 虚拟光标</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap3_m2">中英文与图片粘贴</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap3_m3">睡眠时段 403/4403 熔断</span>
+            </div>
+          </article>
+
+          <article class="glass-card cap-card">
+            <div class="cap-card-top">
+              <div class="cap-card-head">
+                <h3 data-i18n="ov.cap4_t">三模式通用布局预设与版本更新提醒</h3>
+                <span class="badge" data-i18n="ov.cap4_badge">三模式 + 双通道</span>
+              </div>
+              <p class="cap-card-body" data-i18n="ov.cap4_d">同一套 Bento 布局预设可一键应用至 Enhanced Native（单次吸附后自由拖动）、TileGrid（无标签交互分割树）与 TabStack（均支持一键撤销）；内置 GitHub Releases 双通道（Stable / Latest）条件 ETag 更新检查与非抢焦提醒卡片。</p>
+            </div>
+            <div class="cap-meta-list">
+              <span class="cap-meta-tag" data-i18n="ov.cap4_m1">Native · TileGrid · TabStack</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap4_m2">Undo Layout 撤销</span>
+              <span class="cap-meta-tag" data-i18n="ov.cap4_m3">Stable / Latest 更新提醒</span>
+            </div>
+          </article>
+        </div>
       </div>
     </section>
 
@@ -663,6 +731,14 @@
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p4_t">BYO-Key AI 编排数据范围（仅手动触发）</h3>
             <p data-i18n="privacy.p4_d">仅当你按 ⌥Z 并主动发送指令时才请求你配置的接口或本地 Ollama / LM Studio。只发送应用名、Bundle ID、未排除窗口标题、显示器尺寸与你的提示词；绝不发送截图、像素或文档正文。Key 仅存于 macOS 钥匙串，且免 Key 即可使用 Prompt 预览与标题脱敏自检。</p>
+          </article>
+          <article class="glass-card feature-card">
+            <h3 data-i18n="privacy.p5_t">每日节律本地日志与回环状态页（127.0.0.1）</h3>
+            <p data-i18n="privacy.p5_d">节律配置、睡前收工便签与夜间思绪倾倒均以本地 JSON / Markdown 存放于应用支持目录，呼吸引导与环境白噪音离线合成。手机状态页绑定 127.0.0.1 回环接口，输出当前时段与倒计时时间戳，绝不暴露便签正文或窗口标题。</p>
+          </article>
+          <article class="glass-card feature-card">
+            <h3 data-i18n="privacy.p6_t">单窗口手机远控安全边界与版本检查</h3>
+            <p data-i18n="privacy.p6_d">单窗口远控绑定 127.0.0.1 经私有 Tailnet 访问，6 位 PIN 加盐 SHA-256 校验值与 HMAC 会话签名密钥存于 macOS 钥匙串，画面帧全程驻留内存，睡眠时段服务端自动 403/4403 熔断。GitHub Releases 版本检查不携带任何 Cookie 或设备标识，可随时关闭。</p>
           </article>
         </div>
       </div>

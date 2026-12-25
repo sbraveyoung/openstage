@@ -87,7 +87,7 @@
 
 - [X] T021 Verify GREEN on focused suite (`swift test --no-parallel --filter "ReleaseComparison|UpdateReminder|SettingsBackupTests|M5Phase6AlignmentTests|Phase2M4UIGlassL10nE2ETests"`) and full `swift build --build-tests -Xswiftc -warnings-as-errors` inside `wt-001`
 - [x] T022 Integrate `001` onto main checkout cleanly (preserving all 39 Dec 16 files), run full serial `OpenStageTests` & `OpenStageE2ETests`, build & sign `build/OpenStage.app` via `./scripts/build_app.sh`, verify Developer ID signature (`UK7MME38H9`) + `OSBuildCommitSHA`/`OSBuildTimestamp` via `PlistBuddy`, deploy `/Applications/OpenStage.app`, capture `~/.local/bin/gate test --repo . -- swift test --no-parallel --filter "^OpenStageTests\."` receipt, and verify zero post-test source drift
-- [ ] T023 Complete independent review by fresh `Reviewer-001` agent (rerunning build, tests, live `/Applications/OpenStage.app` Settings/MenuBar/overlay checks), fix all findings across all priority levels, re-verify, and obtain standalone User Acceptance #1 before closing Agent 1
+- [x] T023 Complete independent review by fresh `Reviewer-001` agent (rerunning build, tests, live `/Applications/OpenStage.app` Settings/MenuBar/overlay checks), fix all findings across all priority levels, re-verify, and obtain standalone User Acceptance #1 before closing Agent 1
 
 ---
 
@@ -106,11 +106,11 @@ For every behavior-changing task above:
 
 ## Final Delivery Gate
 
-- [ ] All specification acceptance scenarios map to tests or real user actions.
-- [ ] Normal, boundary, failure and recovery behavior have been checked.
-- [ ] The project's standard build, lint, typecheck and test commands pass on the final state.
-- [ ] Real product behavior and actual external state have been observed.
-- [ ] Generated sources, dependencies, data safety and rollback requirements are satisfied.
-- [ ] No post-test source drift or unreported unrelated modification exists.
-- [ ] Independent review has rerun the gates and all findings are resolved.
-- [ ] The implementation agent remains open until its separate user acceptance.
+- [x] All specification acceptance scenarios map to tests or real user actions.
+- [x] Normal, boundary, failure and recovery behavior have been checked.
+- [x] The project's standard build, lint, typecheck and test commands pass on the final state.
+- [x] Real product behavior and actual external state have been observed.
+- [x] Generated sources, dependencies, data safety and rollback requirements are satisfied.
+- [x] No post-test source drift or unreported unrelated modification exists.
+- [x] Independent review has rerun the gates and all findings are resolved.
+- [x] The implementation agent remains open until its separate user acceptance.

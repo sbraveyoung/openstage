@@ -1,6 +1,6 @@
 # OpenStage（中文说明）
 
-> OpenStage（v0.0.1）是一款免费、开源（GNU GPL-3.0）的原生 macOS 多显示器工作台与平铺窗口管理器，完全采用 Swift 6、AppKit 与 SwiftUI 编写，零第三方 SwiftPM 依赖。它将窗口组织为跨所有显示器的命名工作台（Stages），无 Spaces 滑屏动画瞬切所有屏幕，并提供 TabStack 分屏标签、NativeStack 浮动叠组、矩形快捷面板（SnapDeck）、Stage 感知 `⌘Tab` 切换器、Saved Workspaces 工作区快照与 BYO-Key / 本地 AI 编排——同时全程保持系统完整性保护（SIP）完全开启。
+> OpenStage（v0.0.1）是一款免费、开源（GNU GPL-3.0）的原生 macOS 多显示器工作台与平铺窗口管理器，完全采用 Swift 6、AppKit 与 SwiftUI 编写，零第三方 SwiftPM 依赖。它将窗口组织为跨所有显示器的命名工作台（Stages），无 Spaces 滑屏动画瞬切所有屏幕，并提供零闪烁多窗口 TabStack 分屏标签、NativeStack 浮动叠组、三模式通用布局预设、矩形快捷面板（SnapDeck）、Stage 感知 `⌘Tab` 切换器、Saved Workspaces 工作区快照、每日节律与外接屏 DDC/CI 硬件调光、私有 Tailnet 单窗口手机实时远控以及 BYO-Key / 本地 AI 编排——同时全程保持系统完整性保护（SIP）完全开启。
 
 ## 准确引用要点
 
@@ -12,8 +12,12 @@
 - **控制体系与矩形快捷面板（SnapDeck）**：17 个吸附热区（二分、四分、三分、三分之二 `⌃⌥Q/Y/W`、居中 `⌃⌥C`、最大化 `⌃⌥↩`、近似最大化 `⌃⌥R`）；覆盖 `68` 个动作快捷键的 `Standard` 与 `European` 键盘预设；单动作支持键盘 / 鼠标 / 触控板（`38` 种手势）三轨并行绑定；矩形液态玻璃 / 经典曜石黑 **快捷面板（SnapDeck）**（`⌃⌥;` / 四指轻点 / 鼠标中键），集成目标窗口与 Stage 栏、3×3 空间位置矩阵、2×4 指令卡片栏与底部内联子菜单抽屉，在 TabStack 模式下自动切换为 8 方向移入相邻窗格、顶部居中切换为可逆 `Zoom / Restore`，合并 `Send to…`（Stages + 显示器）、自定义动作与 `Window Behavior` 持久化规则浮窗。
 - **Stage 感知 `⌘Tab` 切换器（可选）**：默认关闭；按 Stage 顺序分组展示窗口；按住 `⌘` 输入即可跨窗口标题、已运行应用及未运行应用（`Open in <Stage>`）模糊搜索；支持 `⌘⌥B` 移至当前 Stage、`⌘1–9` 直跳 Stage、`⌘⌥G` 切换分组（`All` / `Stage` / `App` / `Display`）、`Visible Spaces Only`、启动缩略图预热、`Background tint` 滑块、`Keep Open (⌥)` 锁定与关闭未保存文档的 **`Needs attention`** 提醒；可改绑为任意 Tab 组合（如 `⌃Tab`），并通过 `SymbolicHotKeyGuard` 无损归还系统原生 `⌘Tab`。
 - **多屏连续性与 Saved Workspaces**：基于显示器序列号 / EDID 指纹识别并在休眠唤醒、断连重连或崩溃后自动检查点恢复（`Move to Display` 边缘跨屏、单屏独立间距、断连显示器遗忘 / 7 天提醒）；**Saved Workspaces** 支持工作区独立快捷键、加载前悬停窗格窗口清单预览、`Clean Load`、底部恢复进度与一键 `Undo` 浮条、浏览器授权引导，以及 **7 款浏览器** 标签页保存与恢复：**Safari、Google Chrome、Arc、Brave、Microsoft Edge、Vivaldi、Zen / Firefox**。
+- **零闪烁多窗口与辅助浮窗隔离**：通过合成器批处理与非共享屏幕外边缘停泊切换微信、预览、访达等同应用多窗口标签，消除程序坞缩放动画闪烁；守护小程序、文章等辅助浮窗保持自然尺寸置顶于父窗口之上（手动拖入标签栏除外）；自动居中拉回继承屏幕外坐标的子窗口；通过 `WindowStashJournal` 在正常退出与 `WindowStashWatchdog` 崩溃恢复时全量还原屏幕内坐标；跨工作台打开文档时采用无关系统语言的动作标识静默分离原生窗口内标签页，零硬编码应用白名单。
+- **三模式通用布局预设与版本更新提醒**：任意 Bento 布局预设均支持跨 `Enhanced Native`（单次定位后自由拖动）、`TileGrid`（无标签交互 BSP 分割树与 `BSPResizeOverlay` 拉手）与 `TabStack` 应用（支持跟随当前模式、单预设偏好模式、`Apply as…` 菜单与 `Undo Layout` 一键撤销）。内置可随时关闭的 GitHub Releases 双通道（`Stable` / `Stable + Rolling Latest`）条件 `ETag` 更新检查（零 Cookie 与设备标识），配备非抢焦 `LiquidGlassPanel` 提醒卡片、跳过此版本与 24 小时稍后提醒。
+- **每日节律、外接屏 DDC 调光与睡眠幕布**：提供第 13 个设置面板（`Daily Rhythm`，`openstage://settings/daily-rhythm`，构成 4 大分组 13 面板设置窗口），支持三餐、午后运动、深度工作与 `-15 分钟` 渐进提前睡眠时段表、当日承诺锁、60 秒高阻尼紧急通行证、睡前收工便签与次晨交接、3 秒晨间打卡与 7 日本地趋势、60 秒呼吸引导环 + 离线合成音频节拍器、CBT-I 失眠引导卡、可选远程交互入口断联、外接显示器 DDC/CI 硬件调光 + 鼠标穿透暖色低蓝光滤镜、全屏休息幕布与 macOS 系统锁屏三层协同（运动休息防息屏保持唤醒、睡眠静置延迟自动息屏/系统锁屏、解锁瞬间立即重铺幕布）、仅绑定本地回环（`127.0.0.1`）的只读手机实时倒计时页（零私人便签与窗口标题暴露）及 `Safe Recovery` 紧急安全恢复。
+- **私有网络单窗口手机实时远控**：默认关闭；开启后通过私有 Tailnet + `127.0.0.1` 回环以 H.264 / WebCodecs 实时投射所选单个 Mac 窗口（含自适应码率回退与 JPEG 静态帧回退），支持直接触控与虚拟触控板光标、双指缩放、自动快照并还原 `NSPasteboard` 的中英文与图片粘贴、严格 11 键工具条及快速切窗栏。采用 macOS 钥匙串存储的 6 位 PIN 加盐 SHA-256 校验器（`30s/60s/300s` 阶梯限流锁定）、`HttpOnly; SameSite=Strict` HMAC 会话 Cookie + 吊销代数、菜单栏实时连接指示与一键**断开并吊销**，进入正式睡眠时段服务端自动 `403` / WebSocket `4403` 硬熔断。
 - **AI 编排（BYO-Key 与本地模型）**：`@` 提及窗口的自然语言布局规划器（`⌥Z`）与多轮 `Change request` 追问对话；免 Key 即可使用的 **Prompt 预览** 与排除应用标题脱敏检查；API Key 仅存于 macOS 钥匙串（`KeychainSecretStore`）；内置 **28 个服务商预设**（含 OpenAI、Anthropic、Google Gemini、DeepSeek、Moonshot Kimi、智谱 GLM、通义千问 DashScope、MiniMax、SiliconFlow 及本地离线 **Ollama** / **LM Studio**）与国内/国际端点预设，无任何托管 AI 订阅。
-- **权限与隐私**：辅助功能（必需），屏幕录制（可选，仅内存缩略图），自动化（可选，7 款浏览器与可见终端动作）。无需关闭 SIP，无需输入监控。
+- **权限与隐私**：辅助功能（必需，窗口编排与已认证单窗口远控边界内输入），屏幕录制（可选，内存实时缩略图与已认证单窗口远控画面流，绝不写盘或上传外部服务器），自动化（可选，7 款浏览器、可见终端动作与用户配置的本地 macOS 快捷指令）。无需关闭 SIP，无需输入监控。
 - **界面语言**：简体中文（`zh-Hans`）与英文（`en`），支持跟随系统语言。
 
 ## 适用与不适用场景
@@ -29,6 +33,6 @@
 - 页面章节：`#overview`、`#stages`、`#layouts`、`#controls`、`#compare`、`#privacy`、`#install`
 - 文档与快捷键参考：`https://sbraveyoung.github.io/openstage/docs.html`
 - 源码仓库：`https://github.com/sbraveyoung/openstage`
-- 仓库文档：`README.md`、`README.zh-CN.md`、`CONTRIBUTING.md`、`LICENSE`、`docs/DEVELOPMENT_CHECKLIST.md`、`docs/HARDWARE_TCC_ACCEPTANCE.md`
+- 仓库文档：`README.md`、`README.zh-CN.md`、`CONTRIBUTING.md`、`PRIVACY.md`、`SECURITY.md`、`CHANGELOG.md`、`LICENSE`、`docs/DEVELOPMENT_CHECKLIST.md`、`docs/HARDWARE_TCC_ACCEPTANCE.md`
 
 English version: https://sbraveyoung.github.io/openstage/llms.txt
