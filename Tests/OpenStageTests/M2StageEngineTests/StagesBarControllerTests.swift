@@ -2,8 +2,10 @@
 @testable import OpenStagePersistence
 @testable import OpenStageSystem
 @testable import OpenStageUI
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 
 @Suite("M2Core StagesBarController")
@@ -775,5 +777,93 @@ struct StagesBarControllerTests {
         _ = controller.viewModel.beginStageDrag(stageID: s2)
         #expect(controller.viewModel.commitStageReorderPreview(draggedStageID: s2, fallbackTargetID: s1) == true)
         #expect(harness.manager.stages.map(\.id) == [s2, s1, s3])
+    }
+
+    @Test("Option B pure App Icon grid never auto-fetches window thumbnails and renders cleanly vertically and horizontally")
+    @MainActor
+    func optionBIconGridNeverAutoFetchesThumbnails() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = M2StageTestFixtures.makeMonitor()
+        let appSpecs: [(UInt32, pid_t, String, String)] = [
+            (501, 501, "com.apple.Finder", "Finder"),
+            (502, 502, "com.apple.Safari", "Safari"),
+            (503, 503, "com.apple.Terminal", "Terminal"),
+            (504, 504, "com.apple.Notes", "Notes"),
+            (505, 505, "com.apple.Mail", "Mail"),
+            (506, 506, "com.apple.Calendar", "Calendar")
+        ]
+        let windows = appSpecs.map { id, pid, bundle, name in
+            M2StageTestFixtures.makeTrackedWindow(
+                id: id,
+                pid: pid,
+                bundleIdentifier: bundle,
+                appName: name,
+                title: name,
+                displayStableKey: monitor.stableKey,
+                displayID: monitor.displayID
+            )
+        }
+        let harness = M2StageTestFixtures.makeStageHarness(
+            tempDir: dir,
+            monitors: [monitor],
+            initialWindows: windows
+        )
+        try await harness.manager.bootstrap()
+        let thumbProvider = FakeStagesBarThumbnailProvider()
+
+        let controller = StagesBarController(
+            stageManager: harness.manager,
+            windowTracker: harness.windowTracker,
+            topologyProvider: harness.topologyProvider,
+            desktopExposure: harness.desktopExposure,
+            thumbnailProvider: thumbProvider,
+            orderPanelsOnScreen: false,
+            forceVisualEffectFallback: true
+        )
+        defer { controller.teardown() }
+
+        controller.show(pinned: true)
+        controller.setPreviewStyle(.thumbnails)
+        controller.setPreviewStyle(.collage)
+        controller.setPreviewStyle(.list)
+        try await Task.sleep(for: .milliseconds(60))
+
+        #expect(thumbProvider.requestedWindowIDs.isEmpty)
+        #expect(controller.thumbnails.isEmpty)
+        let card = try #require(controller.cards.first)
+        #expect(card.appGroups.count == 6)
+        let partition = StagesBarPreviewStyle.collagePartition(groups: card.appGroups)
+        #expect(partition.visible.count == 3)
+        #expect(partition.overflow.count == 3)
+
+        // Render pure icon grid cleanly in vertical and horizontal orientations.
+        let verticalHost = NSHostingView(
+            rootView: StagesBarView(viewModel: controller.viewModel)
+                .environment(\.openStageForceVisualEffectFallback, true)
+        )
+        verticalHost.frame = NSRect(x: 0, y: 0, width: 228, height: 600)
+        verticalHost.layoutSubtreeIfNeeded()
+
+        let horizontalController = StagesBarController(
+            stageManager: harness.manager,
+            windowTracker: harness.windowTracker,
+            topologyProvider: harness.topologyProvider,
+            desktopExposure: harness.desktopExposure,
+            thumbnailProvider: thumbProvider,
+            configuration: StagesBarConfiguration(edge: .bottom),
+            orderPanelsOnScreen: false,
+            forceVisualEffectFallback: true
+        )
+        defer { horizontalController.teardown() }
+        horizontalController.show(pinned: true)
+        let horizontalHost = NSHostingView(
+            rootView: StagesBarView(viewModel: horizontalController.viewModel)
+                .environment(\.openStageForceVisualEffectFallback, true)
+        )
+        horizontalHost.frame = NSRect(x: 0, y: 0, width: 640, height: 212)
+        horizontalHost.layoutSubtreeIfNeeded()
+        #expect(thumbProvider.requestedWindowIDs.isEmpty)
     }
 }

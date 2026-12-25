@@ -231,16 +231,18 @@ struct TabStackMissionControlIsolationTests {
             )
         ]
 
-        container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2])
-        await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidGemini, windowID: wGem2))?.isMinimized == true
-        }
+        let syncT2 = container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2])
+        await syncT2.task?.value
 
         #expect(!driver.hideCalls.contains(pidGemini))
         #expect(!container.tabStackAppHiddenPIDs.contains(pidGemini))
-        #expect(container.tabStackMinimizedWindowIDs.contains(wGem2))
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidGemini, windowID: wGem2))?.isMinimized == true)
+        #expect(container.tabStackParkedWindowIDs.contains(wGem2))
+        #expect(container.tabStackMinimizedWindowIDs.isEmpty)
+        #expect((try? harness.axClient.readWindowSnapshot(pid: pidGemini, windowID: wGem2))?.isMinimized == false)
         #expect((try? harness.axClient.readWindowSnapshot(pid: pidGemini, windowID: wGem1))?.isMinimized == false)
+        let displayBounds = container.monitorManager.connectedMonitors().map(\.frame)
+        let parkedGem2 = try #require(try harness.axClient.readWindowSnapshot(pid: pidGemini, windowID: wGem2))
+        #expect(LiveWindowFrameParker.isFrameCornerParked(parkedGem2.frame, in: displayBounds))
 
         await container.windowTracker.refreshAll()
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
@@ -461,34 +463,36 @@ struct TabStackMissionControlIsolationTests {
             )
         ]
 
-        container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2, wNote])
-        await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == true
-        }
+        let sync1 = container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2, wNote])
+        await sync1.task?.value
         #expect(driver.hiddenPIDs.contains(pidNote))
-        #expect(container.tabStackMinimizedWindowIDs.contains(wGem2))
+        #expect(container.tabStackParkedWindowIDs.contains(wGem2))
+        #expect((try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == false)
 
-        // T7: Switch to Stage 2 -> Stage 1's minimized same-PID tab must move to retainedMinimizedTabWindowIDs and stay minimized (not unminimized onto Stage 2)
+        // T7: Switch to Stage 2 -> Stage 1's parked same-PID tab moves to retainedParkedTabWindowIDs and stays parked
         _ = try await container.stageManager.switchToStage(stage2.id, scope: .global, reason: .userAction)
         container.syncTabStackInactiveVisibility(activeWindows: [], inactiveWindows: [])
-        #expect(container.retainedMinimizedTabWindowIDs.contains(wGem2))
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == true)
+        #expect(container.retainedParkedTabWindowIDs.contains(wGem2))
+        let displayBoundsT7 = container.monitorManager.connectedMonitors().map(\.frame)
+        let parkedDuringStage2 = try #require(try harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))
+        #expect(LiveWindowFrameParker.isFrameCornerParked(parkedDuringStage2.frame, in: displayBoundsT7))
 
-        // Return to Stage 1 -> Gem 2 stays inside pane and remains minimized as inactive tab while Gem 1 returns
+        // Return to Stage 1 -> Gem 2 stays inside pane and remains parked as inactive tab while Gem 1 returns
         _ = try await container.stageManager.switchToStage(stage1ID, scope: .global, reason: .userAction)
         container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2, wNote])
-        #expect(container.tabStackMinimizedWindowIDs.contains(wGem2))
+        #expect(container.tabStackParkedWindowIDs.contains(wGem2))
         #expect(driver.hiddenPIDs.contains(pidNote))
 
-        // T6a: Switch Stage 1 -> .native calls restoreAllTabStackHiddenWindows(), unhiding Note and unminimizing Gem 2
+        // T6a: Switch Stage 1 -> .native calls restoreAllTabStackHiddenWindows(), unhiding Note and unparking Gem 2
         _ = try container.stageManager.setStageMode(id: stage1ID, mode: .native)
         await container.handleDisplayModeOverrideChanged(displayKey: mon.stableKey)
         await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == false
+            guard let frame = (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.frame else { return false }
+            return !LiveWindowFrameParker.isFrameCornerParked(frame, in: displayBoundsT7)
         }
         #expect(!driver.hiddenPIDs.contains(pidNote))
         #expect(container.tabStackAppHiddenPIDs.isEmpty)
-        #expect(container.tabStackMinimizedWindowIDs.isEmpty)
+        #expect(container.tabStackParkedWindowIDs.isEmpty)
 
         // T6b: Re-hide under TabStack and invoke rescueAllWindows()
         _ = try container.stageManager.setStageMode(id: stage1ID, mode: .tabbedLayout)
@@ -501,15 +505,15 @@ struct TabStackMissionControlIsolationTests {
                 mruWindowIDs: [wGem1, wGem2, wNote]
             )
         ]
-        container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2, wNote])
-        await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == true
-        }
+        let sync2 = container.syncTabStackInactiveVisibility(activeWindows: [wGem1], inactiveWindows: [wGem2, wNote])
+        await sync2.task?.value
+        #expect(container.tabStackParkedWindowIDs.contains(wGem2))
         let report = container.rescueAllWindows()
         #expect(report.restoredTabStackCount >= 2)
         #expect(!driver.hiddenPIDs.contains(pidNote))
         await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.isMinimized == false
+            guard let frame = (try? harness.axClient.readWindowSnapshot(pid: pidGem, windowID: wGem2))?.frame else { return false }
+            return !LiveWindowFrameParker.isFrameCornerParked(frame, in: displayBoundsT7)
         }
     }
 
@@ -524,6 +528,7 @@ struct TabStackMissionControlIsolationTests {
         let container = harness.container
         container.tabStackAppVisibilityDriver = driver
         container.enableTabStackSIPFallbackOverride = true
+        container.enableTabStackCornerParkOverride = false
         container.preferencesStore.springAnimationEnabled = false
 
         let pidGem: pid_t = 9601
@@ -828,6 +833,8 @@ struct TabStackMissionControlIsolationTests {
 
         driver.resetEvents()
         container.activateTabbedPaneForWindowIfNeeded(windowID: wB, stageID: stageID)
+        // Hidden-app activation runs the show-before-hide swap asynchronously; wait for it to finish.
+        await waitUntil { driver.events.contains(.hide(pidA)) }
         let unhideIdx = try #require(driver.events.firstIndex(of: .unhide(pidB)))
         let hideIdx = try #require(driver.events.firstIndex(of: .hide(pidA)))
         #expect(unhideIdx < hideIdx)
@@ -3591,6 +3598,7 @@ struct TabStackMissionControlIsolationTests {
         let container = harness.container
         container.tabStackAppVisibilityDriver = driver
         container.enableTabStackSIPFallbackOverride = true
+        container.enableTabStackCornerParkOverride = false
         container.preferencesStore.springAnimationEnabled = false
 
         let pidWeChat: pid_t = 9441
@@ -3658,6 +3666,7 @@ struct TabStackMissionControlIsolationTests {
         let container = harness.container
         container.tabStackAppVisibilityDriver = driver
         container.enableTabStackSIPFallbackOverride = true
+        container.enableTabStackCornerParkOverride = false
         container.preferencesStore.springAnimationEnabled = false
 
         let pidWeChat: pid_t = 9451
@@ -3766,21 +3775,21 @@ struct TabStackMissionControlIsolationTests {
             )
         ]
 
-        // 1. Switch 微信 -> 知识星球 (same PID): minimizes wWeChat and app-hides wMowen
+        // 1. Switch 微信 -> 知识星球 (same PID): corner-parks wWeChat (zero minimize) and app-hides wMowen
+        let displayBoundsT46 = container.monitorManager.connectedMonitors().map(\.frame)
         var s1 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s1[paneID]?.activeTabIndex = 2
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s1, activeWindowID: wMini)
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == true)
-        #expect(container.tabStackMinimizedWindowIDs.contains(wWeChat))
+        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == false)
+        #expect(container.tabStackParkedWindowIDs.contains(wWeChat))
         #expect(driver.hiddenPIDs.contains(pidMowen))
 
-        // 2. Switch 知识星球 -> 墨问 (distinct PID): app-hides pidWeChat while wWeChat remains AXMinimized == true
+        // 2. Switch 知识星球 -> 墨问 (distinct PID): app-hides pidWeChat while wWeChat stays retained parked
         var s2 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s2[paneID]?.activeTabIndex = 0
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s2, activeWindowID: wMowen)
         #expect(driver.hiddenPIDs.contains(pidWeChat))
-        let stillTrackedMinimized = container.isWindowMinimizedByTabStack(wWeChat)
-        #expect(stillTrackedMinimized)
+        #expect(container.retainedParkedTabWindowIDs.contains(wWeChat))
 
         // 3. Tracker refresh & retile while 墨问 is active MUST keep wWeChat in the tab bar
         harness.runningAppProvider.setApplications([
@@ -3791,7 +3800,7 @@ struct TabStackMissionControlIsolationTests {
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         #expect(container.bentoPaneStatesByStageDisplay[sdKey]?[paneID]?.windowIDs == [wMowen, wWeChat, wMini])
 
-        // 4. Switch 墨问 -> 知识星球: wWeChat stays in tab bar and remains minimized under tabStackMinimizedWindowIDs
+        // 4. Switch 墨问 -> 知识星球: wWeChat stays in tab bar and remains parked under tabStackParkedWindowIDs
         var s3 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s3[paneID]?.activeTabIndex = 2
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s3, activeWindowID: wMini)
@@ -3802,32 +3811,36 @@ struct TabStackMissionControlIsolationTests {
         await container.windowTracker.refreshAll()
         await container.retileActiveStage(forceInNativeMode: false, recordUndo: false)
         #expect(container.bentoPaneStatesByStageDisplay[sdKey]?[paneID]?.windowIDs == [wMowen, wWeChat, wMini])
-        #expect(container.tabStackMinimizedWindowIDs.contains(wWeChat))
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == true)
+        #expect(container.tabStackParkedWindowIDs.contains(wWeChat))
+        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == false)
 
-        // 5. Switch 知识星球 -> 墨问 -> 微信 directly: wWeChat unminimizes cleanly and stays in tab bar
+        // 5. Switch 知识星球 -> 墨问 -> 微信 directly: wWeChat unparks cleanly and stays in tab bar
         var s4 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s4[paneID]?.activeTabIndex = 0
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s4, activeWindowID: wMowen)
         var s5 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s5[paneID]?.activeTabIndex = 1
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s5, activeWindowID: wWeChat)
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == false)
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))?.isMinimized == true)
+        let weChatRestored = try #require(try harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))
+        let miniParked = try #require(try harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))
+        #expect(!LiveWindowFrameParker.isFrameCornerParked(weChatRestored.frame, in: displayBoundsT46))
+        #expect(LiveWindowFrameParker.isFrameCornerParked(miniParked.frame, in: displayBoundsT46))
         #expect(container.bentoPaneStatesByStageDisplay[sdKey]?[paneID]?.windowIDs == [wMowen, wWeChat, wMini])
 
-        // 6. Switch to 墨问 while wMini is minimized, then switch stage to .native -> active-stage retained wMini MUST unminimize
+        // 6. Switch to 墨问 while wMini is parked, then switch stage to .native -> active-stage retained wMini MUST unpark
         var s6 = try #require(container.bentoPaneStatesByStageDisplay[sdKey])
         s6[paneID]?.activeTabIndex = 0
         await container.commitTabStackSelection(sdKey: sdKey, paneStates: s6, activeWindowID: wMowen)
-        #expect(container.retainedMinimizedTabWindowIDs.contains(wMini))
+        #expect(container.retainedParkedTabWindowIDs.contains(wMini))
         _ = try container.stageManager.setStageMode(id: stageID, mode: .native)
         await container.handleDisplayModeOverrideChanged(displayKey: mon.stableKey)
         await waitUntil {
-            (try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))?.isMinimized == false
+            guard let frame = (try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))?.frame else { return false }
+            return !LiveWindowFrameParker.isFrameCornerParked(frame, in: displayBoundsT46)
         }
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))?.isMinimized == false)
-        #expect(!container.retainedMinimizedTabWindowIDs.contains(wMini))
+        let miniRestored = try #require(try harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMini))
+        #expect(!LiveWindowFrameParker.isFrameCornerParked(miniRestored.frame, in: displayBoundsT46))
+        #expect(!container.retainedParkedTabWindowIDs.contains(wMini))
     }
 
     private func makeTestTrackedWindow(

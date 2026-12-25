@@ -110,6 +110,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if !isExitingAsSecondaryInstance,
            Self.isSystemPowerOffQuitEvent(NSAppleEventManager.shared().currentAppleEvent) {
             container.handleSystemWillPowerOff(reason: "appleEventShouldTerminate")
+            return .terminateNow
+        }
+        if !isExitingAsSecondaryInstance,
+           container.dailyRhythmManager.shouldInterceptQuit() {
+            container.presentDailyRhythmQuitGuardUI()
+            return .terminateCancel
         }
         return .terminateNow
     }

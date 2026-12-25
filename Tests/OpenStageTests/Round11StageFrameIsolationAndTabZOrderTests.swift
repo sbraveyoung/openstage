@@ -309,16 +309,22 @@ struct Round11StageFrameIsolationAndTabZOrderTests {
         #expect(controller.miniaturize(windowID: wid) == true)
         #expect(driver.hideCalls == [pid, pid])
         #expect(axClient.hiddenCalls == [SpyRound11AXClient.HiddenCall(hidden: true, pid: pid)])
-        #expect(axClient.setFrameCalls.isEmpty)
-        #expect(controller.isPIDHiddenByOpenStage(pid) == true)
-
-        // When AXHidden itself throws, fall back to corner parking while saving the centered original frame.
-        axClient.setFailSetApplicationHidden(true)
-        #expect(controller.unminiaturize(windowID: wid) == true)
-        driver.setStatus(.visible, for: pid)
-        #expect(controller.miniaturize(windowID: wid) == true)
         #expect(axClient.setFrameCalls.count == 1)
         #expect(axClient.setFrameCalls.first?.windowID == wid)
+        #expect(LiveWindowFrameParker.isFrameCornerParked(axClient.setFrameCalls[0].frame, in: [displayBounds]) == true)
+        #expect(controller.isPIDHiddenByOpenStage(pid) == true)
+
+        // When AXHidden itself throws, fall back to the already pre-parked off-screen frame without double-parking.
+        axClient.setFailSetApplicationHidden(true)
+        #expect(controller.unminiaturize(windowID: wid) == true)
+        #expect(axClient.setFrameCalls.count == 2)
+        #expect(axClient.setFrameCalls.last?.frame == wechatFrame)
+        driver.setStatus(.visible, for: pid)
+        #expect(controller.miniaturize(windowID: wid) == true)
+        #expect(axClient.setFrameCalls.count == 3)
+        #expect(axClient.setFrameCalls.last?.windowID == wid)
+        #expect(LiveWindowFrameParker.isFrameCornerParked(axClient.setFrameCalls.last!.frame, in: [displayBounds]) == true)
+        #expect(controller.isPIDHiddenByOpenStage(pid) == false)
     }
 
     @Test("2. Corner-parked band & clamped bottom-right frame restore saved centered .native frame on switch")

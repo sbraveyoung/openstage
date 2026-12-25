@@ -1425,7 +1425,7 @@ private struct TabStackOverviewView: View {
                                                 language: language,
                                                 fallback: item.isHidden
                                                     ? "Hidden"
-                                                    : (isDockableToTabBar ? "Floating · Click to focus, drag to tab bar" : "Floating · Click to focus")
+                                                    : (isDockableToTabBar ? "Drag to tab bar" : "Floating")
                                             )
                                         )
                                         .font(.caption2)
@@ -2064,7 +2064,7 @@ private struct OverviewPaneCardView: View {
                             L10n.string(
                                 isPreviewingHidden ? "tabstack.overview.card.hidden_hint" : "tabstack.overview.card.active_badge",
                                 language: language,
-                                fallback: isPreviewingHidden ? "Hidden tab · Click to bring to front" : "Active Window"
+                                fallback: isPreviewingHidden ? "Hidden" : "Active"
                             )
                         )
                         .font(.caption2)

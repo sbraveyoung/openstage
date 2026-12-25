@@ -216,8 +216,181 @@ extension AppContainer {
         menuBarManager.onRestart = { [weak self] in
             self?.restartApplication()
         }
-        menuBarManager.onQuit = {
+        menuBarManager.onQuit = { [weak self] in
+            guard let self else {
+                NSApp?.terminate(nil)
+                return
+            }
+            if self.dailyRhythmManager.shouldInterceptQuit() {
+                self.presentDailyRhythmQuitGuardUI()
+                return
+            }
             NSApp?.terminate(nil)
+        }
+        menuBarManager.onOpenDailyRhythmSettings = { [weak self] in
+            _ = self?.settingsWindowController.show(panel: .dailyRhythm)
+        }
+        menuBarManager.onOpenDailyRhythmWindDown = { [weak self] in
+            self?.presentDailyRhythmWindDownUI()
+        }
+        menuBarManager.onOpenDailyRhythmEmergencyPass = { [weak self] in
+            self?.presentDailyRhythmEmergencyPassUI()
+        }
+        singleWindowRemoteManager.onStatusChanged = { [weak self] status in
+            guard let self else { return }
+            let isLive = (status.phase == .streaming || status.phase == .viewOnly)
+            self.menuBarManager.remoteWindowActiveAppName = isLive ? status.activeAppName : nil
+        }
+        menuBarManager.onOpenRemoteWindowSettings = { [weak self] in
+            _ = self?.settingsWindowController.show(panel: .dailyRhythm)
+        }
+        menuBarManager.onDisconnectRemoteWindow = { [weak self] in
+            guard let self else { return }
+            self.menuBarManager.remoteWindowActiveAppName = nil
+            Task { @MainActor [weak self] in
+                await self?.singleWindowRemoteManager.disconnectAndRevoke()
+            }
+        }
+        dailyRhythmManager.onPresentationStateChanged = { [weak self] in
+            self?.syncDailyRhythmPresentation()
+        }
+        dailyRhythmManager.onRequestQuitGuardUI = { [weak self] in
+            self?.presentDailyRhythmQuitGuardUI()
+        }
+        dailyRhythmOverlayController.onSubmitBrainDump = { [weak self] text in
+            try? self?.dailyRhythmManager.appendNightBrainDump(text)
+        }
+        dailyRhythmOverlayController.onConfirmEmergencyPass = { [weak self] elapsed, typed, expected, reason, kind in
+            guard let self else { return .noActiveBlock }
+            return (try? self.dailyRhythmManager.confirmEmergencyPass(
+                elapsedSeconds: elapsed,
+                typedPhrase: typed,
+                expectedPhrase: expected,
+                reason: reason,
+                kind: kind
+            )) ?? .noActiveBlock
+        }
+        dailyRhythmOverlayController.onOpenSafeRecovery = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.dailyRhythmManager.performSafeRecovery()
+                await self?.singleWindowRemoteManager.performSafeRecovery()
+            }
+        }
+        dailyRhythmOverlayController.onDismissEarly = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.dailyRhythmManager.dismissActiveBlockEarly()
+            }
+        }
+        dailyRhythmOverlayController.onSnooze = { [weak self] minutes in
+            Task { @MainActor [weak self] in
+                await self?.dailyRhythmManager.snoozeActiveBlock(minutes: minutes)
+            }
+        }
+        dailyRhythmOverlayController.onCloseDryRunPreview = { [weak self] in
+            self?.dailyRhythmManager.closeAllPreviews()
+        }
+        dailyRhythmOverlayController.onPreviewPassModalDismissed = { [weak self] in
+            self?.dailyRhythmManager.downgradePreviewPassModalToSleepCurtain()
+        }
+        dailyRhythmOverlayController.onUserInteraction = { [weak self] in
+            self?.dailyRhythmManager.notifyCurtainUserInteraction()
+        }
+        dailyRhythmOverlayController.onPassModalVisibilityChanged = { [weak self] isOpen in
+            self?.dailyRhythmManager.setCurtainPassModalOpen(isOpen)
+        }
+        dailyRhythmManager.onForceReCoverCurtain = { [weak self] in
+            guard let self else { return }
+            self.syncDailyRhythmPresentation()
+            let frames = self.monitorManager.connectedMonitors().map(\.frame)
+            self.dailyRhythmOverlayController.reAssertOverlayWindows(
+                displayFrames: frames.isEmpty ? NSScreen.screens.map(\.frame) : frames
+            )
+        }
+        dailyRhythmOverlayController.onCompleteExerciseSnack = { [weak self] snack in
+            try? self?.dailyRhythmManager.completeExerciseSnack(snack)
+        }
+        dailyRhythmOverlayController.onShuffleExerciseSnack = { [weak self] in
+            self?.dailyRhythmManager.shuffleExerciseSnack()
+        }
+        windDownCardController.onSaveNote = { [weak self] stopped, step, win, stray, phoneParked, lampDimmed in
+            try? self?.dailyRhythmManager.saveShutdownNote(
+                stoppedAt: stopped,
+                tomorrowFirstStep: step,
+                todayOneWin: win,
+                strayThoughts: stray,
+                phoneParkedConfirmed: phoneParked,
+                manualLampDimmedConfirmed: lampDimmed
+            )
+        }
+        windDownCardController.onDismissedByUser = { [weak self] in
+            self?.dailyRhythmManager.dismissWindDownCardForCurrentCycle()
+        }
+        morningHandoffController.onDismissNote = { [weak self] in
+            try? self?.dailyRhythmManager.dismissMorningShutdownNote()
+        }
+        morningHandoffController.onSubmitCheckIn = { [weak self] onset, energy, phoneFree, priority, sunlight, hydration in
+            try? self?.dailyRhythmManager.submitMorningCheckIn(
+                sleepOnsetEase: onset,
+                morningEnergy: energy,
+                phoneFreeInBed: phoneFree,
+                todayTopPriority: priority,
+                morningSunlightDone: sunlight,
+                morningHydrationDone: hydration
+            )
+        }
+        morningHandoffController.onDismissCheckIn = { [weak self] in
+            self?.dailyRhythmManager.dismissMorningCheckIn()
+        }
+        morningHandoffController.onDismissNudge = { [weak self] in
+            self?.dailyRhythmManager.dismissActiveCircadianNudge()
+        }
+        morningHandoffController.onRevealJournals = { [weak self] in
+            guard let self else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([self.paths.dailyRhythmDirectory])
+        }
+        morningHandoffController.onDismissEarly = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.dailyRhythmManager.dismissActiveBlockEarly()
+            }
+        }
+        morningHandoffController.onSnooze = { [weak self] minutes in
+            Task { @MainActor [weak self] in
+                await self?.dailyRhythmManager.snoozeActiveBlock(minutes: minutes)
+            }
+        }
+        morningHandoffController.onClosePreview = { [weak self] in
+            self?.dailyRhythmManager.closeAllPreviews()
+        }
+        morningHandoffController.onDismissUpcomingBreak = { [weak self] in
+            self?.dailyRhythmManager.dismissWindDownCardForCurrentCycle()
+        }
+        morningHandoffController.onDismissDeepWorkBreak = { [weak self] in
+            self?.dailyRhythmManager.dismissDeepWorkCompletionPrompt()
+        }
+        morningHandoffController.onCompleteExerciseSnack = { [weak self] snack in
+            try? self?.dailyRhythmManager.completeExerciseSnack(snack)
+        }
+        morningHandoffController.onShuffleExerciseSnack = { [weak self] in
+            self?.dailyRhythmManager.shuffleExerciseSnack()
+        }
+        menuBarManager.onToggleDeepWorkShield = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.dailyRhythmManager.isDeepWorkActive {
+                    await self.dailyRhythmManager.stopDeepWorkShield(completedNaturally: false)
+                } else {
+                    let activeID = self.stageManager.activeStageID?.rawValue
+                    let shielded = self.dailyRhythmManager.configuration.deepWorkDefaults.shieldedStageIDs.isEmpty
+                        ? self.stageManager.stages.filter { $0.id.rawValue != activeID }.map(\.id.rawValue)
+                        : self.dailyRhythmManager.configuration.deepWorkDefaults.shieldedStageIDs
+                    let duration = self.dailyRhythmManager.configuration.deepWorkDefaults.defaultDurationMinutes
+                    await self.dailyRhythmManager.startDeepWorkShield(
+                        durationMinutes: duration,
+                        shieldedStageIDs: shielded
+                    )
+                }
+            }
         }
         menuBarManager.onCheckForUpdates = { [weak self] in
             Task { @MainActor [weak self] in
@@ -249,6 +422,7 @@ extension AppContainer {
             self.refreshNativeTabGroupStrips()
             self.stagesBarController.rebuildCards()
             self.updateReminderController.refreshLanguage(language)
+            self.syncDailyRhythmPresentation()
             self.menuBarManager.refresh()
         }
         let previousOnboardingOnLanguageChanged = onboardingVM.onLanguageChanged
@@ -337,8 +511,9 @@ extension AppContainer {
         settingsCallbacks.onStagesBarConfigurationChanged = { [weak self] config in
             self?.stagesBarController.configuration = config
         }
-        settingsCallbacks.onStagesBarPreviewStyleChanged = { [weak self] style in
-            self?.stagesBarController.setPreviewStyle(style)
+        settingsCallbacks.onStagesBarPreviewStyleChanged = { [weak self] _ in
+            // Option B: keep unified horizontal height regardless of legacy previewStyle preference.
+            self?.stagesBarController.setPreviewStyle(.thumbnails)
         }
         settingsCallbacks.onStagesBarFlashOnSwitchChanged = { [weak self] enabled in
             if !enabled {
@@ -1120,6 +1295,8 @@ extension AppContainer {
                 Task { @MainActor [weak container] in
                     guard let container else { return }
                     container.systemChromeClickTracker.updateMonitors(container.monitorManager.connectedMonitors())
+                    container.syncCachedDisplayBoundsForFrameParker()
+                    container.syncDailyRhythmPresentation()
                     container.present7DayDisconnectedReminderIfNeeded()
                     guard container.shouldAutoRetileAnyActiveMonitor() else { return }
                     container.scheduleAutoRetile(delayMilliseconds: 120)
@@ -1170,11 +1347,115 @@ extension AppContainer {
         }
     }
 
+    private func windowTouchesVisibleOrUnassignedStage(_ windowID: WindowID) -> Bool {
+        if preferencesStore.tilingAutoBSPEnabled
+            || stageManager.isWindowShownInAllStages(windowID) {
+            return true
+        }
+        var activeIDs = Set(stageManager.activeStageIDByDisplay.values)
+        if let activeID = stageManager.activeStageID {
+            activeIDs.insert(activeID)
+        }
+        let owningStages = stageManager.stagesContaining(windowID: windowID)
+        if !owningStages.isEmpty {
+            return owningStages.contains { activeIDs.contains($0.id) }
+        }
+        return true
+    }
+
     func handleTrackerEventForAutoRetile(_ event: WindowInventoryEvent) {
         switch event {
         case let .windowAdded(window):
-            lastRetileStructureSignature = nil
+            if !window.isFullscreen,
+               !window.isMinimized,
+               window.pid > 0,
+               window.frame.width > 0,
+               window.frame.height > 0,
+               !stashJournal.cachedStashedWindowIDs().contains(window.windowID),
+               !tabStackParkedWindowIDs.contains(window.windowID),
+               !retainedParkedTabWindowIDs.contains(window.windowID),
+               !liveWindowFrameParker.isWindowTrackedAsParkedOrRolledBack(window.windowID) {
+                let normalizedBundleID = window.bundleIdentifier?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let selfBundleID = Bundle.main.bundleIdentifier?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let excludedBundles = Set(popupApps.allBundleIDs()).union(stageExcludedApps.allBundleIDs())
+                let isExcludedApp = normalizedBundleID.map { !$0.isEmpty && (excludedBundles.contains($0) || $0 == selfBundleID) } ?? false
+                let monitors = activeNonMirroredMonitors()
+                let displayBounds = monitors.map(\.frame)
+                let pidHasParkedParent = tabStackParkedWindowIDs.contains(where: { resolvePIDForTabWindow($0) == window.pid })
+                    || retainedParkedTabWindowIDs.contains(where: { resolvePIDForTabWindow($0) == window.pid })
+                    || liveWindowVisibilityController.hasAnyParkedWindow(forPID: window.pid)
+                let maxPositiveOffset: CGFloat = pidHasParkedParent ? 256 : 64
+                let maxPositiveYOffset: CGFloat = pidHasParkedParent ? 256 : 80
+                let isNearParkedCorner = displayBounds.contains { display in
+                    window.frame.origin.x >= display.maxX - 64
+                        && window.frame.origin.y >= display.maxY - 80
+                        && window.frame.origin.x <= display.maxX + maxPositiveOffset
+                        && window.frame.origin.y <= display.maxY + maxPositiveYOffset
+                }
+                let focusedTargetMonitor: MonitorSnapshot? = {
+                    let candidates = [windowTracker.focusedWindowID, stageManager.activeStage?.focusedWindowID]
+                    for case let candidateID? in candidates where candidateID != window.windowID {
+                        guard let focusedWin = windowTracker.window(for: candidateID),
+                              !liveWindowFrameParker.isFrameCornerParked(focusedWin.frame, in: displayBounds) else {
+                            continue
+                        }
+                        if let mon = resolvedMonitor(for: focusedWin, in: monitors) {
+                            return mon
+                        }
+                    }
+                    return nil
+                }()
+                if !isExcludedApp,
+                   !displayBounds.isEmpty,
+                   isNearParkedCorner,
+                   liveWindowFrameParker.isFrameCornerParked(window.frame, in: displayBounds),
+                   let targetMonitor = focusedTargetMonitor ?? monitors.first(where: \.isMain) ?? monitors.first {
+                    // FR-006 / P3-1: Rescue brand-new child window spawned at a parked off-screen coordinate
+                    // onto the active/focused monitor's safe area; only commit frame caches after restore succeeds.
+                    let safe = targetMonitor.safeAreaFrame
+                    let naturalWidth = min(window.frame.width, max(1.0, safe.width))
+                    let naturalHeight = min(window.frame.height, max(1.0, safe.height))
+                    let centered = CGRect(
+                        x: safe.midX - naturalWidth / 2.0,
+                        y: safe.midY - naturalHeight / 2.0,
+                        width: naturalWidth,
+                        height: naturalHeight
+                    )
+                    let wid = window.windowID
+                    let pid = window.pid
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isShutDown else { return }
+                        if await self.liveWindowFrameParker.restoreFrameAsync(
+                            windowID: wid,
+                            pid: pid,
+                            originalFrame: PersistedRect(centered)
+                        ) {
+                            self.lastObservedWindowFrameByID[wid] = centered
+                            self.windowTracker.recordAppliedFrame(centered, for: wid, emitSnapshotEvent: false)
+                        }
+                    }
+                }
+            }
+            if lastObservedWindowFrameByID[window.windowID] == nil {
+                lastObservedWindowFrameByID[window.windowID] = window.frame
+            }
+            if !isActiveWindowManagementDragInProgress() {
+                let candidatePool = windowTracker.windows.isEmpty ? [window] : windowTracker.windows
+                if shouldScheduleManagedDriftConvergenceForSnapshot(candidatePool) {
+                    scheduleManagedWindowDriftConvergenceIfNeeded()
+                } else if hasManagedPaneOverflow(for: candidatePool) {
+                    scheduleManagedWindowFollowUpProbes()
+                }
+            }
             let claimedRecentSlot = claimRecentClosedTabSlotsIfNeeded(for: [window])
+            let initialTouchedVisibleStage = windowTouchesVisibleOrUnassignedStage(window.windowID)
+            if claimedRecentSlot || initialTouchedVisibleStage {
+                lastRetileStructureSignature = nil
+            }
             let needsDeferredClaim = !claimedRecentSlot && stageManager.stageContaining(windowID: window.windowID) == nil
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty || needsDeferredClaim {
                 Task { @MainActor [weak self] in
@@ -1186,15 +1467,35 @@ extension AppContainer {
                     let claimed = (!self.pendingPaneTabBlueprintsBySDKey.isEmpty || !self.pendingStageWindowBlueprintsByStageID.isEmpty)
                         ? await self.claimPendingRebootBlueprintsIfNeeded(for: [window])
                         : false
-                    if (claimed || claimedRecentSlot || postSlot || self.shouldAutoRetileAnyActiveMonitor()), !self.isShutDown {
+                    let touchedVisibleStage = claimed || claimedRecentSlot || postSlot
+                        || self.windowTouchesVisibleOrUnassignedStage(window.windowID)
+                    if touchedVisibleStage {
+                        self.lastRetileStructureSignature = nil
+                    }
+                    if touchedVisibleStage && self.shouldAutoRetileAnyActiveMonitor() && !self.isShutDown {
                         self.scheduleAutoRetile(delayMilliseconds: 100)
                     }
                 }
-            } else if claimedRecentSlot || shouldAutoRetileAnyActiveMonitor() {
+            } else if (claimedRecentSlot || initialTouchedVisibleStage) && shouldAutoRetileAnyActiveMonitor() {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowClosed(window):
             guard !isSystemPoweringOff else { return }
+            let wasActiveManaged = managedPaneTargetsByWindowID[window.windowID] != nil
+            let closedTrackedFallbackAttached = attachedSubwindowFallbackByWindowID.values.contains {
+                $0.attachedWindowID == window.windowID
+            }
+            let closedCompletedRebalanceParentIDs = Set(
+                completedAttachedSubwindowRebalances
+                    .filter { $0.attachedWindowID == window.windowID && $0.windowID != window.windowID }
+                    .map(\.windowID)
+            )
+            let owningStages = stageManager.stagesContaining(windowID: window.windowID)
+            let touchedVisibleStage = wasActiveManaged || (
+                owningStages.isEmpty
+                    ? (lastRetileStructureSignature == nil || currentLayoutSignature() != lastRetileStructureSignature)
+                    : windowTouchesVisibleOrUnassignedStage(window.windowID)
+            )
             updatePreShutdownLayoutBaselineIfHealthy()
             recordRecentClosedTabSlotIfNeeded(for: window)
             _ = lastRequestedFrameByWindowID.removeValue(forKey: window.windowID)
@@ -1202,6 +1503,30 @@ extension AppContainer {
             _ = lastDirectConstrainedWriteUptimeByWindowID.removeValue(forKey: window.windowID)
             _ = unclampedTabContentFrameByWindowID.removeValue(forKey: window.windowID)
             _ = lastObservedWindowFrameByID.removeValue(forKey: window.windowID)
+            _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: window.windowID)
+            _ = managedPaneTargetsByWindowID.removeValue(forKey: window.windowID)
+            _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: window.windowID)
+            _ = provenConvergedPaneSizeByWindowID.removeValue(forKey: window.windowID)
+            _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: window.windowID)
+            _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: window.windowID)
+            _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: window.windowID)
+            _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: window.windowID)
+            _ = inFlightSubwindowRebalanceWindowIDs.remove(window.windowID)
+            _ = activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: window.windowID)
+            rebalancedAttachedSubwindowFailureCountBySignature = rebalancedAttachedSubwindowFailureCountBySignature.filter {
+                $0.key.windowID != window.windowID && $0.key.attachedWindowID != window.windowID
+            }
+            completedAttachedSubwindowRebalances = completedAttachedSubwindowRebalances.filter {
+                $0.windowID != window.windowID && $0.attachedWindowID != window.windowID
+            }
+            for parentWID in closedCompletedRebalanceParentIDs {
+                markPostSubwindowCloseRestoreNeeded(for: parentWID)
+            }
+            if !closedCompletedRebalanceParentIDs.isEmpty {
+                refreshIndependentManagedWindowIDsSnapshot()
+            }
+            driftRepairScheduler.removeExpectedFrame(for: window.windowID)
+            stopAttachedSubwindowCloseWatcherIfIdle()
             liveWindowFrameParker.clearTrackedParkState(for: window.windowID)
             liveWindowVisibilityController.pruneTrackedWindows([window.windowID])
             nativeSpaceCoordinator.clearConvergenceCache(for: window.windowID)
@@ -1210,6 +1535,13 @@ extension AppContainer {
             _ = tabStackAppHiddenWindowIDs.remove(window.windowID)
             _ = tabStackMinimizedWindowIDs.remove(window.windowID)
             _ = retainedMinimizedTabWindowIDs.remove(window.windowID)
+            let wasParkedClosed = (tabStackParkedWindowIDs.remove(window.windowID) != nil)
+                || (retainedParkedTabWindowIDs.remove(window.windowID) != nil)
+            _ = tabStackParkedOriginalFramesByWindowID.removeValue(forKey: window.windowID)
+            _ = tabStackCoveredBehindWindowIDs.remove(window.windowID)
+            if wasParkedClosed {
+                try? stashJournal.removeRestoredParkedTabWindows([window.windowID])
+            }
             _ = lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: window.windowID)
             _ = lastTabStackUnminimizeUptimeByWindowID.removeValue(forKey: window.windowID)
             _ = tabStackVisibilityEpochByWindowID.removeValue(forKey: window.windowID)
@@ -1219,19 +1551,30 @@ extension AppContainer {
                 asClosed: true,
                 applyPartnerFramesImmediately: true
             )
-            if shouldAutoRetileAnyActiveMonitor() {
+            if closedTrackedFallbackAttached {
+                scheduleManagedWindowDriftConvergenceIfNeeded(immediate: true)
+            }
+            if !closedCompletedRebalanceParentIDs.isEmpty {
+                scheduleManagedWindowDriftConvergenceIfNeeded(immediate: true)
+                scheduleManagedWindowFollowUpProbes(restartIfRunning: true)
+            }
+            if touchedVisibleStage && shouldAutoRetileAnyActiveMonitor() {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .windowUpdated(window):
             if NSApp != nil,
                !desktopExposureMonitor.isExposureActive,
                (NSEvent.pressedMouseButtons & 1) != 0,
+               !tileAnimator.isAnimating,
+               !isManagedPaneAnimationActive(for: window.windowID),
                stageWindowPolicy.shouldManageWindow(window) {
-                if let prevFrame = lastObservedWindowFrameByID[window.windowID] {
-                    let monitors = monitorManager.connectedMonitors()
-                    let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitors)
-                    let mousePt = NSEvent.mouseLocation
-                    let cgPoint = CGPoint(x: mousePt.x, y: primaryHeight - mousePt.y)
+                let monitors = monitorManager.connectedMonitors()
+                let primaryHeight = LayoutGeometry.primaryDisplayHeight(from: monitors)
+                let mousePt = NSEvent.mouseLocation
+                let cgPoint = CGPoint(x: mousePt.x, y: primaryHeight - mousePt.y)
+                let isNearPointerOrActiveDrag = (dragCoordinator.activeDraggedWindowID == window.windowID.rawValue)
+                    || window.frame.insetBy(dx: -64, dy: -64).contains(cgPoint)
+                if isNearPointerOrActiveDrag, let prevFrame = lastObservedWindowFrameByID[window.windowID] {
                     let mods = ShortcutModifiers(nsEventFlags: NSEvent.modifierFlags)
                     if let dragEvent = dragCoordinator.processObservedWindowMove(
                         window: DraggedWindowCandidate(windowID: window.windowID.rawValue, frame: window.frame),
@@ -1251,6 +1594,13 @@ extension AppContainer {
             refreshTabOverlaysIfTitlesChanged(for: [window])
             reconcileObservedConstrainedFramesIfNeeded(for: [window])
             handleTabStackDockUnminimizeIfNeeded(for: [window])
+            if !isActiveWindowManagementDragInProgress() {
+                if shouldScheduleManagedDriftConvergence(forWindow: window) {
+                    scheduleManagedWindowDriftConvergenceIfNeeded()
+                } else if hasManagedPaneOverflow(for: [window]) || hasManagedPaneUnderflow(for: [window]) {
+                    scheduleManagedWindowFollowUpProbes()
+                }
+            }
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1266,9 +1616,31 @@ extension AppContainer {
                 scheduleAutoRetile(delayMilliseconds: 100)
             }
         case let .snapshotUpdated(windows):
+            if (NSApp == nil || (NSEvent.pressedMouseButtons & 1) == 0), !tileAnimator.isAnimating {
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                for w in windows where !isManagedPaneAnimationActive(for: w.windowID) {
+                    if let directAt = lastDirectConstrainedWriteUptimeByWindowID[w.windowID],
+                       (nowUptime - directAt) < 0.5,
+                       let requested = lastRequestedFrameByWindowID[w.windowID],
+                       (abs(w.frame.origin.x - requested.origin.x) > 1.0
+                           || abs(w.frame.origin.y - requested.origin.y) > 1.0
+                           || abs(w.frame.width - requested.width) > 1.0
+                           || abs(w.frame.height - requested.height) > 1.0) {
+                        continue
+                    }
+                    lastObservedWindowFrameByID[w.windowID] = w.frame
+                }
+            }
             refreshTabOverlaysIfTitlesChanged(for: windows)
             reconcileObservedConstrainedFramesIfNeeded(for: windows)
             handleTabStackDockUnminimizeIfNeeded(for: windows)
+            if !isActiveWindowManagementDragInProgress() {
+                if shouldScheduleManagedDriftConvergenceForSnapshot(windows) {
+                    scheduleManagedWindowDriftConvergenceIfNeeded()
+                } else if hasManagedPaneOverflow(for: windows) || hasManagedPaneUnderflow(for: windows) {
+                    scheduleManagedWindowFollowUpProbes()
+                }
+            }
             let claimedSnapshotSlots = claimRecentClosedTabSlotsIfNeeded(for: windows)
             let hasUnassignedSnapshotWindow = windows.contains { stageManager.stageContaining(windowID: $0.windowID) == nil }
             if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty || hasUnassignedSnapshotWindow {
@@ -1305,10 +1677,11 @@ extension AppContainer {
                         await self?.handleApplicationActivated(pid: tracked.pid)
                     }
                 } else if !shouldSuppressTabStackFocusedWindowBounce(windowID, isExplicitSystemChromeClick: isExplicitChrome) {
+                    let isParkedSelection = tabStackParkedWindowIDs.contains(windowID)
                     activateTabbedPaneForWindowIfNeeded(
                         windowID: windowID,
                         stageID: nil,
-                        isExplicitSelection: isExplicitChrome
+                        isExplicitSelection: isExplicitChrome || isParkedSelection
                     )
                 }
             }

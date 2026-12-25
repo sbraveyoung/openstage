@@ -203,7 +203,15 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 }
                 let rawAlpha = shouldQueryAlpha ? (spaceBridge.getWindowAlpha(for: req.windowID) ?? 1.0) : 1.0
                 let safeAlpha: Float = rawAlpha > 0.01 ? rawAlpha : 1.0
-                let frame = req.originalFrame ?? frameParker?.readFrame(of: req.windowID)
+                let liveParkedCheck = frameParker as? LiveWindowFrameParker
+                let cleanReqFrame = req.originalFrame.flatMap { rect in
+                    (liveParkedCheck?.isFrameCornerParked(rect.cgRect) == true) ? nil : rect
+                }
+                let readBackFrame = frameParker?.readFrame(of: req.windowID)
+                let cleanReadBack = readBackFrame.flatMap { rect in
+                    (liveParkedCheck?.isFrameCornerParked(rect.cgRect) == true) ? nil : rect
+                }
+                let frame = cleanReqFrame ?? cleanReadBack ?? req.originalFrame ?? readBackFrame
 
                 return StashedWindowRecord(
                     windowID: req.windowID,
@@ -271,7 +279,8 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
     public func restoreWindows(
         _ windowIDs: [WindowID],
         fallbackTargetSpaceID: CGSSpaceID? = nil,
-        keepHiddenInactiveTabWindowIDs: Set<WindowID>
+        keepHiddenInactiveTabWindowIDs: Set<WindowID>,
+        onHandOffParkedOriginalFrames: (([WindowID: PersistedRect]) -> Void)? = nil
     ) throws -> (result: RestoreExecutionResult, handedOffHiddenWindowIDs: Set<WindowID>, handedOffHiddenPIDs: Set<pid_t>) {
         guard !windowIDs.isEmpty else {
             return (RestoreExecutionResult(restoredWindowIDs: [], failedWindowIDs: []), [], [])
@@ -292,6 +301,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
             var failed: [WindowID] = []
             var handedOffHiddenWindowIDs = Set<WindowID>()
             var handedOffHiddenPIDs = Set<pid_t>()
+            var handedOffParkedFrames: [WindowID: PersistedRect] = [:]
 
             let displays = spaceBridge.managedDisplaySpaces()
             var privateSpaceEntries: [StashedWindowRecord] = []
@@ -302,10 +312,13 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 if keepHiddenInactiveTabWindowIDs.contains(entry.windowID),
                    entry.stashMethod == .miniaturizeHide,
                    let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
-                   let releasedPID = liveVisibility.releaseAppHiddenWindowWithoutUnhiding(windowID: entry.windowID) {
+                   let released = liveVisibility.releaseAppHiddenWindowWithoutUnhidingWithFrame(windowID: entry.windowID) {
                     restored.append(entry.windowID)
                     handedOffHiddenWindowIDs.insert(entry.windowID)
-                    handedOffHiddenPIDs.insert(releasedPID)
+                    handedOffHiddenPIDs.insert(released.pid)
+                    if let parkedOrig = released.parkedOriginalFrame {
+                        handedOffParkedFrames[entry.windowID] = parkedOrig
+                    }
                     continue
                 }
                 switch entry.stashMethod {
@@ -402,6 +415,10 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 }
             }
 
+            if !handedOffParkedFrames.isEmpty {
+                onHandOffParkedOriginalFrames?(handedOffParkedFrames)
+            }
+
             return (
                 RestoreExecutionResult(restoredWindowIDs: restored, failedWindowIDs: failed),
                 handedOffHiddenWindowIDs,
@@ -482,7 +499,11 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
 
     /// Cleanly suspends stash monitoring/lease on app termination without restoring hidden windows
     /// when the user opted for `.keepCurrentLayout` quit behavior.
-    public func suspendWithoutRestoring() {
+    /// Pre-parked frames are restored without unhiding hidden apps so macOS never persists off-screen coords.
+    public func suspendWithoutRestoring(restorePreParkedFrames: Bool = true) {
+        if restorePreParkedFrames, let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
+            _ = liveVisibility.restorePreParkedFramesSynchronouslyWithoutUnhiding()
+        }
         watchdog?.disarm()
         journal.releaseLease()
     }
@@ -645,6 +666,11 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                 guard let miniaturizer else {
                     try? journal.removeRestoredWindows(windowIDs)
                     throw WindowSpaceStashError.allDegradationMethodsFailed(degradationReason)
+                }
+                if let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
+                    liveVisibility.preParkOutgoingWindowsBatch(
+                        records.map { ($0.windowID, $0.originalFrame) }
+                    )
                 }
                 var miniaturizedIDs: [WindowID] = []
                 var anyFailed = false

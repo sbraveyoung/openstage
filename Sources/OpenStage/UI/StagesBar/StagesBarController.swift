@@ -1914,17 +1914,10 @@ public final class StagesBarController {
     }
 
     private func scheduleThumbnailRefresh() {
-        guard previewStyle == .thumbnails || previewStyle == .collage else {
-            if !thumbnails.isEmpty { thumbnails.removeAll() }
-            return
+        // Option B: StageStrip uses pure App Icons only and never auto-captures live window thumbnails.
+        if !thumbnails.isEmpty {
+            thumbnails.removeAll()
         }
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            await self?.refreshThumbnails(
-                maxSize: CGSize(width: 208, height: 132),
-                onlyFrontmostPerApp: true
-            )
-        }
-        resources.setThumbnailTask(task)
     }
 
     private func handleExposureChanged(isActive: Bool) {

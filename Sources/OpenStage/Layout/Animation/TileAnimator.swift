@@ -326,6 +326,41 @@ public final class TileAnimator: @unchecked Sendable {
         }
     }
 
+    /// Cancels active and pending-converged spring animations for specific `windowIDs`
+    /// without interrupting sibling window animations.
+    public func cancel(windowIDs: Set<WindowID>) {
+        guard !windowIDs.isEmpty else { return }
+        let outcome = lock.withLock { state -> (removedAny: Bool, becameIdle: Bool) in
+            let wasActive = !state.animations.isEmpty || !state.pendingConverged.isEmpty
+            var removed = false
+            for wid in windowIDs {
+                if state.animations.removeValue(forKey: wid) != nil {
+                    removed = true
+                }
+                if state.pendingConverged.removeValue(forKey: wid) != nil {
+                    removed = true
+                }
+            }
+            if removed {
+                state.epoch &+= 1
+            }
+            let nowIdle = state.animations.isEmpty && state.pendingConverged.isEmpty
+            if nowIdle {
+                state.lastDisplayLinkTimestamp = nil
+            }
+            return (removed, wasActive && nowIdle)
+        }
+        guard outcome.removedAny else { return }
+        stopDisplayLink(onlyIfIdle: true)
+        publishLock.withLock {
+            mailbox.stripPendingMutations(for: windowIDs)
+        }
+        if outcome.becameIdle {
+            let handler = onAnimationSessionEndedLock.withLock { $0 }
+            handler?()
+        }
+    }
+
     /// Advances all active springs by `dt` (clamped to `configuration.maxDeltaTime`),
     /// publishes a single consolidated `AnimationFrameBatch` to `mailbox`, and returns the emitted mutations.
     @discardableResult

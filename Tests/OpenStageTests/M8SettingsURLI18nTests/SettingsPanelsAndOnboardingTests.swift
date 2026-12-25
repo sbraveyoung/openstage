@@ -12,8 +12,8 @@ import Testing
 struct SettingsPanelsAndOnboardingTests {
     @Test("All 12 SettingsPanelID cases align with 15 SettingsPanelRoute URLs and render in headless SettingsWindowController")
     func allFourteenSettingsPanelsAlignAndRender() async {
-        #expect(SettingsPanelID.allCases.count == 12)
-        #expect(SettingsPanelRoute.allCases.count == 15)
+        #expect(SettingsPanelID.allCases.count == 13)
+        #expect(SettingsPanelRoute.allCases.count == 16)
 
         let idSet = Set(SettingsPanelID.allCases.map(\.rawValue))
         let mappedRoutePanelSet = Set(SettingsPanelRoute.allCases.map { AppContainer.mapSettingsPanelRoute($0).rawValue })

@@ -129,6 +129,10 @@ public final class DragInteractionCoordinator: @unchecked Sendable {
         lock.withLock { $0.activeDrag != nil }
     }
 
+    public var activeDraggedWindowID: UInt32? {
+        lock.withLock { $0.activeDrag?.window.windowID }
+    }
+
     @discardableResult
     public func addListener(_ listener: @escaping @Sendable (DragInteractionEvent) -> Void) -> UUID {
         let token = UUID()

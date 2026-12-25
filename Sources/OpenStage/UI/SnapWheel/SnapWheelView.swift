@@ -955,11 +955,6 @@ public struct SnapWheelView: View {
                             .font(.system(size: ObsidianTheme.hudCaptionFontSize, weight: .regular))
                             .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                             .lineLimit(2)
-                    } else {
-                        Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
-                            .lineLimit(1)
                     }
                 }
             } else {
@@ -977,11 +972,11 @@ public struct SnapWheelView: View {
                     )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(L10n.string("snapdeck.drawer.idle_title", language: language, fallback: "Select a screen tile or command card"))
+                    Text(L10n.string("snapdeck.drawer.idle_title", language: language, fallback: "Choose a layout or action"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(ObsidianTheme.primaryText(for: surfaceScheme))
                         .lineLimit(1)
-                    Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "Move pointer over ▾ cards to expand options · Click outside or press Esc to close"))
+                    Text(L10n.string("snapdeck.drawer.idle_subtitle", language: language, fallback: "▾ Submenu · Esc Close"))
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(ObsidianTheme.secondaryText(for: surfaceScheme))
                         .lineLimit(2)

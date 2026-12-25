@@ -48,8 +48,8 @@ struct Wave3F19SettingsOnboardingTests {
 
     @Test("T1-F19-01: All 12 SettingsPanelID panels render in SettingsWindowController and UpdateSupport has zero licensing/DRM controls")
     func allFourteenSettingsPanelsAndCleanRoomUpdateSupport() async throws {
-        #expect(SettingsPanelID.allCases.count == 12)
-        #expect(SettingsPanelRoute.allCases.count == 15)
+        #expect(SettingsPanelID.allCases.count == 13)
+        #expect(SettingsPanelRoute.allCases.count == 16)
         #expect(Set(SettingsPanelID.allCases.map(\.rawValue)) == Set(SettingsPanelRoute.allCases.map { AppContainer.mapSettingsPanelRoute($0).rawValue }))
 
         let harness = E2EM8AppHarness(prefix: "t1f1901")
@@ -79,7 +79,7 @@ struct Wave3F19SettingsOnboardingTests {
             #expect(!enSubtitle.isEmpty && enSubtitle != panel.subtitleLocalizationKey)
             presentedCount += 1
         }
-        #expect(presentedCount == 12)
+        #expect(presentedCount == 13)
 
         // UpdateSupport diagnostics & clean-room verification
         _ = controller.show(panel: .updateSupport)

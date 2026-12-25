@@ -183,13 +183,38 @@ public final class DriftRepairScheduler: @unchecked Sendable {
         self.policy = policy
     }
 
-    public func recordExpectedFrames(_ frames: [WindowID: CGRect]) {
+    public func recordExpectedFrames(
+        _ frames: [WindowID: CGRect],
+        resetUnchangedAttempts: Bool = true
+    ) {
         lock.withLock { state in
             for (wid, rect) in frames {
+                let previous = state.lastExpectedFrames[wid]
                 state.lastExpectedFrames[wid] = rect
-                state.attemptCounts[wid] = 0
+                if resetUnchangedAttempts
+                    || previous == nil
+                    || !Self.rectsApproximatelyEqual(previous!, rect, tolerance: 2.0) {
+                    state.attemptCounts[wid] = 0
+                }
             }
         }
+    }
+
+    public func exhaustAttempts(for windowID: WindowID) {
+        lock.withLock { state in
+            state.attemptCounts[windowID] = maxAttemptsPerWindow
+        }
+    }
+
+    private static func rectsApproximatelyEqual(
+        _ lhs: CGRect,
+        _ rhs: CGRect,
+        tolerance: CGFloat
+    ) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
     }
 
     /// Computes windows requiring bounded drift repair given current live AX frames and bundle IDs.

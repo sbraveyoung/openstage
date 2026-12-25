@@ -15,6 +15,9 @@ public final class WindowSpaceBridge: @unchecked Sendable {
         var freezeConnectionID: CGSConnectionID?
         var watchdogGeneration: UInt64 = 0
         var watchdogTimer: DispatchSourceTimer?
+        /// Bumped on every 0 -> 1 freeze acquisition and on every watchdog forced thaw so stale
+        /// token-based thaws issued after a watchdog trip never decrement a newer freeze.
+        var freezeEpoch: UInt64 = 0
     }
 
     public let bridge: any SkyLightBridging
@@ -58,44 +61,69 @@ public final class WindowSpaceBridge: @unchecked Sendable {
 
     @discardableResult
     public func freezeCompositor() -> Bool {
+        freezeLock.withLock { acquireFreezeLocked(maxDuration: nil) }
+    }
+
+    /// Token-based freeze: returns the freeze epoch on success. Pass it to `thawCompositor(token:)` so a
+    /// thaw that arrives after a watchdog forced thaw is a no-op instead of unbalancing a newer freeze.
+    /// `maxDuration` (if given) only applies when this call starts a new 0 -> 1 freeze.
+    public func freezeCompositorToken(maxDuration: TimeInterval? = nil) -> UInt64? {
         freezeLock.withLock {
-            if freezeState.freezeDepth == 0 {
-                guard let cid = bridge.mainConnectionID() else { return false }
-                let status = bridge.disableUpdate(connectionID: cid)
-                if status != 0 {
-                    OpenStageLog.skylight.warning("CGSDisableUpdate returned non-zero status \(status)")
-                    return false
-                }
-                freezeState.freezeConnectionID = cid
-                freezeState.freezeDepth = 1
-                freezeState.watchdogGeneration &+= 1
-                armFreezeWatchdogLocked(generation: freezeState.watchdogGeneration)
-                return true
-            }
-            freezeState.freezeDepth += 1
-            return true
+            acquireFreezeLocked(maxDuration: maxDuration) ? freezeState.freezeEpoch : nil
         }
     }
 
     @discardableResult
-    public func thawCompositor() -> Bool {
+    public func thawCompositor(token: UInt64) -> Bool {
         freezeLock.withLock {
-            guard freezeState.freezeDepth > 0 else { return true }
-            freezeState.freezeDepth -= 1
-            if freezeState.freezeDepth == 0 {
-                disarmFreezeWatchdogLocked()
-                let cid = freezeState.freezeConnectionID
-                freezeState.freezeConnectionID = nil
-                if let cid {
-                    let status = bridge.reenableUpdate(connectionID: cid)
-                    if status != 0 {
-                        OpenStageLog.skylight.error("CGSReenableUpdate returned non-zero status \(status)")
-                    }
-                    return status == 0
-                }
+            guard freezeState.freezeDepth > 0, freezeState.freezeEpoch == token else { return true }
+            return releaseFreezeLocked()
+        }
+    }
+
+    private func acquireFreezeLocked(maxDuration: TimeInterval?) -> Bool {
+        if freezeState.freezeDepth == 0 {
+            guard let cid = bridge.mainConnectionID() else { return false }
+            let status = bridge.disableUpdate(connectionID: cid)
+            if status != 0 {
+                OpenStageLog.skylight.warning("CGSDisableUpdate returned non-zero status \(status)")
+                return false
             }
+            freezeState.freezeConnectionID = cid
+            freezeState.freezeDepth = 1
+            freezeState.freezeEpoch &+= 1
+            freezeState.watchdogGeneration &+= 1
+            armFreezeWatchdogLocked(
+                generation: freezeState.watchdogGeneration,
+                duration: maxDuration.map { max(0, $0) } ?? maxFreezeDuration
+            )
             return true
         }
+        freezeState.freezeDepth += 1
+        return true
+    }
+
+    private func releaseFreezeLocked() -> Bool {
+        guard freezeState.freezeDepth > 0 else { return true }
+        freezeState.freezeDepth -= 1
+        if freezeState.freezeDepth == 0 {
+            disarmFreezeWatchdogLocked()
+            let cid = freezeState.freezeConnectionID
+            freezeState.freezeConnectionID = nil
+            if let cid {
+                let status = bridge.reenableUpdate(connectionID: cid)
+                if status != 0 {
+                    OpenStageLog.skylight.error("CGSReenableUpdate returned non-zero status \(status)")
+                }
+                return status == 0
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    public func thawCompositor() -> Bool {
+        freezeLock.withLock { releaseFreezeLocked() }
     }
 
     /// Executes `body` under a balanced compositor freeze, guaranteeing `thawCompositor()` even on throw.
@@ -124,6 +152,7 @@ public final class WindowSpaceBridge: @unchecked Sendable {
             disarmFreezeWatchdogLocked()
             guard freezeState.freezeDepth > 0 else { return }
             freezeState.freezeDepth = 0
+            freezeState.freezeEpoch &+= 1
             let cid = freezeState.freezeConnectionID
             freezeState.freezeConnectionID = nil
             if let cid {
@@ -132,18 +161,18 @@ public final class WindowSpaceBridge: @unchecked Sendable {
         }
     }
 
-    private func armFreezeWatchdogLocked(generation: UInt64) {
+    private func armFreezeWatchdogLocked(generation: UInt64, duration: TimeInterval) {
         freezeState.watchdogTimer?.cancel()
         freezeState.watchdogTimer = nil
-        guard maxFreezeDuration > 0 else { return }
+        guard duration > 0 else { return }
         let timer = DispatchSource.makeTimerSource(queue: freezeWatchdogQueue)
         timer.schedule(
-            deadline: .now() + maxFreezeDuration,
+            deadline: .now() + duration,
             repeating: .never,
             leeway: .milliseconds(5)
         )
         timer.setEventHandler { [weak self] in
-            self?.handleFreezeWatchdogTimeout(expectedGeneration: generation)
+            self?.handleFreezeWatchdogTimeout(expectedGeneration: generation, duration: duration)
         }
         freezeState.watchdogTimer = timer
         timer.resume()
@@ -155,7 +184,7 @@ public final class WindowSpaceBridge: @unchecked Sendable {
         freezeState.watchdogTimer = nil
     }
 
-    private func handleFreezeWatchdogTimeout(expectedGeneration: UInt64) {
+    private func handleFreezeWatchdogTimeout(expectedGeneration: UInt64, duration: TimeInterval) {
         freezeLock.withLock {
             guard freezeState.freezeDepth > 0,
                   freezeState.watchdogGeneration == expectedGeneration else {
@@ -164,12 +193,13 @@ public final class WindowSpaceBridge: @unchecked Sendable {
             freezeState.watchdogTimer?.cancel()
             freezeState.watchdogTimer = nil
             freezeState.watchdogGeneration &+= 1
+            freezeState.freezeEpoch &+= 1
             freezeState.freezeDepth = 0
             let cid = freezeState.freezeConnectionID
             freezeState.freezeConnectionID = nil
             if let cid {
                 OpenStageLog.skylight.warning(
-                    "Compositor freeze watchdog triggered after \(Int(self.maxFreezeDuration * 1000))ms; forcing CGSReenableUpdate."
+                    "Compositor freeze watchdog triggered after \(Int(duration * 1000))ms; forcing CGSReenableUpdate."
                 )
                 _ = bridge.reenableUpdate(connectionID: cid)
             }

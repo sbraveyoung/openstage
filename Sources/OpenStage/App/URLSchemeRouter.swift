@@ -12,6 +12,7 @@ public enum SettingsPanelRoute: String, CaseIterable, Codable, Sendable {
     case tiling
     case aiStaging
     case apps
+    case dailyRhythm
     case excludeApps
     case appRouting
     case windowRules
@@ -36,6 +37,7 @@ public enum SettingsPanelRoute: String, CaseIterable, Codable, Sendable {
         case "tiling", "tilegrid": return .tiling
         case "aistaging": return .aiStaging
         case "apps": return .apps
+        case "dailyrhythm", "rhythm", "curfew", "sleep": return .dailyRhythm
         case "excludeapps", "exceptions": return .excludeApps
         case "approuting", "routing": return .appRouting
         case "windowrules", "rules": return .windowRules

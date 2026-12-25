@@ -1337,12 +1337,17 @@ struct TabStackOverviewTests {
             wasMissionControlActive: false
         )
         #expect(!driver.hiddenPIDs.contains(pidWeChat))
-        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == true)
+        #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat))?.isMinimized == false)
+        #expect(container.tabStackParkedWindowIDs.contains(wWeChat) == true)
+        let parkedWeChatFrame = try #require(
+            try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wWeChat)?.frame
+        )
+        #expect(LiveWindowFrameParker.isFrameCornerParked(parkedWeChatFrame, in: [mon.frame]) == true)
         #expect((try? harness.axClient.readWindowSnapshot(pid: pidWeChat, windowID: wMiniFloat))?.isMinimized == false)
         let log3 = harness.axClient.operationLog
-        let minWeChatIdx = try #require(log3.firstIndex(of: "minimize:\(wWeChat.rawValue)"))
+        let parkWeChatIdx = try #require(log3.firstIndex(of: "frame:\(wWeChat.rawValue)"))
         let focusFloatIdx = try #require(log3.lastIndex(of: "focus:\(wMiniFloat.rawValue)"))
-        #expect(minWeChatIdx < focusFloatIdx)
+        #expect(parkWeChatIdx < focusFloatIdx)
 
         // 4. Consuming pending floating selection after exposureRecoveryTask clears it idempotently
         let consumed = container.consumePendingOverviewFloatingSelection()

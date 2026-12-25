@@ -369,6 +369,7 @@ extension AppContainer {
         guard !isSystemPoweringOff else { return }
         isSystemPoweringOff = true
         stageManager.isSystemPoweringOff = true
+        dailyRhythmManager.flushRuntimeState()
         workspaceLayoutSaveDebounceTask?.cancel()
         workspaceLayoutSaveDebounceTask = nil
         autoRetileTask?.cancel()

@@ -21,7 +21,7 @@ public enum SettingsSidebarGroup: String, CaseIterable, Sendable, Identifiable {
         case .controls:
             return [.snapWheel, .switcher, .shortcuts]
         case .automation:
-            return [.aiStaging, .apps]
+            return [.aiStaging, .apps, .dailyRhythm]
         case .system:
             return [.monitors, .updateSupport]
         }
@@ -69,6 +69,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
     case tiling
     case aiStaging
     case apps
+    case dailyRhythm
     case monitors
     case shortcuts
     case updateSupport
@@ -86,6 +87,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .tiling: return "settings.nav.tiling"
         case .aiStaging: return "settings.nav.ai_staging"
         case .apps: return "settings.nav.apps"
+        case .dailyRhythm: return "settings.nav.daily_rhythm"
         case .monitors: return "settings.nav.monitors"
         case .shortcuts: return "settings.nav.shortcuts"
         case .updateSupport: return "settings.nav.update_support"
@@ -103,6 +105,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .tiling: return "settings.tiling.subtitle"
         case .aiStaging: return "settings.ai_staging.subtitle"
         case .apps: return "settings.apps.subtitle"
+        case .dailyRhythm: return "settings.daily_rhythm.subtitle"
         case .monitors: return "settings.monitors.subtitle"
         case .shortcuts: return "settings.shortcuts.subtitle"
         case .updateSupport: return "settings.update_support.subtitle"
@@ -120,6 +123,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .tiling: return "square.split.2x2"
         case .aiStaging: return "sparkles"
         case .apps: return "bolt.circle"
+        case .dailyRhythm: return "moon.stars.fill"
         case .monitors: return "display.2"
         case .shortcuts: return "keyboard"
         case .updateSupport: return "info.circle"

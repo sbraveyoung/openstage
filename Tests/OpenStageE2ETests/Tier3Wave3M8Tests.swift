@@ -278,8 +278,8 @@ struct Tier3Wave3M8Tests {
         #expect(!enTable.isEmpty)
         #expect(enTable.keys.sorted() == zhTable.keys.sorted())
 
-        // 1. All 12 SettingsPanelID titles & subtitles under en and zh-Hans.
-        #expect(SettingsPanelID.allCases.count == 12)
+        // 1. All 13 SettingsPanelID titles & subtitles under en and zh-Hans.
+        #expect(SettingsPanelID.allCases.count == 13)
         for panel in SettingsPanelID.allCases {
             let enTitle = panel.title(language: .english, searchDirectories: searchDirectories)
             let zhTitle = panel.title(language: .simplifiedChinese, searchDirectories: searchDirectories)

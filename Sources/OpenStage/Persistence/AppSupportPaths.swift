@@ -83,8 +83,37 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("ipc.sock", isDirectory: false)
     }
 
+    public var dailyRhythmDirectory: URL {
+        rootURL.appendingPathComponent("daily-rhythm", isDirectory: true)
+    }
+
+    public var dailyRhythmConfigURL: URL {
+        rootURL.appendingPathComponent("daily-rhythm-config.json", isDirectory: false)
+    }
+
+    public var dailyRhythmRuntimeURL: URL {
+        rootURL.appendingPathComponent("daily-rhythm-runtime.json", isDirectory: false)
+    }
+
+    public var dailyRhythmJournalURL: URL {
+        rootURL.appendingPathComponent("daily-rhythm-journal.json", isDirectory: false)
+    }
+
+    public var dailyRhythmShutdownNotesMarkdownURL: URL {
+        dailyRhythmDirectory.appendingPathComponent("shutdown-notes.md", isDirectory: false)
+    }
+
+    public var dailyRhythmBrainDumpMarkdownURL: URL {
+        dailyRhythmDirectory.appendingPathComponent("night-brain-dump.md", isDirectory: false)
+    }
+
+    public var remoteWindowControlConfigFile: URL {
+        rootURL.appendingPathComponent("remote-window-control.json", isDirectory: false)
+    }
+
     public func ensureDirectoriesExist(fileManager: FileManager = .default) throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: savedSetupsDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: dailyRhythmDirectory, withIntermediateDirectories: true)
     }
 }

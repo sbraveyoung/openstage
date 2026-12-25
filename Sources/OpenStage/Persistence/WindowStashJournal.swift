@@ -417,6 +417,52 @@ public final class WindowStashJournal: @unchecked Sendable {
         try readJournal()?.entries ?? []
     }
 
+    public func pendingParkedTabEntries() throws -> [ParkedTabWindowRecord] {
+        try readJournal()?.parkedTabEntries ?? []
+    }
+
+    /// Write-ahead upserts active-Stage parked TabStack siblings without mutating `entries`
+    /// or polluting `cachedStashedWindowIDs()`.
+    public func recordParkedTabWindows(_ entries: [ParkedTabWindowRecord]) throws {
+        guard !entries.isEmpty else { return }
+        try ioLock.withLock { _ in
+            var record = try readRecordUnlocked() ?? WindowStashJournalRecord(
+                ownerPID: ownerPID,
+                sessionID: sessionID,
+                updatedAt: now(),
+                stashSpaceID: nil,
+                stashMethod: .miniaturizeHide,
+                entries: [],
+                parkedTabEntries: []
+            )
+            var byWindowID: [WindowID: ParkedTabWindowRecord] = [:]
+            for existing in record.parkedTabEntries {
+                byWindowID[existing.windowID] = existing
+            }
+            for incoming in entries {
+                byWindowID[incoming.windowID] = incoming
+            }
+            record.ownerPID = ownerPID
+            record.sessionID = sessionID
+            record.updatedAt = now()
+            record.parkedTabEntries = byWindowID.values.sorted { $0.windowID.rawValue < $1.windowID.rawValue }
+            try persistRecordUnlocked(record)
+        }
+    }
+
+    public func removeRestoredParkedTabWindows(_ windowIDs: [WindowID]) throws {
+        guard !windowIDs.isEmpty else { return }
+        try ioLock.withLock { _ in
+            guard var record = try readRecordUnlocked(), !record.parkedTabEntries.isEmpty else { return }
+            let removeSet = Set(windowIDs)
+            let priorCount = record.parkedTabEntries.count
+            record.parkedTabEntries.removeAll { removeSet.contains($0.windowID) }
+            guard record.parkedTabEntries.count != priorCount else { return }
+            record.updatedAt = now()
+            try persistRecordUnlocked(record)
+        }
+    }
+
     public func updateOriginalFrameIfStashed(
         windowID: WindowID,
         stageID: StageID,

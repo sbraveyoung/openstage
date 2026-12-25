@@ -1,3 +1,4 @@
+import OpenStagePersistence
 import OpenStageSystem
 import Foundation
 import os
@@ -86,6 +87,25 @@ public final class AnimationWriteMailbox: @unchecked Sendable {
 
     public func pendingBatchSnapshot() -> AnimationFrameBatch? {
         lock.withLock { $0.pending }
+    }
+
+    /// Removes any pending unconsumed mutations targeting `windowIDs` while keeping sibling mutations intact.
+    public func stripPendingMutations(for windowIDs: Set<WindowID>) {
+        guard !windowIDs.isEmpty else { return }
+        lock.withLock { state in
+            guard let pending = state.pending else { return }
+            let filtered = pending.mutations.filter { !windowIDs.contains($0.windowID) }
+            if filtered.isEmpty {
+                state.pending = nil
+            } else if filtered.count != pending.mutations.count {
+                state.pending = AnimationFrameBatch(
+                    generation: pending.generation,
+                    mutations: filtered,
+                    isFinalBatch: pending.isFinalBatch,
+                    enqueuedAt: pending.enqueuedAt
+                )
+            }
+        }
     }
 
     /// Publishes `mutations` into the single pending slot, unconditionally overwriting any

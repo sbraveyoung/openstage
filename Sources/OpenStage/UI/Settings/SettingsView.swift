@@ -108,13 +108,8 @@ public struct SettingsView: View {
 
     private var panelHeader: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(viewModel.selectedPanel.title(language: language))
-                    .font(.title2.weight(.semibold))
-                Text(viewModel.selectedPanel.subtitle(language: language))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+            Text(viewModel.selectedPanel.title(language: language))
+                .font(.title2.weight(.semibold))
             Spacer()
         }
         .padding(.horizontal, 20)
@@ -160,6 +155,8 @@ public struct SettingsView: View {
             AIStagingSettingsPanel(viewModel: viewModel)
         case .apps:
             AppsSettingsPanel(viewModel: viewModel)
+        case .dailyRhythm:
+            DailyRhythmSettingsPanel(viewModel: viewModel)
         case .monitors:
             MonitorsSettingsPanel(viewModel: viewModel)
         case .shortcuts:

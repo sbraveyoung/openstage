@@ -135,25 +135,33 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
         }
     }
 
+    private func isEligibleTrackedWindow(_ window: TrackedWindow, state: SnapshotState) -> Bool {
+        guard !state.excludedWindowIDs.contains(window.windowID),
+              !window.isMinimized,
+              !window.isHiddenByApp,
+              window.frame.width >= 80,
+              window.frame.height >= 60,
+              !WindowBehaviorRules.isExcludedSubrole(window.fingerprint.subrole),
+              !WindowBehaviorRules.isHelperOrBackgroundBundleID(window.bundleIdentifier) else {
+            return false
+        }
+        if let bid = window.bundleIdentifier?.lowercased(), state.excludedBundleIDs.contains(bid) {
+            return false
+        }
+        return true
+    }
+
     public func windowCandidate(at point: CGPoint) -> DraggedWindowCandidate? {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let state = lock.withLock { $0 }
         let knownIDs = Set(state.windows.map(\.windowID))
-        let eligible = state.windows.filter { window in
-            guard !state.excludedWindowIDs.contains(window.windowID),
-                  !window.isMinimized,
-                  !window.isHiddenByApp,
-                  window.frame.width >= 80,
-                  window.frame.height >= 60,
-                  !WindowBehaviorRules.isExcludedSubrole(window.fingerprint.subrole),
-                  !WindowBehaviorRules.isHelperOrBackgroundBundleID(window.bundleIdentifier) else {
-                return false
-            }
-            if let bid = window.bundleIdentifier?.lowercased(), state.excludedBundleIDs.contains(bid) {
-                return false
-            }
-            return window.frame.contains(point)
-        }
+        let manageableByID = Dictionary(
+            state.windows
+                .filter { isEligibleTrackedWindow($0, state: state) }
+                .map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let eligible = manageableByID.values.filter { $0.frame.contains(point) }
         let eligibleByID = Dictionary(eligible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
 
         var resolvedLiveCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)]?
@@ -174,12 +182,14 @@ public final class TrackedWindowHitTester: WindowHitTesting, @unchecked Sendable
 
         if let liveCandidates = resolvedLiveCandidates {
             for candidate in liveCandidates {
-                guard !state.excludedWindowIDs.contains(candidate.windowID) else { continue }
-                if let matched = eligibleByID[candidate.windowID] {
-                    return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: matched.frame)
+                guard !state.excludedWindowIDs.contains(candidate.windowID),
+                      candidate.frame.contains(point) else {
+                    continue
                 }
-                if !knownIDs.contains(candidate.windowID),
-                   candidate.frame.contains(point) {
+                if let matched = manageableByID[candidate.windowID] {
+                    return DraggedWindowCandidate(windowID: matched.windowID.rawValue, frame: candidate.frame)
+                }
+                if !knownIDs.contains(candidate.windowID) {
                     if let bid = NSRunningApplication(processIdentifier: candidate.pid)?.bundleIdentifier?.lowercased(),
                        state.excludedBundleIDs.contains(bid) || WindowBehaviorRules.isHelperOrBackgroundBundleID(bid) {
                         continue
@@ -856,6 +866,14 @@ public final class AppContainer: URLRouteHandling {
     public let disconnectedDisplayReminderController: DisconnectedDisplayReminderController
     public let updateReminderController: UpdateReminderController
     public let releaseUpdateCoordinator: ReleaseUpdateCoordinator
+    public let dailyRhythmStore: DailyRhythmStore
+    public let dailyRhythmManager: DailyRhythmManager
+    public let singleWindowRemoteManager: SingleWindowRemoteManager
+    public let circadianWarmTintOverlayController: CircadianWarmTintOverlayController
+    public let eyeCareBorderOverlayController: EyeCareBorderOverlayController
+    public let dailyRhythmOverlayController: DailyRhythmOverlayController
+    public let windDownCardController: WindDownCardController
+    public let morningHandoffController: MorningHandoffController
     public let menuBarManager: MenuBarManager
     public let settingsBackupCoordinator: SettingsBackupCoordinator
     public let settingsViewModel: SettingsViewModel
@@ -944,6 +962,8 @@ public final class AppContainer: URLRouteHandling {
     var workspaceSystemWakeObservers: [NSObjectProtocol] = []
     var distributedWakeObservers: [NSObjectProtocol] = []
     var symbolicHotKeyCacheObservers: [NSObjectProtocol] = []
+    var dailyRhythmClockObserver: NSObjectProtocol?
+    var dailyRhythmSleepWakeTask: Task<Void, Never>?
     var bentoPaneStatesByStageDisplay: [StageDisplayKey: [UUID: BentoPaneRuntimeState]] = [:]
     var zoomedPaneIDByStageDisplay: [StageDisplayKey: UUID] = [:]
     var canvasBoundsOverrideByStageDisplay: [StageDisplayKey: PersistedRect] = [:]
@@ -1060,6 +1080,8 @@ public final class AppContainer: URLRouteHandling {
         var appHiddenPIDs: Set<pid_t> = []
         var minimizedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
         var retainedMinimizedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var parkedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
+        var retainedParkedWindowIDs: Set<WindowID> = [] { didSet { syncMirror() } }
 
         func allHiddenWindowIDsSnapshot() -> Set<WindowID> {
             mirrorLock.withLock { $0 }
@@ -1072,6 +1094,8 @@ public final class AppContainer: URLRouteHandling {
             appHiddenPIDs.removeAll()
             minimizedWindowIDs.removeAll()
             retainedMinimizedWindowIDs.removeAll()
+            parkedWindowIDs.removeAll()
+            retainedParkedWindowIDs.removeAll()
         }
 
         private func syncMirror() {
@@ -1080,6 +1104,8 @@ public final class AppContainer: URLRouteHandling {
                 .union(appHiddenWindowIDs)
                 .union(minimizedWindowIDs)
                 .union(retainedMinimizedWindowIDs)
+                .union(parkedWindowIDs)
+                .union(retainedParkedWindowIDs)
             mirrorLock.withLock { $0 = union }
         }
     }
@@ -1111,6 +1137,17 @@ public final class AppContainer: URLRouteHandling {
         get { tabStackVisibilityLedger.retainedMinimizedWindowIDs }
         set { tabStackVisibilityLedger.retainedMinimizedWindowIDs = newValue }
     }
+    var tabStackParkedWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.parkedWindowIDs }
+        set { tabStackVisibilityLedger.parkedWindowIDs = newValue }
+    }
+    var retainedParkedTabWindowIDs: Set<WindowID> {
+        get { tabStackVisibilityLedger.retainedParkedWindowIDs }
+        set { tabStackVisibilityLedger.retainedParkedWindowIDs = newValue }
+    }
+    var tabStackParkedOriginalFramesByWindowID: [WindowID: PersistedRect] = [:]
+    var tabStackCoveredBehindWindowIDs: Set<WindowID> = []
+    var connectedDisplayBoundsLock = OSAllocatedUnfairLock<[CGRect]>(initialState: [])
     struct RecentClosedTabSlot: Sendable, Equatable {
         let closedWindowID: WindowID
         let closedPID: pid_t
@@ -1492,6 +1529,7 @@ public final class AppContainer: URLRouteHandling {
         displayKey: String,
         validPaneIDs: Set<UUID>,
         processLaunchDate: Date? = nil,
+        rejectSamePIDEmptyTitle: Bool = false,
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
         nowDate: Date? = nil
     ) -> RecentClosedTabSlot? {
@@ -1532,6 +1570,11 @@ public final class AppContainer: URLRouteHandling {
             if let pid, pid > 0, slot.closedPID > 0, pid == slot.closedPID,
                !normalizedTitle.isEmpty, !slot.normalizedTitle.isEmpty,
                normalizedTitle != slot.normalizedTitle {
+                return false
+            }
+            // FR-007: an empty-title auxiliary window of the SAME still-running process (e.g. a popup
+            // that outlives its main window for a moment) must never inherit the slot its process closed.
+            if rejectSamePIDEmptyTitle, let pid, pid > 0, slot.closedPID == pid, normalizedTitle.isEmpty {
                 return false
             }
             return true
@@ -1612,6 +1655,78 @@ public final class AppContainer: URLRouteHandling {
         paneStates[slot.paneID] = paneState
     }
 
+    func isExplicitlyManagedByRuleOrOverride(
+        _ window: TrackedWindow,
+        stageMode: DefaultWindowMode,
+        displayKey: String?
+    ) -> Bool {
+        if windowBehaviorRules.runtimeWindowBehaviorOverride(for: window.windowID) == .manageInLayout {
+            return true
+        }
+        let inspection = windowBehaviorRules.inspectBehavior(
+            for: WindowLayoutCandidate(trackedWindow: window),
+            stageMode: stageMode,
+            displayStableKey: displayKey
+        )
+        return inspection.matchedRule != nil && inspection.effectiveMode == .manageInLayout
+    }
+
+    /// Returns `true` when `pid` already owns at least one other live (currently tracked),
+    /// non-fullscreen managed window (excluding `.keepFloating` overrides/rules and auto-floating
+    /// popups outside panes/tile trees), signaling that newly spawned windows are secondary/auxiliary.
+    func pidOwnsOtherLiveManagedWindow(
+        pid: pid_t,
+        excludingWindowID: WindowID,
+        inStageID: StageID? = nil
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        var assignedManagedWindowIDs = Set<WindowID>()
+        for (sdKey, paneMap) in bentoPaneStatesByStageDisplay
+        where inStageID == nil || sdKey.stageID == inStageID {
+            for pane in paneMap.values {
+                assignedManagedWindowIDs.formUnion(pane.windowIDs)
+            }
+        }
+        for (sdKey, tree) in tileTreesByStageDisplay
+        where inStageID == nil || sdKey.stageID == inStageID {
+            assignedManagedWindowIDs.formUnion(tree.allWindowIDs)
+        }
+        return windowTracker.windows.contains { (other: TrackedWindow) -> Bool in
+            guard other.pid == pid,
+                  other.windowID != excludingWindowID,
+                  !other.isFullscreen else {
+                return false
+            }
+            let owningStage: Stage? = inStageID.flatMap { stageManager.stage(for: $0) }
+                ?? stageManager.stageContaining(windowID: other.windowID)
+            guard let owningStage, owningStage.windows.contains(other.windowID) else {
+                return false
+            }
+            let otherDisplayKey = owningStage.windowRecords[other.windowID]?.displayKey
+            if windowBehaviorRules.runtimeWindowBehaviorOverride(for: other.windowID) == .keepFloating {
+                return false
+            }
+            let inspection = windowBehaviorRules.inspectBehavior(
+                for: WindowLayoutCandidate(trackedWindow: other),
+                stageMode: owningStage.mode,
+                displayStableKey: otherDisplayKey
+            )
+            if inspection.effectiveMode == .keepFloating {
+                return false
+            }
+            let effectiveMode: DefaultWindowMode
+            if let otherDisplayKey, !otherDisplayKey.isEmpty {
+                effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: otherDisplayKey, stageMode: owningStage.mode)
+            } else {
+                effectiveMode = owningStage.mode
+            }
+            if effectiveMode == .tabbedLayout || effectiveMode == .bentoBox || preferencesStore.tilingAutoBSPEnabled {
+                return assignedManagedWindowIDs.contains(other.windowID)
+            }
+            return true
+        }
+    }
+
     @discardableResult
     func claimRecentClosedTabSlotsIfNeeded(
         for windows: [TrackedWindow],
@@ -1633,6 +1748,17 @@ public final class AppContainer: URLRouteHandling {
                 ?? owningStage.windowRecords[window.windowID]?.displayKey
                 ?? monitors.first?.stableKey
             guard let displayKey else { continue }
+            // FR-007 / P2-2: Under keepFloating, block any new window spawned by a STILL-LIVE process
+            // (even with an empty title) from claiming closed or historical tab slots unless explicitly managed.
+            if preferencesStore.tabStackNewWindowPlacement == .keepFloating,
+               !isExplicitlyManagedByRuleOrOverride(window, stageMode: owningStage.mode, displayKey: displayKey),
+               pidOwnsOtherLiveManagedWindow(
+                   pid: window.pid,
+                   excludingWindowID: window.windowID,
+                   inStageID: nil
+               ) {
+                continue
+            }
             let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: displayKey, stageMode: owningStage.mode)
             guard effectiveMode == .tabbedLayout,
                   let config = resolvedPresetAndTabConfig(for: owningStage, displayKey: displayKey, effectiveMode: effectiveMode) else {
@@ -1644,6 +1770,8 @@ public final class AppContainer: URLRouteHandling {
             guard !alreadyAssigned else { continue }
             let validPaneIDs = Set(config.preset.rootNode.allPaneIDs)
             let wasHistRestored = stageManager.consumeHistoricalRestoreFlag(for: window.windowID)
+            let rejectSamePIDEmptyTitle = preferencesStore.tabStackNewWindowPlacement == .keepFloating
+                && !isExplicitlyManagedByRuleOrOverride(window, stageMode: owningStage.mode, displayKey: displayKey)
             let resolvedSlot = consumeRecentClosedTabSlot(
                 forBundleID: window.bundleIdentifier,
                 title: window.title,
@@ -1652,6 +1780,7 @@ public final class AppContainer: URLRouteHandling {
                 displayKey: displayKey,
                 validPaneIDs: validPaneIDs,
                 processLaunchDate: window.processLaunchDate,
+                rejectSamePIDEmptyTitle: rejectSamePIDEmptyTitle,
                 nowUptime: nowUptime,
                 nowDate: stageManager.currentTime()
             ) ?? ((wasHistRestored || !stageManager.isStageVisibleOnAnyDisplay(owningStage.id))
@@ -1695,6 +1824,9 @@ public final class AppContainer: URLRouteHandling {
     var tabStackDeclinedHideRetryTasksByPID: [pid_t: Task<Void, Never>] = [:]
     var tabStackDeclinedHideRetryEpochByPID: [pid_t: UInt64] = [:]
     var tabStackSelectionInFlightCount: Int = 0
+    /// Monotonic generation bumped on every TabStack activation so a swap that resumes after a newer
+    /// selection detects it is stale and never hides/parks the newer active tab (review P1-1).
+    var tabStackActivationGeneration: UInt64 = 0
     var isCommittingTabStackSelection: Bool {
         tabStackSelectionInFlightCount > 0
     }
@@ -1704,10 +1836,32 @@ public final class AppContainer: URLRouteHandling {
             || !tabStackDeclinedHideRetryTasksByPID.isEmpty
     }
     var tabStackAppVisibilityDriver: (any AppVisibilityControlling)?
+    var nativeWindowTabController: any NativeWindowTabControlling
     var enableTabStackSIPFallbackOverride: Bool?
+    var enableTabStackCornerParkOverride: Bool?
 
     var isTabStackSIPFallbackEnabled: Bool {
         enableTabStackSIPFallbackOverride ?? (runtimeConfiguration.orderPanelsOnScreen && NSApp != nil)
+    }
+
+    var isTabStackCornerParkEnabled: Bool {
+        enableTabStackCornerParkOverride ?? true
+    }
+
+    func syncCachedDisplayBoundsForFrameParker() {
+        let bounds = monitorManager.connectedMonitors().map(\.frame)
+        connectedDisplayBoundsLock.withLock { $0 = bounds }
+    }
+
+    func isWindowConcealedByTabStack(_ windowID: WindowID) -> Bool {
+        tabStackHiddenWindowIDs.contains(windowID)
+            || retainedAlphaZeroTabWindowIDs.contains(windowID)
+            || tabStackAppHiddenWindowIDs.contains(windowID)
+            || tabStackMinimizedWindowIDs.contains(windowID)
+            || retainedMinimizedTabWindowIDs.contains(windowID)
+            || tabStackParkedWindowIDs.contains(windowID)
+            || retainedParkedTabWindowIDs.contains(windowID)
+            || tabStackCoveredBehindWindowIDs.contains(windowID)
     }
 
     func resolvedTabStackVisibilityDriver() -> any AppVisibilityControlling {
@@ -1731,6 +1885,12 @@ public final class AppContainer: URLRouteHandling {
             || retainedMinimizedTabWindowIDs.contains(windowID)
             || tabStackPendingUnminimizeWindowIDs.contains(windowID)
             || tabStackInFlightMinimizeWindowIDs.contains(windowID)
+    }
+
+    func isWindowParkedOrCoveredByTabStack(_ windowID: WindowID) -> Bool {
+        tabStackParkedWindowIDs.contains(windowID)
+            || retainedParkedTabWindowIDs.contains(windowID)
+            || tabStackCoveredBehindWindowIDs.contains(windowID)
     }
 
     func recordTabStackUnminimizeInitiated(
@@ -1994,6 +2154,12 @@ public final class AppContainer: URLRouteHandling {
             bundleIdentifier: bundleIdentifier,
             windowID: windowID
         ) {
+            if let mTarget = managedPaneTargetsByWindowID[windowID],
+               isTargetCurrentlyActiveNonNative(mTarget) {
+                provenConvergedPaneSizeByWindowID[windowID] = requestedFrame.size
+            }
+            _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: windowID)
+            _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: windowID)
             return observedConstrainedFrameByWindowID.removeValue(forKey: windowID) != nil
         }
         let tolerance = Self.constrainedWindowSizeTolerance
@@ -2001,6 +2167,10 @@ public final class AppContainer: URLRouteHandling {
             || actualFrame.height < requestedFrame.height - tolerance)
             && actualFrame.intersects(requestedFrame)
         if isConstrained {
+            if !fromDirectAXWrite
+                && hasProvenConvergedPaneSize(for: windowID, matching: requestedFrame.size) {
+                return false
+            }
             let next = ObservedConstrainedWindowFrame(
                 requestedSize: requestedFrame.size,
                 actualFrame: actualFrame
@@ -2055,10 +2225,16 @@ public final class AppContainer: URLRouteHandling {
             return
         }
         let tolerance = Self.constrainedWindowSizeTolerance
-        let usesLiveAX = windowAccessibility.usesLiveAXClient
+        let usesLiveAX = windowAccessibility.usesLiveAXClient || simulateLiveAXConstrainedFrameReconciliationForTesting
         let nowUptime = ProcessInfo.processInfo.systemUptime
         for win in windows {
             let wid = win.windowID
+            guard !isManagedPaneAnimationActive(for: wid),
+                  attachedSubwindowFallbackByWindowID[wid] == nil,
+                  !completedAttachedSubwindowRebalances.contains(where: { $0.windowID == wid }),
+                  !hasActivePostSubwindowCloseRestore(for: wid, nowUptime: nowUptime) else {
+                continue
+            }
             guard usesLiveAX || observedConstrainedFrameByWindowID[wid] != nil else { continue }
             if let directAt = lastDirectConstrainedWriteUptimeByWindowID[wid],
                (nowUptime - directAt) < 0.4 {
@@ -2069,8 +2245,11 @@ public final class AppContainer: URLRouteHandling {
                   !isWindowAlphaOffscreenStashed(wid),
                   !tabStackAppHiddenWindowIDs.contains(wid),
                   !isWindowMinimizedByTabStack(wid),
+                  !tabStackParkedWindowIDs.contains(wid),
+                  !retainedParkedTabWindowIDs.contains(wid),
                   let requested = lastRequestedFrameByWindowID[wid],
                   let unclamped = unclampedTabContentFrameByWindowID[wid],
+                  !hasProvenConvergedPaneSize(for: wid, matching: requested.size),
                   abs(requested.width - unclamped.width) <= tolerance,
                   abs(requested.height - unclamped.height) <= tolerance else {
                 continue
@@ -2092,6 +2271,9 @@ public final class AppContainer: URLRouteHandling {
     var lastRetileStructureSignature: StageLayoutSignature?
     var lastActivatedStageUptimeByID: [StageID: TimeInterval] = [:]
     var postSwitchLayoutSettleTask: Task<Void, Never>?
+    var materializedRescueRetileTask: Task<Void, Never>?
+    var pendingMaterializedRescueStageIDs: Set<StageID> = []
+    var pendingMaterializedRescueShouldActivateFocus = false
     var deferredReisolationTasksByPID: [pid_t: Task<Void, Never>] = [:]
     var deferredReisolationTokensByPID: [pid_t: UUID] = [:]
     var overlayConcealedOriginalFramesByWindowID: [WindowID: (pid: pid_t, frame: PersistedRect)] = [:]
@@ -2102,6 +2284,140 @@ public final class AppContainer: URLRouteHandling {
     var lastFinderActiveUptime: TimeInterval = 0
     var simulatedOnScreenWindowIDsForTesting: Set<WindowID>?
     var cachedOnScreenWindowIDsSnapshot: (uptime: TimeInterval, ids: Set<WindowID>)?
+
+    struct AttachedSubwindowFallbackRecord: Sendable, Equatable {
+        let windowID: WindowID
+        let pid: pid_t
+        let attachedOwnerPID: pid_t
+        let stageID: StageID
+        let displayKey: String
+        let targetPaneFrame: CGRect
+        let fallbackFrame: CGRect
+        let attachedWindowID: WindowID
+
+        init(
+            windowID: WindowID,
+            pid: pid_t,
+            attachedOwnerPID: pid_t? = nil,
+            stageID: StageID,
+            displayKey: String,
+            targetPaneFrame: CGRect,
+            fallbackFrame: CGRect,
+            attachedWindowID: WindowID
+        ) {
+            self.windowID = windowID
+            self.pid = pid
+            self.attachedOwnerPID = attachedOwnerPID ?? pid
+            self.stageID = stageID
+            self.displayKey = displayKey
+            self.targetPaneFrame = targetPaneFrame
+            self.fallbackFrame = fallbackFrame
+            self.attachedWindowID = attachedWindowID
+        }
+    }
+
+    struct ManagedWindowTarget: Sendable, Equatable {
+        let windowID: WindowID
+        let pid: pid_t
+        let stageID: StageID
+        let displayKey: String
+        let monitorSafeArea: CGRect
+        let targetPaneFrame: CGRect
+        let effectiveMode: DefaultWindowMode
+    }
+
+    struct RebalancedAttachedSubwindowSignature: Hashable, Sendable {
+        let windowID: WindowID
+        let attachedWindowID: WindowID
+        let targetPaneX: Int
+        let targetPaneY: Int
+        let targetPaneWidth: Int
+        let targetPaneHeight: Int
+    }
+
+    var windowServerSubwindowsProvider: @Sendable () -> [WindowServerSubwindowEntry] = { [] }
+    var isSubwindowAliveInWindowServer: @Sendable (_ windowID: WindowID, _ pid: pid_t) -> Bool = { _, _ in false }
+    var targetedSplitterDragHandler: @Sendable (
+        _ pid: pid_t,
+        _ windowID: WindowID,
+        _ windowCGFrame: CGRect,
+        _ fromLeadingX: CGFloat,
+        _ toLeadingX: CGFloat
+    ) async -> Bool = { _, _, _, _, _ in false }
+    var attachedSubwindowStepDelayNanoseconds: UInt64 = 65_000_000
+    var driftConvergenceDebounceNanoseconds: UInt64 = 70_000_000
+    var managedPaneTransitionFrameIntervalNanoseconds: UInt64 = 8_333_333
+    var activeManagedPaneTransitionTokenByWindowID: [WindowID: UUID] = [:]
+
+    func isManagedPaneAnimationActive(for windowID: WindowID) -> Bool {
+        activeManagedPaneTransitionTokenByWindowID[windowID] != nil
+            || inFlightSubwindowRebalanceWindowIDs.contains(windowID)
+    }
+    var attachedSubwindowFallbackByWindowID: [WindowID: AttachedSubwindowFallbackRecord] = [:]
+    var managedPaneTargetsByWindowID: [WindowID: ManagedWindowTarget] = [:]
+    var rebalancedAttachedSubwindowFailureCountBySignature: [RebalancedAttachedSubwindowSignature: Int] = [:]
+    var completedAttachedSubwindowRebalances: Set<RebalancedAttachedSubwindowSignature> = []
+    var inFlightSubwindowRebalanceWindowIDs: Set<WindowID> = []
+    var isPerformingManagedWindowDriftConvergence = false
+    var hasPendingPostConvergenceRecheck = false
+    var exhaustedStandaloneOverflowSnapByWindowID: [WindowID: CGRect] = [:]
+    var provenConvergedPaneSizeByWindowID: [WindowID: CGSize] = [:]
+    var standaloneUnderflowSnapAttemptsByWindowID: [WindowID: Int] = [:]
+    var exhaustedStandaloneUnderflowSnapByWindowID: [WindowID: CGRect] = [:]
+    var postSubwindowCloseRestoreUntilByWindowID: [WindowID: TimeInterval] = [:]
+    var postSubwindowCloseRestoreAttemptsByWindowID: [WindowID: Int] = [:]
+    var simulateLiveAXConstrainedFrameReconciliationForTesting = false
+    let independentManagedWindowIDsLock = OSAllocatedUnfairLock<Set<WindowID>>(initialState: [])
+
+    func hasProvenConvergedPaneSize(
+        for windowID: WindowID,
+        matching expectedSize: CGSize
+    ) -> Bool {
+        guard let proven = provenConvergedPaneSizeByWindowID[windowID] else {
+            return false
+        }
+        let tolerance = Self.constrainedWindowSizeTolerance
+        return proven.width >= expectedSize.width - tolerance
+            && proven.height >= expectedSize.height - tolerance
+    }
+
+    func hasActivePostSubwindowCloseRestore(
+        for windowID: WindowID,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard let deadline = postSubwindowCloseRestoreUntilByWindowID[windowID] else {
+            return false
+        }
+        if nowUptime > deadline {
+            postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: windowID)
+            postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: windowID)
+            return false
+        }
+        return true
+    }
+
+    func markPostSubwindowCloseRestoreNeeded(
+        for windowID: WindowID,
+        durationSeconds: TimeInterval = 1.5
+    ) {
+        guard managedPaneTargetsByWindowID[windowID]?.effectiveMode != .native else {
+            return
+        }
+        postSubwindowCloseRestoreUntilByWindowID[windowID] = ProcessInfo.processInfo.systemUptime + durationSeconds
+        postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: windowID)
+        _ = observedConstrainedFrameByWindowID.removeValue(forKey: windowID)
+        _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: windowID)
+        _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: windowID)
+        _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: windowID)
+        if let target = managedPaneTargetsByWindowID[windowID] {
+            driftRepairScheduler.recordExpectedFrames([windowID: target.targetPaneFrame], resetUnchangedAttempts: true)
+        }
+    }
+    var managedWindowDriftConvergenceTask: Task<Void, Never>?
+    var managedWindowFollowUpProbeTask: Task<Void, Never>?
+    var attachedSubwindowCloseWatcherTask: Task<Void, Never>?
+    var attachedSubwindowCloseWatcherToken = UUID()
+    var suppressAttachedSubwindowRebalance = false
 
     nonisolated func protectedAlphaHiddenWindowIDs() -> Set<WindowID> {
         let stashed = stashJournal.cachedStashedWindowIDs()
@@ -2175,6 +2491,9 @@ public final class AppContainer: URLRouteHandling {
             || tabStackAppHiddenWindowIDs.contains(windowID)
             || tabStackMinimizedWindowIDs.contains(windowID)
             || retainedMinimizedTabWindowIDs.contains(windowID)
+            || tabStackParkedWindowIDs.contains(windowID)
+            || retainedParkedTabWindowIDs.contains(windowID)
+            || tabStackCoveredBehindWindowIDs.contains(windowID)
             || tabStackPendingUnminimizeWindowIDs.contains(windowID)
             || tabStackInFlightMinimizeWindowIDs.contains(windowID)
         guard wasTracked else { return }
@@ -2193,8 +2512,15 @@ public final class AppContainer: URLRouteHandling {
             || (retainedMinimizedTabWindowIDs.remove(windowID) != nil)
             || (tabStackPendingUnminimizeWindowIDs.remove(windowID) != nil)
             || (tabStackInFlightMinimizeWindowIDs.remove(windowID) != nil)
+        let wasParked = (tabStackParkedWindowIDs.remove(windowID) != nil)
+            || (retainedParkedTabWindowIDs.remove(windowID) != nil)
+        let parkedOriginal = tabStackParkedOriginalFramesByWindowID.removeValue(forKey: windowID)
+        tabStackCoveredBehindWindowIDs.remove(windowID)
         lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
         tabStackHiddenWindowIDs.remove(windowID)
+        if wasParked {
+            try? stashJournal.removeRestoredParkedTabWindows([windowID])
+        }
 
         if let pid = resolvedPID, pid > 0 {
             tabStackDeclinedHideRetryTasksByPID.removeValue(forKey: pid)?.cancel()
@@ -2212,6 +2538,9 @@ public final class AppContainer: URLRouteHandling {
                     windowTracker.markApplicationsUnhidden(pids: [pid])
                 }
             }
+            if wasParked, let parkedOriginal, !stashedOrInactiveOnly {
+                _ = liveWindowFrameParker.restoreFrame(windowID: windowID, pid: pid, originalFrame: parkedOriginal)
+            }
             if wasMinimized && isTabStackSIPFallbackEnabled && !stashedOrInactiveOnly {
                 tabStackPendingUnminimizeWindowIDs.insert(windowID)
                 recordTabStackUnminimizeInitiated(for: windowID)
@@ -2228,6 +2557,13 @@ public final class AppContainer: URLRouteHandling {
         tabStackAppHiddenWindowIDs.remove(windowID)
         tabStackMinimizedWindowIDs.remove(windowID)
         retainedMinimizedTabWindowIDs.remove(windowID)
+        let wasParked = (tabStackParkedWindowIDs.remove(windowID) != nil)
+            || (retainedParkedTabWindowIDs.remove(windowID) != nil)
+        tabStackParkedOriginalFramesByWindowID.removeValue(forKey: windowID)
+        tabStackCoveredBehindWindowIDs.remove(windowID)
+        if wasParked {
+            try? stashJournal.removeRestoredParkedTabWindows([windowID])
+        }
         tabStackPendingUnminimizeWindowIDs.remove(windowID)
         tabStackInFlightMinimizeWindowIDs.remove(windowID)
         lastTabStackMinimizeUptimeByWindowID.removeValue(forKey: windowID)
@@ -2433,8 +2769,14 @@ public final class AppContainer: URLRouteHandling {
             return tabHidden.isEmpty ? stashed : stashed.union(tabHidden)
         }
         let resolvedAXClient = axClient ?? LiveAXClient(stashedWindowIDsProvider: stashedProvider)
+        let managedIDsLock = self.independentManagedWindowIDsLock
         if let liveAX = resolvedAXClient as? LiveAXClient {
             liveAX.setStashedWindowIDsProvider(stashedProvider)
+            liveAX.setExcludedManagedWindowIDsProvider { excludingWID in
+                var ids = managedIDsLock.withLock { $0 }
+                ids.remove(excludingWID)
+                return ids
+            }
             LiveAXClient.setAPIDisabledObserver { [weakBox] in
                 Task { @MainActor in
                     weakBox.container?.permissionsManager.refreshSyncAccessibilityAndScreenRecording()
@@ -2442,9 +2784,19 @@ public final class AppContainer: URLRouteHandling {
             }
         }
         self.axClient = resolvedAXClient
+        self.nativeWindowTabController = LiveNativeWindowTabController(
+            axClient: resolvedAXClient,
+            axThreadRegistry: resolvedAXRegistry,
+            isLiveRuntime: runtimeConfiguration.orderPanelsOnScreen && NSApp != nil
+        )
+        let displayBoundsLock = self.connectedDisplayBoundsLock
         let resolvedFrameParker = LiveWindowFrameParker(
             axClient: resolvedAXClient,
-            axThreadRegistry: resolvedAXRegistry
+            axThreadRegistry: resolvedAXRegistry,
+            displaysProvider: {
+                let cached = displayBoundsLock.withLock { $0 }
+                return cached.isEmpty ? LiveWindowFrameParker.liveDisplayBounds() : cached
+            }
         )
         self.liveWindowFrameParker = resolvedFrameParker
         let resolvedVisibilityController = LiveWindowVisibilityController(
@@ -2453,6 +2805,9 @@ public final class AppContainer: URLRouteHandling {
             frameParker: runtimeConfiguration.orderPanelsOnScreen ? resolvedFrameParker : nil,
             originalFrameProvider: { [weakBox] windowID in
                 guard let container = weakBox.container else { return nil }
+                if let parkedOrig = container.tabStackParkedOriginalFramesByWindowID[windowID] {
+                    return parkedOrig
+                }
                 if let preferred = container.stageManager.stageContaining(windowID: windowID),
                    let rect = preferred.windowRecords[windowID]?.lastKnownFrame {
                     return rect
@@ -2499,6 +2854,7 @@ public final class AppContainer: URLRouteHandling {
             observeSystemEvents: runtimeConfiguration.observeSystemNotifications
         )
         self.monitorManager = resolvedMonitorManager
+        displayBoundsLock.withLock { $0 = resolvedMonitorManager.connectedMonitors().map(\.frame) }
 
         let resolvedThumbnailProvider = windowThumbnailProvider ?? WindowThumbnailProvider(
             permissionCheck: { [checker = resolvedPermissions.checker] in
@@ -2569,19 +2925,38 @@ public final class AppContainer: URLRouteHandling {
 
         let liveFrontOrderProvider: (@Sendable () -> [WindowID])?
         let liveOnScreenCandidatesProvider: (@Sendable () -> [(windowID: WindowID, pid: pid_t, frame: CGRect)])?
+        let liveWindowFrameProvider: (@Sendable (UInt32) -> CGRect?)?
         if runtimeConfiguration.orderPanelsOnScreen {
             liveFrontOrderProvider = { @Sendable in AppContainer.captureOnScreenFrontToBackWindowIDs() }
             liveOnScreenCandidatesProvider = { @Sendable in AppContainer.captureOnScreenFrontToBackCandidates() }
+            liveWindowFrameProvider = { @Sendable wid in AppContainer.captureLiveWindowFrame(windowID: wid) }
+            self.windowServerSubwindowsProvider = { @Sendable in AppContainer.captureOnScreenLayerZeroSubwindows() }
+            self.isSubwindowAliveInWindowServer = { @Sendable wid, pid in
+                AppContainer.checkWindowExistsInWindowServer(windowID: wid, ownerPID: pid)
+            }
+            self.targetedSplitterDragHandler = { @Sendable pid, wid, frame, fromX, toX in
+                await AppContainer.postTargetedHorizontalSplitterDrag(
+                    pid: pid,
+                    windowID: wid,
+                    windowCGFrame: frame,
+                    fromLeadingX: fromX,
+                    toLeadingX: toX
+                )
+            }
         } else {
             liveFrontOrderProvider = nil
             liveOnScreenCandidatesProvider = nil
+            liveWindowFrameProvider = nil
         }
         let hitTester = TrackedWindowHitTester(
             liveFrontToBackWindowIDsProvider: liveFrontOrderProvider,
             liveOnScreenCandidatesProvider: liveOnScreenCandidatesProvider
         )
         self.windowHitTester = hitTester
-        let detector = TitleBarDragDetector(hitTester: hitTester)
+        let detector = TitleBarDragDetector(
+            hitTester: hitTester,
+            liveWindowFrameProvider: liveWindowFrameProvider
+        )
         self.dragDetector = detector
         let dragCoord = DragInteractionCoordinator(detector: detector, desktopExposure: resolvedExposureMonitor)
         self.dragCoordinator = dragCoord
@@ -2912,9 +3287,7 @@ public final class AppContainer: URLRouteHandling {
             orderPanelsOnScreen: orderPanels
         )
 
-        let barThumbnailProvider: any StagesBarThumbnailProviding =
-            (resolvedThumbnailProvider as? any StagesBarThumbnailProviding)
-            ?? PlaceholderStagesBarThumbnailProvider()
+        let barThumbnailProvider: any StagesBarThumbnailProviding = PlaceholderStagesBarThumbnailProvider()
         self.tileToastController = TileToastController(
             orderPanelsOnScreen: orderPanels,
             forceVisualEffectFallback: forceFallback
@@ -3254,6 +3627,179 @@ public final class AppContainer: URLRouteHandling {
             fetcher: releaseHTTPFetcher ?? URLSessionReleaseFetcher(),
             urlOpener: resolvedURLOpener
         )
+        let drStore = DailyRhythmStore(paths: paths)
+        self.dailyRhythmStore = drStore
+        let drDDC: any DisplayBrightnessControlling = orderPanels
+            ? LiveDisplayDDCBridge()
+            : NoOpDisplayBrightnessController()
+        let drShortcuts: any SystemShortcutRunning = orderPanels
+            ? makeSupervisedShortcutRunner(supervisor: UserActionProcessSupervisor())
+            : NoOpSystemShortcutRunner()
+        let drRemote: any RemoteEntrypointControlling = orderPanels
+            ? LiveRemoteEntrypointController()
+            : NoOpRemoteEntrypointController()
+        let drAudio: any SleepAudioGuiding = orderPanels
+            ? LiveBreathingAudioEngine()
+            : NoOpSleepAudioGuide()
+        let drSupervisor = UserActionProcessSupervisor()
+        let drCommandExecutor: SystemCommandExecutor = { executable, arguments, timeout in
+            let req = SupervisedProcessRequest(executablePath: executable, arguments: arguments, timeout: timeout)
+            do {
+                let res = try await drSupervisor.runCommand(req)
+                return (res.exitCode, res.stdout, res.stderr)
+            } catch let UserActionProcessError.timedOut(partial) {
+                return (partial.exitCode, partial.stdout, partial.stderr)
+            } catch {
+                return (126, "", error.localizedDescription)
+            }
+        }
+        let drLock: any SystemLockAndWakeControlling = orderPanels
+            ? LiveSystemLockAndWakeController(commandExecutor: drCommandExecutor)
+            : NoOpSystemLockAndWakeController()
+        let drPhoneServer: any PhoneStatusServing = orderPanels
+            ? LivePhoneStatusHTTPServer(registrar: LiveDevgateRouteRegistrar(commandExecutor: drCommandExecutor))
+            : NoOpPhoneStatusServer()
+        self.dailyRhythmManager = DailyRhythmManager(
+            store: drStore,
+            stageManager: resolvedStageManager,
+            ddcController: drDDC,
+            shortcutRunner: drShortcuts,
+            remoteController: drRemote,
+            audioGuide: drAudio,
+            lockController: drLock,
+            phoneStatusServer: drPhoneServer
+        )
+        let remoteStore = RemoteWindowControlStore(paths: paths, durableFile: durableFile)
+        let remoteAuth = RemotePairingAuthManager(secretStore: secretStore)
+        let remoteCapture: any SingleWindowCaptureProviding = orderPanels
+            ? LiveSingleWindowCaptureProvider()
+            : NoOpSingleWindowCaptureProvider()
+        let remoteServer: any RemoteWindowWebServing = orderPanels
+            ? LiveRemoteWindowWebServer(registrar: LiveDevgateRouteRegistrar(commandExecutor: drCommandExecutor))
+            : NoOpRemoteWindowWebServer()
+        let remoteInputInjector: any RemoteInputInjecting = orderPanels
+            ? LiveRemoteInputInjector()
+            : NoOpRemoteInputInjector()
+        let remoteTracker = tracker
+        let remoteStageManager = resolvedStageManager
+        let remotePermissions = resolvedPermissions
+        let remoteWindowContextCache = OSAllocatedUnfairLock<[UInt32: (context: RemoteTargetWindowContext, fetchedAt: TimeInterval, refreshing: Bool)]>(initialState: [:])
+        let remoteLookupQueue = DispatchQueue(label: "com.openstage.remote-window.context-cache", qos: .userInteractive)
+        self.singleWindowRemoteManager = SingleWindowRemoteManager(
+            store: remoteStore,
+            authManager: remoteAuth,
+            captureProvider: remoteCapture,
+            webServer: remoteServer,
+            inputInjector: remoteInputInjector,
+            eligibleWindowsProvider: {
+                let focusedID = remoteTracker.focusedWindowID
+                return remoteTracker.windows.compactMap { win -> EligibleWindowDescriptor? in
+                    guard !win.isMinimized, !win.isHiddenByApp,
+                          win.frame.width >= 80, win.frame.height >= 60,
+                          !WindowBehaviorRules.isExcludedSubrole(win.fingerprint.subrole),
+                          !WindowBehaviorRules.isHelperOrBackgroundBundleID(win.bundleIdentifier) else {
+                        return nil
+                    }
+                    let appName = (win.appName?.isEmpty == false ? win.appName! : (win.bundleIdentifier ?? "App"))
+                    return EligibleWindowDescriptor(
+                        windowID: win.windowID.rawValue,
+                        appName: appName,
+                        title: win.title,
+                        width: Int(win.frame.width.rounded()),
+                        height: Int(win.frame.height.rounded()),
+                        isFrontmost: focusedID == win.windowID
+                    )
+                }
+            },
+            windowStageIDsProvider: { rawID in
+                let wid = WindowID(rawID)
+                return Set(remoteStageManager.stages.filter { $0.windows.contains(wid) }.map(\.id.rawValue))
+            },
+            windowBundleIDProvider: { rawID in
+                remoteTracker.window(for: WindowID(rawID))?.bundleIdentifier
+            },
+            windowContextProvider: { rawID in
+                let wid = WindowID(rawID)
+                let tracked = remoteTracker.window(for: wid)
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                if orderPanels {
+                    let cached = remoteWindowContextCache.withLock { map -> RemoteTargetWindowContext? in
+                        if let entry = map[rawID] {
+                            let isStale = (nowUptime - entry.fetchedAt) >= 0.12
+                            if isStale && !entry.refreshing {
+                                map[rawID] = (entry.context, entry.fetchedAt, true)
+                                remoteLookupQueue.async {
+                                    let pid = tracked?.pid ?? WindowAccessibility.liveWindowServerPIDLookup(wid) ?? 0
+                                    let frame = LiveWindowFrameParker.liveWindowServerFrameLookup(wid) ?? tracked?.frame
+                                    remoteWindowContextCache.withLock { inner in
+                                        if pid > 0, let frame, frame.width >= 1, frame.height >= 1 {
+                                            inner[rawID] = (
+                                                RemoteTargetWindowContext(windowID: rawID, pid: pid, frame: frame),
+                                                ProcessInfo.processInfo.systemUptime,
+                                                false
+                                            )
+                                        } else {
+                                            inner.removeValue(forKey: rawID)
+                                        }
+                                    }
+                                }
+                            }
+                            return entry.context
+                        }
+                        if let pid = tracked?.pid, pid > 0, tracked!.frame.width >= 1, tracked!.frame.height >= 1 {
+                            let initial = RemoteTargetWindowContext(windowID: rawID, pid: pid, frame: tracked!.frame)
+                            map[rawID] = (initial, nowUptime - 0.12, true)
+                            remoteLookupQueue.async {
+                                let livePID = WindowAccessibility.liveWindowServerPIDLookup(wid) ?? pid
+                                let liveFrame = LiveWindowFrameParker.liveWindowServerFrameLookup(wid) ?? tracked!.frame
+                                remoteWindowContextCache.withLock { inner in
+                                    if livePID > 0, liveFrame.width >= 1, liveFrame.height >= 1 {
+                                        inner[rawID] = (
+                                            RemoteTargetWindowContext(windowID: rawID, pid: livePID, frame: liveFrame),
+                                            ProcessInfo.processInfo.systemUptime,
+                                            false
+                                        )
+                                    } else {
+                                        inner.removeValue(forKey: rawID)
+                                    }
+                                }
+                            }
+                            return initial
+                        }
+                        return nil
+                    }
+                    if let cached { return cached }
+                }
+                guard let tracked, tracked.pid > 0, tracked.frame.width >= 1, tracked.frame.height >= 1 else {
+                    return nil
+                }
+                return RemoteTargetWindowContext(windowID: rawID, pid: tracked.pid, frame: tracked.frame)
+            },
+            screenRecordingPermissionProvider: {
+                remotePermissions.snapshot.screenRecording == .granted
+            },
+            accessibilityPermissionProvider: {
+                remotePermissions.snapshot.accessibility == .granted
+            }
+        )
+        self.circadianWarmTintOverlayController = CircadianWarmTintOverlayController(
+            orderPanelsOnScreen: orderPanels
+        )
+        self.eyeCareBorderOverlayController = EyeCareBorderOverlayController(
+            orderPanelsOnScreen: orderPanels
+        )
+        self.dailyRhythmOverlayController = DailyRhythmOverlayController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.windDownCardController = WindDownCardController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
+        self.morningHandoffController = MorningHandoffController(
+            orderPanelsOnScreen: orderPanels,
+            forceVisualEffectFallback: forceFallback
+        )
 
         let statusItem: any StatusItemProviding = runtimeConfiguration.installStatusItem
             ? SystemStatusItemAdapter()
@@ -3326,7 +3872,9 @@ public final class AppContainer: URLRouteHandling {
             multitouchWatcher: resolvedMultitouchWatcher,
             symbolLoader: symbolLoader,
             callbacks: settingsCallbacks,
-            magicKeyManager: resolvedMagicKey
+            magicKeyManager: resolvedMagicKey,
+            dailyRhythmManager: self.dailyRhythmManager,
+            singleWindowRemoteManager: self.singleWindowRemoteManager
         )
         self.settingsViewModel = settingsVM
         let switcherRef = self.switcherController
@@ -3418,7 +3966,8 @@ public final class AppContainer: URLRouteHandling {
             excluded: preferencesStore.excludedDisplayKeys,
             pinned: preferencesStore.pinnedDisplayKeys
         )
-        self.stagesBarController.setPreviewStyle(preferencesStore.stagesBarPreviewStyle)
+        // Option B: StageStrip uses pure App Icon grid with unified horizontal height.
+        self.stagesBarController.setPreviewStyle(.thumbnails)
         self.presetPaneTabOverlayController.tabBarPlacement = preferencesStore.bentoTabBarPlacement
         self.presetPaneTabOverlayController.tabBarDisplayMode = preferencesStore.bentoTabBarDisplayMode
         self.presetPaneTabOverlayController.hideSingleWindowTabBar = preferencesStore.bentoHideSingleWindowTabBar
@@ -3515,11 +4064,24 @@ public final class AppContainer: URLRouteHandling {
             ),
                   let updatedPair = updatedGroup.splitPairs.first(where: { $0.id == pairID }) else { return }
             let frames = NativeTabGroupController.resolvedSplitFrames(for: updatedPair, in: updatedGroup.frame)
+            let targets: [WindowID: CGRect] = [
+                updatedPair.leftWindowID: frames.left,
+                updatedPair.rightWindowID: frames.right
+            ]
+            if let mon = self.activeNonMirroredMonitors().first(where: { $0.frame.intersects(updatedGroup.frame) })
+                ?? self.activeNonMirroredMonitors().first,
+               let monStage = self.stageManager.activeStage(forDisplayKey: mon.stableKey) ?? self.stageManager.activeStage {
+                let mode = self.windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: monStage.mode)
+                self.syncManagedPaneTargetsAfterSplitResize(
+                    targets: targets,
+                    stageID: monStage.id,
+                    displayKey: mon.stableKey,
+                    monitorSafeArea: mon.safeAreaFrame,
+                    effectiveMode: mode
+                )
+            }
             Task { @MainActor [weak self] in
-                await self?.applyTargetFrames([
-                    updatedPair.leftWindowID: frames.left,
-                    updatedPair.rightWindowID: frames.right
-                ])
+                await self?.applyTargetFrames(targets)
             }
             self.refreshNativeTabGroupStrips()
         }
@@ -3532,11 +4094,24 @@ public final class AppContainer: URLRouteHandling {
             guard let updatedGroup = try? self.nativeTabGroupController.evenOutSplitPair(pairID: pairID, inGroup: groupID),
                   let updatedPair = updatedGroup.splitPairs.first(where: { $0.id == pairID }) else { return }
             let frames = NativeTabGroupController.resolvedSplitFrames(for: updatedPair, in: updatedGroup.frame)
+            let targets: [WindowID: CGRect] = [
+                updatedPair.leftWindowID: frames.left,
+                updatedPair.rightWindowID: frames.right
+            ]
+            if let mon = self.activeNonMirroredMonitors().first(where: { $0.frame.intersects(updatedGroup.frame) })
+                ?? self.activeNonMirroredMonitors().first,
+               let monStage = self.stageManager.activeStage(forDisplayKey: mon.stableKey) ?? self.stageManager.activeStage {
+                let mode = self.windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: monStage.mode)
+                self.syncManagedPaneTargetsAfterSplitResize(
+                    targets: targets,
+                    stageID: monStage.id,
+                    displayKey: mon.stableKey,
+                    monitorSafeArea: mon.safeAreaFrame,
+                    effectiveMode: mode
+                )
+            }
             Task { @MainActor [weak self] in
-                await self?.applyTargetFrames([
-                    updatedPair.leftWindowID: frames.left,
-                    updatedPair.rightWindowID: frames.right
-                ])
+                await self?.applyTargetFrames(targets)
             }
             self.refreshNativeTabGroupStrips()
         }
@@ -3557,6 +4132,18 @@ public final class AppContainer: URLRouteHandling {
                     targets[active] = group.frame
                 }
                 if !targets.isEmpty {
+                    if let mon = self.activeNonMirroredMonitors().first(where: { $0.frame.intersects(group.frame) })
+                        ?? self.activeNonMirroredMonitors().first,
+                       let monStage = self.stageManager.activeStage(forDisplayKey: mon.stableKey) ?? self.stageManager.activeStage {
+                        let mode = self.windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: monStage.mode)
+                        self.syncManagedPaneTargetsAfterSplitResize(
+                            targets: targets,
+                            stageID: monStage.id,
+                            displayKey: mon.stableKey,
+                            monitorSafeArea: mon.safeAreaFrame,
+                            effectiveMode: mode
+                        )
+                    }
                     Task { @MainActor [weak self] in
                         await self?.applyTargetFrames(targets)
                     }
@@ -3755,6 +4342,47 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.tabStackInactiveWindowIDsForStageProvider = { [weak self] stageID in
             self?.collectTabStackVisibilitySets(forStageID: stageID).inactive ?? []
         }
+        self.stageManager.onHandOffHiddenInactiveTabFrames = { [weak self] framesByWindowID in
+            guard let self else { return }
+            var records: [ParkedTabWindowRecord] = []
+            let nowDate = Date()
+            for (wid, originalFrame) in framesByWindowID {
+                self.retainedParkedTabWindowIDs.insert(wid)
+                self.tabStackParkedOriginalFramesByWindowID[wid] = originalFrame
+                let pid = self.resolvePIDForTabWindow(wid) ?? 0
+                if pid > 0 {
+                    var owningStageID = self.stageManager.activeStageID ?? StageID()
+                    var owningDisplayKey = self.activeNonMirroredMonitors().first?.stableKey ?? ""
+                    var owningPaneID = UUID()
+                    for (sdKey, paneMap) in self.bentoPaneStatesByStageDisplay {
+                        if let match = paneMap.first(where: { $0.value.windowIDs.contains(wid) }) {
+                            owningStageID = sdKey.stageID
+                            owningDisplayKey = sdKey.displayKey
+                            owningPaneID = match.key
+                            break
+                        }
+                    }
+                    let bundleID = (self.windowTracker.window(for: wid)?.bundleIdentifier ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    records.append(
+                        ParkedTabWindowRecord(
+                            windowID: wid,
+                            pid: pid,
+                            bundleIdentifier: bundleID,
+                            stageID: owningStageID,
+                            displayKey: owningDisplayKey,
+                            paneID: owningPaneID,
+                            originalFrame: originalFrame,
+                            parkedAt: nowDate
+                        )
+                    )
+                }
+            }
+            if !records.isEmpty {
+                try? self.stashJournal.recordParkedTabWindows(records)
+            }
+        }
         self.stageManager.onHandOffHiddenInactiveTabs = { [weak self] windowIDs, pids in
             guard let self else { return }
             let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -3778,10 +4406,15 @@ public final class AppContainer: URLRouteHandling {
         self.stageManager.onWillBeginSwitch = { [weak self] in
             guard let self else { return }
             self.tileAnimator.cancelAll()
+            self.activeManagedPaneTransitionTokenByWindowID.removeAll()
             self.autoRetileTask?.cancel()
             self.autoRetileTask = nil
             self.stageActivationLayoutTask?.cancel()
             self.stageActivationLayoutTask = nil
+            self.materializedRescueRetileTask?.cancel()
+            self.materializedRescueRetileTask = nil
+            self.pendingMaterializedRescueStageIDs.removeAll()
+            self.pendingMaterializedRescueShouldActivateFocus = false
             self.postAnimationRaiseTask?.cancel()
             self.postAnimationRaiseTask = nil
             self.postAnimationRaiseEpoch &+= 1
@@ -3828,6 +4461,44 @@ public final class AppContainer: URLRouteHandling {
             self.refreshActiveOverlaysFromStoredState(scheduleThumbnailPrewarm: false)
             self.lastPreSwitchedOverlayStageID = targetStageID
         }
+        self.stageManager.onDidMaterializeRescuedStageWindow = { [weak self] stageID, windowID in
+            guard let self, !self.isShutDown else { return }
+            self.pendingMaterializedRescueStageIDs.insert(stageID)
+            if stageID == self.stageManager.activeStageID,
+               let stage = self.stageManager.stage(for: stageID),
+               (stage.focusedWindowID == windowID || stage.windows.count == 1) {
+                self.pendingMaterializedRescueShouldActivateFocus = true
+            }
+            self.materializedRescueRetileTask?.cancel()
+            self.materializedRescueRetileTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(25))
+                guard let self, !Task.isCancelled, !self.isShutDown else { return }
+                let stageIDs = self.pendingMaterializedRescueStageIDs
+                let shouldActivateFocus = self.pendingMaterializedRescueShouldActivateFocus
+                self.pendingMaterializedRescueStageIDs.removeAll()
+                self.pendingMaterializedRescueShouldActivateFocus = false
+                self.materializedRescueRetileTask = nil
+                guard !self.stageManager.isSwitching,
+                      stageIDs.contains(where: { self.stageManager.isStageVisibleOnAnyDisplay($0) }) else {
+                    return
+                }
+                await self.windowTracker.refreshAll()
+                guard !self.isShutDown,
+                      !self.stageManager.isSwitching,
+                      stageIDs.contains(where: { self.stageManager.isStageVisibleOnAnyDisplay($0) }) else {
+                    return
+                }
+                if self.shouldAutoRetileAnyActiveMonitor() {
+                    self.lastRetileStructureSignature = nil
+                    await self.retileActiveStage(
+                        forceInNativeMode: false,
+                        recordUndo: false,
+                        activateFocusedTab: shouldActivateFocus
+                    )
+                    self.presetPaneTabOverlayController.syncPanelZOrderRelativeToActiveWindows()
+                }
+            }
+        }
         self.stageManager.shouldRestoreFrameOnSwitch = { [weak self] stage, _ in
             guard let self else { return stage.mode == .native }
             return stage.mode == .native && !self.preferencesStore.tilingAutoBSPEnabled
@@ -3867,12 +4538,33 @@ public final class AppContainer: URLRouteHandling {
             notificationBadgeMonitor.start()
         }
 
+        dailyRhythmSleepWakeTask?.cancel()
+        let drTransitions = stageSleepWakeGate.subscribeTransitions()
+        dailyRhythmSleepWakeTask = Task { @MainActor [weak self] in
+            for await transition in drTransitions {
+                guard !Task.isCancelled else { return }
+                guard let event = transition.event else { continue }
+                let stillLocked = (transition.phase == .locked)
+                await self?.dailyRhythmManager.handleSystemLifecycleEvent(event, isCurrentlyLocked: stillLocked)
+                await self?.singleWindowRemoteManager.handleSystemLifecycleEvent(event)
+            }
+        }
+
         if runtimeConfiguration.observeSystemNotifications {
             OpenStageMotionPreferences.startObserving()
             nativeSpaceCoordinator.startObserving()
             preSleepGate.start()
             stageSleepWakeGate.start()
             installWorkspaceAppObservers()
+            dailyRhythmClockObserver = NotificationCenter.default.addObserver(
+                forName: NSNotification.Name.NSSystemClockDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.dailyRhythmManager.reconcileNow()
+                }
+            }
         }
         if runtimeConfiguration.enableLiveInputHooks {
             mainThreadHeartbeat.start()
@@ -3986,9 +4678,16 @@ public final class AppContainer: URLRouteHandling {
                     guard let self, !Task.isCancelled, !self.isShutDown else { break }
                     guard self.isStarted,
                           !self.stageManager.isSwitching,
-                          !self.desktopExposureMonitor.isExposureActive,
-                          (!self.presetPaneTabOverlayController.activeModels.isEmpty
-                              || !self.nativeTabGroupStripOverlayController.activeModels.isEmpty),
+                          !self.desktopExposureMonitor.isExposureActive else {
+                        continue
+                    }
+                    if !self.isActiveWindowManagementDragInProgress(),
+                       !self.tileAnimator.isAnimating,
+                       !self.managedPaneTargetsByWindowID.isEmpty {
+                        await self.checkActiveManagedWindowsForAttachedSubwindowHealth()
+                    }
+                    guard !self.presetPaneTabOverlayController.activeModels.isEmpty
+                              || !self.nativeTabGroupStripOverlayController.activeModels.isEmpty,
                           let focusedWID = self.windowTracker.focusedWindowID,
                           let tracked = self.windowTracker.window(for: focusedWID),
                           tracked.pid > 0 else {
@@ -4011,6 +4710,9 @@ public final class AppContainer: URLRouteHandling {
         }
 
         updatePreShutdownLayoutBaselineIfHealthy(force: true)
+        await dailyRhythmManager.start()
+        await singleWindowRemoteManager.start()
+        syncDailyRhythmPresentation()
         isStarted = true
         OpenStageLog.app.info("OpenStage AppContainer started.")
     }
@@ -4123,6 +4825,34 @@ public final class AppContainer: URLRouteHandling {
         lastObservedWindowFrameByID.removeAll()
         focusedTabTitleSyncTask?.cancel()
         focusedTabTitleSyncTask = nil
+        managedWindowDriftConvergenceTask?.cancel()
+        managedWindowDriftConvergenceTask = nil
+        managedWindowFollowUpProbeTask?.cancel()
+        managedWindowFollowUpProbeTask = nil
+        attachedSubwindowCloseWatcherToken = UUID()
+        attachedSubwindowCloseWatcherTask?.cancel()
+        attachedSubwindowCloseWatcherTask = nil
+        materializedRescueRetileTask?.cancel()
+        materializedRescueRetileTask = nil
+        pendingMaterializedRescueStageIDs.removeAll()
+        pendingMaterializedRescueShouldActivateFocus = false
+        attachedSubwindowFallbackByWindowID.removeAll()
+        managedPaneTargetsByWindowID.removeAll()
+        rebalancedAttachedSubwindowFailureCountBySignature.removeAll()
+        completedAttachedSubwindowRebalances.removeAll()
+        inFlightSubwindowRebalanceWindowIDs.removeAll()
+        activeManagedPaneTransitionTokenByWindowID.removeAll()
+        isPerformingManagedWindowDriftConvergence = false
+        hasPendingPostConvergenceRecheck = false
+        exhaustedStandaloneOverflowSnapByWindowID.removeAll()
+        provenConvergedPaneSizeByWindowID.removeAll()
+        standaloneUnderflowSnapAttemptsByWindowID.removeAll()
+        exhaustedStandaloneUnderflowSnapByWindowID.removeAll()
+        postSubwindowCloseRestoreUntilByWindowID.removeAll()
+        postSubwindowCloseRestoreAttemptsByWindowID.removeAll()
+        simulateLiveAXConstrainedFrameReconciliationForTesting = false
+        independentManagedWindowIDsLock.withLock { $0.removeAll() }
+        suppressAttachedSubwindowRebalance = false
         multiDisplayUndoSnapshotOrder.removeAll()
         initialNativeSplitRatioByPairID.removeAll()
         resources.cleanup()
@@ -4160,6 +4890,12 @@ public final class AppContainer: URLRouteHandling {
             NotificationCenter.default.removeObserver(observer)
         }
         symbolicHotKeyCacheObservers.removeAll()
+        if let observer = dailyRhythmClockObserver {
+            NotificationCenter.default.removeObserver(observer)
+            dailyRhythmClockObserver = nil
+        }
+        dailyRhythmSleepWakeTask?.cancel()
+        dailyRhythmSleepWakeTask = nil
         hotkeyRouter.setPreFilterHandler(nil)
         hotkeyRouter.stop()
         mainThreadHeartbeat.stop()
@@ -4189,7 +4925,7 @@ public final class AppContainer: URLRouteHandling {
 
         if wasStarted {
             if isSystemPoweringOff {
-                stageManager.suspendWithoutRestoring()
+                stageManager.suspendWithoutRestoring(restorePreParkedFrames: false)
             } else if preferencesStore.quitBehavior == .restoreAllWindows {
                 liveWindowVisibilityController.setSynchronousRestoreMode(true)
                 liveWindowFrameParker.setSynchronousRestoreMode(true)
@@ -4199,8 +4935,9 @@ public final class AppContainer: URLRouteHandling {
                     restoreSavedNativeFramesSynchronouslyOnQuit()
                 }
             } else {
-                restoreAllTabStackHiddenWindows(synchronous: true, includeRetainedMinimized: false)
-                stageManager.suspendWithoutRestoring()
+                liveWindowFrameParker.setSynchronousRestoreMode(true)
+                restoreAllTabStackHiddenWindows(synchronous: true, includeRetainedMinimized: false, includeRetainedParked: true)
+                stageManager.suspendWithoutRestoring(restorePreParkedFrames: true)
             }
         }
         Task { [tracker = windowTracker] in
@@ -4246,6 +4983,17 @@ public final class AppContainer: URLRouteHandling {
         disconnectedDisplayReminderController.teardown()
         releaseUpdateCoordinator.stopAutomaticScheduling()
         updateReminderController.teardown()
+        dailyRhythmManager.shutdown()
+        if runtimeConfiguration.orderPanelsOnScreen {
+            singleWindowRemoteManager.shutdownWithBoundedCleanup(timeoutSeconds: 1.2)
+        } else {
+            singleWindowRemoteManager.shutdown()
+        }
+        circadianWarmTintOverlayController.hide()
+        eyeCareBorderOverlayController.hide()
+        dailyRhythmOverlayController.dismiss()
+        windDownCardController.dismiss()
+        morningHandoffController.dismiss()
         snapWheelEditorPresenter.close()
         menuBarManager.teardown()
         settingsWindowController.teardown()
@@ -4294,6 +5042,49 @@ public final class AppContainer: URLRouteHandling {
 
         var unhiddenPIDs: Set<pid_t> = []
         var failedMinimizedTabWindowIDs = Set<WindowID>()
+        var parkedBatchToRestore: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect)] = []
+        var seenParkedRestoreIDs = Set<WindowID>()
+        let parkedCandidateIDs = tabStackParkedWindowIDs
+            .union(retainedParkedTabWindowIDs)
+            .union(Set(tabStackParkedOriginalFramesByWindowID.keys))
+        for wid in parkedCandidateIDs {
+            if let pid = resolvePIDForTabWindow(wid),
+               pid > 0,
+               let orig = tabStackParkedOriginalFramesByWindowID[wid],
+               seenParkedRestoreIDs.insert(wid).inserted {
+                parkedBatchToRestore.append((windowID: wid, pid: pid, originalFrame: orig))
+            }
+        }
+        for persisted in (try? stashJournal.pendingParkedTabEntries()) ?? [] {
+            if persisted.pid > 0, seenParkedRestoreIDs.insert(persisted.windowID).inserted {
+                parkedBatchToRestore.append((windowID: persisted.windowID, pid: persisted.pid, originalFrame: persisted.originalFrame))
+            }
+        }
+        if !parkedBatchToRestore.isEmpty {
+            let parkedResults = liveWindowFrameParker.restoreFramesBatchSynchronously(
+                parkedBatchToRestore,
+                totalTimeout: .milliseconds(600)
+            )
+            let restoredParkedIDs = parkedResults.compactMap { $0.value ? $0.key : nil }
+            let failedParkedItems = parkedBatchToRestore.filter { parkedResults[$0.windowID] != true }
+            restoredTabStackCount += restoredParkedIDs.count
+            if !restoredParkedIDs.isEmpty {
+                try? stashJournal.removeRestoredParkedTabWindows(restoredParkedIDs)
+            }
+            tabStackParkedWindowIDs.removeAll()
+            retainedParkedTabWindowIDs.removeAll()
+            tabStackParkedOriginalFramesByWindowID.removeAll()
+            for item in failedParkedItems {
+                tabStackParkedWindowIDs.insert(item.windowID)
+                tabStackParkedOriginalFramesByWindowID[item.windowID] = item.originalFrame
+            }
+        } else {
+            tabStackParkedWindowIDs.removeAll()
+            retainedParkedTabWindowIDs.removeAll()
+            tabStackParkedOriginalFramesByWindowID.removeAll()
+        }
+        tabStackCoveredBehindWindowIDs.removeAll()
+
         if isTabStackSIPFallbackEnabled {
             let driver = resolvedTabStackVisibilityDriver()
             for pid in tabStackAppHiddenPIDs where pid > 0 {
@@ -4576,6 +5367,22 @@ public final class AppContainer: URLRouteHandling {
         }
     }
 
+    internal nonisolated static func captureLiveWindowFrame(windowID: UInt32) -> CGRect? {
+        guard windowID > 0,
+              let list = CGWindowListCopyWindowInfo(
+                  [.optionIncludingWindow],
+                  CGWindowID(windowID)
+              ) as? [[String: Any]],
+              let info = list.first,
+              let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              bounds.width > 0,
+              bounds.height > 0 else {
+            return nil
+        }
+        return bounds
+    }
+
     internal nonisolated static func captureOnScreenFrontToBackCandidates() -> [(windowID: WindowID, pid: pid_t, frame: CGRect)] {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -4620,4 +5427,190 @@ public final class AppContainer: URLRouteHandling {
         }
     }
 
+    internal nonisolated static func captureOnScreenLayerZeroSubwindows() -> [WindowServerSubwindowEntry] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return list.compactMap { info -> WindowServerSubwindowEntry? in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0,
+                  let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num > 0,
+                  let pidVal = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidVal > 0,
+                  pidVal != selfPID,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width >= 120,
+                  bounds.height >= 120 else {
+                return nil
+            }
+            return WindowServerSubwindowEntry(
+                windowID: WindowID(num),
+                ownerPID: pid_t(pidVal),
+                frame: bounds,
+                layer: layer,
+                isOnScreen: true
+            )
+        }
+    }
+
+    internal nonisolated static func checkWindowExistsInWindowServer(
+        windowID: WindowID,
+        ownerPID: pid_t
+    ) -> Bool {
+        guard windowID.rawValue > 0,
+              let list = CGWindowListCopyWindowInfo(
+                  [.optionIncludingWindow],
+                  CGWindowID(windowID.rawValue)
+              ) as? [[String: Any]] else {
+            return false
+        }
+        return list.contains { info in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            let pidVal = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            guard layer == 0,
+                  num == windowID.rawValue,
+                  (ownerPID <= 0 || pid_t(pidVal) == ownerPID),
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+                return false
+            }
+            return bounds.width >= 120 && bounds.height >= 120
+        }
+    }
+
+    internal nonisolated static func postTargetedHorizontalSplitterDrag(
+        pid: pid_t,
+        windowID: WindowID,
+        windowCGFrame: CGRect,
+        fromLeadingX: CGFloat,
+        toLeadingX: CGFloat
+    ) async -> Bool {
+        guard pid > 0,
+              windowID.rawValue > 0,
+              AXIsProcessTrusted(),
+              windowCGFrame.width >= 600,
+              windowCGFrame.height >= 240,
+              abs(fromLeadingX - toLeadingX) >= 16,
+              fromLeadingX > 80,
+              fromLeadingX < windowCGFrame.width - 80,
+              toLeadingX > 80,
+              toLeadingX < windowCGFrame.width - 80,
+              let source = CGEventSource(stateID: .privateState) else {
+            return false
+        }
+
+        let localY = round(windowCGFrame.height * 0.5)
+        guard let downEvent = makeTargetedWindowMouseEvent(
+            source: source,
+            type: .leftMouseDown,
+            windowID: windowID,
+            windowCGFrame: windowCGFrame,
+            localTopLeftPoint: CGPoint(x: fromLeadingX, y: localY),
+            deltaX: 0,
+            clickState: 1
+        ) else {
+            return false
+        }
+        downEvent.postToPid(pid)
+
+        let steps = 4
+        var previousX = fromLeadingX
+        var lastPostedX = fromLeadingX
+        var wasCancelled = false
+        for step in 1...steps {
+            try? await Task.sleep(for: .milliseconds(6))
+            if Task.isCancelled {
+                wasCancelled = true
+                break
+            }
+            let progress = CGFloat(step) / CGFloat(steps)
+            let nextX = round(fromLeadingX + (toLeadingX - fromLeadingX) * progress)
+            let deltaX = Int64(round(nextX - previousX))
+            previousX = nextX
+            if let dragEvent = makeTargetedWindowMouseEvent(
+                source: source,
+                type: .leftMouseDragged,
+                windowID: windowID,
+                windowCGFrame: windowCGFrame,
+                localTopLeftPoint: CGPoint(x: nextX, y: localY),
+                deltaX: deltaX,
+                clickState: 1
+            ) {
+                dragEvent.postToPid(pid)
+                lastPostedX = nextX
+            }
+        }
+
+        if !wasCancelled {
+            try? await Task.sleep(for: .milliseconds(6))
+            if Task.isCancelled {
+                wasCancelled = true
+            }
+        }
+        let releaseX = wasCancelled ? lastPostedX : toLeadingX
+        if let upEvent = makeTargetedWindowMouseEvent(
+            source: source,
+            type: .leftMouseUp,
+            windowID: windowID,
+            windowCGFrame: windowCGFrame,
+            localTopLeftPoint: CGPoint(x: releaseX, y: localY),
+            deltaX: 0,
+            clickState: 1
+        ) {
+            upEvent.postToPid(pid)
+        }
+        return !wasCancelled && !Task.isCancelled
+    }
+
+    private nonisolated static func makeTargetedWindowMouseEvent(
+        source: CGEventSource,
+        type: CGEventType,
+        windowID: WindowID,
+        windowCGFrame: CGRect,
+        localTopLeftPoint: CGPoint,
+        deltaX: Int64,
+        clickState: Int64
+    ) -> CGEvent? {
+        let screenPoint = CGPoint(
+            x: windowCGFrame.minX + localTopLeftPoint.x,
+            y: windowCGFrame.minY + localTopLeftPoint.y
+        )
+        guard let event = CGEvent(
+            mouseEventSource: source,
+            mouseType: type,
+            mouseCursorPosition: screenPoint,
+            mouseButton: .left
+        ) else {
+            return nil
+        }
+        event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        event.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+        if let windowNumberField = CGEventField(rawValue: 51) {
+            event.setIntegerValueField(windowNumberField, value: Int64(windowID.rawValue))
+        }
+        if let underMouseWindowField = CGEventField(rawValue: 91) {
+            event.setIntegerValueField(underMouseWindowField, value: Int64(windowID.rawValue))
+        }
+        // Patch SLSEventRecord window-local float32 coordinates (bytes 44..<52) so AppKit/Qt
+        // resolves exact locationInWindow via postToPid without moving the physical cursor.
+        guard let cfData = event.data else {
+            return event
+        }
+        var data = cfData as Data
+        guard data.count >= 52 else {
+            return event
+        }
+        var bx = Float32(localTopLeftPoint.x).bitPattern.bigEndian
+        var by = Float32(localTopLeftPoint.y).bitPattern.bigEndian
+        withUnsafeBytes(of: &bx) { data.replaceSubrange(44..<48, with: $0) }
+        withUnsafeBytes(of: &by) { data.replaceSubrange(48..<52, with: $0) }
+        return CGEvent(withDataAllocator: nil, data: data as CFData) ?? event
+    }
 }

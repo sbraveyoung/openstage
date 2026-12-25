@@ -261,6 +261,14 @@ extension AppContainer {
                 selfWindow.makeKeyAndOrderFront(nil)
             } else {
                 let prep = prepareTabStackWindowForActivation(windowID)
+                if prep.wasTrackedParked, let ownerPID = prep.ownerPID, ownerPID > 0 {
+                    let targetFrame = prep.restoredParkedFrame
+                        ?? unclampedTabContentFrameByWindowID[windowID].map(PersistedRect.init)
+                        ?? stageManager.stageContaining(windowID: windowID)?.windowRecords[windowID]?.lastKnownFrame
+                    if let targetFrame {
+                        _ = await completeTabStackUnpark(windowID, pid: ownerPID, originalFrame: targetFrame, expectedEpoch: prep.epoch)
+                    }
+                }
                 if prep.wasTrackedMinimized, let ownerPID = prep.ownerPID, ownerPID > 0 {
                     await completeTabStackUnminimize(windowID, pid: ownerPID, expectedEpoch: prep.epoch)
                 }
@@ -490,6 +498,14 @@ extension AppContainer {
                 wid,
                 activateApplication: !isMissionControlSession && wid == lastDockedID
             )
+            if prep.wasTrackedParked, let ownerPID = prep.ownerPID, ownerPID > 0 {
+                let targetFrame = prep.restoredParkedFrame
+                    ?? unclampedTabContentFrameByWindowID[wid].map(PersistedRect.init)
+                    ?? stageManager.stageContaining(windowID: wid)?.windowRecords[wid]?.lastKnownFrame
+                if let targetFrame {
+                    _ = await completeTabStackUnpark(wid, pid: ownerPID, originalFrame: targetFrame, expectedEpoch: prep.epoch)
+                }
+            }
             if prep.wasTrackedMinimized, let ownerPID = prep.ownerPID, ownerPID > 0 {
                 await completeTabStackUnminimize(wid, pid: ownerPID, expectedEpoch: prep.epoch)
             }
@@ -656,6 +672,8 @@ extension AppContainer {
                     || tabStackHiddenWindowIDs.contains(wid)
                     || tabStackAppHiddenWindowIDs.contains(wid)
                     || tabStackMinimizedWindowIDs.contains(wid)
+                    || tabStackParkedWindowIDs.contains(wid)
+                    || tabStackCoveredBehindWindowIDs.contains(wid)
                 let badge = notificationBadgeMonitor.badgeLabel(forBundleIdentifier: bundleID)
 
                 return TabStackOverviewTabItem(

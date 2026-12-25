@@ -196,29 +196,6 @@ public struct StagesSettingsPanel: View {
                     .frame(maxWidth: 280)
                 }
 
-                LabeledContent(L10n.string("settings.stages.bar_preview_style", language: language)) {
-                    Picker(
-                        "",
-                        selection: Binding(
-                            get: { viewModel.preferencesStore.stagesBarPreviewStyle },
-                            set: {
-                                viewModel.preferencesStore.stagesBarPreviewStyle = $0
-                                viewModel.setStagesBarPreviewStyle($0)
-                            }
-                        )
-                    ) {
-                        Text(L10n.string("settings.stages.bar_preview_list", language: language))
-                            .tag(StagesBarPreviewStyle.list)
-                        Text(L10n.string("settings.stages.bar_preview_thumbnails", language: language))
-                            .tag(StagesBarPreviewStyle.thumbnails)
-                        Text(L10n.string("stagesbar.preview_style.collage", language: language))
-                            .tag(StagesBarPreviewStyle.collage)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 280)
-                }
-
                 Toggle(
                     L10n.string("settings.stages.bar_auto_hide", language: language),
                     isOn: Binding(

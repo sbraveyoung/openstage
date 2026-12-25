@@ -70,6 +70,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         var hiddenWindowsByPID: [pid_t: Set<WindowID>] = [:]
         var minimizedWindows: Set<WindowID> = []
         var parkedFramesByWindowID: [WindowID: PersistedRect] = [:]
+        var preParkedInTransitionByWindowID: [WindowID: (didPrePark: Bool, originalFrame: PersistedRect?)] = [:]
         var actionEpochByWindowID: [WindowID: UInt64] = [:]
         var pendingRestoreTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
         var pendingHideRetryTasksByWindowID: [WindowID: Task<Void, Never>] = [:]
@@ -246,10 +247,194 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
     public func prepareTransition(incomingWindowIDs: Set<WindowID>, windowPIDs: [WindowID: pid_t]) {
         lock.withLock { state in
             state.incomingWindowIDs = incomingWindowIDs
+            state.preParkedInTransitionByWindowID.removeAll()
             for (wid, pid) in windowPIDs where pid > 0 {
                 state.windowToPID[wid] = pid
             }
         }
+    }
+
+    public func parkedOriginalFrame(for windowID: WindowID) -> PersistedRect? {
+        lock.withLock { $0.parkedFramesByWindowID[windowID] }
+    }
+
+    public func hasAnyParkedWindow(forPID pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        return lock.withLock { state in
+            state.parkedFramesByWindowID.keys.contains { state.windowToPID[$0] == pid }
+        }
+    }
+
+    /// Pre-parks eligible outgoing Stage windows in parallel across distinct PIDs under one shared
+    /// timeout deadline so Stage departure avoids per-window serial `@MainActor` blocking (`P1-2`).
+    public func preParkOutgoingWindowsBatch(
+        _ targets: [(windowID: WindowID, originalFrame: PersistedRect?)],
+        totalTimeout: DispatchTimeInterval = .milliseconds(120)
+    ) {
+        guard !targets.isEmpty, let liveParker = frameParker as? LiveWindowFrameParker else {
+            return
+        }
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let driver = self.appVisibilityDriver
+        var eligible: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect, expectedEpoch: UInt64)] = []
+        var alreadyParked: [(windowID: WindowID, originalFrame: PersistedRect, expectedEpoch: UInt64)] = []
+        var visibilityByPID: [pid_t: AppVisibilityStatus] = [:]
+        for item in targets {
+            guard let pid = resolvePID(for: item.windowID), pid > 0, pid != selfPID else { continue }
+            let snapshot = lock.withLock { state -> (Bool, Bool, PersistedRect?, UInt64) in
+                let shares = state.incomingWindowIDs.contains { $0 != item.windowID && state.windowToPID[$0] == pid }
+                let immune = state.appHideImmuneWindowIDs.contains(item.windowID)
+                let saved = state.parkedFramesByWindowID[item.windowID]
+                let epoch = state.actionEpochByWindowID[item.windowID] ?? 0
+                return (shares, immune, saved, epoch)
+            }
+            guard !snapshot.0 && !snapshot.1 else { continue }
+            let status: AppVisibilityStatus
+            if let cached = visibilityByPID[pid] {
+                status = cached
+            } else {
+                status = Self.performOnMainSync { driver.visibilityStatus(for: pid) }
+                visibilityByPID[pid] = status
+            }
+            guard status == .visible else { continue }
+            let mainProvidedFrame: PersistedRect? = originalFrameProvider.flatMap { provider in
+                guard Thread.isMainThread else { return nil }
+                return MainActor.assumeIsolated { provider(item.windowID) }
+            }
+            let cleanMain = mainProvidedFrame.flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+            let cleanFallback = item.originalFrame.flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+            let originalToSave: PersistedRect? = snapshot.2 ?? cleanMain ?? cleanFallback ?? {
+                liveParker.readFrame(of: item.windowID).flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+            }()
+            guard let originalToSave else { continue }
+            if liveParker.isWindowAlreadyCornerParkedInWindowServer(item.windowID) {
+                alreadyParked.append((item.windowID, originalToSave, snapshot.3))
+                continue
+            }
+            eligible.append((item.windowID, pid, originalToSave, snapshot.3))
+        }
+        if !alreadyParked.isEmpty {
+            let skippedItems = alreadyParked
+            lock.withLock { state in
+                for item in skippedItems {
+                    guard (state.actionEpochByWindowID[item.windowID] ?? 0) == item.expectedEpoch else { continue }
+                    state.parkedFramesByWindowID[item.windowID] = item.originalFrame
+                    state.preParkedInTransitionByWindowID[item.windowID] = (true, item.originalFrame)
+                }
+            }
+        }
+        guard !eligible.isEmpty else { return }
+
+        let groupedByPID = Dictionary(grouping: eligible, by: \.pid)
+        let outcomesBox = OSAllocatedUnfairLock<[WindowID: LiveWindowFrameParker.PreHideParkOutcome]>(initialState: [:])
+        let group = DispatchGroup()
+        for (_, pidItems) in groupedByPID {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                for item in pidItems {
+                    let rejectedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+                    let outcome = liveParker.parkOffscreenBeforeHideOutcome(
+                        windowID: item.windowID,
+                        pid: item.pid,
+                        originalFrame: item.originalFrame,
+                        avoidAdjacentDisplaySpill: true,
+                        timeout: totalTimeout,
+                        onRejectedByClamp: { _, _ in
+                            rejectedLock.withLock { $0 = true }
+                        }
+                    )
+                    let finalOutcome: LiveWindowFrameParker.PreHideParkOutcome = rejectedLock.withLock { $0 } ? .rejectedByClamp : outcome
+                    outcomesBox.withLock { $0[item.windowID] = finalOutcome }
+                }
+            }
+        }
+        _ = group.wait(timeout: .now() + totalTimeout)
+        let eligibleItems = eligible
+        let outcomes = outcomesBox.withLock { $0 }
+        lock.withLock { state in
+            for item in eligibleItems {
+                guard (state.actionEpochByWindowID[item.windowID] ?? 0) == item.expectedEpoch else { continue }
+                let outcome = outcomes[item.windowID] ?? .timedOut
+                switch outcome {
+                case .parked:
+                    state.parkedFramesByWindowID[item.windowID] = item.originalFrame
+                    state.preParkedInTransitionByWindowID[item.windowID] = (true, item.originalFrame)
+                case .timedOut:
+                    // In-flight setWindowFrame may finish after deadline; preserve originalFrame for restore.
+                    state.parkedFramesByWindowID[item.windowID] = item.originalFrame
+                    state.preParkedInTransitionByWindowID[item.windowID] = (false, item.originalFrame)
+                case .rejectedByClamp:
+                    state.parkedFramesByWindowID.removeValue(forKey: item.windowID)
+                    state.preParkedInTransitionByWindowID[item.windowID] = (false, item.originalFrame)
+                case .skipped:
+                    state.preParkedInTransitionByWindowID[item.windowID] = (false, nil)
+                }
+            }
+        }
+    }
+
+    /// Restores pre-parked incoming Stage windows strictly BEFORE `NSRunningApplication.unhide()`
+    /// so returning windows regain their original geometry before becoming visible, clearing
+    /// succeeded entries from `parkedFramesByWindowID` to avoid duplicate restores in `unminiaturize`.
+    /// Must stay synchronous because the caller unhides synchronously right after; bounded to 60ms total
+    /// (parallel per PID, position-only AX when size is unchanged) to limit main-thread latency.
+    public func restorePreParkedIncomingWindowsBatch(
+        _ windowIDs: Set<WindowID>,
+        totalTimeout: DispatchTimeInterval = .milliseconds(60)
+    ) {
+        guard !windowIDs.isEmpty, let liveParker = frameParker as? LiveWindowFrameParker else {
+            return
+        }
+        let batch: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect)] = lock.withLock { state in
+            windowIDs.compactMap { wid in
+                guard let frame = state.parkedFramesByWindowID[wid],
+                      let pid = state.windowToPID[wid],
+                      pid > 0 else {
+                    return nil
+                }
+                return (windowID: wid, pid: pid, originalFrame: frame)
+            }
+        }
+        guard !batch.isEmpty else { return }
+        let results = liveParker.restoreFramesBatchSynchronously(batch, totalTimeout: totalTimeout)
+        let restoredIDs = results.compactMap { $0.value ? $0.key : nil }
+        guard !restoredIDs.isEmpty else { return }
+        lock.withLock { state in
+            for wid in restoredIDs {
+                state.parkedFramesByWindowID.removeValue(forKey: wid)
+                state.preParkedInTransitionByWindowID.removeValue(forKey: wid)
+            }
+        }
+    }
+
+    /// Synchronously restores pre-parked Stage-departure frames without unhiding their processes
+    /// (used on `.keepCurrentLayout` quit so macOS never persists off-screen saved positions).
+    @discardableResult
+    public func restorePreParkedFramesSynchronouslyWithoutUnhiding(
+        totalTimeout: DispatchTimeInterval = .milliseconds(600)
+    ) -> [WindowID: Bool] {
+        guard let liveParker = frameParker as? LiveWindowFrameParker else {
+            return [:]
+        }
+        let batch: [(windowID: WindowID, pid: pid_t, originalFrame: PersistedRect)] = lock.withLock { state in
+            state.parkedFramesByWindowID.compactMap { wid, frame in
+                guard let pid = state.windowToPID[wid], pid > 0 else { return nil }
+                return (windowID: wid, pid: pid, originalFrame: frame)
+            }
+        }
+        guard !batch.isEmpty else { return [:] }
+        let results = liveParker.restoreFramesBatchSynchronously(batch, totalTimeout: totalTimeout)
+        let restoredIDs = results.compactMap { $0.value ? $0.key : nil }
+        if !restoredIDs.isEmpty {
+            lock.withLock { state in
+                for wid in restoredIDs {
+                    state.parkedFramesByWindowID.removeValue(forKey: wid)
+                    state.preParkedInTransitionByWindowID.removeValue(forKey: wid)
+                }
+            }
+        }
+        return results
     }
 
     public func seedStashedWindows(_ windowPIDs: [WindowID: pid_t]) {
@@ -422,6 +607,71 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
 
             let driver = self.appVisibilityDriver
+            let preParkResult: (didPrePark: Bool, originalFrame: PersistedRect?) = {
+                if let cachedBatch = lock.withLock({ $0.preParkedInTransitionByWindowID.removeValue(forKey: windowID) }) {
+                    return cachedBatch
+                }
+                guard let liveParker = frameParker as? LiveWindowFrameParker else {
+                    return (false, nil)
+                }
+                let status = Self.performOnMainSync { driver.visibilityStatus(for: pid) }
+                guard status == .visible else {
+                    return (false, nil)
+                }
+                let mainProvidedFrame: PersistedRect? = originalFrameProvider.flatMap { provider in
+                    guard Thread.isMainThread else { return nil }
+                    return MainActor.assumeIsolated { provider(windowID) }
+                }
+                let cleanMainProvided = mainProvidedFrame.flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+                let cleanFallback = fallbackOriginalFrame.flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+                let cleanLive: PersistedRect? = (cleanMainProvided == nil && cleanFallback == nil)
+                    ? liveParker.readFrame(of: windowID).flatMap { liveParker.isFrameCornerParked($0.cgRect) ? nil : $0 }
+                    : nil
+                guard let originalToSave = lock.withLock({ $0.parkedFramesByWindowID[windowID] })
+                    ?? cleanMainProvided
+                    ?? cleanFallback
+                    ?? cleanLive else {
+                    return (false, nil)
+                }
+                let rejectedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+                let outcome = liveParker.parkOffscreenBeforeHideOutcome(
+                    windowID: windowID,
+                    pid: pid,
+                    originalFrame: originalToSave,
+                    avoidAdjacentDisplaySpill: true,
+                    timeout: .milliseconds(60),
+                    onRejectedByClamp: { _, _ in
+                        rejectedLock.withLock { $0 = true }
+                    }
+                )
+                let effectiveOutcome: LiveWindowFrameParker.PreHideParkOutcome = rejectedLock.withLock { $0 } ? .rejectedByClamp : outcome
+                switch effectiveOutcome {
+                case .parked:
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedFramesByWindowID[windowID] = originalToSave
+                        }
+                    }
+                    return (true, originalToSave)
+                case .timedOut:
+                    // Keep original frame because the in-flight park IPC may still complete after timeout.
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedFramesByWindowID[windowID] = originalToSave
+                        }
+                    }
+                    return (false, originalToSave)
+                case .rejectedByClamp:
+                    lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedFramesByWindowID.removeValue(forKey: windowID)
+                        }
+                    }
+                    return (false, originalToSave)
+                case .skipped:
+                    return (false, nil)
+                }
+            }()
             let hideResult = Self.performOnMainSync { () -> (outcome: HideOutcome, hasLiveApp: Bool) in
                 let hasLiveApp = (NSApp != nil)
                 switch driver.visibilityStatus(for: pid) {
@@ -431,6 +681,12 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                     return (.alreadyHidden, hasLiveApp)
                 case .visible:
                     return (driver.hideApplication(pid: pid) ? .newlyHidden : .declined, hasLiveApp)
+                }
+            }
+            if hideResult.outcome == .nonRegularOrTerminated, preParkResult.didPrePark {
+                lock.withLock { _ = $0.parkedFramesByWindowID.removeValue(forKey: windowID) }
+                if let orig = preParkResult.originalFrame, let liveParker = frameParker as? LiveWindowFrameParker {
+                    _ = liveParker.restoreFrame(windowID: windowID, pid: pid, originalFrame: orig)
                 }
             }
 
@@ -536,6 +792,28 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                         && !state.incomingWindowIDs.contains(windowID)
                 }
                 guard stillEligible else {
+                    return true
+                }
+            }
+            if !allowAXMinimizeFallback,
+               let liveParker = frameParker as? LiveWindowFrameParker,
+               liveParker.isWindowTrackedAsParkedOrRolledBack(windowID) {
+                let alreadyPreParked = lock.withLock { state -> Bool in
+                    if let expectedEpoch, state.actionEpochByWindowID[windowID] != expectedEpoch {
+                        return false
+                    }
+                    guard state.parkedFramesByWindowID[windowID] != nil else {
+                        return false
+                    }
+                    state.minimizedWindows.remove(windowID)
+                    state.hiddenWindowsByPID[pid]?.remove(windowID)
+                    if state.hiddenWindowsByPID[pid]?.isEmpty == true {
+                        state.hiddenWindowsByPID.removeValue(forKey: pid)
+                        state.hiddenPIDs.remove(pid)
+                    }
+                    return true
+                }
+                if alreadyPreParked {
                     return true
                 }
             }
@@ -866,11 +1144,12 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         unminiaturize(windowID: windowID, fallbackOriginalFrame: nil)
     }
 
-    /// Releases stash-ownership tracking for a window that is strictly hidden via process-level `app.hide()`
-    /// (not corner-parked and not individually minimized) WITHOUT waking or unhiding the application process.
-    /// Used when handing an already-hidden inactive TabStack sibling directly back to `TabStack` visibility
-    /// tracking during a Stage switch so multi-tab Stages avoid waking 10+ background processes only to re-hide them.
-    public func releaseAppHiddenWindowWithoutUnhiding(windowID: WindowID) -> pid_t? {
+    /// Releases stash-ownership tracking for a window hidden via process-level `app.hide()`
+    /// (including windows pre-parked off-screen prior to `app.hide()`) WITHOUT waking or unhiding
+    /// the application process, returning its recorded `parkedOriginalFrame` when present.
+    public func releaseAppHiddenWindowWithoutUnhidingWithFrame(
+        windowID: WindowID
+    ) -> (pid: pid_t, parkedOriginalFrame: PersistedRect?)? {
         guard let pid = resolvePID(for: windowID), pid > 0 else {
             return nil
         }
@@ -881,12 +1160,13 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         guard isCurrentlyHidden else {
             return nil
         }
-        let (released, priorRestoreTask, priorHideRetryTask) = lock.withLock { state -> (Bool, Task<Void, Never>?, Task<Void, Never>?) in
-            guard state.parkedFramesByWindowID[windowID] == nil,
-                  !state.minimizedWindows.contains(windowID),
+        let (released, parkedFrame, priorRestoreTask, priorHideRetryTask) = lock.withLock {
+            state -> (Bool, PersistedRect?, Task<Void, Never>?, Task<Void, Never>?) in
+            guard !state.minimizedWindows.contains(windowID),
                   state.hiddenWindowsByPID[pid]?.contains(windowID) == true else {
-                return (false, nil, nil)
+                return (false, nil, nil, nil)
             }
+            let poppedParked = state.parkedFramesByWindowID.removeValue(forKey: windowID)
             state.actionEpochByWindowID[windowID] = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
             let prevRestore = state.pendingRestoreTasksByWindowID.removeValue(forKey: windowID)
             let prevRetry = state.pendingHideRetryTasksByWindowID.removeValue(forKey: windowID)
@@ -896,14 +1176,22 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 state.hiddenWindowsByPID.removeValue(forKey: pid)
                 state.hiddenPIDs.remove(pid)
             }
-            return (true, prevRestore, prevRetry)
+            return (true, poppedParked, prevRestore, prevRetry)
         }
         guard released else {
             return nil
         }
         priorRestoreTask?.cancel()
         priorHideRetryTask?.cancel()
-        return pid
+        return (pid, parkedFrame)
+    }
+
+    public func releaseAppHiddenWindowWithoutUnhiding(windowID: WindowID) -> pid_t? {
+        releaseAppHiddenWindowWithoutUnhidingWithFrame(windowID: windowID)?.pid
+    }
+
+    internal func parkedFrameForTesting(_ windowID: WindowID) -> PersistedRect? {
+        lock.withLock { $0.parkedFramesByWindowID[windowID] }
     }
 
     public func unminiaturize(windowID: WindowID, fallbackOriginalFrame: PersistedRect?) -> Bool {
@@ -937,6 +1225,21 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
         }
         priorRestoreTask?.cancel()
         priorHideRetryTask?.cancel()
+
+        // P1-5: Restore parked geometry strictly BEFORE unhiding the owning application.
+        var restoredParkRect: PersistedRect?
+        var parkRestoreSucceeded = true
+        var didRestoreParkedBeforeUnhide = false
+        if let parkedFrame, let liveParker = frameParker as? LiveWindowFrameParker {
+            restoredParkRect = parkedFrame
+            parkRestoreSucceeded = liveParker.restoreFrameBeforeUnhide(
+                windowID: windowID,
+                pid: pid,
+                originalFrame: parkedFrame,
+                timeout: .milliseconds(60)
+            )
+            didRestoreParkedBeforeUnhide = parkRestoreSucceeded
+        }
 
         let driver = self.appVisibilityDriver
         let wasAppHidden = Self.performOnMainSync { () -> Bool in
@@ -975,8 +1278,6 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
             }
         }
 
-        var restoredParkRect: PersistedRect?
-        var parkRestoreSucceeded = true
         let fallbackRect = resolveFallbackOriginalFrame(
             windowID: windowID,
             explicitFallback: fallbackOriginalFrame
@@ -990,12 +1291,15 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                 }
             }
             if let parkedFrame {
-                restoredParkRect = parkedFrame
-                parkRestoreSucceeded = restoreWithParker(parkedFrame)
-                if !parkRestoreSucceeded && syncRestore {
-                    lock.withLock { state in
-                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
-                            state.parkedFramesByWindowID[windowID] = parkedFrame
+                if !didRestoreParkedBeforeUnhide {
+                    restoredParkRect = parkedFrame
+                    parkRestoreSucceeded = restoreWithParker(parkedFrame)
+                    if !parkRestoreSucceeded {
+                        // Preserve remembered frame on failure in both sync and async modes.
+                        lock.withLock { state in
+                            if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                                state.parkedFramesByWindowID[windowID] = parkedFrame
+                            }
                         }
                     }
                 }

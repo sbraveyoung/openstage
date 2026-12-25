@@ -414,10 +414,14 @@ struct Round13WeChatBottomRightAntiClampTests {
 
         controllerA.retryDeclinedHidesAfterIncomingActivation()
         #expect(driverA.status(for: Self.weChatPID) == .hidden)
-        #expect(axA.setFrameHistory.isEmpty)
+        #expect(axA.setFrameHistory.count == 1)
+        #expect(LiveWindowFrameParker.isFrameCornerParked(axA.setFrameHistory[0].applied, in: [Self.displayBounds]) == true)
         #expect(controllerA.isWindowHiddenParkedOrMinimized(Self.weChatWID) == true)
+        #expect(controllerA.unminiaturize(windowID: Self.weChatWID) == true)
+        let restoredA = await waitUntil { axA.setFrameHistory.last?.applied == Self.centeredWeChatFrame }
+        #expect(restoredA)
 
-        // Part B: Multi-step backoff succeeds on 3rd hide attempt without ever calling parkOffscreen.
+        // Part B: Multi-step backoff succeeds on 3rd hide attempt after single FR-005 pre-park with zero extra park calls.
         let axB = Round13AXClientSpy()
         axB.setWindows([AXWindowSnapshot(windowID: Self.weChatWID, pid: Self.weChatPID, frame: Self.centeredWeChatFrame)], for: Self.weChatPID)
         let driverB = Round13VisibilityDriverSpy()
@@ -444,7 +448,11 @@ struct Round13WeChatBottomRightAntiClampTests {
         _ = controllerB.miniaturize(windowID: Self.weChatWID, fallbackOriginalFrame: PersistedRect(Self.centeredWeChatFrame))
         let hidOnBackoff = await waitUntil { driverB.status(for: Self.weChatPID) == .hidden }
         #expect(hidOnBackoff)
-        #expect(axB.setFrameHistory.isEmpty)
+        #expect(axB.setFrameHistory.count == 1)
+        #expect(LiveWindowFrameParker.isFrameCornerParked(axB.setFrameHistory[0].applied, in: [Self.displayBounds]) == true)
+        #expect(controllerB.unminiaturize(windowID: Self.weChatWID) == true)
+        let restoredB = await waitUntil { axB.setFrameHistory.last?.applied == Self.centeredWeChatFrame }
+        #expect(restoredB)
 
         // Part C: All hide retries decline AND AX clamps corner-park -> rolls back to centered and does not store parked/clamped frame.
         let axC = Round13AXClientSpy()

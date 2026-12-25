@@ -92,6 +92,10 @@ public final class SettingsViewModel {
     @ObservationIgnored
     public let magicKeyManager: MagicKeyManager?
     @ObservationIgnored
+    public let dailyRhythmManager: DailyRhythmManager?
+    @ObservationIgnored
+    public let singleWindowRemoteManager: SingleWindowRemoteManager?
+    @ObservationIgnored
     public let callbacks: SettingsCallbacks
     @ObservationIgnored
     public var onLanguageChanged: ((AppLanguage) -> Void)?
@@ -155,7 +159,9 @@ public final class SettingsViewModel {
         multitouchWatcher: any MultitouchDeviceWatching,
         symbolLoader: CustomSymbolLoader = CustomSymbolLoader(),
         callbacks: SettingsCallbacks = SettingsCallbacks(),
-        magicKeyManager: MagicKeyManager? = nil
+        magicKeyManager: MagicKeyManager? = nil,
+        dailyRhythmManager: DailyRhythmManager? = nil,
+        singleWindowRemoteManager: SingleWindowRemoteManager? = nil
     ) {
         self.selectedPanel = initialPanel
         self.preferencesStore = preferencesStore
@@ -197,6 +203,8 @@ public final class SettingsViewModel {
         self.multitouchWatcher = multitouchWatcher
         self.symbolLoader = symbolLoader
         self.magicKeyManager = magicKeyManager
+        self.dailyRhythmManager = dailyRhythmManager
+        self.singleWindowRemoteManager = singleWindowRemoteManager
         self.callbacks = callbacks
         self.activeShortcutPreset = hotkeyRouter.currentPreset
         self.magicKeyConfiguration = magicKeyManager?.configuration ?? preferencesStore.magicKeyConfiguration

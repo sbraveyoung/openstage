@@ -187,7 +187,8 @@ public enum WatchdogEntryHandler {
             fileLock: fileLock
         )
 
-        guard let record = try journal.readJournal(), !record.entries.isEmpty else {
+        guard let record = try journal.readJournal(),
+              !record.entries.isEmpty || !record.parkedTabEntries.isEmpty else {
             return WatchdogRescueReport(
                 rescuedWindowIDs: [],
                 failedWindowIDs: [],
@@ -200,6 +201,8 @@ public enum WatchdogEntryHandler {
         let spaceBridge = WindowSpaceBridge(bridge: skyLight)
         (frameParker as? LiveWindowFrameParker)?.setSynchronousRestoreMode(true)
         var rescued: [WindowID] = []
+        var rescuedStashed: [WindowID] = []
+        var rescuedParked: [WindowID] = []
         var failed: [WindowID] = []
 
         spaceBridge.withCompositorFrozen {
@@ -215,6 +218,7 @@ public enum WatchdogEntryHandler {
                     }
                     if moved {
                         rescued.append(entry.windowID)
+                        rescuedStashed.append(entry.windowID)
                     } else {
                         failed.append(entry.windowID)
                     }
@@ -223,10 +227,11 @@ public enum WatchdogEntryHandler {
                     if entry.pid > 0, let app = NSRunningApplication(processIdentifier: entry.pid) {
                         app.unhide()
                     }
-                    Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
+                    _ = Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
                     let alphaRestored = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
                     if alphaRestored {
                         rescued.append(entry.windowID)
+                        rescuedStashed.append(entry.windowID)
                     } else {
                         failed.append(entry.windowID)
                     }
@@ -236,11 +241,30 @@ public enum WatchdogEntryHandler {
                     if entry.pid > 0, let app = NSRunningApplication(processIdentifier: entry.pid) {
                         app.unhide()
                     }
-                    Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
+                    _ = Self.restoreOriginalFrameIfValid(for: entry, frameParker: frameParker)
                     if spaceBridge.capabilities.windowAlpha {
                         _ = spaceBridge.setWindowAlpha(safeAlpha, for: entry.windowID)
                     }
                     rescued.append(entry.windowID)
+                    rescuedStashed.append(entry.windowID)
+                }
+            }
+
+            for parkedEntry in record.parkedTabEntries {
+                let ok = Self.restoreOriginalFrameIfValid(
+                    windowID: parkedEntry.windowID,
+                    pid: parkedEntry.pid,
+                    originalFrame: parkedEntry.originalFrame,
+                    frameParker: frameParker
+                )
+                if spaceBridge.capabilities.windowAlpha {
+                    _ = spaceBridge.setWindowAlpha(1.0, for: parkedEntry.windowID)
+                }
+                if ok || frameParker == nil {
+                    rescued.append(parkedEntry.windowID)
+                    rescuedParked.append(parkedEntry.windowID)
+                } else {
+                    failed.append(parkedEntry.windowID)
                 }
             }
         }
@@ -254,8 +278,13 @@ public enum WatchdogEntryHandler {
 
         if failed.isEmpty {
             try journal.clearAll()
-        } else if !rescued.isEmpty {
-            try journal.removeRestoredWindows(rescued)
+        } else {
+            if !rescuedStashed.isEmpty {
+                try journal.removeRestoredWindows(rescuedStashed)
+            }
+            if !rescuedParked.isEmpty {
+                try journal.removeRestoredParkedTabWindows(rescuedParked)
+            }
         }
 
         return WatchdogRescueReport(
@@ -267,23 +296,39 @@ public enum WatchdogEntryHandler {
         )
     }
 
+    @discardableResult
     private static func restoreOriginalFrameIfValid(
         for entry: StashedWindowRecord,
         frameParker: (any WindowFrameParking)?
-    ) {
-        guard let originalFrame = entry.originalFrame,
+    ) -> Bool {
+        restoreOriginalFrameIfValid(
+            windowID: entry.windowID,
+            pid: entry.pid,
+            originalFrame: entry.originalFrame,
+            frameParker: frameParker
+        )
+    }
+
+    @discardableResult
+    private static func restoreOriginalFrameIfValid(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect?,
+        frameParker: (any WindowFrameParking)?
+    ) -> Bool {
+        guard let originalFrame,
               originalFrame.x.isFinite,
               originalFrame.y.isFinite,
               originalFrame.width.isFinite,
               originalFrame.height.isFinite,
               originalFrame.width > 0,
               originalFrame.height > 0 else {
-            return
+            return false
         }
-        if entry.pid > 0, let liveParker = frameParker as? LiveWindowFrameParker {
-            _ = liveParker.restoreFrame(windowID: entry.windowID, pid: entry.pid, originalFrame: originalFrame)
+        if pid > 0, let liveParker = frameParker as? LiveWindowFrameParker {
+            return liveParker.restoreFrame(windowID: windowID, pid: pid, originalFrame: originalFrame)
         } else {
-            _ = frameParker?.restoreFrame(windowID: entry.windowID, originalFrame: originalFrame)
+            return frameParker?.restoreFrame(windowID: windowID, originalFrame: originalFrame) ?? false
         }
     }
 

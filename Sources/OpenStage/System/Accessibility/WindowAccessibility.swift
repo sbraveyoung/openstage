@@ -349,6 +349,39 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         }
     }
 
+    public func adjustHorizontalSplitterIfAvailable(
+        for windowID: WindowID,
+        targetLeadingWidth: CGFloat
+    ) async -> Bool {
+        guard let pid = lookupPID(for: windowID),
+              pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+        registerWindow(windowID, pid: pid)
+        let client = self.axClient
+        return (try? await scheduler.schedule(for: pid) {
+            try client.adjustHorizontalSplitterIfAvailable(
+                pid: pid,
+                windowID: windowID,
+                targetLeadingWidth: targetLeadingWidth
+            )
+        }) ?? false
+    }
+
+    public func setExcludedManagedWindowIDsProvider(_ provider: (@Sendable (WindowID) -> Set<WindowID>)?) {
+        (axClient as? LiveAXClient)?.setExcludedManagedWindowIDsProvider(provider)
+    }
+
+    public func healInvertedCompanionOverlaysIfNeeded(pid: pid_t, windowID: WindowID) async {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
+        registerWindow(windowID, pid: pid)
+        let client = self.axClient
+        try? await scheduler.schedule(for: pid) {
+            try client.healInvertedCompanionOverlaysIfNeeded(pid: pid, windowID: windowID)
+        }
+    }
+
     private func lookupPID(for windowID: WindowID) -> pid_t? {
         if let cached = windowToPIDLock.withLock({ $0[windowID] }) {
             return cached
@@ -397,5 +430,320 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
             }
         }
         return nil
+    }
+}
+
+public struct WindowServerSubwindowEntry: Sendable, Equatable {
+    public let windowID: WindowID
+    public let ownerPID: pid_t
+    public let frame: CGRect
+    public let layer: Int
+    public let isOnScreen: Bool
+
+    public init(
+        windowID: WindowID,
+        ownerPID: pid_t,
+        frame: CGRect,
+        layer: Int,
+        isOnScreen: Bool = true
+    ) {
+        self.windowID = windowID
+        self.ownerPID = ownerPID
+        self.frame = frame
+        self.layer = layer
+        self.isOnScreen = isOnScreen
+    }
+}
+
+public struct AttachedRightSubwindowMatch: Sendable, Equatable {
+    public let entry: WindowServerSubwindowEntry
+    public let leadingWidth: CGFloat
+    public let attachedWidth: CGFloat
+
+    public init(
+        entry: WindowServerSubwindowEntry,
+        leadingWidth: CGFloat,
+        attachedWidth: CGFloat
+    ) {
+        self.entry = entry
+        self.leadingWidth = leadingWidth
+        self.attachedWidth = attachedWidth
+    }
+}
+
+public struct AttachedSubwindowRebalancePlan: Sendable, Equatable {
+    public let desiredLeadingWidth: CGFloat
+    public let desiredAttachedWidth: CGFloat
+    public let compressFrame: CGRect
+    public let restoreFrame: CGRect
+
+    public init(
+        desiredLeadingWidth: CGFloat,
+        desiredAttachedWidth: CGFloat,
+        compressFrame: CGRect,
+        restoreFrame: CGRect
+    ) {
+        self.desiredLeadingWidth = desiredLeadingWidth
+        self.desiredAttachedWidth = desiredAttachedWidth
+        self.compressFrame = compressFrame
+        self.restoreFrame = restoreFrame
+    }
+}
+
+public struct ParentRaiseZOrderEvaluation: Sendable, Equatable {
+    public let shouldSkipParentRaise: Bool
+    public let companionsToReRaiseBackToFront: [WindowServerSubwindowEntry]
+
+    public init(
+        shouldSkipParentRaise: Bool,
+        companionsToReRaiseBackToFront: [WindowServerSubwindowEntry]
+    ) {
+        self.shouldSkipParentRaise = shouldSkipParentRaise
+        self.companionsToReRaiseBackToFront = companionsToReRaiseBackToFront
+    }
+}
+
+public typealias CompanionOverlayZOrderPolicy = AttachedSubwindowGeometry
+
+public enum AttachedSubwindowGeometry {
+    public static let minimumUnoccludedAttachedWidth: CGFloat = 580
+    public static let minimumCombinedPaneWidthForInPlaceSplit: CGFloat = 1300
+
+    private static func isRightDockedSubwindowEntry(
+        _ entry: WindowServerSubwindowEntry,
+        parentWindowID: WindowID,
+        parentPID: pid_t,
+        parentFrame: CGRect,
+        excludedTopLevelWindowIDs: Set<WindowID>,
+        isChildProcess: (pid_t) -> Bool
+    ) -> Bool {
+        let minDockedX = parentFrame.minX + max(240, parentFrame.width * 0.28)
+        let topDelta = entry.frame.minY - parentFrame.minY
+        let bottomDelta = abs(entry.frame.maxY - parentFrame.maxY)
+        let verticallyDocked = (abs(topDelta) <= 48)
+            || (topDelta > 48 && topDelta <= 110 && bottomDelta <= 48)
+        guard entry.windowID != parentWindowID,
+              !excludedTopLevelWindowIDs.contains(entry.windowID),
+              entry.layer == 0,
+              entry.isOnScreen,
+              entry.frame.width >= 180,
+              entry.frame.width < parentFrame.width * 0.90,
+              entry.frame.height >= parentFrame.height * 0.65,
+              verticallyDocked,
+              abs(entry.frame.maxX - parentFrame.maxX) <= 24,
+              entry.frame.minX >= minDockedX else {
+            return false
+        }
+        return entry.ownerPID == parentPID || isChildProcess(entry.ownerPID)
+    }
+
+    public static func detectRightDockedSubwindow(
+        parentWindowID: WindowID,
+        parentPID: pid_t,
+        parentFrame: CGRect,
+        entries: [WindowServerSubwindowEntry],
+        excludedTopLevelWindowIDs: Set<WindowID> = [],
+        childProcessCheck: ((pid_t) -> Bool)? = nil
+    ) -> AttachedRightSubwindowMatch? {
+        guard parentPID > 0,
+              parentFrame.width >= 300,
+              parentFrame.height >= 200 else {
+            return nil
+        }
+        var childCache: [pid_t: Bool] = [:]
+        let isChild: (pid_t) -> Bool = { candidatePID in
+            if let childProcessCheck {
+                return childProcessCheck(candidatePID)
+            }
+            if let cached = childCache[candidatePID] {
+                return cached
+            }
+            let result = LiveAXClient.parentProcessID(of: candidatePID) == parentPID
+            childCache[candidatePID] = result
+            return result
+        }
+        let matches = entries.filter { entry in
+            isRightDockedSubwindowEntry(
+                entry,
+                parentWindowID: parentWindowID,
+                parentPID: parentPID,
+                parentFrame: parentFrame,
+                excludedTopLevelWindowIDs: excludedTopLevelWindowIDs,
+                isChildProcess: isChild
+            )
+        }
+        guard let best = matches.max(by: { lhs, rhs in
+            if abs(lhs.frame.height - rhs.frame.height) > 2 {
+                return lhs.frame.height < rhs.frame.height
+            }
+            let lhsEdgeDelta = abs(lhs.frame.maxX - parentFrame.maxX)
+            let rhsEdgeDelta = abs(rhs.frame.maxX - parentFrame.maxX)
+            if abs(lhsEdgeDelta - rhsEdgeDelta) > 2 {
+                return lhsEdgeDelta > rhsEdgeDelta
+            }
+            return lhs.frame.width < rhs.frame.width
+        }) else {
+            return nil
+        }
+        return AttachedRightSubwindowMatch(
+            entry: best,
+            leadingWidth: max(0, best.frame.minX - parentFrame.minX),
+            attachedWidth: best.frame.width
+        )
+    }
+
+    public static func companionOverlayEntries(
+        parentWindowID: WindowID,
+        parentPID: pid_t,
+        parentFrame: CGRect,
+        entries: [WindowServerSubwindowEntry],
+        excludedManagedWindowIDs: Set<WindowID> = [],
+        childProcessCheck: (pid_t) -> Bool
+    ) -> [WindowServerSubwindowEntry] {
+        guard parentPID > 0,
+              parentFrame.width >= 300,
+              parentFrame.height >= 200 else {
+            return []
+        }
+        return entries.filter { entry in
+            guard entry.windowID != parentWindowID,
+                  !excludedManagedWindowIDs.contains(entry.windowID),
+                  entry.layer == 0,
+                  entry.isOnScreen else {
+                return false
+            }
+            if isRightDockedSubwindowEntry(
+                entry,
+                parentWindowID: parentWindowID,
+                parentPID: parentPID,
+                parentFrame: parentFrame,
+                excludedTopLevelWindowIDs: excludedManagedWindowIDs,
+                isChildProcess: childProcessCheck
+            ) {
+                return true
+            }
+            guard entry.ownerPID != parentPID,
+                  childProcessCheck(entry.ownerPID),
+                  entry.frame.height >= parentFrame.height * 0.72,
+                  abs(entry.frame.minY - parentFrame.minY) <= 48,
+                  abs(entry.frame.maxX - parentFrame.maxX) <= 24 else {
+                return false
+            }
+            let overlap = entry.frame.intersection(parentFrame)
+            return !overlap.isNull
+                && overlap.width >= min(entry.frame.width, parentFrame.width) * 0.85
+        }
+    }
+
+    public static func evaluateParentRaiseZOrder(
+        parentWindowID: WindowID,
+        parentPID: pid_t,
+        frontToBackEntries: [WindowServerSubwindowEntry],
+        companions: [WindowServerSubwindowEntry],
+        selfPID: pid_t,
+        childProcessCheck: (pid_t) -> Bool
+    ) -> ParentRaiseZOrderEvaluation {
+        _ = childProcessCheck
+        guard !companions.isEmpty,
+              let parentIdx = frontToBackEntries.firstIndex(where: { $0.windowID == parentWindowID }) else {
+            return ParentRaiseZOrderEvaluation(shouldSkipParentRaise: false, companionsToReRaiseBackToFront: [])
+        }
+
+        var indexByWID: [WindowID: Int] = [:]
+        indexByWID.reserveCapacity(frontToBackEntries.count)
+        for (idx, entry) in frontToBackEntries.enumerated() where indexByWID[entry.windowID] == nil {
+            indexByWID[entry.windowID] = idx
+        }
+
+        let allCompanionsAboveParent = companions.allSatisfy { comp in
+            guard let compIdx = indexByWID[comp.windowID] else { return false }
+            return compIdx < parentIdx
+        }
+        let companionIDs = Set(companions.map(\.windowID))
+        let hasOccludingAboveParent = frontToBackEntries.prefix(parentIdx).contains { entry in
+            entry.layer == 0
+                && entry.isOnScreen
+                && entry.windowID != parentWindowID
+                && entry.ownerPID != selfPID
+                && !companionIDs.contains(entry.windowID)
+        }
+        if allCompanionsAboveParent && !hasOccludingAboveParent {
+            return ParentRaiseZOrderEvaluation(shouldSkipParentRaise: true, companionsToReRaiseBackToFront: [])
+        }
+
+        // Order full-frame child-process overlays (`WeChatAppEx`) before same-PID right-docked
+        // subwindows so back-to-front raising restores `[subwindow, WeChatAppEx, mainWindow]`.
+        let orderedBackToFront = companions.sorted { lhs, rhs in
+            let lhsIsChildProcess = lhs.ownerPID != parentPID
+            let rhsIsChildProcess = rhs.ownerPID != parentPID
+            if lhsIsChildProcess != rhsIsChildProcess {
+                return lhsIsChildProcess && !rhsIsChildProcess
+            }
+            let lhsIdx = indexByWID[lhs.windowID] ?? -1
+            let rhsIdx = indexByWID[rhs.windowID] ?? -1
+            return lhsIdx > rhsIdx
+        }
+        return ParentRaiseZOrderEvaluation(
+            shouldSkipParentRaise: false,
+            companionsToReRaiseBackToFront: orderedBackToFront
+        )
+    }
+
+    public static func needsRebalanceOrFallback(
+        parentFrame: CGRect,
+        targetPaneFrame: CGRect,
+        match: AttachedRightSubwindowMatch
+    ) -> Bool {
+        let overflowX = parentFrame.width > targetPaneFrame.width + 12
+            || abs(parentFrame.minX - targetPaneFrame.minX) > 12
+        let crushedAttached = match.attachedWidth < minimumUnoccludedAttachedWidth
+        return overflowX || crushedAttached
+    }
+
+    public static func makeRebalancePlan(
+        targetPaneFrame: CGRect,
+        match: AttachedRightSubwindowMatch
+    ) -> AttachedSubwindowRebalancePlan {
+        let preferredLeadingMin: CGFloat = 720
+        let desiredAttachedMin: CGFloat = 620
+        let desiredAttached = min(
+            max(desiredAttachedMin, round(targetPaneFrame.width * 0.44)),
+            max(desiredAttachedMin, targetPaneFrame.width - preferredLeadingMin)
+        )
+        let desiredLeading = max(480, targetPaneFrame.width - desiredAttached)
+        let estimatedAttachedFloor = min(max(match.attachedWidth, 280), 360)
+        let rawCompressedWidth = desiredLeading + estimatedAttachedFloor
+        let minCompressedWidth = min(max(640, targetPaneFrame.width - 120), max(760, desiredLeading + 220))
+        let maxCompressedWidth = max(minCompressedWidth, targetPaneFrame.width - 180)
+        let compressedWidth = min(maxCompressedWidth, max(minCompressedWidth, rawCompressedWidth))
+        let compressFrame = CGRect(
+            x: targetPaneFrame.minX,
+            y: targetPaneFrame.minY,
+            width: compressedWidth,
+            height: targetPaneFrame.height
+        )
+        return AttachedSubwindowRebalancePlan(
+            desiredLeadingWidth: desiredLeading,
+            desiredAttachedWidth: desiredAttached,
+            compressFrame: compressFrame,
+            restoreFrame: targetPaneFrame
+        )
+    }
+
+    public static func symmetricCenteredFallbackFrame(
+        targetPaneFrame: CGRect,
+        currentParentFrame: CGRect,
+        postAttemptMatch: AttachedRightSubwindowMatch?,
+        safeArea: CGRect
+    ) -> CGRect {
+        let currentLeading = postAttemptMatch.map { max(0, $0.leadingWidth) }
+            ?? max(0, currentParentFrame.width - minimumUnoccludedAttachedWidth)
+        let desiredWidthForAttached = currentLeading + 620
+        let candidateWidth = max(targetPaneFrame.width, max(currentParentFrame.width, desiredWidthForAttached))
+        let clampedWidth = min(safeArea.width, candidateWidth)
+        let clampedHeight = min(safeArea.height, max(targetPaneFrame.height, currentParentFrame.height))
+        let centeredX = safeArea.minX + floor((safeArea.width - clampedWidth) * 0.5)
+        let centeredY = max(safeArea.minY, min(targetPaneFrame.minY, safeArea.maxY - clampedHeight))
+        return CGRect(x: centeredX, y: centeredY, width: clampedWidth, height: clampedHeight)
     }
 }

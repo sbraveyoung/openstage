@@ -165,6 +165,8 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
         var injectedEnumerateErrorByPID: [pid_t: AXClientError] = [:]
         var injectedSetFrameErrorByWindow: [WindowID: AXClientError] = [:]
         var setFrameOverride: (@Sendable (CGRect, pid_t, WindowID) throws -> CGRect)?
+        var splitterAdjustHandler: (@Sendable (pid_t, WindowID, CGFloat) throws -> Bool)?
+        var splitterAdjustCalls: [(pid: pid_t, windowID: WindowID, targetLeadingWidth: CGFloat)] = []
         var maxSizeByWindow: [WindowID: CGSize] = [:]
         var injectedEnhancedUIReadErrorByPID: [pid_t: AXClientError] = [:]
         var observerHandlers: [pid_t: @Sendable (AXObserverNotificationEvent) -> Void] = [:]
@@ -197,6 +199,10 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
 
     public func setFrameOverride(_ handler: (@Sendable (CGRect, pid_t, WindowID) throws -> CGRect)?) {
         lock.withLock { $0.setFrameOverride = handler }
+    }
+
+    public func setSplitterAdjustHandler(_ handler: (@Sendable (pid_t, WindowID, CGFloat) throws -> Bool)?) {
+        lock.withLock { $0.splitterAdjustHandler = handler }
     }
 
     public func setWindows(_ windows: [AXWindowSnapshot], for pid: pid_t) {
@@ -247,6 +253,10 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
 
     public var setFrameHistory: [(pid: pid_t, windowID: WindowID, frame: CGRect)] {
         lock.withLock { $0.setFrameHistory }
+    }
+
+    public var splitterAdjustCalls: [(pid: pid_t, windowID: WindowID, targetLeadingWidth: CGFloat)] {
+        lock.withLock { $0.splitterAdjustCalls }
     }
 
     public var mainThreadCallCount: Int {
@@ -384,6 +394,7 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
             windows[idx] = updated
             state.windowsByPID[pid] = windows
             state.setFrameHistory.append((pid: pid, windowID: windowID, frame: frame))
+            state.operationLog.append("frame:\(windowID.rawValue)")
             return appliedFrame
         }
     }
@@ -520,6 +531,19 @@ public final class FakeAXClient: AXClientProviding, @unchecked Sendable {
 
     public func resolveWindowIDFromRemoteToken(_ token: Data) -> WindowID? {
         lock.withLock { $0.remoteTokenMap[token] }
+    }
+
+    public func adjustHorizontalSplitterIfAvailable(
+        pid: pid_t,
+        windowID: WindowID,
+        targetLeadingWidth: CGFloat
+    ) throws -> Bool {
+        recordThreadContext()
+        let handler = lock.withLock { state -> (@Sendable (pid_t, WindowID, CGFloat) throws -> Bool)? in
+            state.splitterAdjustCalls.append((pid: pid, windowID: windowID, targetLeadingWidth: targetLeadingWidth))
+            return state.splitterAdjustHandler
+        }
+        return try handler?(pid, windowID, targetLeadingWidth) ?? false
     }
 }
 

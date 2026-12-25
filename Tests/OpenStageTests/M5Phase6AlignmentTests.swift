@@ -19,8 +19,8 @@ struct M5Phase6AlignmentTests {
     @Test("#25: Settings sidebar 4 groups with 12 panels, merged 3-tab Apps, route compatibility, pin-on-top & cursor screen")
     func settingsReorganizationPinAndCursorScreen() async throws {
         #expect(SettingsSidebarGroup.allCases == [.core, .controls, .automation, .system])
-        #expect(SettingsPanelID.allCases.count == 12)
-        #expect(SettingsSidebarGroup.allCases.flatMap(\.panels).count == 12)
+        #expect(SettingsPanelID.allCases.count == 13)
+        #expect(SettingsSidebarGroup.allCases.flatMap(\.panels).count == 13)
         #expect(Set(SettingsSidebarGroup.allCases.flatMap(\.panels)) == Set(SettingsPanelID.allCases))
         #expect(AppsSettingsTab.allCases == [.routing, .exceptions, .windowRules])
 

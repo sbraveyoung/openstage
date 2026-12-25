@@ -316,7 +316,7 @@ public struct AIStagingView: View {
 
                 HStack(spacing: 8) {
                     SecureField(
-                        L10n.string("aistaging.placeholder.api_key", fallback: "API Key (stored strictly in macOS Keychain)"),
+                        L10n.string("aistaging.placeholder.api_key", fallback: "API Key"),
                         text: $viewModel.apiKeyInput
                     )
                         .textFieldStyle(.roundedBorder)
@@ -902,7 +902,7 @@ public struct AIStagingPromptPreviewSheetView: View {
                         L10n.string(
                             "aistaging.prompt_preview.payload_section",
                             language: language,
-                            fallback: "Exact Outbound Payload (No API Key Required)"
+                            fallback: "Outbound Request Payload"
                         )
                     )
                     .font(.caption.weight(.semibold))

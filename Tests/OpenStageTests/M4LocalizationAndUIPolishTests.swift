@@ -607,4 +607,197 @@ struct M4LocalizationAndUIPolishTests {
             }
         }
     }
+
+    // MARK: - 6. Zero-Fluff UI Copy Hygiene Gate
+
+    @Test("Zero tombstone copy, instruction-leakage phrases, self-congratulatory fluff, or internal Swift symbol names in user-facing UI strings")
+    func zeroTombstoneOrFluffCopyInUserFacingSurfaces() throws {
+        let universalChinese: [String] = [
+            "未实现", "暂不支持", "暂未开放", "敬请期待", "即将推出",
+            "已按要求隐藏", "按要求隐藏", "已过滤", "不包含", "仅展示", "仅显示",
+            "无远程解锁", "无需智能插座", "隐私脱敏",
+            "点击查看详情", "点击修改", "点击前置", "点击体验", "点击 Restore", "点击绿灯", "点击标签条",
+            "按场景聚合", "自动汇总", "管理器尚未挂载",
+            "KeychainSecretStore", "SymbolicHotKeyGuard", "WindowStashWatchdog",
+            "NSApplication.didBecomeActiveNotification", "ScreenCaptureKit", "MultitouchSupport.framework"
+        ]
+        let universalEnglishPatterns: [(label: String, pattern: String)] = [
+            ("not implemented", #"\bnot (?:yet )?implemented\b"#),
+            ("not supported yet", #"\bnot supported yet\b"#),
+            ("coming soon", #"\bcoming soon\b"#),
+            ("hidden as requested", #"\bhidden as requested\b"#),
+            ("filtered out", #"\bfiltered out\b"#),
+            ("only displays/shows", #"\bonly (?:displays|shows)\b"#),
+            ("no remote unlock", #"\bno remote unlock\b"#),
+            ("zero/no smart plug", #"\b(?:zero|no) smart plugs?\b"#),
+            ("privacy-sanitized", #"\bprivacy-sanitized\b"#),
+            ("click to ...", #"\bclick to (?:view details|edit|focus|bring to front|switch foreground)\b"#),
+            ("click Restore/green traffic light/tab bar", #"\bclick (?:restore|green traffic light|tab bar)\b"#),
+            ("manager is not attached", #"\bmanager is not attached\b"#),
+            ("KeychainSecretStore", #"KeychainSecretStore"#),
+            ("SymbolicHotKeyGuard", #"SymbolicHotKeyGuard"#),
+            ("WindowStashWatchdog", #"WindowStashWatchdog"#),
+            ("NSApplication.didBecomeActiveNotification", #"NSApplication\.didBecomeActiveNotification"#),
+            ("ScreenCaptureKit", #"ScreenCaptureKit"#),
+            ("MultitouchSupport.framework", #"MultitouchSupport\.framework"#)
+        ]
+
+        let appOnlyChinese: [String] = [
+            "默认关闭", "纯本地运行", "仅安全存储", "无 VNC",
+            "只读视图", "只读状态视图", "不影响离线", "不受影响",
+            "3 层协同", "3 钩子", "反向门禁", "禁开新大坑",
+            "DisplayHoldingStage", "CVDisplayLink"
+        ]
+        let appOnlyEnglishPatterns: [(label: String, pattern: String)] = [
+            ("off by default", #"\boff by default\b"#),
+            ("default off", #"\bdefault off\b"#),
+            ("zero vnc", #"\bzero vnc\b"#),
+            ("stored strictly in", #"\bstored strictly in\b"#),
+            ("read-only view/status/live", #"\bread-only (?:view|status|live)\b"#),
+            ("keeps offline tasks alive", #"\bkeeps offline tasks alive\b"#),
+            ("stay untouched", #"\bstay untouched\b"#),
+            ("remain undisturbed", #"\bremain undisturbed\b"#),
+            ("3 hooks", #"\b3 hooks\b"#),
+            ("DisplayHoldingStage", #"DisplayHoldingStage"#),
+            ("CVDisplayLink", #"CVDisplayLink"#)
+        ]
+
+        let universalEnglishRegexes = try universalEnglishPatterns.map {
+            ($0.label, try NSRegularExpression(pattern: $0.pattern, options: [.caseInsensitive]))
+        }
+        let appOnlyEnglishRegexes = try appOnlyEnglishPatterns.map {
+            ($0.label, try NSRegularExpression(pattern: $0.pattern, options: [.caseInsensitive]))
+        }
+
+        var violations: [String] = []
+
+        func checkText(_ text: String, source: String, includeAppOnly: Bool) {
+            for term in universalChinese where text.contains(term) {
+                violations.append("\(source) [\(term)]: \(text)")
+            }
+            let nsRange = NSRange(text.startIndex..., in: text)
+            for (label, regex) in universalEnglishRegexes where regex.firstMatch(in: text, range: nsRange) != nil {
+                violations.append("\(source) [\(label)]: \(text)")
+            }
+            if includeAppOnly {
+                for term in appOnlyChinese where text.contains(term) {
+                    violations.append("\(source) [\(term)]: \(text)")
+                }
+                for (label, regex) in appOnlyEnglishRegexes where regex.firstMatch(in: text, range: nsRange) != nil {
+                    violations.append("\(source) [\(label)]: \(text)")
+                }
+            }
+        }
+
+        // 1. Localizable.strings values (en & zh-Hans)
+        let enTable = try #require(L10n.loadStringsTable(for: .english, searchDirectories: [Self.localizationsDirURL]))
+        let zhTable = try #require(L10n.loadStringsTable(for: .simplifiedChinese, searchDirectories: [Self.localizationsDirURL]))
+        for (key, value) in enTable.sorted(by: { $0.key < $1.key }) {
+            checkText(value, source: "en.Localizable.strings:\(key)", includeAppOnly: true)
+        }
+        for (key, value) in zhTable.sorted(by: { $0.key < $1.key }) {
+            checkText(value, source: "zh-Hans.Localizable.strings:\(key)", includeAppOnly: true)
+        }
+
+        // 2. Fallback string literals inside L10n.string(...) calls in Sources/OpenStage/UI/**/*.swift
+        let stringLiteralRegex = try NSRegularExpression(pattern: #""((?:[^"\\]|\\.)*)""#)
+        let uiDir = Self.repoRootURL.appendingPathComponent("Sources/OpenStage/UI", isDirectory: true)
+        for fileURL in try Self.swiftFiles(under: uiDir) {
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            var searchStart = content.startIndex
+            while let callRange = content.range(of: "L10n.string(", range: searchStart..<content.endIndex) {
+                var depth = 1
+                var cursor = callRange.upperBound
+                var inString = false
+                var escaped = false
+                while cursor < content.endIndex && depth > 0 {
+                    let ch = content[cursor]
+                    if inString {
+                        if escaped {
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "\"" {
+                            inString = false
+                        }
+                    } else if ch == "\"" {
+                        inString = true
+                    } else if ch == "(" {
+                        depth += 1
+                    } else if ch == ")" {
+                        depth -= 1
+                    }
+                    cursor = content.index(after: cursor)
+                }
+                let callArgs = String(content[callRange.upperBound..<(depth == 0 ? content.index(before: cursor) : cursor)])
+                let nsArgs = callArgs as NSString
+                let matches = stringLiteralRegex.matches(in: callArgs, range: NSRange(location: 0, length: nsArgs.length))
+                // Skip the first quoted literal (the localization key itself) and comment lines.
+                let lineStart = content[..<callRange.lowerBound].lastIndex(of: "\n").map { content.index(after: $0) } ?? content.startIndex
+                let linePrefix = content[lineStart..<callRange.lowerBound].trimmingCharacters(in: .whitespaces)
+                if !linePrefix.hasPrefix("//"), matches.count > 1 {
+                    let line = content[..<callRange.lowerBound].filter { $0 == "\n" }.count + 1
+                    for match in matches.dropFirst() {
+                        let literal = nsArgs.substring(with: match.range(at: 1))
+                        checkText(literal, source: "\(fileURL.lastPathComponent):\(line)", includeAppOnly: true)
+                    }
+                }
+                searchStart = cursor
+            }
+        }
+
+        // 3. Embedded mobilePWAHTML templates (PhoneStatusHTTPServer & RemoteWindowWebServer)
+        let pwaFiles = [
+            "Sources/OpenStage/System/Lifecycle/PhoneStatusHTTPServer.swift",
+            "Sources/OpenStage/System/RemoteWindow/RemoteWindowWebServer.swift"
+        ]
+        for relPath in pwaFiles {
+            let url = Self.repoRootURL.appendingPathComponent(relPath)
+            let content = try String(contentsOf: url, encoding: .utf8)
+            guard let start = content.range(of: "mobilePWAHTML = \"\"\""),
+                  let end = content.range(of: "\"\"\"", range: start.upperBound..<content.endIndex) else {
+                Issue.record("Could not locate mobilePWAHTML in \(relPath)")
+                continue
+            }
+            let html = String(content[start.upperBound..<end.lowerBound])
+            let baseLine = content[..<start.upperBound].filter { $0 == "\n" }.count + 1
+            for (offset, line) in html.components(separatedBy: .newlines).enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") || trimmed.hasPrefix("<!--") { continue }
+                checkText(trimmed, source: "\(url.lastPathComponent):\(baseLine + offset)", includeAppOnly: true)
+            }
+
+            // Also check devgate service registration label/description shown in /_panel.
+            let devgateDescRegex = try NSRegularExpression(pattern: #"description:\s*"((?:[^"\\]|\\.)*)""#)
+            if let regRange = content.range(of: "registrar.register(") {
+                let slice = String(content[regRange.upperBound..<content.endIndex].prefix(400))
+                let nsSlice = slice as NSString
+                for match in devgateDescRegex.matches(in: slice, range: NSRange(location: 0, length: nsSlice.length)) {
+                    let desc = nsSlice.substring(with: match.range(at: 1))
+                    checkText(desc, source: "\(url.lastPathComponent):devgate.description", includeAppOnly: true)
+                }
+            }
+        }
+
+        // 4. Static site files (universal tombstone/fluff/internal-symbol rules only; llms*.txt excluded as LLM reference sheets)
+        let siteFiles = [
+            "site/index.html",
+            "site/docs.html",
+            "site/i18n.js",
+            "site/docs.js",
+            "site/sandboxes.js",
+            "site/app.js"
+        ]
+        for relPath in siteFiles {
+            let url = Self.repoRootURL.appendingPathComponent(relPath)
+            let content = try String(contentsOf: url, encoding: .utf8)
+            for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") || trimmed.hasPrefix("<!--") { continue }
+                checkText(trimmed, source: "\(relPath):\(idx + 1)", includeAppOnly: false)
+            }
+        }
+
+        #expect(violations.isEmpty, "UI copy hygiene violations (\(violations.count)):\n\(violations.joined(separator: "\n"))")
+    }
 }

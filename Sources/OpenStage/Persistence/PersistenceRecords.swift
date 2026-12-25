@@ -348,6 +348,37 @@ public struct StageStoreJournalRecord: SchemaMigratable, Equatable {
 
 // MARK: - 2. WindowStashJournalRecord (`window-stash.journal.json`)
 
+public struct ParkedTabWindowRecord: Codable, Sendable, Equatable {
+    public var windowID: WindowID
+    public var pid: pid_t
+    public var bundleIdentifier: String
+    public var stageID: StageID
+    public var displayKey: String
+    public var paneID: UUID
+    public var originalFrame: PersistedRect
+    public var parkedAt: Date
+
+    public init(
+        windowID: WindowID,
+        pid: pid_t,
+        bundleIdentifier: String,
+        stageID: StageID,
+        displayKey: String,
+        paneID: UUID,
+        originalFrame: PersistedRect,
+        parkedAt: Date = Date()
+    ) {
+        self.windowID = windowID
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.stageID = stageID
+        self.displayKey = displayKey
+        self.paneID = paneID
+        self.originalFrame = originalFrame
+        self.parkedAt = parkedAt
+    }
+}
+
 public struct WindowStashJournalRecord: SchemaMigratable, Equatable {
     public static let currentSchemaVersion = 1
 
@@ -358,6 +389,18 @@ public struct WindowStashJournalRecord: SchemaMigratable, Equatable {
     public var stashSpaceID: UInt64?
     public var stashMethod: StashMethod
     public var entries: [StashedWindowRecord]
+    public var parkedTabEntries: [ParkedTabWindowRecord]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case ownerPID
+        case sessionID
+        case updatedAt
+        case stashSpaceID
+        case stashMethod
+        case entries
+        case parkedTabEntries
+    }
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -366,7 +409,8 @@ public struct WindowStashJournalRecord: SchemaMigratable, Equatable {
         updatedAt: Date = Date(),
         stashSpaceID: UInt64? = nil,
         stashMethod: StashMethod = .privateSpace,
-        entries: [StashedWindowRecord] = []
+        entries: [StashedWindowRecord] = [],
+        parkedTabEntries: [ParkedTabWindowRecord] = []
     ) {
         self.schemaVersion = schemaVersion
         self.ownerPID = ownerPID
@@ -375,6 +419,19 @@ public struct WindowStashJournalRecord: SchemaMigratable, Equatable {
         self.stashSpaceID = stashSpaceID
         self.stashMethod = stashMethod
         self.entries = entries
+        self.parkedTabEntries = parkedTabEntries
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        self.ownerPID = try c.decode(Int32.self, forKey: .ownerPID)
+        self.sessionID = try c.decode(UUID.self, forKey: .sessionID)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.stashSpaceID = try c.decodeIfPresent(UInt64.self, forKey: .stashSpaceID)
+        self.stashMethod = try c.decode(StashMethod.self, forKey: .stashMethod)
+        self.entries = try c.decode([StashedWindowRecord].self, forKey: .entries)
+        self.parkedTabEntries = try c.decodeIfPresent([ParkedTabWindowRecord].self, forKey: .parkedTabEntries) ?? []
     }
 
     public static func migrate(from version: Int, data: Data, decoder: JSONDecoder) throws -> Self {

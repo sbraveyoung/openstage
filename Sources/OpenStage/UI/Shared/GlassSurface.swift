@@ -292,7 +292,9 @@ public struct GlassStatusBadge: View {
                 return ObsidianTheme.secondaryText(for: colorScheme)
             case .info, .success:
                 return ObsidianTheme.accentText(for: colorScheme)
-            case .warning, .error:
+            case .warning:
+                return ObsidianTheme.warningBadgeText(for: colorScheme)
+            case .error:
                 return toneColor
             }
         }()

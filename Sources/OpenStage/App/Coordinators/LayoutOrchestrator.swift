@@ -89,6 +89,20 @@ extension AppContainer {
         for tracked: TrackedWindow,
         in monitors: [MonitorSnapshot]
     ) -> MonitorSnapshot? {
+        if tabStackParkedWindowIDs.contains(tracked.windowID)
+            || retainedParkedTabWindowIDs.contains(tracked.windowID) {
+            if let owningSD = bentoPaneStatesByStageDisplay.first(where: {
+                $0.value.values.contains { $0.windowIDs.contains(tracked.windowID) }
+            })?.key,
+               let matched = monitors.first(where: { $0.stableKey == owningSD.displayKey }) {
+                return matched
+            }
+            if let recKey = stageManager.stageContaining(windowID: tracked.windowID)?
+                .windowRecords[tracked.windowID]?.displayKey,
+               let matched = monitors.first(where: { $0.stableKey == recKey }) {
+                return matched
+            }
+        }
         if let did = tracked.displayID,
            let matched = monitors.first(where: { $0.displayID == did }) {
             return matched
@@ -1042,7 +1056,9 @@ extension AppContainer {
                 let rawAssignedWIDs: Set<WindowID>?
                 if let paneMap = bentoPaneStatesByStageDisplay[sdKey],
                    !paneMap.isEmpty {
-                    rawAssignedWIDs = Set(paneMap.values.flatMap(\.windowIDs)).union(retainedMinimizedTabWindowIDs)
+                    rawAssignedWIDs = Set(paneMap.values.flatMap(\.windowIDs))
+                        .union(retainedMinimizedTabWindowIDs)
+                        .union(retainedParkedTabWindowIDs)
                 } else if let tree = tileTreesByStageDisplay[sdKey],
                           !tree.allWindowIDs.isEmpty {
                     rawAssignedWIDs = Set(tree.allWindowIDs)
@@ -1079,7 +1095,7 @@ extension AppContainer {
                         )
                     }
                 } else {
-                    for wid in monStage.windows where !retainedMinimizedTabWindowIDs.contains(wid) && seenWindowIDs.insert(wid).inserted {
+                    for wid in monStage.windows where !retainedMinimizedTabWindowIDs.contains(wid) && !retainedParkedTabWindowIDs.contains(wid) && seenWindowIDs.insert(wid).inserted {
                         guard let tracked = trackedByID[wid],
                               tracked.pid != selfPID,
                               !tracked.isFullscreen else {
@@ -1162,6 +1178,14 @@ extension AppContainer {
 
             let prep = prepareTabStackWindowForActivation(candidate.windowID)
             let ownerPID = prep.ownerPID ?? (candidate.pid > 0 ? candidate.pid : nil)
+            if prep.wasTrackedParked, let pid = ownerPID, pid > 0 {
+                let targetFrame = prep.restoredParkedFrame
+                    ?? unclampedTabContentFrameByWindowID[candidate.windowID].map(PersistedRect.init)
+                    ?? stageManager.stageContaining(windowID: candidate.windowID)?.windowRecords[candidate.windowID]?.lastKnownFrame
+                if let orig = targetFrame {
+                    _ = await completeTabStackUnpark(candidate.windowID, pid: pid, originalFrame: orig, expectedEpoch: prep.epoch)
+                }
+            }
             let needsUnminimize = prep.wasTrackedMinimized || (trackedByID[candidate.windowID]?.isMinimized == true)
             if needsUnminimize, let pid = ownerPID, pid > 0 {
                 await windowAccessibility.unminimizeWindow(candidate.windowID, pid: pid)
@@ -1245,6 +1269,7 @@ extension AppContainer {
             if effectiveMode == .native {
                 let sdKey = StageDisplayKey(stageID: stage.id, displayKey: mon.stableKey)
                 tileTreesByStageDisplay.removeValue(forKey: sdKey)
+                clearManagedSubwindowState(forStageID: stage.id, displayKey: mon.stableKey)
                 restoredDisplayKeys.insert(mon.stableKey)
                 if seenStageIDs.insert(stage.id).inserted {
                     stagesToRestore.append(stage)
@@ -1343,6 +1368,51 @@ extension AppContainer {
         }
         for key in Array(pendingSplitResizeUndoBySDKey.keys) where key.stageID == stageID {
             pendingSplitResizeUndoBySDKey.removeValue(forKey: key)
+        }
+        clearManagedSubwindowState(forStageID: stageID)
+    }
+
+    func clearManagedSubwindowState(forStageID stageID: StageID, displayKey: String? = nil) {
+        var affectedWIDs = Set<WindowID>()
+        for (wid, target) in managedPaneTargetsByWindowID
+        where target.stageID == stageID && (displayKey == nil || target.displayKey == displayKey) {
+            affectedWIDs.insert(wid)
+        }
+        for (wid, record) in attachedSubwindowFallbackByWindowID
+        where record.stageID == stageID && (displayKey == nil || record.displayKey == displayKey) {
+            affectedWIDs.insert(wid)
+        }
+        if displayKey == nil, let stageWindows = stageManager.stage(for: stageID)?.windows {
+            affectedWIDs.formUnion(stageWindows)
+        }
+        guard !affectedWIDs.isEmpty else { return }
+
+        managedPaneTargetsByWindowID = managedPaneTargetsByWindowID.filter { _, target in
+            !(target.stageID == stageID && (displayKey == nil || target.displayKey == displayKey))
+        }
+        attachedSubwindowFallbackByWindowID = attachedSubwindowFallbackByWindowID.filter { _, record in
+            !(record.stageID == stageID && (displayKey == nil || record.displayKey == displayKey))
+        }
+        for wid in affectedWIDs where managedPaneTargetsByWindowID[wid] == nil && attachedSubwindowFallbackByWindowID[wid] == nil {
+            completedAttachedSubwindowRebalances = completedAttachedSubwindowRebalances.filter { $0.windowID != wid }
+            rebalancedAttachedSubwindowFailureCountBySignature = rebalancedAttachedSubwindowFailureCountBySignature.filter {
+                $0.key.windowID != wid
+            }
+            _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: wid)
+            _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+            _ = provenConvergedPaneSizeByWindowID.removeValue(forKey: wid)
+            _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+            _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+            _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+            _ = activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: wid)
+        }
+        refreshIndependentManagedWindowIDsSnapshot()
+        stopAttachedSubwindowCloseWatcherIfIdle()
+        if managedPaneTargetsByWindowID.isEmpty && attachedSubwindowFallbackByWindowID.isEmpty {
+            managedWindowDriftConvergenceTask?.cancel()
+            managedWindowDriftConvergenceTask = nil
+            managedWindowFollowUpProbeTask?.cancel()
+            managedWindowFollowUpProbeTask = nil
         }
     }
 
@@ -1464,12 +1534,16 @@ extension AppContainer {
                 let key = StageDisplayKey(stageID: stageForMon.id, displayKey: monitor.stableKey)
                 tileTreesByStageDisplay.removeValue(forKey: key)
                 bentoPaneStatesByStageDisplay.removeValue(forKey: key)
+                clearManagedSubwindowState(forStageID: stageForMon.id, displayKey: monitor.stableKey)
             }
             if restoredStages.insert(stageForMon.id).inserted {
                 await restoreSavedNativeFramesIfNeeded(for: stageForMon)
             }
         }
         if restoredStages.isEmpty {
+            if switchedStage.mode == .native && !preferencesStore.tilingAutoBSPEnabled {
+                clearManagedSubwindowState(forStageID: switchedStage.id)
+            }
             await restoreSavedNativeFramesIfNeeded(for: switchedStage)
         }
         if !pendingPaneTabBlueprintsBySDKey.isEmpty || !pendingStageWindowBlueprintsByStageID.isEmpty {
@@ -1517,6 +1591,13 @@ extension AppContainer {
             if needsResnap {
                 self.lastRetileStructureSignature = nil
                 await self.retileActiveStage(forceInNativeMode: false, recordUndo: false, activateFocusedTab: false)
+            } else if !self.suppressAttachedSubwindowRebalance && !self.isActiveWindowManagementDragInProgress() {
+                let stageTargets = self.managedPaneTargetsByWindowID.values.filter {
+                    $0.stageID == stageID && $0.effectiveMode != .native
+                }
+                if !stageTargets.isEmpty {
+                    await self.healManagedTargetsWithAttachedSubwindowsIfNeeded(targets: Array(stageTargets))
+                }
             }
         }
     }
@@ -1596,13 +1677,19 @@ extension AppContainer {
                 canvasBoundsOverrideByStageDisplay.removeValue(forKey: key)
             }
             if !preferencesStore.tilingAutoBSPEnabled {
-                for monitor in activeNonMirroredMonitors() {
-                    let stageForMonID = (stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? targetStage).id
-                    if stageForMonID == stageID,
-                       windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: .native) == .native {
-                        let key = StageDisplayKey(stageID: stageID, displayKey: monitor.stableKey)
-                        tileTreesByStageDisplay.removeValue(forKey: key)
-                        bentoPaneStatesByStageDisplay.removeValue(forKey: key)
+                let nativeMonitors = activeNonMirroredMonitors()
+                if nativeMonitors.isEmpty {
+                    clearManagedSubwindowState(forStageID: stageID)
+                } else {
+                    for monitor in nativeMonitors {
+                        let stageForMonID = (stageManager.activeStage(forDisplayKey: monitor.stableKey) ?? targetStage).id
+                        if stageForMonID == stageID,
+                           windowBehaviorRules.resolvedDisplayMode(for: monitor.stableKey, stageMode: .native) == .native {
+                            let key = StageDisplayKey(stageID: stageID, displayKey: monitor.stableKey)
+                            tileTreesByStageDisplay.removeValue(forKey: key)
+                            bentoPaneStatesByStageDisplay.removeValue(forKey: key)
+                            clearManagedSubwindowState(forStageID: stageID, displayKey: monitor.stableKey)
+                        }
                     }
                 }
             }
@@ -1863,6 +1950,7 @@ extension AppContainer {
             if !preferencesStore.tilingAutoBSPEnabled {
                 tileTreesByStageDisplay.removeValue(forKey: key)
                 bentoPaneStatesByStageDisplay.removeValue(forKey: key)
+                clearManagedSubwindowState(forStageID: stageForMon.id, displayKey: displayKey)
                 await restoreSavedNativeFramesIfNeeded(for: stageForMon)
             }
             if !convertedGroupFrames.isEmpty {
@@ -2090,6 +2178,23 @@ extension AppContainer {
               (wid == pendingOverviewFloat || (!tracked.isMinimized && !tracked.isHiddenByApp)) else {
             return nil
         }
+        let sameStageCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)] = stage.windows.compactMap { stageWID in
+            guard let window = trackedByID[stageWID],
+                  !window.isMinimized,
+                  !window.isHiddenByApp else {
+                return nil
+            }
+            return (window.windowID, window.pid, window.frame)
+        }
+        if isRightDockedAttachedSubwindow(
+            wid,
+            pid: tracked.pid,
+            candidateFrame: tracked.frame,
+            sameStageCandidates: sameStageCandidates,
+            alreadyAssignedIDs: managedWindowIDs
+        ) {
+            return nil
+        }
         if allMonitors.count > 1,
            let monKey = resolvedMonitor(for: tracked, in: allMonitors)?.stableKey,
            monKey != monitor.stableKey {
@@ -2314,6 +2419,8 @@ extension AppContainer {
         var combinedBentoHandles: [BentoSplitHandle] = []
         var combinedResizeHandles: [TileSplitHandle] = []
         var allTargets: [WindowID: CGRect] = [:]
+        var retiledManagedTargets: [WindowID: ManagedWindowTarget] = [:]
+        var retiledDisplayKeys = Set<String>()
         var activePaneRaiseSpecs: [(stageID: StageID, orderedActiveWindows: [WindowID], focusedWindowID: WindowID?)] = []
         var tabStackActiveWindowIDs = Set<WindowID>()
         var tabStackInactiveWindowIDs = Set<WindowID>()
@@ -2332,6 +2439,7 @@ extension AppContainer {
             let stage = group.stage
             let isFirstGroup = (groupIdx == 0)
             let sdKey = StageDisplayKey(stageID: stage.id, displayKey: mon.stableKey)
+            retiledDisplayKeys.insert(mon.stableKey)
             let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: stage.mode)
             let (safeArea, gap) = effectiveLayoutSafeArea(for: mon)
 
@@ -2345,8 +2453,26 @@ extension AppContainer {
                     }
                 }
                 captureNativeFramesIfNeeded(for: stage, displayKeyFilter: mon.stableKey)
-                let eligible = group.candidates.compactMap {
-                    windowBehaviorRules.evaluate($0, stageMode: effectiveMode, displayStableKey: mon.stableKey).isTileEligible ? $0.windowID : nil
+                let bentoStageCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)] = group.candidates.compactMap { c in
+                    guard let tracked = trackedByID[c.windowID] else { return nil }
+                    return (tracked.windowID, tracked.pid, tracked.frame)
+                }
+                let alreadyBentoAssigned = Set(tileTreesByStageDisplay[sdKey]?.allWindowIDs ?? [])
+                let eligible = group.candidates.compactMap { candidate -> WindowID? in
+                    guard windowBehaviorRules.evaluate(candidate, stageMode: effectiveMode, displayStableKey: mon.stableKey).isTileEligible else {
+                        return nil
+                    }
+                    if let tracked = trackedByID[candidate.windowID],
+                       isRightDockedAttachedSubwindow(
+                           tracked.windowID,
+                           pid: tracked.pid,
+                           candidateFrame: tracked.frame,
+                           sameStageCandidates: bentoStageCandidates,
+                           alreadyAssignedIDs: alreadyBentoAssigned
+                       ) {
+                        return nil
+                    }
+                    return candidate.windowID
                 }
                 let focusedCandidate = preferencesStore.tilingPreferFocusedLeaf
                     ? (stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID)
@@ -2395,6 +2521,17 @@ extension AppContainer {
                 let solved = tileEngine.resolveFrames(tree: tree, in: tileRect, gap: gap)
                 for (wid, frame) in solved {
                     allTargets[wid] = frame
+                    if effectiveMode == .bentoBox, let pid = trackedByID[wid]?.pid {
+                        retiledManagedTargets[wid] = ManagedWindowTarget(
+                            windowID: wid,
+                            pid: pid,
+                            stageID: stage.id,
+                            displayKey: mon.stableKey,
+                            monitorSafeArea: mon.safeAreaFrame,
+                            targetPaneFrame: frame,
+                            effectiveMode: effectiveMode
+                        )
+                    }
                 }
                 let tiledWindows = tree.allWindowIDs
                 if effectiveMode == .bentoBox, !tiledWindows.isEmpty {
@@ -2489,9 +2626,25 @@ extension AppContainer {
                     }
                 }
 
+                let tabbedStageCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)] = group.candidates.compactMap { c in
+                    guard let tracked = trackedByID[c.windowID] else { return nil }
+                    return (tracked.windowID, tracked.pid, tracked.frame)
+                }
+                let alreadyPaneAssigned = Set(paneStates.values.flatMap(\.windowIDs))
                 let eligiblePairs: [(windowID: WindowID, bundleID: String?)] = group.candidates.compactMap { candidate in
                     let decision = windowBehaviorRules.evaluate(candidate, stageMode: effectiveMode, displayStableKey: mon.stableKey)
-                    return decision.isTileEligible ? (candidate.windowID, candidate.bundleIdentifier) : nil
+                    guard decision.isTileEligible else { return nil }
+                    if let tracked = trackedByID[candidate.windowID],
+                       isRightDockedAttachedSubwindow(
+                           tracked.windowID,
+                           pid: tracked.pid,
+                           candidateFrame: tracked.frame,
+                           sameStageCandidates: tabbedStageCandidates,
+                           alreadyAssignedIDs: alreadyPaneAssigned
+                       ) {
+                        return nil
+                    }
+                    return (candidate.windowID, candidate.bundleIdentifier)
                 }
                 if !eligiblePairs.isEmpty {
                     dismissedEmptyTabStageDisplays.remove(sdKey)
@@ -2511,6 +2664,15 @@ extension AppContainer {
                         guard let newTracked = trackedByID[newWID],
                               isStageRecentlyActivated
                                 || stageManager.wasPIDRecentlyUnhiddenByOpenStage(newTracked.pid, within: 3.0) else {
+                            continue
+                        }
+                        if preferencesStore.tabStackNewWindowPlacement == .keepFloating,
+                           !isExplicitlyManagedByRuleOrOverride(newTracked, stageMode: stage.mode, displayKey: mon.stableKey),
+                           pidOwnsOtherLiveManagedWindow(
+                               pid: newTracked.pid,
+                               excludingWindowID: newWID,
+                               inStageID: nil
+                           ) {
                             continue
                         }
                         let normalizedNewBundle = rawBid?
@@ -2560,6 +2722,16 @@ extension AppContainer {
                     let assignedBeforeRestore = Set(paneStates.values.flatMap(\.windowIDs))
                     for (wid, bid) in eligiblePairs where !assignedBeforeRestore.contains(wid) {
                         guard windowBehaviorRules.runtimeWindowBehaviorOverride(for: wid) != .keepFloating else {
+                            continue
+                        }
+                        if effectiveNewWindowPlacement == .keepFloating,
+                           let trackedCandidate = trackedByID[wid],
+                           !isExplicitlyManagedByRuleOrOverride(trackedCandidate, stageMode: stage.mode, displayKey: mon.stableKey),
+                           pidOwnsOtherLiveManagedWindow(
+                               pid: trackedCandidate.pid,
+                               excludingWindowID: wid,
+                               inStageID: nil
+                           ) {
                             continue
                         }
                         if let slot = consumeRecentClosedTabSlot(
@@ -2885,8 +3057,20 @@ extension AppContainer {
                 for mutation in solved.windowMutations
                 where eligibleSet.contains(mutation.windowID)
                     && !tabStackAppHiddenWindowIDs.contains(mutation.windowID)
-                    && !isWindowMinimizedByTabStack(mutation.windowID) {
+                    && !isWindowMinimizedByTabStack(mutation.windowID)
+                    && !isWindowParkedOrCoveredByTabStack(mutation.windowID) {
                     allTargets[mutation.windowID] = mutation.frame
+                    if let pid = trackedByID[mutation.windowID]?.pid {
+                        retiledManagedTargets[mutation.windowID] = ManagedWindowTarget(
+                            windowID: mutation.windowID,
+                            pid: pid,
+                            stageID: stage.id,
+                            displayKey: mon.stableKey,
+                            monitorSafeArea: mon.safeAreaFrame,
+                            targetPaneFrame: mutation.frame,
+                            effectiveMode: effectiveMode
+                        )
+                    }
                 }
                 let activeWindows = solved.panes.compactMap(\.activeWindowID)
                 let rawFocusedOnMonitor = stage.focusedWindowByDisplay[mon.stableKey] ?? stage.focusedWindowID
@@ -2944,7 +3128,14 @@ extension AppContainer {
             // Exclude newly hidden/minimized inactive sibling tabs from AX frame application so switching
             // into a large TabStack stage (e.g., 10+ tabs) only moves the visible active pane windows.
             allTargets = allTargets.filter { wid, _ in
-                !tabStackAppHiddenWindowIDs.contains(wid) && !isWindowMinimizedByTabStack(wid)
+                !tabStackAppHiddenWindowIDs.contains(wid)
+                    && !isWindowMinimizedByTabStack(wid)
+                    && !isWindowParkedOrCoveredByTabStack(wid)
+            }
+            retiledManagedTargets = retiledManagedTargets.filter { wid, _ in
+                !tabStackAppHiddenWindowIDs.contains(wid)
+                    && !isWindowMinimizedByTabStack(wid)
+                    && !isWindowParkedOrCoveredByTabStack(wid)
             }
         } else {
             restoreAllTabStackHiddenWindows()
@@ -2978,7 +3169,22 @@ extension AppContainer {
         }
 
         let intendedSignature = currentLayoutSignature()
-        await applyTargetFrames(allTargets)
+        let preservedFallbackWindowIDs = updateManagedTargetsAndApplyFallbacks(
+            retiledManagedTargets: retiledManagedTargets,
+            retiledDisplayKeys: retiledDisplayKeys,
+            trackedByID: trackedByID,
+            targetFrames: &allTargets
+        )
+        await applyTargetFrames(allTargets, resetDriftAttempts: preservedFallbackWindowIDs.isEmpty)
+        for fallbackWID in preservedFallbackWindowIDs {
+            driftRepairScheduler.exhaustAttempts(for: fallbackWID)
+        }
+        if !suppressAttachedSubwindowRebalance && !isActiveWindowManagementDragInProgress() {
+            await healManagedTargetsWithAttachedSubwindowsIfNeeded(
+                targets: Array(retiledManagedTargets.values)
+            )
+        }
+        await reevaluateCoveredBehindTabSiblingsIfNeeded()
         if let intendedSignature, currentLayoutSignature() == intendedSignature {
             lastRetileStructureSignature = intendedSignature
         } else {
@@ -3950,6 +4156,9 @@ extension AppContainer {
                     epoch: epoch
                 )
             }
+            if !Task.isCancelled && self.postAnimationRaiseEpoch == epoch && !self.isShutDown {
+                await self.performManagedWindowDriftConvergence()
+            }
         }
     }
 
@@ -3994,16 +4203,108 @@ extension AppContainer {
             return
         }
         let activeDisplayStageIDs = Set(stageManager.activeStageIDByDisplay.values)
-        for item in raiseItems {
-            guard !Task.isCancelled, postAnimationRaiseEpoch == expectedEpoch else { return }
-            guard !desktopExposureMonitor.isExposureActive,
-                  !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
-                  !stageManager.isSwitching,
-                  !nativeFullscreenQuarantine.isQuarantined(item.windowID),
-                  stageManager.activeStageID == item.stageID || activeDisplayStageIDs.contains(item.stageID) else {
-                continue
+        let eligibleRaiseItems = raiseItems.filter { item in
+            !nativeFullscreenQuarantine.isQuarantined(item.windowID)
+                && (stageManager.activeStageID == item.stageID || activeDisplayStageIDs.contains(item.stageID))
+        }
+        let shouldSkipNonActivatingRaise: Bool = {
+            guard !activateFocusedTab, !eligibleRaiseItems.isEmpty else { return false }
+            // FR-008 / P2-4: Never raise tiled pane windows above an active/focused or overlapping
+            // unmanaged floating window on the same Stage during passive refreshes.
+            let stageIDs = Set(eligibleRaiseItems.map(\.stageID))
+            var assignedByStage: [StageID: Set<WindowID>] = [:]
+            var liveFloatingByStage: [StageID: [TrackedWindow]] = [:]
+            var inactiveByStage: [StageID: Set<WindowID>] = [:]
+            let trackedByID = Dictionary(windowTracker.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+            for stageID in stageIDs {
+                var assigned = Set<WindowID>()
+                for (sdKey, paneMap) in bentoPaneStatesByStageDisplay where sdKey.stageID == stageID {
+                    for pane in paneMap.values {
+                        assigned.formUnion(pane.windowIDs)
+                    }
+                }
+                for (sdKey, tree) in tileTreesByStageDisplay where sdKey.stageID == stageID {
+                    assigned.formUnion(tree.allWindowIDs)
+                }
+                assignedByStage[stageID] = assigned
+                inactiveByStage[stageID] = collectTabStackVisibilitySets(forStageID: stageID).inactive
+                let stageWindows = stageManager.stage(for: stageID)?.windows ?? []
+                liveFloatingByStage[stageID] = stageWindows.compactMap { wid -> TrackedWindow? in
+                    guard !assigned.contains(wid),
+                          let w = trackedByID[wid],
+                          !w.isFullscreen,
+                          !w.isMinimized,
+                          !w.isHiddenByApp,
+                          !isWindowConcealedByTabStack(wid) else {
+                        return nil
+                    }
+                    return w
+                }
             }
-            try? await windowAccessibility.raiseWindow(item.windowID)
+            let fallbackFrames = self.lastRequestedFrameByWindowID
+            func itemOverlaps(_ itemWID: WindowID, floatingFrame: CGRect) -> Bool {
+                guard let itemFrame = trackedByID[itemWID]?.frame ?? fallbackFrames[itemWID],
+                      !itemFrame.isNull, itemFrame.width > 0, itemFrame.height > 0,
+                      !floatingFrame.isNull, floatingFrame.width > 0, floatingFrame.height > 0 else {
+                    return true
+                }
+                return itemFrame.intersects(floatingFrame)
+            }
+            let focusedWID = windowTracker.focusedWindowID
+            for item in eligibleRaiseItems {
+                if let focusedWID,
+                   focusedWID != item.windowID,
+                   let focusedFloat = liveFloatingByStage[item.stageID]?.first(where: { $0.windowID == focusedWID }),
+                   itemOverlaps(item.windowID, floatingFrame: focusedFloat.frame) {
+                    return true
+                }
+            }
+            let entries = windowServerSubwindowsProvider()
+            var indexByWID: [WindowID: Int] = [:]
+            indexByWID.reserveCapacity(entries.count)
+            for (idx, entry) in entries.enumerated()
+            where entry.layer == 0 && entry.isOnScreen && indexByWID[entry.windowID] == nil {
+                indexByWID[entry.windowID] = idx
+            }
+            var indicesByStage: [StageID: [Int]] = [:]
+            for item in eligibleRaiseItems {
+                let floats = liveFloatingByStage[item.stageID] ?? []
+                let overlappingFloats = floats.filter { itemOverlaps(item.windowID, floatingFrame: $0.frame) }
+                guard let itemIdx = indexByWID[item.windowID] else {
+                    // Fail safe: if WindowServer snapshot is empty or missing item, do not raise over overlapping floats.
+                    if !overlappingFloats.isEmpty {
+                        return true
+                    }
+                    return false
+                }
+                let overlappingFloatIDs = Set(overlappingFloats.map(\.windowID))
+                if entries.prefix(itemIdx).contains(where: { overlappingFloatIDs.contains($0.windowID) }) {
+                    return true
+                }
+                let inactiveSiblings = inactiveByStage[item.stageID] ?? []
+                if entries.prefix(itemIdx).contains(where: { inactiveSiblings.contains($0.windowID) }) {
+                    return false
+                }
+                indicesByStage[item.stageID, default: []].append(itemIdx)
+            }
+            for indices in indicesByStage.values where indices.count > 1 {
+                guard let lastIdx = indices.last else { continue }
+                if indices.dropLast().contains(where: { $0 <= lastIdx }) {
+                    return false
+                }
+            }
+            return true
+        }()
+        if !shouldSkipNonActivatingRaise {
+            for item in eligibleRaiseItems {
+                guard !Task.isCancelled, postAnimationRaiseEpoch == expectedEpoch else { return }
+                guard !desktopExposureMonitor.isExposureActive,
+                      !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+                      !stageManager.isSwitching else {
+                    continue
+                }
+                try? await windowAccessibility.raiseWindow(item.windowID)
+            }
         }
         guard !Task.isCancelled,
               !isShutDown,
@@ -4029,22 +4330,30 @@ extension AppContainer {
         }
         guard !Task.isCancelled, !isShutDown, !isAnyDisplayOrFocusedWindowInNativeFullscreen() else { return }
         if preferencesStore.springAnimationEnabled {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
             for item in raiseItems {
-                guard let requested = lastRequestedFrameByWindowID[item.windowID] else { continue }
-                let tracked = windowTracker.window(for: item.windowID)
+                let wid = item.windowID
+                guard !isManagedPaneAnimationActive(for: wid),
+                      attachedSubwindowFallbackByWindowID[wid] == nil,
+                      !completedAttachedSubwindowRebalances.contains(where: { $0.windowID == wid }),
+                      !hasActivePostSubwindowCloseRestore(for: wid, nowUptime: nowUptime),
+                      let requested = lastRequestedFrameByWindowID[wid] else {
+                    continue
+                }
+                let tracked = windowTracker.window(for: wid)
                 let observedFrame: CGRect?
                 if windowAccessibility.usesLiveAXClient {
-                    observedFrame = LiveWindowFrameParker.liveWindowServerFrameLookup(item.windowID)
+                    observedFrame = LiveWindowFrameParker.liveWindowServerFrameLookup(wid)
                         ?? tracked?.frame
                 } else {
                     observedFrame = (try? await windowAccessibility.readWindowSnapshot(
-                        windowID: item.windowID,
+                        windowID: wid,
                         pid: tracked?.pid
                     ))?.frame
                 }
                 if let observedFrame {
                     _ = recordObservedWindowFrameAfterResize(
-                        windowID: item.windowID,
+                        windowID: wid,
                         requestedFrame: requested,
                         actualFrame: observedFrame,
                         bundleIdentifier: tracked?.bundleIdentifier
@@ -4078,6 +4387,20 @@ extension AppContainer {
                 return
             }
             if stepIndex == 1 && !inactiveSiblings.isEmpty {
+                if let focusedWID = windowTracker.focusedWindowID,
+                   focusedWID != finalTarget.windowID,
+                   let stage = stageManager.stage(for: finalTarget.stageID),
+                   stage.windows.contains(focusedWID) {
+                    var assignedOnStage = Set<WindowID>()
+                    for (sdKey, paneMap) in bentoPaneStatesByStageDisplay where sdKey.stageID == finalTarget.stageID {
+                        for pane in paneMap.values {
+                            assignedOnStage.formUnion(pane.windowIDs)
+                        }
+                    }
+                    if !assignedOnStage.contains(focusedWID) {
+                        return
+                    }
+                }
                 let frontToBack = AppContainer.captureOnScreenFrontToBackWindowIDs()
                 let activeIdx = frontToBack.firstIndex(of: finalTarget.windowID)
                 let hasInactiveSiblingInFront: Bool = {
@@ -4095,15 +4418,41 @@ extension AppContainer {
         }
     }
 
-    func applyTargetFrames(_ targets: [WindowID: CGRect]) async {
+    func applyTargetFrames(_ targets: [WindowID: CGRect], resetDriftAttempts: Bool = true) async {
         guard !targets.isEmpty,
               !desktopExposureMonitor.isExposureActive,
               !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
             return
         }
-        let filteredTargets = targets.filter {
+        var filteredTargets = targets.filter {
             !nativeFullscreenQuarantine.isQuarantined($0.key)
                 && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: $0.key)
+                && !inFlightSubwindowRebalanceWindowIDs.contains($0.key)
+        }
+        for wid in Array(filteredTargets.keys) {
+            if let activeFallback = attachedSubwindowFallbackByWindowID[wid] {
+                filteredTargets[wid] = activeFallback.fallbackFrame
+            }
+            if activeManagedPaneTransitionTokenByWindowID[wid] != nil,
+               let candidateRect = filteredTargets[wid] {
+                let bundleID = windowTracker.window(for: wid)?.bundleIdentifier
+                let quantizedCandidate = nativeSpaceCoordinator.quantizeIfTerminal(
+                    frame: candidateRect,
+                    bundleIdentifier: bundleID
+                )
+                let sameTargetAsInFlightTransition: Bool = {
+                    guard let inFlightTarget = lastRequestedFrameByWindowID[wid] else { return false }
+                    return abs(inFlightTarget.origin.x - quantizedCandidate.origin.x) <= 2.0
+                        && abs(inFlightTarget.origin.y - quantizedCandidate.origin.y) <= 2.0
+                        && abs(inFlightTarget.width - quantizedCandidate.width) <= 2.0
+                        && abs(inFlightTarget.height - quantizedCandidate.height) <= 2.0
+                }()
+                if sameTargetAsInFlightTransition && !tileAnimator.activeWindowIDs.contains(wid) {
+                    filteredTargets.removeValue(forKey: wid)
+                } else {
+                    _ = activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: wid)
+                }
+            }
         }
         guard !filteredTargets.isEmpty else { return }
 
@@ -4113,14 +4462,38 @@ extension AppContainer {
             bundleIDs[wid] = windowTracker.window(for: wid)?.bundleIdentifier
         }
 
-        driftRepairScheduler.recordExpectedFrames(filteredTargets)
+        driftRepairScheduler.recordExpectedFrames(
+            filteredTargets,
+            resetUnchangedAttempts: resetDriftAttempts
+        )
 
-        let changedTargets = filteredTargets.filter { wid, rect in
+        var preQuantizedByWID: [WindowID: CGRect] = [:]
+        preQuantizedByWID.reserveCapacity(filteredTargets.count)
+        for (wid, rect) in filteredTargets {
             let bundleID = bundleIDs[wid] ?? nil
             let quantized = nativeSpaceCoordinator.quantizeIfTerminal(
                 frame: rect,
                 bundleIdentifier: bundleID
             )
+            preQuantizedByWID[wid] = quantized
+            if !tileAnimator.activeWindowIDs.contains(wid),
+               let mTarget = managedPaneTargetsByWindowID[wid],
+               isTargetCurrentlyActiveNonNative(mTarget),
+               let liveFrame = windowTracker.window(for: wid)?.frame,
+               nativeSpaceCoordinator.isFrameConverged(
+                   actual: liveFrame,
+                   expected: quantized,
+                   bundleIdentifier: bundleID,
+                   windowID: wid
+               ) {
+                provenConvergedPaneSizeByWindowID[wid] = quantized.size
+                _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+                _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+            }
+        }
+
+        let changedTargets = filteredTargets.filter { wid, rect in
+            let quantized = preQuantizedByWID[wid] ?? rect
             guard let liveFrame = windowTracker.window(for: wid)?.frame,
                   let prevRequested = lastRequestedFrameByWindowID[wid] else {
                 return true
@@ -4137,6 +4510,9 @@ extension AppContainer {
         }
         for wid in filteredTargets.keys where changedTargets[wid] == nil {
             _ = observedConstrainedFrameByWindowID.removeValue(forKey: wid)
+            if let liveFrame = windowTracker.window(for: wid)?.frame {
+                lastObservedWindowFrameByID[wid] = liveFrame
+            }
         }
         guard !changedTargets.isEmpty else {
             return
@@ -4151,30 +4527,2351 @@ extension AppContainer {
             )
             quantizedByWID[wid] = quantized
             lastRequestedFrameByWindowID[wid] = quantized
+            lastObservedWindowFrameByID[wid] = quantized
         }
 
         if preferencesStore.springAnimationEnabled {
-            _ = tileAnimator.setTargets(
-                changedTargets,
-                currentFrames: allActiveDisplayFramesSnapshot(),
-                bundleIDs: bundleIDs,
-                animated: true
-            )
-        } else {
-            let mutations = changedTargets.map { wid, rect -> WindowFrameMutation in
-                let quantized = quantizedByWID[wid] ?? rect
-                return WindowFrameMutation(windowID: wid, frame: quantized, animated: false)
+            let entries = windowServerSubwindowsProvider()
+            let parkGuardDisplayBounds = monitorManager.connectedMonitors().map(\.frame)
+            // Bugs 1 & 2: never spring-animate a window whose current frame is at the parked corner,
+            // otherwise TileAnimator visibly flies it in from the bottom-right edge.
+            let startsFromParkedCorner: (WindowID) -> Bool = { wid in
+                if self.liveWindowFrameParker.isWindowTrackedAsParkedOrRolledBack(wid) {
+                    return true
+                }
+                guard !parkGuardDisplayBounds.isEmpty else { return false }
+                let candidates = [
+                    entries.first(where: { $0.windowID == wid })?.frame,
+                    self.windowTracker.window(for: wid)?.frame
+                ].compactMap { $0 }
+                return candidates.contains {
+                    LiveWindowFrameParker.isFrameCornerParked($0, in: parkGuardDisplayBounds)
+                }
             }
-            let results = (try? await windowAccessibility.applyBatchFrames(mutations)) ?? []
-            for result in results where result.succeeded {
-                guard let applied = result.appliedFrame else { continue }
-                _ = recordObservedWindowFrameAfterResize(
-                    windowID: result.windowID,
-                    requestedFrame: result.requestedFrame,
-                    actualFrame: applied,
-                    bundleIdentifier: bundleIDs[result.windowID] ?? nil,
-                    fromDirectAXWrite: true
+            var directTargets: [WindowID: CGRect] = [:]
+            var animatedTargets: [WindowID: CGRect] = [:]
+            if !entries.isEmpty {
+                for (wid, rect) in changedTargets {
+                    if startsFromParkedCorner(wid) {
+                        directTargets[wid] = rect
+                        continue
+                    }
+                    if let mTarget = managedPaneTargetsByWindowID[wid] {
+                        let liveFrame = entries.first(where: { $0.windowID == wid && $0.ownerPID == mTarget.pid })?.frame
+                            ?? windowTracker.window(for: wid)?.frame
+                            ?? rect
+                        let overflowsTarget = liveFrame.width > rect.width + 12
+                            || abs(liveFrame.minX - rect.minX) > 12
+                        let underflowsProvenTarget = hasProvenConvergedPaneSize(for: wid, matching: rect.size)
+                            && (liveFrame.width < rect.width - 12 || liveFrame.height < rect.height - 12)
+                        let hasRightDocked = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                            parentWindowID: wid,
+                            parentPID: mTarget.pid,
+                            parentFrame: liveFrame,
+                            entries: entries,
+                            excludedTopLevelWindowIDs: managedIndependentWindowIDs(excluding: wid)
+                        ) != nil
+                        if overflowsTarget || underflowsProvenTarget || hasRightDocked || hasActivePostSubwindowCloseRestore(for: wid) {
+                            directTargets[wid] = rect
+                            continue
+                        }
+                    } else if hasActivePostSubwindowCloseRestore(for: wid) {
+                        directTargets[wid] = rect
+                        continue
+                    }
+                    animatedTargets[wid] = rect
+                }
+            } else {
+                for (wid, rect) in changedTargets {
+                    if hasActivePostSubwindowCloseRestore(for: wid) || startsFromParkedCorner(wid) {
+                        directTargets[wid] = rect
+                    } else {
+                        animatedTargets[wid] = rect
+                    }
+                }
+            }
+            if !directTargets.isEmpty {
+                tileAnimator.cancel(windowIDs: Set(directTargets.keys))
+                await applyTargetFramesImmediately(
+                    directTargets,
+                    quantizedByWID: quantizedByWID,
+                    bundleIDs: bundleIDs
                 )
+            }
+            if !animatedTargets.isEmpty {
+                _ = tileAnimator.setTargets(
+                    animatedTargets,
+                    currentFrames: allActiveDisplayFramesSnapshot(),
+                    bundleIDs: bundleIDs,
+                    animated: true
+                )
+            }
+        } else {
+            await applyTargetFramesImmediately(
+                changedTargets,
+                quantizedByWID: quantizedByWID,
+                bundleIDs: bundleIDs
+            )
+        }
+    }
+
+    private func applyTargetFramesImmediately(
+        _ targets: [WindowID: CGRect],
+        quantizedByWID: [WindowID: CGRect],
+        bundleIDs: [WindowID: String?]
+    ) async {
+        let mutations = targets.map { wid, rect -> WindowFrameMutation in
+            let quantized = quantizedByWID[wid] ?? rect
+            return WindowFrameMutation(windowID: wid, frame: quantized, animated: false)
+        }
+        let results = (try? await windowAccessibility.applyBatchFrames(mutations)) ?? []
+        for result in results where result.succeeded {
+            guard let applied = result.appliedFrame else { continue }
+            lastObservedWindowFrameByID[result.windowID] = applied
+            _ = recordObservedWindowFrameAfterResize(
+                windowID: result.windowID,
+                requestedFrame: result.requestedFrame,
+                actualFrame: applied,
+                bundleIdentifier: bundleIDs[result.windowID] ?? nil,
+                fromDirectAXWrite: true
+            )
+            if observedConstrainedFrameByWindowID[result.windowID] != nil {
+                driftRepairScheduler.recordExpectedFrames(
+                    [result.windowID: applied],
+                    resetUnchangedAttempts: false
+                )
+                driftRepairScheduler.exhaustAttempts(for: result.windowID)
+            }
+        }
+    }
+
+    enum ManagedPaneTransitionInterpolator {
+        static func durationSeconds(
+            from startFrame: CGRect,
+            to targetFrame: CGRect,
+            springStiffness: Double
+        ) -> TimeInterval {
+            let maxDelta = max(
+                abs(targetFrame.origin.x - startFrame.origin.x),
+                abs(targetFrame.origin.y - startFrame.origin.y),
+                abs(targetFrame.width - startFrame.width),
+                abs(targetFrame.height - startFrame.height)
+            )
+            let travelRatio = min(1.0, max(0.0, Double(maxDelta - 24.0) / 800.0))
+            let baseDuration = 0.17 + 0.07 * travelRatio
+            let clampedStiffness = min(max(springStiffness, 40.0), 1200.0)
+            let stiffnessScale = sqrt(320.0 / clampedStiffness)
+            return min(0.36, max(0.11, baseDuration * stiffnessScale))
+        }
+
+        static func easeOutCubic(_ progress: Double) -> Double {
+            let u = min(max(progress, 0.0), 1.0)
+            let inv = 1.0 - u
+            return 1.0 - inv * inv * inv
+        }
+
+        static func interpolatedFrame(
+            from startFrame: CGRect,
+            to targetFrame: CGRect,
+            progress: Double
+        ) -> CGRect {
+            if progress >= 1.0 {
+                return targetFrame
+            }
+            let eased = CGFloat(easeOutCubic(progress))
+            let raw = CGRect(
+                x: startFrame.origin.x + (targetFrame.origin.x - startFrame.origin.x) * eased,
+                y: startFrame.origin.y + (targetFrame.origin.y - startFrame.origin.y) * eased,
+                width: startFrame.size.width + (targetFrame.size.width - startFrame.size.width) * eased,
+                height: startFrame.size.height + (targetFrame.size.height - startFrame.size.height) * eased
+            )
+            return LayoutGeometry.pixelSnap(raw, backingScaleFactor: 1.0)
+        }
+    }
+
+    struct ManagedPaneTransitionOutcome: Sendable, Equatable {
+        let appliedFrame: CGRect?
+        let framesEmitted: Int
+        let wasPreempted: Bool
+        let hitConstraintOrRejection: Bool
+    }
+
+    private func isManagedPaneTargetStillEligible(
+        windowID: WindowID,
+        expectedStageID: StageID?,
+        expectedDisplayKey: String?,
+        requireActiveNonNativeTarget: Bool
+    ) -> Bool {
+        if requireActiveNonNativeTarget {
+            guard let target = managedPaneTargetsByWindowID[windowID],
+                  isTargetCurrentlyActiveNonNative(target) else {
+                return false
+            }
+            if let expectedStageID, target.stageID != expectedStageID {
+                return false
+            }
+            if let expectedDisplayKey, target.displayKey != expectedDisplayKey {
+                return false
+            }
+        } else if let expectedStageID {
+            guard let stage = stageManager.stage(for: expectedStageID),
+                  stage.windows.contains(windowID) else {
+                return false
+            }
+            if let expectedDisplayKey {
+                let resolvedMode = windowBehaviorRules.resolvedDisplayMode(for: expectedDisplayKey, stageMode: stage.mode)
+                guard resolvedMode != .native,
+                      isStageCurrentlyActiveOnDisplay(stageID: expectedStageID, displayKey: expectedDisplayKey) else {
+                    return false
+                }
+            } else {
+                guard stage.mode != .native,
+                      stageManager.activeStageID == expectedStageID
+                          || stageManager.activeStageIDByDisplay.values.contains(expectedStageID) else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func isManagedPaneTransitionStillValid(
+        windowID: WindowID,
+        token: UUID,
+        expectedStageID: StageID?,
+        expectedDisplayKey: String?,
+        requireActiveNonNativeTarget: Bool
+    ) -> Bool {
+        guard !Task.isCancelled,
+              !isShutDown,
+              activeManagedPaneTransitionTokenByWindowID[windowID] == token,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !nativeFullscreenQuarantine.isQuarantined(windowID),
+              !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: windowID),
+              !nativeSpaceCoordinator.isRelayoutPaused,
+              !stageManager.isSwitching,
+              !isActiveWindowManagementDragInProgress(),
+              !tileAnimator.activeWindowIDs.contains(windowID),
+              !OpenStageMotionPreferences.shouldReduceMotion,
+              preferencesStore.springAnimationEnabled else {
+            return false
+        }
+        return isManagedPaneTargetStillEligible(
+            windowID: windowID,
+            expectedStageID: expectedStageID,
+            expectedDisplayKey: expectedDisplayKey,
+            requireActiveNonNativeTarget: requireActiveNonNativeTarget
+        )
+    }
+
+    @discardableResult
+    func applyManagedPaneTransition(
+        windowID: WindowID,
+        pid: pid_t,
+        from startFrame: CGRect,
+        to targetFrame: CGRect,
+        bundleIdentifier: String?,
+        expectedStageID: StageID? = nil,
+        expectedDisplayKey: String? = nil,
+        resetDriftAttempts: Bool = true,
+        manageInFlightGuard: Bool = true,
+        requireActiveNonNativeTarget: Bool = true,
+        recordResizeOutcome: Bool = true
+    ) async -> ManagedPaneTransitionOutcome {
+        guard !Task.isCancelled,
+              !isShutDown,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !nativeFullscreenQuarantine.isQuarantined(windowID),
+              !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: windowID),
+              !(manageInFlightGuard && isManagedPaneAnimationActive(for: windowID)) else {
+            return ManagedPaneTransitionOutcome(
+                appliedFrame: nil,
+                framesEmitted: 0,
+                wasPreempted: true,
+                hitConstraintOrRejection: false
+            )
+        }
+
+        let quantizedTarget = nativeSpaceCoordinator.quantizeIfTerminal(
+            frame: targetFrame,
+            bundleIdentifier: bundleIdentifier
+        )
+        driftRepairScheduler.recordExpectedFrames(
+            [windowID: targetFrame],
+            resetUnchangedAttempts: resetDriftAttempts
+        )
+        lastRequestedFrameByWindowID[windowID] = quantizedTarget
+        tileAnimator.cancel(windowIDs: [windowID])
+
+        let frameMaxDelta: (CGRect, CGRect) -> CGFloat = { a, b in
+            max(
+                abs(a.origin.x - b.origin.x),
+                abs(a.origin.y - b.origin.y),
+                abs(a.width - b.width),
+                abs(a.height - b.height)
+            )
+        }
+
+        let maxInitialDelta = frameMaxDelta(startFrame, quantizedTarget)
+        if maxInitialDelta <= 1.0 {
+            _ = observedConstrainedFrameByWindowID.removeValue(forKey: windowID)
+            lastObservedWindowFrameByID[windowID] = startFrame
+            return ManagedPaneTransitionOutcome(
+                appliedFrame: startFrame,
+                framesEmitted: 0,
+                wasPreempted: false,
+                hitConstraintOrRejection: false
+            )
+        }
+
+        let shouldAnimate = preferencesStore.springAnimationEnabled
+            && !OpenStageMotionPreferences.shouldReduceMotion
+            && !nativeSpaceCoordinator.isRelayoutPaused
+            && !stageManager.isSwitching
+            && !isActiveWindowManagementDragInProgress()
+            && maxInitialDelta > 4.0
+
+        if !shouldAnimate {
+            let mutation = WindowFrameMutation(
+                windowID: windowID,
+                pid: pid,
+                frame: quantizedTarget,
+                animated: false
+            )
+            let results = (try? await windowAccessibility.applyBatchFrames([mutation])) ?? []
+            guard !Task.isCancelled,
+                  !isShutDown,
+                  isManagedPaneTargetStillEligible(
+                      windowID: windowID,
+                      expectedStageID: expectedStageID,
+                      expectedDisplayKey: expectedDisplayKey,
+                      requireActiveNonNativeTarget: requireActiveNonNativeTarget
+                  ) else {
+                return ManagedPaneTransitionOutcome(
+                    appliedFrame: nil,
+                    framesEmitted: 0,
+                    wasPreempted: true,
+                    hitConstraintOrRejection: false
+                )
+            }
+            let first = results.first
+            let succeeded = first?.succeeded == true
+            let applied = first?.appliedFrame ?? (succeeded ? quantizedTarget : nil)
+            if let applied {
+                lastObservedWindowFrameByID[windowID] = applied
+                if recordResizeOutcome {
+                    _ = recordObservedWindowFrameAfterResize(
+                        windowID: windowID,
+                        requestedFrame: quantizedTarget,
+                        actualFrame: applied,
+                        bundleIdentifier: bundleIdentifier,
+                        fromDirectAXWrite: true
+                    )
+                    if observedConstrainedFrameByWindowID[windowID] != nil {
+                        driftRepairScheduler.recordExpectedFrames(
+                            [windowID: applied],
+                            resetUnchangedAttempts: false
+                        )
+                        driftRepairScheduler.exhaustAttempts(for: windowID)
+                    }
+                }
+            }
+            return ManagedPaneTransitionOutcome(
+                appliedFrame: applied,
+                framesEmitted: succeeded ? 1 : 0,
+                wasPreempted: false,
+                hitConstraintOrRejection: !succeeded
+            )
+        }
+
+        let transitionToken = UUID()
+        activeManagedPaneTransitionTokenByWindowID[windowID] = transitionToken
+        defer {
+            if activeManagedPaneTransitionTokenByWindowID[windowID] == transitionToken {
+                activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: windowID)
+            }
+        }
+
+        let leasedPIDs = await windowAccessibility.acquireAnimationSessionLeases(
+            for: [
+                WindowFrameMutation(
+                    windowID: windowID,
+                    pid: pid,
+                    frame: quantizedTarget,
+                    animated: true
+                )
+            ],
+            excludingPIDs: []
+        )
+
+        let springConfig = preferencesStore.currentSpringConfiguration
+        let durationSeconds = ManagedPaneTransitionInterpolator.durationSeconds(
+            from: startFrame,
+            to: quantizedTarget,
+            springStiffness: springConfig.stiffness
+        )
+        let maxStepDt = min(springConfig.maxDeltaTime, durationSeconds / 4.0)
+        let frameIntervalNs = max(1_000_000, managedPaneTransitionFrameIntervalNanoseconds)
+        let isTerminal = nativeSpaceCoordinator.quantizationPolicy.isCharacterGridApp(bundleIdentifier: bundleIdentifier)
+
+        var previousTick = ContinuousClock.now
+        var accumulatedSeconds: TimeInterval = 0
+        var lastSentRect = startFrame
+        var lastObservedRect = startFrame
+        var lastAppliedRect: CGRect?
+        var framesEmitted = 0
+        var wasPreempted = false
+        var hitConstraintOrRejection = false
+        var axWriteFailed = false
+
+        let maxFrames = 60
+        for frameIndex in 1...maxFrames {
+            guard isManagedPaneTransitionStillValid(
+                windowID: windowID,
+                token: transitionToken,
+                expectedStageID: expectedStageID,
+                expectedDisplayKey: expectedDisplayKey,
+                requireActiveNonNativeTarget: requireActiveNonNativeTarget
+            ) else {
+                wasPreempted = true
+                break
+            }
+
+            if frameIndex > 1 {
+                try? await Task.sleep(nanoseconds: frameIntervalNs)
+                guard isManagedPaneTransitionStillValid(
+                    windowID: windowID,
+                    token: transitionToken,
+                    expectedStageID: expectedStageID,
+                    expectedDisplayKey: expectedDisplayKey,
+                    requireActiveNonNativeTarget: requireActiveNonNativeTarget
+                ) else {
+                    wasPreempted = true
+                    break
+                }
+            }
+
+            let now = ContinuousClock.now
+            let elapsed = previousTick.duration(to: now)
+            previousTick = now
+            let rawDt = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
+            let clampedDt = min(max(rawDt, 1.0 / 240.0), maxStepDt)
+            accumulatedSeconds += clampedDt
+
+            let progress = frameIndex == maxFrames ? 1.0 : min(1.0, accumulatedSeconds / durationSeconds)
+            let isFinalStep = progress >= 1.0
+            let rawStep = ManagedPaneTransitionInterpolator.interpolatedFrame(
+                from: startFrame,
+                to: quantizedTarget,
+                progress: progress
+            )
+            let stepRect = isFinalStep
+                ? quantizedTarget
+                : nativeSpaceCoordinator.quantizeIfTerminal(frame: rawStep, bundleIdentifier: bundleIdentifier)
+
+            if !isFinalStep && frameMaxDelta(stepRect, lastSentRect) < 1.0 {
+                continue
+            }
+
+            let mutation = WindowFrameMutation(
+                windowID: windowID,
+                pid: pid,
+                frame: stepRect,
+                animated: !isFinalStep
+            )
+            let results = (try? await windowAccessibility.applyBatchFrames(
+                [mutation],
+                freezeCompositor: false
+            )) ?? []
+            guard isManagedPaneTransitionStillValid(
+                windowID: windowID,
+                token: transitionToken,
+                expectedStageID: expectedStageID,
+                expectedDisplayKey: expectedDisplayKey,
+                requireActiveNonNativeTarget: requireActiveNonNativeTarget
+            ) else {
+                wasPreempted = true
+                break
+            }
+            guard let first = results.first, first.succeeded else {
+                axWriteFailed = true
+                hitConstraintOrRejection = true
+                break
+            }
+
+            let applied = first.appliedFrame ?? stepRect
+            let targetAxes: [CGFloat] = [
+                quantizedTarget.origin.x,
+                quantizedTarget.origin.y,
+                quantizedTarget.size.width,
+                quantizedTarget.size.height
+            ]
+            let prevAxes: [CGFloat] = [
+                lastObservedRect.origin.x,
+                lastObservedRect.origin.y,
+                lastObservedRect.size.width,
+                lastObservedRect.size.height
+            ]
+            let stepAxes: [CGFloat] = [
+                stepRect.origin.x,
+                stepRect.origin.y,
+                stepRect.size.width,
+                stepRect.size.height
+            ]
+            let appliedAxes: [CGFloat] = [
+                applied.origin.x,
+                applied.origin.y,
+                applied.size.width,
+                applied.size.height
+            ]
+
+            var anyUnconvergedAxisBlocked = false
+            var anyUnconvergedAxisStillMoving = false
+            for axis in 0..<4 {
+                let prevAxisDist = abs(targetAxes[axis] - prevAxes[axis])
+                guard prevAxisDist > 0.5 else { continue }
+                let threshold: CGFloat = (axis >= 2 && isTerminal) ? 20.0 : 6.0
+                let reqAdvance = abs(stepAxes[axis] - prevAxes[axis])
+                let stepErr = abs(appliedAxes[axis] - stepAxes[axis])
+                let newAxisDist = abs(targetAxes[axis] - appliedAxes[axis])
+                let madeProgress = newAxisDist < prevAxisDist - 1.5
+                let isBlocked = reqAdvance >= threshold && stepErr > 4.0 && !madeProgress
+                if isBlocked {
+                    anyUnconvergedAxisBlocked = true
+                } else {
+                    anyUnconvergedAxisStillMoving = true
+                }
+            }
+
+            lastSentRect = stepRect
+            lastObservedRect = applied
+            lastAppliedRect = applied
+            lastObservedWindowFrameByID[windowID] = applied
+            framesEmitted += 1
+
+            if !isFinalStep && anyUnconvergedAxisBlocked && !anyUnconvergedAxisStillMoving {
+                hitConstraintOrRejection = true
+                break
+            }
+
+            if isFinalStep {
+                break
+            }
+        }
+
+        if activeManagedPaneTransitionTokenByWindowID[windowID] == transitionToken {
+            activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: windowID)
+        }
+
+        if !leasedPIDs.isEmpty {
+            await windowAccessibility.releaseAnimationSessionLeases(for: leasedPIDs)
+        }
+
+        if !wasPreempted
+            && !axWriteFailed
+            && framesEmitted > 0
+            && recordResizeOutcome,
+           let finalApplied = lastAppliedRect {
+            _ = recordObservedWindowFrameAfterResize(
+                windowID: windowID,
+                requestedFrame: quantizedTarget,
+                actualFrame: finalApplied,
+                bundleIdentifier: bundleIdentifier,
+                fromDirectAXWrite: true
+            )
+            if observedConstrainedFrameByWindowID[windowID] != nil {
+                driftRepairScheduler.recordExpectedFrames(
+                    [windowID: finalApplied],
+                    resetUnchangedAttempts: false
+                )
+                driftRepairScheduler.exhaustAttempts(for: windowID)
+            }
+        }
+
+        drainPendingPostConvergenceRecheckIfIdle()
+
+        return ManagedPaneTransitionOutcome(
+            appliedFrame: lastAppliedRect,
+            framesEmitted: framesEmitted,
+            wasPreempted: wasPreempted,
+            hitConstraintOrRejection: hitConstraintOrRejection
+        )
+    }
+
+    private func drainPendingPostConvergenceRecheckIfIdle() {
+        guard hasPendingPostConvergenceRecheck,
+              !isShutDown,
+              !isPerformingManagedWindowDriftConvergence,
+              !suppressAttachedSubwindowRebalance,
+              inFlightSubwindowRebalanceWindowIDs.isEmpty,
+              activeManagedPaneTransitionTokenByWindowID.isEmpty else {
+            return
+        }
+        hasPendingPostConvergenceRecheck = false
+        scheduleManagedWindowDriftConvergenceIfNeeded(immediate: false)
+    }
+
+    func isActiveWindowManagementDragInProgress() -> Bool {
+        isDragInteractionActive
+            || dragCoordinator.isDragging
+            || bspResizeOverlayController.draggingSplitID != nil
+            || activePresetContainerDrag != nil
+    }
+
+    func isUserDragOrAnimationInProgress() -> Bool {
+        if isActiveWindowManagementDragInProgress() || tileAnimator.isAnimating {
+            return true
+        }
+        if runtimeConfiguration.orderPanelsOnScreen,
+           NSApp != nil,
+           (NSEvent.pressedMouseButtons & 1) != 0 {
+            return true
+        }
+        return false
+    }
+
+    func refreshIndependentManagedWindowIDsSnapshot() {
+        var assignedIDs = Set<WindowID>()
+        for states in bentoPaneStatesByStageDisplay.values {
+            for state in states.values {
+                assignedIDs.formUnion(state.windowIDs)
+            }
+        }
+        for tree in tileTreesByStageDisplay.values {
+            assignedIDs.formUnion(tree.allWindowIDs)
+        }
+        assignedIDs.formUnion(managedPaneTargetsByWindowID.keys)
+
+        var ids = assignedIDs
+        let allTracked = windowTracker.windows
+        let stageCandidatesByStage = Dictionary(
+            grouping: allTracked.compactMap { win -> (StageID, (windowID: WindowID, pid: pid_t, frame: CGRect))? in
+                guard let stage = stageManager.stageContaining(windowID: win.windowID) else { return nil }
+                return (stage.id, (win.windowID, win.pid, win.frame))
+            },
+            by: \.0
+        )
+        for (_, entries) in stageCandidatesByStage {
+            let tuples = entries.map(\.1)
+            for item in tuples where !ids.contains(item.windowID) {
+                if !isRightDockedAttachedSubwindow(
+                    item.windowID,
+                    pid: item.pid,
+                    candidateFrame: item.frame,
+                    sameStageCandidates: tuples,
+                    alreadyAssignedIDs: assignedIDs
+                ) {
+                    ids.insert(item.windowID)
+                }
+            }
+        }
+        for fallback in attachedSubwindowFallbackByWindowID.values {
+            ids.remove(fallback.attachedWindowID)
+        }
+        for sig in completedAttachedSubwindowRebalances {
+            ids.remove(sig.attachedWindowID)
+        }
+        let snapshot = ids
+        independentManagedWindowIDsLock.withLock { $0 = snapshot }
+    }
+
+    func managedIndependentWindowIDs(excluding parentWindowID: WindowID) -> Set<WindowID> {
+        var ids = Set<WindowID>()
+        for states in bentoPaneStatesByStageDisplay.values {
+            for state in states.values {
+                ids.formUnion(state.windowIDs)
+            }
+        }
+        for tree in tileTreesByStageDisplay.values {
+            ids.formUnion(tree.allWindowIDs)
+        }
+        ids.formUnion(managedPaneTargetsByWindowID.keys)
+        ids.remove(parentWindowID)
+        for fallback in attachedSubwindowFallbackByWindowID.values {
+            ids.remove(fallback.attachedWindowID)
+        }
+        for sig in completedAttachedSubwindowRebalances {
+            ids.remove(sig.attachedWindowID)
+        }
+        return ids
+    }
+
+    private func isRightDockedAttachedSubwindow(
+        _ windowID: WindowID,
+        pid: pid_t,
+        candidateFrame: CGRect,
+        sameStageCandidates: [(windowID: WindowID, pid: pid_t, frame: CGRect)],
+        alreadyAssignedIDs: Set<WindowID>
+    ) -> Bool {
+        if alreadyAssignedIDs.contains(windowID) {
+            return false
+        }
+        if attachedSubwindowFallbackByWindowID.values.contains(where: {
+            $0.attachedWindowID == windowID && $0.pid == pid
+        }) || completedAttachedSubwindowRebalances.contains(where: {
+            $0.attachedWindowID == windowID
+        }) {
+            return true
+        }
+        let liveEntries = windowServerSubwindowsProvider()
+        let liveCandidateFrame = liveEntries.first(where: { $0.windowID == windowID && $0.ownerPID == pid })?.frame ?? candidateFrame
+        for parent in sameStageCandidates where parent.windowID != windowID && parent.pid == pid {
+            let parentFrame = liveEntries.first(where: { $0.windowID == parent.windowID && $0.ownerPID == pid })?.frame ?? parent.frame
+            guard parentFrame.width > liveCandidateFrame.width + 120 else {
+                continue
+            }
+            let entriesToCheck: [WindowServerSubwindowEntry]
+            if !liveEntries.isEmpty,
+               liveEntries.contains(where: { $0.windowID == windowID && $0.ownerPID == pid }) {
+                entriesToCheck = liveEntries
+            } else {
+                entriesToCheck = [
+                    WindowServerSubwindowEntry(windowID: parent.windowID, ownerPID: pid, frame: parentFrame, layer: 0, isOnScreen: true),
+                    WindowServerSubwindowEntry(windowID: windowID, ownerPID: pid, frame: liveCandidateFrame, layer: 0, isOnScreen: true)
+                ]
+            }
+            if AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                parentWindowID: parent.windowID,
+                parentPID: pid,
+                parentFrame: parentFrame,
+                entries: entriesToCheck,
+                excludedTopLevelWindowIDs: [parent.windowID]
+            )?.entry.windowID == windowID {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func attachedSubwindowSignature(
+        parentWindowID: WindowID,
+        attachedWindowID: WindowID,
+        targetPaneFrame: CGRect
+    ) -> RebalancedAttachedSubwindowSignature {
+        RebalancedAttachedSubwindowSignature(
+            windowID: parentWindowID,
+            attachedWindowID: attachedWindowID,
+            targetPaneX: Int(round(targetPaneFrame.origin.x)),
+            targetPaneY: Int(round(targetPaneFrame.origin.y)),
+            targetPaneWidth: Int(round(targetPaneFrame.width)),
+            targetPaneHeight: Int(round(targetPaneFrame.height))
+        )
+    }
+
+    private func managedPaneFrameNeedsPostCloseRestore(liveFrame: CGRect, targetPaneFrame: CGRect) -> Bool {
+        abs(liveFrame.width - targetPaneFrame.width) > 12
+            || abs(liveFrame.height - targetPaneFrame.height) > 12
+            || abs(liveFrame.minX - targetPaneFrame.minX) > 12
+            || abs(liveFrame.minY - targetPaneFrame.minY) > 12
+    }
+
+    private func isCompletedAttachedSubwindowStillDocked(
+        _ sig: RebalancedAttachedSubwindowSignature,
+        in entries: [WindowServerSubwindowEntry]
+    ) -> Bool {
+        if isManagedPaneAnimationActive(for: sig.windowID) || stageManager.isSwitching {
+            return true
+        }
+        guard let parentEntry = entries.first(where: { $0.windowID == sig.windowID && $0.isOnScreen }) else {
+            return true
+        }
+        if let target = managedPaneTargetsByWindowID[sig.windowID] {
+            if !isStageCurrentlyActiveOnDisplay(stageID: target.stageID, displayKey: target.displayKey) {
+                return true
+            }
+            if !entries.contains(where: { $0.windowID == sig.attachedWindowID && $0.isOnScreen }) {
+                if isStageRecentlySwitchedIn(target.stageID)
+                    && (isSubwindowAliveInWindowServer(sig.attachedWindowID, target.pid)
+                        || isSubwindowAliveInWindowServer(sig.attachedWindowID, 0)) {
+                    return true
+                }
+                return false
+            }
+        } else if !entries.contains(where: { $0.windowID == sig.attachedWindowID && $0.isOnScreen }) {
+            return false
+        }
+        if let match = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+            parentWindowID: sig.windowID,
+            parentPID: parentEntry.ownerPID,
+            parentFrame: parentEntry.frame,
+            entries: entries,
+            excludedTopLevelWindowIDs: managedIndependentWindowIDs(excluding: sig.windowID)
+        ), match.entry.windowID == sig.attachedWindowID {
+            return true
+        }
+        return false
+    }
+
+    private func pruneCompletedAttachedSubwindowRebalances(using entries: [WindowServerSubwindowEntry]) {
+        guard !entries.isEmpty, !completedAttachedSubwindowRebalances.isEmpty else { return }
+        var kept: Set<RebalancedAttachedSubwindowSignature> = []
+        var removedParentIDs: [WindowID] = []
+        for sig in completedAttachedSubwindowRebalances {
+            if isCompletedAttachedSubwindowStillDocked(sig, in: entries) {
+                kept.insert(sig)
+            } else {
+                removedParentIDs.append(sig.windowID)
+            }
+        }
+        guard !removedParentIDs.isEmpty else { return }
+        completedAttachedSubwindowRebalances = kept
+        OpenStageLog.layout.info(
+            "Detected attached subwindow close/undock for parent window(s) \(removedParentIDs.map(\.rawValue)); scheduling post-close restore."
+        )
+        for parentWID in removedParentIDs {
+            markPostSubwindowCloseRestoreNeeded(for: parentWID)
+        }
+        refreshIndependentManagedWindowIDsSnapshot()
+        stopAttachedSubwindowCloseWatcherIfIdle()
+    }
+
+    private func isStageCurrentlyActiveOnDisplay(stageID: StageID, displayKey: String) -> Bool {
+        if let activeOnDisplay = stageManager.activeStageIDByDisplay[displayKey] {
+            return activeOnDisplay == stageID
+        }
+        return stageManager.activeStageID == stageID
+    }
+
+    private func isStageRecentlySwitchedIn(_ stageID: StageID, within seconds: TimeInterval = 1.5) -> Bool {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if let activatedAt = lastActivatedStageUptimeByID[stageID],
+           (nowUptime - activatedAt) <= seconds {
+            return true
+        }
+        return stageID == stageManager.activeStageID
+            && stageManager.lastSwitchCompletedUptime > 0
+            && (nowUptime - stageManager.lastSwitchCompletedUptime) <= seconds
+    }
+
+    private func isFallbackAttachedSubwindowStillOpen(
+        _ record: AttachedSubwindowFallbackRecord,
+        in entries: [WindowServerSubwindowEntry]
+    ) -> Bool {
+        if entries.contains(where: {
+            $0.windowID == record.attachedWindowID
+                && ($0.ownerPID == record.pid || $0.ownerPID == record.attachedOwnerPID)
+                && $0.isOnScreen
+        }) {
+            return true
+        }
+        let parentIsOnScreen = entries.contains(where: {
+            $0.windowID == record.windowID && $0.ownerPID == record.pid && $0.isOnScreen
+        })
+        if !parentIsOnScreen || stageManager.isSwitching || isStageRecentlySwitchedIn(record.stageID) {
+            return isSubwindowAliveInWindowServer(record.attachedWindowID, record.attachedOwnerPID)
+                || isSubwindowAliveInWindowServer(record.attachedWindowID, 0)
+        }
+        return false
+    }
+
+    private func matchesExhaustedOverflowTarget(_ rectA: CGRect, _ rectB: CGRect) -> Bool {
+        abs(rectA.origin.x - rectB.origin.x) <= 2
+            && abs(rectA.origin.y - rectB.origin.y) <= 2
+            && abs(rectA.width - rectB.width) <= 2
+            && abs(rectA.height - rectB.height) <= 2
+    }
+
+    private func waitForMouseReleaseIfNeeded() async -> Bool {
+        guard runtimeConfiguration.orderPanelsOnScreen,
+              NSApp != nil,
+              (NSEvent.pressedMouseButtons & 1) != 0 else {
+            return true
+        }
+        for _ in 0..<16 {
+            try? await Task.sleep(for: .milliseconds(25))
+            guard !Task.isCancelled, !isShutDown, !isActiveWindowManagementDragInProgress() else {
+                return false
+            }
+            if (NSEvent.pressedMouseButtons & 1) == 0 {
+                return true
+            }
+        }
+        return (NSEvent.pressedMouseButtons & 1) == 0
+    }
+
+    /// Bug 3: registers managed pane targets for the newly-active tab(s) after a TabStack selection that did
+    /// NOT run `retileActiveStage`, so attached-subwindow close-restore / underflow restore keep working.
+    func syncManagedPaneTargetsAfterTabStackSelection(activeWindowID: WindowID) {
+        guard let entry = bentoPaneStatesByStageDisplay.first(where: { key, paneMap in
+            isStageCurrentlyActiveOnDisplay(stageID: key.stageID, displayKey: key.displayKey)
+                && paneMap.values.contains(where: { $0.activeWindowID == activeWindowID })
+        }) else {
+            return
+        }
+        let sdKey = entry.key
+        guard let stage = stageManager.stage(for: sdKey.stageID),
+              let monitor = activeNonMirroredMonitors().first(where: { $0.stableKey == sdKey.displayKey }) else {
+            return
+        }
+        let effectiveMode = windowBehaviorRules.resolvedDisplayMode(for: sdKey.displayKey, stageMode: stage.mode)
+        guard effectiveMode != .native else { return }
+        var didChange = false
+        for pane in entry.value.values {
+            guard let wid = pane.activeWindowID,
+                  let pid = resolvePIDForTabWindow(wid), pid > 0,
+                  let paneFrame = unclampedTabContentFrameByWindowID[wid]
+                      ?? presetPaneTabOverlayController.contentFrame(forWindowID: wid),
+                  paneFrame.width >= 1,
+                  paneFrame.height >= 1 else {
+                continue
+            }
+            managedPaneTargetsByWindowID[wid] = ManagedWindowTarget(
+                windowID: wid,
+                pid: pid,
+                stageID: sdKey.stageID,
+                displayKey: sdKey.displayKey,
+                monitorSafeArea: monitor.safeAreaFrame,
+                targetPaneFrame: paneFrame,
+                effectiveMode: effectiveMode
+            )
+            didChange = true
+        }
+        if didChange {
+            refreshIndependentManagedWindowIDsSnapshot()
+        }
+    }
+
+    func syncManagedPaneTargetsAfterSplitResize(
+        targets: [WindowID: CGRect],
+        stageID: StageID,
+        displayKey: String,
+        monitorSafeArea: CGRect,
+        effectiveMode: DefaultWindowMode
+    ) {
+        var didChange = false
+        for (wid, frame) in targets where frame.width >= 1 && frame.height >= 1 {
+            _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+            completedAttachedSubwindowRebalances = completedAttachedSubwindowRebalances.filter { $0.windowID != wid }
+            rebalancedAttachedSubwindowFailureCountBySignature = rebalancedAttachedSubwindowFailureCountBySignature.filter {
+                $0.key.windowID != wid
+            }
+            _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: wid)
+            _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+            _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+            _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+            _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+            _ = provenConvergedPaneSizeByWindowID.removeValue(forKey: wid)
+            _ = observedConstrainedFrameByWindowID.removeValue(forKey: wid)
+            _ = activeManagedPaneTransitionTokenByWindowID.removeValue(forKey: wid)
+
+            if effectiveMode == .tabbedLayout {
+                unclampedTabContentFrameByWindowID[wid] = frame
+            }
+            if effectiveMode != .native {
+                let pid = managedPaneTargetsByWindowID[wid]?.pid
+                    ?? resolvePIDForTabWindow(wid)
+                    ?? windowTracker.window(for: wid)?.pid
+                    ?? 0
+                if pid > 0 {
+                    managedPaneTargetsByWindowID[wid] = ManagedWindowTarget(
+                        windowID: wid,
+                        pid: pid,
+                        stageID: stageID,
+                        displayKey: displayKey,
+                        monitorSafeArea: monitorSafeArea,
+                        targetPaneFrame: frame,
+                        effectiveMode: effectiveMode
+                    )
+                }
+            }
+            didChange = true
+        }
+        if didChange {
+            refreshIndependentManagedWindowIDsSnapshot()
+            stopAttachedSubwindowCloseWatcherIfIdle()
+        }
+    }
+
+    func isTargetCurrentlyActiveNonNative(_ target: ManagedWindowTarget) -> Bool {
+        guard target.effectiveMode != .native,
+              isStageCurrentlyActiveOnDisplay(stageID: target.stageID, displayKey: target.displayKey) else {
+            return false
+        }
+        if preferencesStore.tilingAutoBSPEnabled {
+            return true
+        }
+        let currentStageMode = stageManager.stage(for: target.stageID)?.mode
+            ?? stageManager.activeStage?.mode
+            ?? .native
+        return windowBehaviorRules.resolvedDisplayMode(
+            for: target.displayKey,
+            stageMode: currentStageMode
+        ) != .native
+    }
+
+    private func isFallbackRecordCurrentlyActiveNonNative(_ record: AttachedSubwindowFallbackRecord) -> Bool {
+        guard isStageCurrentlyActiveOnDisplay(stageID: record.stageID, displayKey: record.displayKey) else {
+            return false
+        }
+        if preferencesStore.tilingAutoBSPEnabled {
+            return true
+        }
+        let currentStageMode = stageManager.stage(for: record.stageID)?.mode
+            ?? stageManager.activeStage?.mode
+            ?? .native
+        return windowBehaviorRules.resolvedDisplayMode(
+            for: record.displayKey,
+            stageMode: currentStageMode
+        ) != .native
+    }
+
+    func hasManagedPaneOverflow(for windows: [TrackedWindow]) -> Bool {
+        guard !suppressAttachedSubwindowRebalance,
+              !managedPaneTargetsByWindowID.isEmpty else {
+            return false
+        }
+        let entries = windowServerSubwindowsProvider()
+        guard !entries.isEmpty else {
+            return false
+        }
+        for w in windows {
+            guard !isManagedPaneAnimationActive(for: w.windowID),
+                  !isWindowParkedOrCoveredByTabStack(w.windowID),
+                  !tabStackAppHiddenWindowIDs.contains(w.windowID),
+                  !isWindowMinimizedByTabStack(w.windowID),
+                  let target = managedPaneTargetsByWindowID[w.windowID],
+                  isTargetCurrentlyActiveNonNative(target),
+                  attachedSubwindowFallbackByWindowID[w.windowID] == nil else {
+                continue
+            }
+            let liveFrame = entries.first(where: { $0.windowID == w.windowID && $0.ownerPID == target.pid })?.frame ?? w.frame
+            let overflowsTarget = liveFrame.width > target.targetPaneFrame.width + 12
+                || abs(liveFrame.minX - target.targetPaneFrame.minX) > 12
+            guard overflowsTarget else {
+                _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: w.windowID)
+                continue
+            }
+            if let exhaustedRect = exhaustedStandaloneOverflowSnapByWindowID[w.windowID] {
+                if matchesExhaustedOverflowTarget(exhaustedRect, target.targetPaneFrame) {
+                    let hasDockedSubwindow = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                        parentWindowID: w.windowID,
+                        parentPID: target.pid,
+                        parentFrame: liveFrame,
+                        entries: entries,
+                        excludedTopLevelWindowIDs: managedIndependentWindowIDs(excluding: w.windowID)
+                    ) != nil
+                    if !hasDockedSubwindow {
+                        continue
+                    }
+                }
+                _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: w.windowID)
+            }
+            return true
+        }
+        return false
+    }
+
+    private func isTrackedWindowEligibleForManagedPaneRestore(_ tracked: TrackedWindow) -> Bool {
+        !tracked.isMinimized
+            && !tracked.isHiddenByApp
+            && !tracked.isFullscreen
+            && !isWindowAlphaOffscreenStashed(tracked.windowID)
+            && !tabStackAppHiddenWindowIDs.contains(tracked.windowID)
+            && !isWindowMinimizedByTabStack(tracked.windowID)
+            && !retainedMinimizedTabWindowIDs.contains(tracked.windowID)
+            && !isWindowParkedOrCoveredByTabStack(tracked.windowID)
+            && !nativeFullscreenQuarantine.isQuarantined(tracked.windowID)
+            && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID)
+    }
+
+    private func managedPaneNeedsProvenUnderflowRestore(
+        target: ManagedWindowTarget,
+        liveFrame: CGRect,
+        entries: [WindowServerSubwindowEntry],
+        displayBounds: [CGRect],
+        excludedTopLevelWindowIDs: Set<WindowID>
+    ) -> Bool {
+        let wid = target.windowID
+        guard isTargetCurrentlyActiveNonNative(target),
+              !isManagedPaneAnimationActive(for: wid),
+              !tileAnimator.activeWindowIDs.contains(wid),
+              attachedSubwindowFallbackByWindowID[wid] == nil,
+              hasProvenConvergedPaneSize(for: wid, matching: target.targetPaneFrame.size),
+              liveFrame.width >= 60,
+              liveFrame.height >= 40,
+              displayBounds.isEmpty || !liveWindowFrameParker.isWindowCornerParked(windowID: wid, frame: liveFrame, in: displayBounds),
+              liveFrame.width < target.targetPaneFrame.width - 12
+                  || liveFrame.height < target.targetPaneFrame.height - 12 else {
+            return false
+        }
+        if let exhaustedRect = exhaustedStandaloneUnderflowSnapByWindowID[wid],
+           matchesExhaustedOverflowTarget(exhaustedRect, target.targetPaneFrame) {
+            return false
+        }
+        return AttachedSubwindowGeometry.detectRightDockedSubwindow(
+            parentWindowID: wid,
+            parentPID: target.pid,
+            parentFrame: liveFrame,
+            entries: entries,
+            excludedTopLevelWindowIDs: excludedTopLevelWindowIDs
+        ) == nil
+    }
+
+    func hasManagedPaneUnderflow(for windows: [TrackedWindow]) -> Bool {
+        guard !suppressAttachedSubwindowRebalance,
+              !managedPaneTargetsByWindowID.isEmpty else {
+            return false
+        }
+        let entries = windowServerSubwindowsProvider()
+        guard !entries.isEmpty else {
+            return false
+        }
+        let displayBounds = monitorManager.connectedMonitors().map(\.frame)
+        for w in windows {
+            let tracked = windowTracker.window(for: w.windowID) ?? w
+            guard isTrackedWindowEligibleForManagedPaneRestore(tracked),
+                  let target = managedPaneTargetsByWindowID[w.windowID] else {
+                continue
+            }
+            let excludedIDs = managedIndependentWindowIDs(excluding: w.windowID)
+            let entryFrame = entries.first(where: { $0.windowID == w.windowID && $0.ownerPID == target.pid })?.frame
+            if let entryFrame,
+               managedPaneNeedsProvenUnderflowRestore(
+                   target: target,
+                   liveFrame: entryFrame,
+                   entries: entries,
+                   displayBounds: displayBounds,
+                   excludedTopLevelWindowIDs: excludedIDs
+               ) {
+                return true
+            }
+            if entryFrame != w.frame,
+               managedPaneNeedsProvenUnderflowRestore(
+                   target: target,
+                   liveFrame: w.frame,
+                   entries: entries,
+                   displayBounds: displayBounds,
+                   excludedTopLevelWindowIDs: excludedIDs
+               ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func scheduleManagedWindowFollowUpProbes(restartIfRunning: Bool = false) {
+        guard !isShutDown,
+              !suppressAttachedSubwindowRebalance,
+              inFlightSubwindowRebalanceWindowIDs.isEmpty,
+              activeManagedPaneTransitionTokenByWindowID.isEmpty,
+              !windowTracker.isPausedForPermissionLoss,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !isActiveWindowManagementDragInProgress() else {
+            return
+        }
+        if !restartIfRunning && managedWindowFollowUpProbeTask != nil {
+            return
+        }
+        managedWindowFollowUpProbeTask?.cancel()
+        managedWindowFollowUpProbeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, !Task.isCancelled {
+                    self.managedWindowFollowUpProbeTask = nil
+                }
+            }
+            let stepDelaysMs: [UInt64] = [70, 150, 260]
+            for (passIndex, delayMs) in stepDelaysMs.enumerated() {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                guard let self,
+                      !Task.isCancelled,
+                      !self.isShutDown,
+                      !self.windowTracker.isPausedForPermissionLoss,
+                      !self.desktopExposureMonitor.isExposureActive,
+                      !self.isDockDesktopExposureActive,
+                      !self.stageManager.isSwitching,
+                      !self.isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+                      !self.isActiveWindowManagementDragInProgress() else {
+                    return
+                }
+                await self.performManagedWindowDriftConvergence(
+                    snapOverflowWithoutSubwindowOnFinalPass: passIndex == stepDelaysMs.count - 1
+                )
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                let allTracked = self.windowTracker.windows
+                if !self.hasManagedPaneOverflow(for: allTracked)
+                    && !self.hasManagedPaneUnderflow(for: allTracked)
+                    && !self.shouldScheduleManagedDriftConvergenceForSnapshot(allTracked) {
+                    break
+                }
+            }
+        }
+    }
+
+    func checkActiveManagedWindowsForAttachedSubwindowHealth() async {
+        guard !isShutDown,
+              !windowTracker.isPausedForPermissionLoss,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !stageManager.isSwitching,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !isActiveWindowManagementDragInProgress() else {
+            return
+        }
+        var activeStageIDs = Set(stageManager.activeStageIDByDisplay.values)
+        if let activeID = stageManager.activeStageID {
+            activeStageIDs.insert(activeID)
+        }
+        for (wid, target) in managedPaneTargetsByWindowID {
+            guard isTargetCurrentlyActiveNonNative(target),
+                  activeStageIDs.contains(target.stageID),
+                  !tabStackAppHiddenWindowIDs.contains(wid),
+                  !isWindowMinimizedByTabStack(wid),
+                  !retainedMinimizedTabWindowIDs.contains(wid),
+                  !isWindowParkedOrCoveredByTabStack(wid),
+                  !nativeFullscreenQuarantine.isQuarantined(wid),
+                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) else {
+                continue
+            }
+            await windowAccessibility.healInvertedCompanionOverlaysIfNeeded(pid: target.pid, windowID: wid)
+        }
+        let allTracked = windowTracker.windows
+        if shouldScheduleManagedDriftConvergenceForSnapshot(allTracked) {
+            scheduleManagedWindowDriftConvergenceIfNeeded()
+        } else if hasManagedPaneOverflow(for: allTracked) || hasManagedPaneUnderflow(for: allTracked) {
+            scheduleManagedWindowFollowUpProbes()
+        }
+    }
+
+    func shouldScheduleManagedDriftConvergence(forWindow window: TrackedWindow) -> Bool {
+        shouldScheduleManagedDriftConvergenceForSnapshot([window])
+    }
+
+    func shouldScheduleManagedDriftConvergenceForSnapshot(_ windows: [TrackedWindow]) -> Bool {
+        guard !suppressAttachedSubwindowRebalance,
+              (!managedPaneTargetsByWindowID.isEmpty
+                  || !attachedSubwindowFallbackByWindowID.isEmpty
+                  || !postSubwindowCloseRestoreUntilByWindowID.isEmpty
+                  || !completedAttachedSubwindowRebalances.isEmpty) else {
+            return false
+        }
+        let entries = windowServerSubwindowsProvider()
+        pruneCompletedAttachedSubwindowRebalances(using: entries)
+        if !stageManager.isSwitching {
+            for record in attachedSubwindowFallbackByWindowID.values {
+                guard isFallbackRecordCurrentlyActiveNonNative(record) else {
+                    continue
+                }
+                if !isFallbackAttachedSubwindowStillOpen(record, in: entries) {
+                    return true
+                }
+            }
+            for wid in Array(postSubwindowCloseRestoreUntilByWindowID.keys) {
+                guard hasActivePostSubwindowCloseRestore(for: wid),
+                      !isManagedPaneAnimationActive(for: wid),
+                      let target = managedPaneTargetsByWindowID[wid],
+                      isTargetCurrentlyActiveNonNative(target) else {
+                    continue
+                }
+                let liveFrame = entries.first(where: { $0.windowID == wid && $0.ownerPID == target.pid })?.frame
+                    ?? windows.first(where: { $0.windowID == wid })?.frame
+                    ?? windowTracker.window(for: wid)?.frame
+                guard let liveFrame else { continue }
+                let hasDockedSubwindow = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                    parentWindowID: wid,
+                    parentPID: target.pid,
+                    parentFrame: liveFrame,
+                    entries: entries,
+                    excludedTopLevelWindowIDs: managedIndependentWindowIDs(excluding: wid)
+                ) != nil
+                if !hasDockedSubwindow && managedPaneFrameNeedsPostCloseRestore(
+                    liveFrame: liveFrame,
+                    targetPaneFrame: target.targetPaneFrame
+                ) {
+                    return true
+                }
+            }
+        }
+        guard !entries.isEmpty, !managedPaneTargetsByWindowID.isEmpty else {
+            return false
+        }
+        let displayBounds = monitorManager.connectedMonitors().map(\.frame)
+        for w in windows {
+            guard !isManagedPaneAnimationActive(for: w.windowID),
+                  let target = managedPaneTargetsByWindowID[w.windowID],
+                  isTargetCurrentlyActiveNonNative(target) else {
+                continue
+            }
+            let excludedIDs = managedIndependentWindowIDs(excluding: w.windowID)
+            let entryFrame = entries.first(where: { $0.windowID == w.windowID && $0.ownerPID == target.pid })?.frame
+            let liveFrame = entryFrame ?? w.frame
+            if let match = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                parentWindowID: w.windowID,
+                parentPID: target.pid,
+                parentFrame: liveFrame,
+                entries: entries,
+                excludedTopLevelWindowIDs: excludedIDs
+            ) {
+                let sig = attachedSubwindowSignature(
+                    parentWindowID: w.windowID,
+                    attachedWindowID: match.entry.windowID,
+                    targetPaneFrame: target.targetPaneFrame
+                )
+                let parentOverflowsTarget = liveFrame.width > target.targetPaneFrame.width + 12
+                    || abs(liveFrame.minX - target.targetPaneFrame.minX) > 12
+                if !(!parentOverflowsTarget && completedAttachedSubwindowRebalances.contains(sig)),
+                   AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                       parentFrame: liveFrame,
+                       targetPaneFrame: target.targetPaneFrame,
+                       match: match
+                   ) {
+                    return true
+                }
+            } else if !stageManager.isSwitching {
+                let tracked = windowTracker.window(for: w.windowID) ?? w
+                guard isTrackedWindowEligibleForManagedPaneRestore(tracked) else {
+                    continue
+                }
+                if let entryFrame,
+                   managedPaneNeedsProvenUnderflowRestore(
+                       target: target,
+                       liveFrame: entryFrame,
+                       entries: entries,
+                       displayBounds: displayBounds,
+                       excludedTopLevelWindowIDs: excludedIDs
+                   ) {
+                    return true
+                }
+                if entryFrame != w.frame,
+                   managedPaneNeedsProvenUnderflowRestore(
+                       target: target,
+                       liveFrame: w.frame,
+                       entries: entries,
+                       displayBounds: displayBounds,
+                       excludedTopLevelWindowIDs: excludedIDs
+                   ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func updateManagedTargetsAndApplyFallbacks(
+        retiledManagedTargets: [WindowID: ManagedWindowTarget],
+        retiledDisplayKeys: Set<String>,
+        trackedByID: [WindowID: TrackedWindow],
+        targetFrames: inout [WindowID: CGRect]
+    ) -> [WindowID] {
+        managedPaneTargetsByWindowID = managedPaneTargetsByWindowID.filter { wid, existing in
+            guard trackedByID[wid] != nil else { return false }
+            if retiledManagedTargets[wid] != nil {
+                return false
+            }
+            guard retiledDisplayKeys.contains(existing.displayKey) else {
+                return true
+            }
+            if isStageCurrentlyActiveOnDisplay(stageID: existing.stageID, displayKey: existing.displayKey) {
+                return false
+            }
+            guard let stage = stageManager.stage(for: existing.stageID),
+                  stage.windows.contains(wid) else {
+                return false
+            }
+            return windowBehaviorRules.resolvedDisplayMode(for: existing.displayKey, stageMode: stage.mode) != .native
+        }
+        for (wid, target) in retiledManagedTargets {
+            managedPaneTargetsByWindowID[wid] = target
+        }
+
+        for wid in Array(attachedSubwindowFallbackByWindowID.keys) where trackedByID[wid] == nil {
+            _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+        }
+
+        defer { refreshIndependentManagedWindowIDsSnapshot() }
+
+        guard !attachedSubwindowFallbackByWindowID.isEmpty else {
+            stopAttachedSubwindowCloseWatcherIfIdle()
+            return []
+        }
+
+        let entries = windowServerSubwindowsProvider()
+        var preservedIDs: [WindowID] = []
+        for (wid, record) in attachedSubwindowFallbackByWindowID {
+            if !isStageCurrentlyActiveOnDisplay(stageID: record.stageID, displayKey: record.displayKey),
+               let stage = stageManager.stage(for: record.stageID),
+               stage.windows.contains(wid),
+               windowBehaviorRules.resolvedDisplayMode(for: record.displayKey, stageMode: stage.mode) != .native,
+               retiledManagedTargets[wid] == nil {
+                continue
+            }
+            guard let currentTarget = retiledManagedTargets[wid],
+                  currentTarget.stageID == record.stageID,
+                  currentTarget.displayKey == record.displayKey,
+                  abs(currentTarget.targetPaneFrame.origin.x - record.targetPaneFrame.origin.x) <= 2.0,
+                  abs(currentTarget.targetPaneFrame.origin.y - record.targetPaneFrame.origin.y) <= 2.0,
+                  abs(currentTarget.targetPaneFrame.width - record.targetPaneFrame.width) <= 2.0,
+                  abs(currentTarget.targetPaneFrame.height - record.targetPaneFrame.height) <= 2.0,
+                  isFallbackAttachedSubwindowStillOpen(record, in: entries) else {
+                _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+                continue
+            }
+            targetFrames[wid] = record.fallbackFrame
+            preservedIDs.append(wid)
+        }
+        stopAttachedSubwindowCloseWatcherIfIdle()
+        return preservedIDs
+    }
+
+    func preserveActiveAttachedSubwindowFallbacks(in targetFrames: inout [WindowID: CGRect]) -> [WindowID] {
+        guard !attachedSubwindowFallbackByWindowID.isEmpty else { return [] }
+        let entries = windowServerSubwindowsProvider()
+        var preservedIDs: [WindowID] = []
+        for (wid, record) in attachedSubwindowFallbackByWindowID where targetFrames[wid] != nil {
+            guard isFallbackAttachedSubwindowStillOpen(record, in: entries) else {
+                _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+                continue
+            }
+            targetFrames[wid] = record.fallbackFrame
+            preservedIDs.append(wid)
+        }
+        return preservedIDs
+    }
+
+    func scheduleManagedWindowDriftConvergenceIfNeeded(immediate: Bool = false) {
+        guard !isShutDown,
+              !windowTracker.isPausedForPermissionLoss,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !isActiveWindowManagementDragInProgress() else {
+            return
+        }
+        if suppressAttachedSubwindowRebalance
+            || !inFlightSubwindowRebalanceWindowIDs.isEmpty
+            || !activeManagedPaneTransitionTokenByWindowID.isEmpty
+            || isPerformingManagedWindowDriftConvergence {
+            hasPendingPostConvergenceRecheck = true
+            return
+        }
+        managedWindowDriftConvergenceTask?.cancel()
+        let debounceNs = immediate ? 0 : driftConvergenceDebounceNanoseconds
+        managedWindowDriftConvergenceTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, !Task.isCancelled {
+                    self.managedWindowDriftConvergenceTask = nil
+                }
+            }
+            guard let self else { return }
+            if debounceNs > 0 {
+                try? await Task.sleep(nanoseconds: debounceNs)
+            }
+            guard !Task.isCancelled, !self.isShutDown else { return }
+            await self.performManagedWindowDriftConvergence()
+        }
+    }
+
+    func healManagedTargetsWithAttachedSubwindowsIfNeeded(targets: [ManagedWindowTarget]) async {
+        guard !targets.isEmpty,
+              !isShutDown,
+              !suppressAttachedSubwindowRebalance,
+              !windowTracker.isPausedForPermissionLoss,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !isActiveWindowManagementDragInProgress() else {
+            return
+        }
+        let entries = windowServerSubwindowsProvider()
+        guard !entries.isEmpty else { return }
+        pruneCompletedAttachedSubwindowRebalances(using: entries)
+        for target in targets {
+            let wid = target.windowID
+            guard !isManagedPaneAnimationActive(for: wid),
+                  !nativeFullscreenQuarantine.isQuarantined(wid),
+                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) else {
+                continue
+            }
+            let liveFrame = entries.first(where: { $0.windowID == wid && $0.ownerPID == target.pid })?.frame
+                ?? windowTracker.window(for: wid)?.frame
+                ?? target.targetPaneFrame
+            if let existingFallback = attachedSubwindowFallbackByWindowID[wid] {
+                if isFallbackAttachedSubwindowStillOpen(existingFallback, in: entries) {
+                    if abs(liveFrame.width - existingFallback.fallbackFrame.width) > 8
+                        || abs(liveFrame.minX - existingFallback.fallbackFrame.minX) > 8 {
+                        guard await waitForMouseReleaseIfNeeded() else { return }
+                        _ = try? await windowAccessibility.applyFrame(
+                            existingFallback.fallbackFrame,
+                            to: wid,
+                            pid: target.pid,
+                            animated: false
+                        )
+                        lastRequestedFrameByWindowID[wid] = existingFallback.fallbackFrame
+                        lastObservedWindowFrameByID[wid] = existingFallback.fallbackFrame
+                    }
+                    continue
+                }
+                _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+            }
+            guard let match = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                parentWindowID: wid,
+                parentPID: target.pid,
+                parentFrame: liveFrame,
+                entries: entries,
+                excludedTopLevelWindowIDs: managedIndependentWindowIDs(excluding: wid)
+            ) else {
+                continue
+            }
+            let sig = attachedSubwindowSignature(
+                parentWindowID: wid,
+                attachedWindowID: match.entry.windowID,
+                targetPaneFrame: target.targetPaneFrame
+            )
+            let parentOverflowsTarget = liveFrame.width > target.targetPaneFrame.width + 12
+                || abs(liveFrame.minX - target.targetPaneFrame.minX) > 12
+            if !parentOverflowsTarget && completedAttachedSubwindowRebalances.contains(sig) {
+                continue
+            }
+            guard AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                parentFrame: liveFrame,
+                targetPaneFrame: target.targetPaneFrame,
+                match: match
+            ) else {
+                rebalancedAttachedSubwindowFailureCountBySignature.removeValue(forKey: sig)
+                if !parentOverflowsTarget {
+                    recordBalancedAttachedSubwindowConvergenceIfNeeded(
+                        windowID: wid,
+                        liveFrame: liveFrame,
+                        targetPaneFrame: target.targetPaneFrame
+                    )
+                    if completedAttachedSubwindowRebalances.insert(sig).inserted {
+                        refreshIndependentManagedWindowIDsSnapshot()
+                    }
+                    ensureAttachedSubwindowCloseWatcherRunning()
+                }
+                continue
+            }
+            guard await waitForMouseReleaseIfNeeded() else { return }
+            await executeAttachedSubwindowRebalanceOrFallback(
+                target: target,
+                currentParentFrame: liveFrame,
+                initialMatch: match
+            )
+        }
+    }
+
+    /// Bug 3: an attached subwindow that opened already balanced inside the pane proves the parent fills
+    /// the pane, so record it to enable underflow restore when WeChat shrinks the parent on close.
+    private func recordBalancedAttachedSubwindowConvergenceIfNeeded(
+        windowID: WindowID,
+        liveFrame: CGRect,
+        targetPaneFrame: CGRect
+    ) {
+        guard abs(liveFrame.width - targetPaneFrame.width) <= 12,
+              abs(liveFrame.height - targetPaneFrame.height) <= 12 else {
+            return
+        }
+        provenConvergedPaneSizeByWindowID[windowID] = targetPaneFrame.size
+    }
+
+    private func readPostConvergenceFrame(
+        windowID: WindowID,
+        pid: pid_t,
+        entries: [WindowServerSubwindowEntry],
+        fallbackFrame: CGRect
+    ) async -> CGRect {
+        if let axFrame = (try? await windowAccessibility.readWindowSnapshot(windowID: windowID, pid: pid))?.frame {
+            return axFrame
+        }
+        if let entryFrame = entries.first(where: { $0.windowID == windowID && $0.ownerPID == pid })?.frame {
+            return entryFrame
+        }
+        return windowTracker.window(for: windowID)?.frame ?? fallbackFrame
+    }
+
+    func performManagedWindowDriftConvergence(snapOverflowWithoutSubwindowOnFinalPass: Bool = false) async {
+        guard !isShutDown,
+              !isPerformingManagedWindowDriftConvergence,
+              !suppressAttachedSubwindowRebalance,
+              !windowTracker.isPausedForPermissionLoss,
+              !desktopExposureMonitor.isExposureActive,
+              !isDockDesktopExposureActive,
+              !stageManager.isSwitching,
+              !isAnyDisplayOrFocusedWindowInNativeFullscreen(),
+              !isActiveWindowManagementDragInProgress() else {
+            return
+        }
+        isPerformingManagedWindowDriftConvergence = true
+        hasPendingPostConvergenceRecheck = false
+        defer {
+            isPerformingManagedWindowDriftConvergence = false
+            if hasPendingPostConvergenceRecheck && !isShutDown {
+                hasPendingPostConvergenceRecheck = false
+                scheduleManagedWindowDriftConvergenceIfNeeded(immediate: false)
+            }
+        }
+
+        let monitors = activeNonMirroredMonitors()
+        guard !monitors.isEmpty, let activeStage = stageManager.activeStage else { return }
+        let trackedByID = Dictionary(
+            windowTracker.windows.map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let activeDisplayModes = Dictionary(
+            monitors.map { mon -> (String, (stageID: StageID, mode: DefaultWindowMode)) in
+                let st = stageManager.activeStage(forDisplayKey: mon.stableKey) ?? activeStage
+                let eff = windowBehaviorRules.resolvedDisplayMode(for: mon.stableKey, stageMode: st.mode)
+                return (mon.stableKey, (st.id, eff))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var entries = windowServerSubwindowsProvider()
+        pruneCompletedAttachedSubwindowRebalances(using: entries)
+
+        // 1. Check active fallback records for close auto-restore or invalidation.
+        var didRestoreAnyFallback = false
+        for (wid, record) in attachedSubwindowFallbackByWindowID {
+            guard let tracked = trackedByID[wid],
+                  !tracked.isMinimized,
+                  !tracked.isFullscreen,
+                  let monState = activeDisplayModes[record.displayKey],
+                  monState.stageID == record.stageID,
+                  monState.mode != .native else {
+                if trackedByID[wid] == nil || activeDisplayModes[record.displayKey]?.mode == .native {
+                    _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+                }
+                continue
+            }
+            let stillOpen = isFallbackAttachedSubwindowStillOpen(record, in: entries)
+            if !stillOpen {
+                guard await waitForMouseReleaseIfNeeded() else { return }
+                let startFrame = entries.first(where: { $0.windowID == wid && $0.ownerPID == record.pid })?.frame ?? tracked.frame
+                _ = attachedSubwindowFallbackByWindowID.removeValue(forKey: wid)
+                rebalancedAttachedSubwindowFailureCountBySignature = rebalancedAttachedSubwindowFailureCountBySignature.filter {
+                    $0.key.windowID != wid || $0.key.attachedWindowID != record.attachedWindowID
+                }
+                let fallbackRestoreOutcome = await applyManagedPaneTransition(
+                    windowID: wid,
+                    pid: record.pid,
+                    from: startFrame,
+                    to: record.targetPaneFrame,
+                    bundleIdentifier: tracked.bundleIdentifier,
+                    expectedStageID: record.stageID,
+                    expectedDisplayKey: record.displayKey,
+                    resetDriftAttempts: true,
+                    manageInFlightGuard: true,
+                    requireActiveNonNativeTarget: false,
+                    recordResizeOutcome: true
+                )
+                if fallbackRestoreOutcome.wasPreempted {
+                    return
+                }
+                didRestoreAnyFallback = true
+            }
+        }
+        stopAttachedSubwindowCloseWatcherIfIdle()
+        if didRestoreAnyFallback {
+            await windowTracker.refreshAll()
+            entries = windowServerSubwindowsProvider()
+            pruneCompletedAttachedSubwindowRebalances(using: entries)
+        }
+
+        // 2. Collect visible, non-native, active-pane targets and check attached subwindows.
+        var visibleTargets: [ManagedWindowTarget] = []
+        for (wid, target) in managedPaneTargetsByWindowID {
+            guard target.effectiveMode != .native,
+                  let monState = activeDisplayModes[target.displayKey],
+                  monState.stageID == target.stageID,
+                  monState.mode != .native,
+                  let tracked = trackedByID[wid],
+                  !tracked.isMinimized,
+                  !tracked.isHiddenByApp,
+                  !tracked.isFullscreen,
+                  !tabStackAppHiddenWindowIDs.contains(wid),
+                  !isWindowMinimizedByTabStack(wid),
+                  !retainedMinimizedTabWindowIDs.contains(wid),
+                  !isWindowParkedOrCoveredByTabStack(wid),
+                  !nativeFullscreenQuarantine.isQuarantined(wid),
+                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid),
+                  attachedSubwindowFallbackByWindowID[wid] == nil,
+                  !isManagedPaneAnimationActive(for: wid) else {
+                continue
+            }
+            visibleTargets.append(target)
+        }
+
+        let displayBounds = monitors.map(\.frame)
+        if !entries.isEmpty {
+            for target in visibleTargets {
+                let wid = target.windowID
+                guard !isActiveWindowManagementDragInProgress(),
+                      let tracked = windowTracker.window(for: wid) ?? trackedByID[wid] else {
+                    return
+                }
+                let trackedFrame = tracked.frame
+                let entryFrame = entries.first(where: { $0.windowID == wid && $0.ownerPID == target.pid })?.frame
+                let liveFrame: CGRect
+                if let entryFrame {
+                    let entryNearTarget = abs(entryFrame.width - target.targetPaneFrame.width) <= 4
+                        && abs(entryFrame.height - target.targetPaneFrame.height) <= 4
+                        && abs(entryFrame.minX - target.targetPaneFrame.minX) <= 4
+                    let trackedDiffersFromTarget = abs(trackedFrame.width - target.targetPaneFrame.width) > 12
+                        || abs(trackedFrame.height - target.targetPaneFrame.height) > 12
+                        || abs(trackedFrame.minX - target.targetPaneFrame.minX) > 12
+                    if entryNearTarget && trackedDiffersFromTarget,
+                       let axFrame = (try? await windowAccessibility.readWindowSnapshot(windowID: wid, pid: target.pid))?.frame,
+                       (abs(axFrame.width - target.targetPaneFrame.width) > 12
+                           || abs(axFrame.height - target.targetPaneFrame.height) > 12
+                           || abs(axFrame.minX - target.targetPaneFrame.minX) > 12) {
+                        liveFrame = axFrame
+                    } else {
+                        liveFrame = entryFrame
+                    }
+                } else if let axFrame = (try? await windowAccessibility.readWindowSnapshot(windowID: wid, pid: target.pid))?.frame {
+                    liveFrame = axFrame
+                } else {
+                    liveFrame = trackedFrame
+                }
+                let excludedIDs = managedIndependentWindowIDs(excluding: wid)
+                if let match = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                    parentWindowID: wid,
+                    parentPID: target.pid,
+                    parentFrame: liveFrame,
+                    entries: entries,
+                    excludedTopLevelWindowIDs: excludedIDs
+                ) {
+                    _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+                    _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+                    _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+                    _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: wid)
+                    _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+                    let sig = attachedSubwindowSignature(
+                        parentWindowID: wid,
+                        attachedWindowID: match.entry.windowID,
+                        targetPaneFrame: target.targetPaneFrame
+                    )
+                    let parentOverflowsTarget = liveFrame.width > target.targetPaneFrame.width + 12
+                        || abs(liveFrame.minX - target.targetPaneFrame.minX) > 12
+                    if !parentOverflowsTarget && completedAttachedSubwindowRebalances.contains(sig) {
+                        continue
+                    }
+                    guard AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                        parentFrame: liveFrame,
+                        targetPaneFrame: target.targetPaneFrame,
+                        match: match
+                    ) else {
+                        rebalancedAttachedSubwindowFailureCountBySignature.removeValue(forKey: sig)
+                        if !parentOverflowsTarget {
+                            recordBalancedAttachedSubwindowConvergenceIfNeeded(
+                                windowID: wid,
+                                liveFrame: liveFrame,
+                                targetPaneFrame: target.targetPaneFrame
+                            )
+                            if completedAttachedSubwindowRebalances.insert(sig).inserted {
+                                refreshIndependentManagedWindowIDsSnapshot()
+                            }
+                            ensureAttachedSubwindowCloseWatcherRunning()
+                        }
+                        continue
+                    }
+                    guard await waitForMouseReleaseIfNeeded() else { return }
+                    await executeAttachedSubwindowRebalanceOrFallback(
+                        target: target,
+                        currentParentFrame: liveFrame,
+                        initialMatch: match
+                    )
+                    entries = windowServerSubwindowsProvider()
+                    pruneCompletedAttachedSubwindowRebalances(using: entries)
+                } else if hasActivePostSubwindowCloseRestore(for: wid) {
+                    guard managedPaneFrameNeedsPostCloseRestore(
+                        liveFrame: liveFrame,
+                        targetPaneFrame: target.targetPaneFrame
+                    ) else {
+                        continue
+                    }
+                    if !(await waitForMouseReleaseIfNeeded()) {
+                        if !isShutDown && postSubwindowCloseRestoreUntilByWindowID[wid] != nil {
+                            postSubwindowCloseRestoreUntilByWindowID[wid] = ProcessInfo.processInfo.systemUptime + 1.5
+                            scheduleManagedWindowFollowUpProbes(restartIfRunning: true)
+                        }
+                        return
+                    }
+                    _ = lastRequestedFrameByWindowID.removeValue(forKey: wid)
+                    _ = observedConstrainedFrameByWindowID.removeValue(forKey: wid)
+                    let closeRestoreOutcome = await applyManagedPaneTransition(
+                        windowID: wid,
+                        pid: target.pid,
+                        from: liveFrame,
+                        to: target.targetPaneFrame,
+                        bundleIdentifier: tracked.bundleIdentifier,
+                        expectedStageID: target.stageID,
+                        expectedDisplayKey: target.displayKey,
+                        resetDriftAttempts: true,
+                        manageInFlightGuard: true,
+                        requireActiveNonNativeTarget: true,
+                        recordResizeOutcome: false
+                    )
+                    if closeRestoreOutcome.wasPreempted {
+                        return
+                    }
+                    await windowTracker.refresh(pid: target.pid)
+                    entries = windowServerSubwindowsProvider()
+                    let postFrame = await readPostConvergenceFrame(
+                        windowID: wid,
+                        pid: target.pid,
+                        entries: entries,
+                        fallbackFrame: target.targetPaneFrame
+                    )
+                    if managedPaneFrameNeedsPostCloseRestore(
+                        liveFrame: postFrame,
+                        targetPaneFrame: target.targetPaneFrame
+                    ) {
+                        let attempts = (postSubwindowCloseRestoreAttemptsByWindowID[wid] ?? 0) + 1
+                        postSubwindowCloseRestoreAttemptsByWindowID[wid] = attempts
+                        if attempts >= 3 {
+                            _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: wid)
+                            _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+                            if postFrame.width > target.targetPaneFrame.width + 12
+                                || abs(postFrame.minX - target.targetPaneFrame.minX) > 12 {
+                                exhaustedStandaloneOverflowSnapByWindowID[wid] = target.targetPaneFrame
+                            } else if postFrame.width < target.targetPaneFrame.width - 12
+                                || postFrame.height < target.targetPaneFrame.height - 12 {
+                                _ = provenConvergedPaneSizeByWindowID.removeValue(forKey: wid)
+                                exhaustedStandaloneUnderflowSnapByWindowID[wid] = target.targetPaneFrame
+                                _ = recordObservedWindowFrameAfterResize(
+                                    windowID: wid,
+                                    requestedFrame: target.targetPaneFrame,
+                                    actualFrame: postFrame,
+                                    bundleIdentifier: tracked.bundleIdentifier,
+                                    fromDirectAXWrite: true
+                                )
+                            }
+                            driftRepairScheduler.recordExpectedFrames([wid: postFrame], resetUnchangedAttempts: false)
+                            driftRepairScheduler.exhaustAttempts(for: wid)
+                        } else {
+                            scheduleManagedWindowFollowUpProbes()
+                        }
+                    } else {
+                        _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+                        provenConvergedPaneSizeByWindowID[wid] = target.targetPaneFrame.size
+                        _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+                        _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+                        OpenStageLog.layout.info(
+                            "Restored managed pane window \(wid.rawValue) after attached subwindow close to \(Int(target.targetPaneFrame.width))x\(Int(target.targetPaneFrame.height))."
+                        )
+                    }
+                } else if managedPaneNeedsProvenUnderflowRestore(
+                    target: target,
+                    liveFrame: liveFrame,
+                    entries: entries,
+                    displayBounds: displayBounds,
+                    excludedTopLevelWindowIDs: excludedIDs
+                ) {
+                    guard await waitForMouseReleaseIfNeeded() else {
+                        scheduleManagedWindowFollowUpProbes(restartIfRunning: true)
+                        return
+                    }
+                    _ = lastRequestedFrameByWindowID.removeValue(forKey: wid)
+                    _ = observedConstrainedFrameByWindowID.removeValue(forKey: wid)
+                    let underflowOutcome = await applyManagedPaneTransition(
+                        windowID: wid,
+                        pid: target.pid,
+                        from: liveFrame,
+                        to: target.targetPaneFrame,
+                        bundleIdentifier: tracked.bundleIdentifier,
+                        expectedStageID: target.stageID,
+                        expectedDisplayKey: target.displayKey,
+                        resetDriftAttempts: true,
+                        manageInFlightGuard: true,
+                        requireActiveNonNativeTarget: true,
+                        recordResizeOutcome: false
+                    )
+                    if underflowOutcome.wasPreempted {
+                        return
+                    }
+                    await windowTracker.refresh(pid: target.pid)
+                    entries = windowServerSubwindowsProvider()
+                    let postFrame = await readPostConvergenceFrame(
+                        windowID: wid,
+                        pid: target.pid,
+                        entries: entries,
+                        fallbackFrame: target.targetPaneFrame
+                    )
+                    if postFrame.width < target.targetPaneFrame.width - 12
+                        || postFrame.height < target.targetPaneFrame.height - 12 {
+                        let attempts = (standaloneUnderflowSnapAttemptsByWindowID[wid] ?? 0) + 1
+                        standaloneUnderflowSnapAttemptsByWindowID[wid] = attempts
+                        if attempts >= 2 {
+                            _ = provenConvergedPaneSizeByWindowID.removeValue(forKey: wid)
+                            _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+                            exhaustedStandaloneUnderflowSnapByWindowID[wid] = target.targetPaneFrame
+                            _ = recordObservedWindowFrameAfterResize(
+                                windowID: wid,
+                                requestedFrame: target.targetPaneFrame,
+                                actualFrame: postFrame,
+                                bundleIdentifier: tracked.bundleIdentifier,
+                                fromDirectAXWrite: true
+                            )
+                            driftRepairScheduler.recordExpectedFrames([wid: postFrame], resetUnchangedAttempts: false)
+                            driftRepairScheduler.exhaustAttempts(for: wid)
+                        } else {
+                            scheduleManagedWindowFollowUpProbes()
+                        }
+                    } else {
+                        provenConvergedPaneSizeByWindowID[wid] = target.targetPaneFrame.size
+                        _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: wid)
+                        _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: wid)
+                        OpenStageLog.layout.info(
+                            "Restored shrunk managed pane window \(wid.rawValue) from \(Int(liveFrame.width))x\(Int(liveFrame.height)) to \(Int(target.targetPaneFrame.width))x\(Int(target.targetPaneFrame.height))."
+                        )
+                    }
+                } else if snapOverflowWithoutSubwindowOnFinalPass {
+                    let parentOverflowsTarget = liveFrame.width > target.targetPaneFrame.width + 12
+                        || abs(liveFrame.minX - target.targetPaneFrame.minX) > 12
+                    guard parentOverflowsTarget else {
+                        _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+                        continue
+                    }
+                    if let exhaustedRect = exhaustedStandaloneOverflowSnapByWindowID[wid],
+                       matchesExhaustedOverflowTarget(exhaustedRect, target.targetPaneFrame) {
+                        continue
+                    }
+                    guard await waitForMouseReleaseIfNeeded() else { return }
+                    _ = lastRequestedFrameByWindowID.removeValue(forKey: wid)
+                    let overflowOutcome = await applyManagedPaneTransition(
+                        windowID: wid,
+                        pid: target.pid,
+                        from: liveFrame,
+                        to: target.targetPaneFrame,
+                        bundleIdentifier: tracked.bundleIdentifier,
+                        expectedStageID: target.stageID,
+                        expectedDisplayKey: target.displayKey,
+                        resetDriftAttempts: false,
+                        manageInFlightGuard: true,
+                        requireActiveNonNativeTarget: true,
+                        recordResizeOutcome: true
+                    )
+                    if overflowOutcome.wasPreempted {
+                        return
+                    }
+                    await windowTracker.refresh(pid: target.pid)
+                    entries = windowServerSubwindowsProvider()
+                    let postFrame = await readPostConvergenceFrame(
+                        windowID: wid,
+                        pid: target.pid,
+                        entries: entries,
+                        fallbackFrame: target.targetPaneFrame
+                    )
+                    if postFrame.width > target.targetPaneFrame.width + 12
+                        || abs(postFrame.minX - target.targetPaneFrame.minX) > 12 {
+                        exhaustedStandaloneOverflowSnapByWindowID[wid] = target.targetPaneFrame
+                        driftRepairScheduler.recordExpectedFrames([wid: postFrame], resetUnchangedAttempts: false)
+                        driftRepairScheduler.exhaustAttempts(for: wid)
+                    } else {
+                        _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+                    }
+                }
+            }
+        }
+    }
+
+    private func dragSplitterHandleIfEffective(
+        targetPID: pid_t,
+        parentWindowID: WindowID,
+        parentFrame: CGRect,
+        initialMatch: AttachedRightSubwindowMatch,
+        desiredLeadingWidth: CGFloat,
+        excludedTopLevelIDs: Set<WindowID>
+    ) async -> AttachedRightSubwindowMatch? {
+        let probeOffsets: [CGFloat] = [-2, -4, -1]
+        for offset in probeOffsets {
+            guard !Task.isCancelled, !isShutDown, !isActiveWindowManagementDragInProgress() else {
+                return nil
+            }
+            let candidateFromX = initialMatch.leadingWidth + offset
+            let sent = await targetedSplitterDragHandler(
+                targetPID,
+                parentWindowID,
+                parentFrame,
+                candidateFromX,
+                desiredLeadingWidth
+            )
+            guard sent else { continue }
+            if attachedSubwindowStepDelayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: min(attachedSubwindowStepDelayNanoseconds, 25_000_000))
+            }
+            let entriesAfterDrag = windowServerSubwindowsProvider()
+            if let draggedMatch = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                parentWindowID: parentWindowID,
+                parentPID: targetPID,
+                parentFrame: parentFrame,
+                entries: entriesAfterDrag,
+                excludedTopLevelWindowIDs: excludedTopLevelIDs
+            ), abs(draggedMatch.leadingWidth - initialMatch.leadingWidth) > 16 {
+                return draggedMatch
+            }
+        }
+        return nil
+    }
+
+    private func recordSuccessfulAttachedSubwindowRebalance(
+        windowID: WindowID,
+        targetPID: pid_t,
+        appliedParentFrame: CGRect,
+        targetPaneFrame: CGRect,
+        signature: RebalancedAttachedSubwindowSignature
+    ) async {
+        lastRequestedFrameByWindowID[windowID] = targetPaneFrame
+        lastObservedWindowFrameByID[windowID] = appliedParentFrame
+        _ = observedConstrainedFrameByWindowID.removeValue(forKey: windowID)
+        _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: windowID)
+        _ = standaloneUnderflowSnapAttemptsByWindowID.removeValue(forKey: windowID)
+        _ = exhaustedStandaloneUnderflowSnapByWindowID.removeValue(forKey: windowID)
+        if abs(appliedParentFrame.width - targetPaneFrame.width) <= 12
+            && abs(appliedParentFrame.height - targetPaneFrame.height) <= 12 {
+            provenConvergedPaneSizeByWindowID[windowID] = targetPaneFrame.size
+        }
+        _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: windowID)
+        _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: windowID)
+        rebalancedAttachedSubwindowFailureCountBySignature.removeValue(forKey: signature)
+        completedAttachedSubwindowRebalances.insert(signature)
+        OpenStageLog.layout.info(
+            "Rebalanced attached subwindow \(signature.attachedWindowID.rawValue) inside parent \(windowID.rawValue) at \(Int(targetPaneFrame.width))x\(Int(targetPaneFrame.height))."
+        )
+        refreshIndependentManagedWindowIDsSnapshot()
+        ensureAttachedSubwindowCloseWatcherRunning()
+        driftRepairScheduler.recordExpectedFrames([windowID: targetPaneFrame], resetUnchangedAttempts: true)
+        await windowAccessibility.healInvertedCompanionOverlaysIfNeeded(pid: targetPID, windowID: windowID)
+        await windowTracker.refreshAll()
+    }
+
+    private func executeAttachedSubwindowRebalanceOrFallback(
+        target: ManagedWindowTarget,
+        currentParentFrame: CGRect,
+        initialMatch: AttachedRightSubwindowMatch
+    ) async {
+        let wid = target.windowID
+        let signature = attachedSubwindowSignature(
+            parentWindowID: wid,
+            attachedWindowID: initialMatch.entry.windowID,
+            targetPaneFrame: target.targetPaneFrame
+        )
+        let failureCount = rebalancedAttachedSubwindowFailureCountBySignature[signature, default: 0]
+
+        inFlightSubwindowRebalanceWindowIDs.insert(wid)
+        suppressAttachedSubwindowRebalance = true
+        _ = exhaustedStandaloneOverflowSnapByWindowID.removeValue(forKey: wid)
+        defer {
+            inFlightSubwindowRebalanceWindowIDs.remove(wid)
+            suppressAttachedSubwindowRebalance = false
+            drainPendingPostConvergenceRecheckIfIdle()
+        }
+
+        let plan = AttachedSubwindowGeometry.makeRebalancePlan(
+            targetPaneFrame: target.targetPaneFrame,
+            match: initialMatch
+        )
+        let excludedTopLevelIDs = managedIndependentWindowIDs(excluding: wid)
+        var postParent = currentParentFrame
+        var postMatch: AttachedRightSubwindowMatch? = initialMatch
+
+        if failureCount < 2 {
+            // Step 0: On wide panes, clamp an overflowing parent frame directly before probing splitters.
+            if target.targetPaneFrame.width >= AttachedSubwindowGeometry.minimumCombinedPaneWidthForInPlaceSplit
+                && (currentParentFrame.width > target.targetPaneFrame.width + 12
+                    || abs(currentParentFrame.minX - target.targetPaneFrame.minX) > 12) {
+                let snapRes = try? await windowAccessibility.applyFrame(
+                    target.targetPaneFrame,
+                    to: wid,
+                    pid: target.pid,
+                    animated: false
+                )
+                if attachedSubwindowStepDelayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: min(attachedSubwindowStepDelayNanoseconds, 35_000_000))
+                }
+                guard !Task.isCancelled, !isShutDown, !isActiveWindowManagementDragInProgress() else { return }
+                postParent = snapRes?.appliedFrame
+                    ?? (runtimeConfiguration.orderPanelsOnScreen ? AppContainer.captureLiveWindowFrame(windowID: wid.rawValue) : nil)
+                    ?? target.targetPaneFrame
+                let entriesAfterSnap = windowServerSubwindowsProvider()
+                postMatch = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                    parentWindowID: wid,
+                    parentPID: target.pid,
+                    parentFrame: postParent,
+                    entries: entriesAfterSnap,
+                    excludedTopLevelWindowIDs: excludedTopLevelIDs
+                )
+                if let snapMatch = postMatch,
+                   !AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                       parentFrame: postParent,
+                       targetPaneFrame: target.targetPaneFrame,
+                       match: snapMatch
+                   ) {
+                    await recordSuccessfulAttachedSubwindowRebalance(
+                        windowID: wid,
+                        targetPID: target.pid,
+                        appliedParentFrame: postParent,
+                        targetPaneFrame: target.targetPaneFrame,
+                        signature: signature
+                    )
+                    return
+                }
+            }
+
+            // Tier 1: Direct AXSplitter manipulation (zero flicker for native AppKit NSSplitView).
+            if await windowAccessibility.adjustHorizontalSplitterIfAvailable(
+                for: wid,
+                targetLeadingWidth: plan.desiredLeadingWidth
+            ) {
+                let res = try? await windowAccessibility.applyFrame(plan.restoreFrame, to: wid, pid: target.pid, animated: false)
+                postParent = res?.appliedFrame
+                    ?? (runtimeConfiguration.orderPanelsOnScreen ? AppContainer.captureLiveWindowFrame(windowID: wid.rawValue) : nil)
+                    ?? plan.restoreFrame
+                let entriesAfter = windowServerSubwindowsProvider()
+                postMatch = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                    parentWindowID: wid,
+                    parentPID: target.pid,
+                    parentFrame: postParent,
+                    entries: entriesAfter,
+                    excludedTopLevelWindowIDs: excludedTopLevelIDs
+                )
+                let tier1Resolved = postMatch.map {
+                    !AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                        parentFrame: postParent,
+                        targetPaneFrame: target.targetPaneFrame,
+                        match: $0
+                    )
+                } ?? (abs(postParent.width - target.targetPaneFrame.width) <= 12)
+                if tier1Resolved {
+                    await recordSuccessfulAttachedSubwindowRebalance(
+                        windowID: wid,
+                        targetPID: target.pid,
+                        appliedParentFrame: postParent,
+                        targetPaneFrame: target.targetPaneFrame,
+                        signature: signature
+                    )
+                    return
+                }
+            }
+
+            guard !isActiveWindowManagementDragInProgress(), !isShutDown else { return }
+
+            // Tier 2A: Targeted QSplitter handle drag on wide panes for left-stretch (1, 0) Qt splitters.
+            if target.targetPaneFrame.width >= AttachedSubwindowGeometry.minimumCombinedPaneWidthForInPlaceSplit {
+                let activeMatch = postMatch ?? initialMatch
+                let dragPlan = AttachedSubwindowGeometry.makeRebalancePlan(
+                    targetPaneFrame: postParent,
+                    match: activeMatch
+                )
+                if let draggedMatch = await dragSplitterHandleIfEffective(
+                    targetPID: target.pid,
+                    parentWindowID: wid,
+                    parentFrame: postParent,
+                    initialMatch: activeMatch,
+                    desiredLeadingWidth: dragPlan.desiredLeadingWidth,
+                    excludedTopLevelIDs: excludedTopLevelIDs
+                ) {
+                    postMatch = draggedMatch
+                    if !AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                        parentFrame: postParent,
+                        targetPaneFrame: target.targetPaneFrame,
+                        match: draggedMatch
+                    ) {
+                        await recordSuccessfulAttachedSubwindowRebalance(
+                            windowID: wid,
+                            targetPID: target.pid,
+                            appliedParentFrame: postParent,
+                            targetPaneFrame: target.targetPaneFrame,
+                            signature: signature
+                        )
+                        return
+                    }
+                }
+            }
+
+            guard !isActiveWindowManagementDragInProgress(), !isShutDown else { return }
+
+            // Tier 2B: 2-step Qt QSplitter Compress-then-Expand.
+            _ = try? await windowAccessibility.applyFrame(plan.compressFrame, to: wid, pid: target.pid, animated: false)
+            if attachedSubwindowStepDelayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: attachedSubwindowStepDelayNanoseconds)
+            }
+            guard !Task.isCancelled, !isShutDown, !isActiveWindowManagementDragInProgress() else { return }
+
+            let expandResult = try? await windowAccessibility.applyFrame(plan.restoreFrame, to: wid, pid: target.pid, animated: false)
+            postParent = expandResult?.appliedFrame
+                ?? (runtimeConfiguration.orderPanelsOnScreen ? AppContainer.captureLiveWindowFrame(windowID: wid.rawValue) : nil)
+                ?? plan.restoreFrame
+            let entriesAfterTier2 = windowServerSubwindowsProvider()
+            postMatch = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+                parentWindowID: wid,
+                parentPID: target.pid,
+                parentFrame: postParent,
+                entries: entriesAfterTier2,
+                excludedTopLevelWindowIDs: excludedTopLevelIDs
+            )
+            let tier2Resolved = postMatch.map {
+                !AttachedSubwindowGeometry.needsRebalanceOrFallback(
+                    parentFrame: postParent,
+                    targetPaneFrame: target.targetPaneFrame,
+                    match: $0
+                )
+            } ?? (abs(postParent.width - target.targetPaneFrame.width) <= 12)
+
+            if tier2Resolved {
+                await recordSuccessfulAttachedSubwindowRebalance(
+                    windowID: wid,
+                    targetPID: target.pid,
+                    appliedParentFrame: postParent,
+                    targetPaneFrame: target.targetPaneFrame,
+                    signature: signature
+                )
+                return
+            }
+        }
+
+        guard !isActiveWindowManagementDragInProgress(), !isShutDown else { return }
+
+        // Tier 3: Narrow pane or unyielding splitter -> horizontally symmetric centered fallback without looping.
+        // Re-applying Tier 3 directly on 3rd+ return skips Tier 1/2 probing (zero flicker) while keeping fallback active.
+        let fallbackRect = AttachedSubwindowGeometry.symmetricCenteredFallbackFrame(
+            targetPaneFrame: target.targetPaneFrame,
+            currentParentFrame: postParent,
+            postAttemptMatch: postMatch ?? initialMatch,
+            safeArea: target.monitorSafeArea
+        )
+        let trackedBundleID = windowTracker.window(for: wid)?.bundleIdentifier
+        let fbOutcome = await applyManagedPaneTransition(
+            windowID: wid,
+            pid: target.pid,
+            from: postParent,
+            to: fallbackRect,
+            bundleIdentifier: trackedBundleID,
+            expectedStageID: target.stageID,
+            expectedDisplayKey: target.displayKey,
+            resetDriftAttempts: false,
+            manageInFlightGuard: false,
+            requireActiveNonNativeTarget: false,
+            recordResizeOutcome: false
+        )
+        if fbOutcome.wasPreempted {
+            return
+        }
+        if attachedSubwindowStepDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: min(attachedSubwindowStepDelayNanoseconds, 35_000_000))
+        }
+        guard !Task.isCancelled, !isShutDown, !isActiveWindowManagementDragInProgress() else { return }
+        let appliedFallback = (runtimeConfiguration.orderPanelsOnScreen ? AppContainer.captureLiveWindowFrame(windowID: wid.rawValue) : nil)
+            ?? fbOutcome.appliedFrame
+            ?? fallbackRect
+        let entriesAfterFallback = windowServerSubwindowsProvider()
+        let fbMatch = AttachedSubwindowGeometry.detectRightDockedSubwindow(
+            parentWindowID: wid,
+            parentPID: target.pid,
+            parentFrame: appliedFallback,
+            entries: entriesAfterFallback,
+            excludedTopLevelWindowIDs: excludedTopLevelIDs
+        )
+        if let fbm = fbMatch,
+           fbm.attachedWidth < AttachedSubwindowGeometry.minimumUnoccludedAttachedWidth,
+           appliedFallback.width >= AttachedSubwindowGeometry.minimumCombinedPaneWidthForInPlaceSplit {
+            let fbPlan = AttachedSubwindowGeometry.makeRebalancePlan(
+                targetPaneFrame: appliedFallback,
+                match: fbm
+            )
+            _ = await dragSplitterHandleIfEffective(
+                targetPID: target.pid,
+                parentWindowID: wid,
+                parentFrame: appliedFallback,
+                initialMatch: fbm,
+                desiredLeadingWidth: fbPlan.desiredLeadingWidth,
+                excludedTopLevelIDs: excludedTopLevelIDs
+            )
+        }
+        let attachedEntry = (fbMatch ?? postMatch ?? initialMatch).entry
+        let attachedWID = attachedEntry.windowID
+        attachedSubwindowFallbackByWindowID[wid] = AttachedSubwindowFallbackRecord(
+            windowID: wid,
+            pid: target.pid,
+            attachedOwnerPID: attachedEntry.ownerPID,
+            stageID: target.stageID,
+            displayKey: target.displayKey,
+            targetPaneFrame: target.targetPaneFrame,
+            fallbackFrame: appliedFallback,
+            attachedWindowID: attachedWID
+        )
+        OpenStageLog.layout.info(
+            "Applied Tier 3 symmetric fallback for parent \(wid.rawValue) with attached subwindow \(attachedWID.rawValue) (pid \(attachedEntry.ownerPID))."
+        )
+        refreshIndependentManagedWindowIDsSnapshot()
+        _ = postSubwindowCloseRestoreUntilByWindowID.removeValue(forKey: wid)
+        _ = postSubwindowCloseRestoreAttemptsByWindowID.removeValue(forKey: wid)
+        rebalancedAttachedSubwindowFailureCountBySignature[signature] = min(failureCount + 1, 2)
+        lastRequestedFrameByWindowID[wid] = appliedFallback
+        lastObservedWindowFrameByID[wid] = appliedFallback
+        _ = observedConstrainedFrameByWindowID.removeValue(forKey: wid)
+        driftRepairScheduler.recordExpectedFrames([wid: appliedFallback], resetUnchangedAttempts: false)
+        driftRepairScheduler.exhaustAttempts(for: wid)
+        ensureAttachedSubwindowCloseWatcherRunning()
+        await windowAccessibility.healInvertedCompanionOverlaysIfNeeded(pid: target.pid, windowID: wid)
+        await windowTracker.refreshAll()
+    }
+
+    func stopAttachedSubwindowCloseWatcherIfIdle() {
+        if attachedSubwindowFallbackByWindowID.isEmpty && completedAttachedSubwindowRebalances.isEmpty {
+            stopAttachedSubwindowCloseWatcher()
+        }
+    }
+
+    func stopAttachedSubwindowCloseWatcher() {
+        attachedSubwindowCloseWatcherToken = UUID()
+        attachedSubwindowCloseWatcherTask?.cancel()
+        attachedSubwindowCloseWatcherTask = nil
+    }
+
+    private func ensureAttachedSubwindowCloseWatcherRunning() {
+        guard attachedSubwindowCloseWatcherTask == nil,
+              (!attachedSubwindowFallbackByWindowID.isEmpty || !completedAttachedSubwindowRebalances.isEmpty),
+              !isShutDown else {
+            return
+        }
+        let watcherToken = UUID()
+        attachedSubwindowCloseWatcherToken = watcherToken
+        attachedSubwindowCloseWatcherTask = Task { @MainActor [weak self] in
+            while let self,
+                  !Task.isCancelled,
+                  !self.isShutDown,
+                  self.attachedSubwindowCloseWatcherToken == watcherToken {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled,
+                      !self.isShutDown,
+                      self.attachedSubwindowCloseWatcherToken == watcherToken else {
+                    break
+                }
+                if self.attachedSubwindowFallbackByWindowID.isEmpty && self.completedAttachedSubwindowRebalances.isEmpty {
+                    break
+                }
+                guard !self.stageManager.isSwitching,
+                      !self.suppressAttachedSubwindowRebalance else {
+                    continue
+                }
+                let entries = self.windowServerSubwindowsProvider()
+                let anyFallbackClosed = self.attachedSubwindowFallbackByWindowID.values.contains { record in
+                    guard self.isFallbackRecordCurrentlyActiveNonNative(record) else {
+                        return false
+                    }
+                    return !self.isFallbackAttachedSubwindowStillOpen(record, in: entries)
+                }
+                let anyRebalancedClosed = self.completedAttachedSubwindowRebalances.contains { sig in
+                    guard let target = self.managedPaneTargetsByWindowID[sig.windowID],
+                          self.isTargetCurrentlyActiveNonNative(target) else {
+                        return false
+                    }
+                    return !self.isCompletedAttachedSubwindowStillDocked(sig, in: entries)
+                }
+                if anyFallbackClosed || anyRebalancedClosed {
+                    self.scheduleManagedWindowDriftConvergenceIfNeeded(immediate: true)
+                    if anyRebalancedClosed {
+                        self.scheduleManagedWindowFollowUpProbes(restartIfRunning: true)
+                    }
+                }
+            }
+            if let self, self.attachedSubwindowCloseWatcherToken == watcherToken {
+                self.attachedSubwindowCloseWatcherTask = nil
             }
         }
     }
@@ -4192,9 +6889,11 @@ extension AppContainer {
         let repairs = driftRepairScheduler.driftedTargets(actualFrames: actualFrames, bundleIDs: bundleIDs).filter {
             !nativeFullscreenQuarantine.isQuarantined($0.key)
                 && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: $0.key)
+                && attachedSubwindowFallbackByWindowID[$0.key] == nil
+                && !inFlightSubwindowRebalanceWindowIDs.contains($0.key)
         }
         guard !repairs.isEmpty else { return }
-        await applyTargetFrames(repairs)
+        await applyTargetFrames(repairs, resetDriftAttempts: false)
     }
 
     func installWorkspaceAppObservers() {
@@ -4707,6 +7406,8 @@ extension AppContainer {
         }
         _ = windowSpaceBridge.setWindowAlpha(0.0, for: windowID)
         if isTabStackSIPFallbackEnabled {
+            // `parkOffscreen` itself short-circuits already-parked windows with zero AX IPC while still
+            // bumping the action epoch (cancelling in-flight restores) and recording tracked-parked state.
             _ = liveWindowFrameParker.parkOffscreen(
                 windowID: windowID,
                 pid: pid,
@@ -4842,7 +7543,9 @@ extension AppContainer {
             let isAlphaHiddenInTabStack = retainedAlphaZeroTabWindowIDs.contains(wid)
                 || (tabStackHiddenWindowIDs.contains(wid)
                     && !tabStackAppHiddenWindowIDs.contains(wid)
-                    && !tabStackMinimizedWindowIDs.contains(wid))
+                    && !tabStackMinimizedWindowIDs.contains(wid)
+                    && !tabStackParkedWindowIDs.contains(wid)
+                    && !tabStackCoveredBehindWindowIDs.contains(wid))
             if isAlphaHiddenInTabStack {
                 _ = windowSpaceBridge.setWindowAlpha(0.0, for: wid)
                 if isTabStackSIPFallbackEnabled {
@@ -4982,132 +7685,6 @@ extension AppContainer {
         }
     }
 
-    private func detachNativeWindowTabToNewWindowIfPresent(pid: pid_t) async -> Bool {
-        guard runtimeConfiguration.orderPanelsOnScreen,
-              NSApp != nil,
-              pid > 0,
-              axClient.isProcessTrusted() else {
-            return false
-        }
-        return (try? await axThreadRegistry.schedule(for: pid) {
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, 0.25)
-
-            var focusedRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-                  let focusedRaw = focusedRef else {
-                return false
-            }
-            let focusedWin = unsafeDowncast(focusedRaw, to: AXUIElement.self)
-            AXUIElementSetMessagingTimeout(focusedWin, 0.25)
-            var childrenRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(focusedWin, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-                  let winChildren = childrenRef as? [AXUIElement] else {
-                return false
-            }
-            var hasMultiTabGroup = false
-            for child in winChildren {
-                var roleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
-                   (roleRef as? String) == (kAXTabGroupRole as String) {
-                    var tabChildrenRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &tabChildrenRef) == .success,
-                       let tabChildren = tabChildrenRef as? [AXUIElement] {
-                        var radioCount = 0
-                        for tabChild in tabChildren {
-                            var tabRoleRef: CFTypeRef?
-                            if AXUIElementCopyAttributeValue(tabChild, kAXRoleAttribute as CFString, &tabRoleRef) == .success,
-                               (tabRoleRef as? String) == (kAXRadioButtonRole as String) {
-                                radioCount += 1
-                            }
-                        }
-                        if radioCount >= 2 {
-                            hasMultiTabGroup = true
-                            break
-                        }
-                    }
-                }
-            }
-            guard hasMultiTabGroup else { return false }
-
-            var menuBarRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-                  let menuBarRaw = menuBarRef else {
-                return false
-            }
-            let menuBar = unsafeDowncast(menuBarRaw, to: AXUIElement.self)
-            var barItemsRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
-                  let barItems = barItemsRef as? [AXUIElement] else {
-                return false
-            }
-            let detachTitles: Set<String> = [
-                "move tab to new window",
-                "将标签页移到新窗口"
-            ]
-            for barItem in barItems {
-                var submenusRef: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(barItem, kAXChildrenAttribute as CFString, &submenusRef) == .success,
-                      let submenus = submenusRef as? [AXUIElement] else {
-                    continue
-                }
-                for submenu in submenus {
-                    var menuItemsRef: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(submenu, kAXChildrenAttribute as CFString, &menuItemsRef) == .success,
-                          let menuItems = menuItemsRef as? [AXUIElement] else {
-                        continue
-                    }
-                    for item in menuItems {
-                        var identRef: CFTypeRef?
-                        let ident = (AXUIElementCopyAttributeValue(item, kAXIdentifierAttribute as CFString, &identRef) == .success)
-                            ? (identRef as? String)
-                            : nil
-                        var titleRef: CFTypeRef?
-                        let title = (AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &titleRef) == .success)
-                            ? (titleRef as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            : nil
-                        let matches = (ident == "moveTabToNewWindow:")
-                            || (title.map { detachTitles.contains($0) } ?? false)
-                        guard matches else { continue }
-                        var enabledRef: CFTypeRef?
-                        let isEnabled = (AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &enabledRef) == .success)
-                            ? ((enabledRef as? Bool) ?? true)
-                            : true
-                        guard isEnabled else { return false }
-                        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
-                    }
-                }
-            }
-            return false
-        }) ?? false
-    }
-
-    private nonisolated static let documentHandoffCandidateBundleIDs: Set<String> = [
-        "com.apple.preview",
-        "com.apple.textedit",
-        "com.apple.quicktimeplayerx",
-        "com.apple.iwork.pages",
-        "com.apple.iwork.numbers",
-        "com.apple.iwork.keynote",
-        "com.readdle.pdfexpert-mac",
-        "com.adobe.reader",
-        "com.adobe.acrobat.pro",
-        "net.sourceforge.skim-app.skim",
-        "org.videolan.vlc",
-        "com.colliderli.iina",
-        "com.microsoft.word",
-        "com.microsoft.excel",
-        "com.microsoft.powerpoint"
-    ]
-
-    nonisolated static func isDocumentHandoffCandidateApp(bundleID: String?) -> Bool {
-        guard let normalized = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !normalized.isEmpty else {
-            return false
-        }
-        return documentHandoffCandidateBundleIDs.contains(normalized)
-    }
-
     func handleApplicationActivated(pid: pid_t) async {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let activatedBundleID = runningAppProvider.application(for: pid)?.bundleIdentifier?.lowercased()
@@ -5119,7 +7696,7 @@ extension AppContainer {
         let wasExplicitFinderHandoff = (priorFrontmostBundleID == "com.apple.finder")
             || (lastFinderActiveUptime > 0 && (activationNowUptime - lastFinderActiveUptime) <= 2.5)
         var inactivePreExistingPIDWindowIDs = Set<WindowID>()
-        var inactivePreExistingWindowMeta: [WindowID: (title: String, documentURL: String?)] = [:]
+        var inactivePreExistingWindowMeta: [WindowID: NativeWindowTabSnapshot] = [:]
         if pid > 0 {
             for stage in stageManager.stages where !initialVisibleStageIDs.contains(stage.id) {
                 for wid in stage.windows {
@@ -5130,9 +7707,12 @@ extension AppContainer {
                         let baseTitle = (tracked?.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                             ? (tracked?.title ?? "")
                             : (record?.title ?? "")
-                        inactivePreExistingWindowMeta[wid] = (
+                        inactivePreExistingWindowMeta[wid] = NativeWindowTabSnapshot(
+                            windowID: wid,
+                            pid: pid,
                             title: baseTitle.trimmingCharacters(in: .whitespacesAndNewlines),
-                            documentURL: tracked?.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            documentURL: tracked?.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                            nativeTabCount: nil
                         )
                     }
                 }
@@ -5297,19 +7877,24 @@ extension AppContainer {
            stageManager.hasRecentUserInitiatedOpen(forPID: pid) {
             for oldWID in inactivePreExistingPIDWindowIDs {
                 concealInactiveWindowDuringOverlaySession(windowID: oldWID, pid: pid)
+                if let existing = inactivePreExistingWindowMeta[oldWID] {
+                    let initialCount = await nativeWindowTabController.inspectNativeTabCount(pid: pid, windowID: oldWID)
+                    inactivePreExistingWindowMeta[oldWID] = NativeWindowTabSnapshot(
+                        windowID: oldWID,
+                        pid: pid,
+                        title: existing.title,
+                        documentURL: existing.documentURL,
+                        nativeTabCount: initialCount
+                    )
+                }
             }
             var resolvedTargetWindow: TrackedWindow?
             var attemptedNativeTabDetach = false
-            var elapsedMs = 0
-            let isExtendedDocumentHandoff = wasExplicitFinderHandoff
-                || Self.isDocumentHandoffCandidateApp(bundleID: activatedBundleID)
-            let pollDelays = isExtendedDocumentHandoff
-                ? [0, 50, 80, 120, 180, 240, 320, 420]
-                : [0, 60, 120]
+            // FR-011: Universal zero-whitelist poll schedule applied identically to all macOS apps.
+            let pollDelays = [0, 50, 80, 120, 180, 240, 320, 420]
             for delayMs in pollDelays {
                 if delayMs > 0 {
                     try? await Task.sleep(for: .milliseconds(delayMs))
-                    elapsedMs += delayMs
                     guard !Task.isCancelled,
                           isStarted,
                           !stageManager.isSwitching,
@@ -5332,28 +7917,50 @@ extension AppContainer {
                     resolvedTargetWindow = candidate
                     break
                 }
-                if elapsedMs >= 50 || livePIDWindows.contains(where: {
-                    guard inactivePreExistingPIDWindowIDs.contains($0.windowID),
-                          let before = inactivePreExistingWindowMeta[$0.windowID] else { return false }
-                    let currentTitle = $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let currentURL = $0.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var mutatedCandidate: TrackedWindow?
+                for win in livePIDWindows where inactivePreExistingPIDWindowIDs.contains(win.windowID) {
+                    guard let before = inactivePreExistingWindowMeta[win.windowID] else { continue }
+                    let currentTitle = win.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let currentURL = win.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let titleChanged = !currentTitle.isEmpty && !before.title.isEmpty && currentTitle != before.title
                     let urlChanged = (currentURL?.isEmpty == false) && (before.documentURL?.isEmpty == false) && currentURL != before.documentURL
-                    return titleChanged || urlChanged
-                }) {
-                    if let mutated = livePIDWindows.first(where: {
-                        guard inactivePreExistingPIDWindowIDs.contains($0.windowID),
-                              let before = inactivePreExistingWindowMeta[$0.windowID] else { return false }
-                        let currentTitle = $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let currentURL = $0.documentURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let titleChanged = !currentTitle.isEmpty && !before.title.isEmpty && currentTitle != before.title
-                        let urlChanged = (currentURL?.isEmpty == false) && (before.documentURL?.isEmpty == false) && currentURL != before.documentURL
-                        return titleChanged || urlChanged
-                    }) {
-                        if !attemptedNativeTabDetach {
-                            attemptedNativeTabDetach = true
-                            if await detachNativeWindowTabToNewWindowIfPresent(pid: pid) {
-                                try? await Task.sleep(for: .milliseconds(120))
+                    let currentTabCount = await nativeWindowTabController.inspectNativeTabCount(pid: pid, windowID: win.windowID)
+                    let tabCountGrew: Bool = {
+                        guard let currentTabCount else { return false }
+                        if let priorCount = before.nativeTabCount {
+                            return currentTabCount > priorCount
+                        }
+                        // P1-3: Never treat a transient nil initial count as growth when a window
+                        // already had >= 2 native tabs; record baseline on first readable poll instead.
+                        inactivePreExistingWindowMeta[win.windowID] = NativeWindowTabSnapshot(
+                            windowID: win.windowID,
+                            pid: pid,
+                            title: before.title,
+                            documentURL: before.documentURL,
+                            nativeTabCount: currentTabCount
+                        )
+                        return false
+                    }()
+                    if titleChanged || urlChanged || tabCountGrew {
+                        mutatedCandidate = win
+                        break
+                    }
+                }
+                if let mutated = mutatedCandidate {
+                    if !attemptedNativeTabDetach {
+                        attemptedNativeTabDetach = true
+                        if await nativeWindowTabController.detachActiveNativeTabViaIdentifier(pid: pid, windowID: mutated.windowID) {
+                            // P2-5: Poll multiple times for the detached CGWindowID before falling back
+                            // to migrating the entire inactive-Stage window.
+                            for detachDelayMs in [60, 100, 160, 240] {
+                                try? await Task.sleep(for: .milliseconds(detachDelayMs))
+                                guard !Task.isCancelled,
+                                      isStarted,
+                                      !stageManager.isSwitching,
+                                      stageManager.activeStageID == activeStageID,
+                                      !isAnyDisplayOrFocusedWindowInNativeFullscreen() else {
+                                    return
+                                }
                                 await windowTracker.refresh(pid: pid)
                                 stageManager.reconcileTrackedWindowsNow()
                                 await stageManager.waitForPendingTrackerEvents()
@@ -5367,10 +7974,13 @@ extension AppContainer {
                                     break
                                 }
                             }
+                            if resolvedTargetWindow != nil {
+                                break
+                            }
                         }
-                        resolvedTargetWindow = mutated
-                        break
                     }
+                    resolvedTargetWindow = mutated
+                    break
                 }
             }
             // Explicit Finder double-click on an already-open document: only after the full poll window confirms
@@ -5389,14 +7999,41 @@ extension AppContainer {
                 resolvedTargetWindow = focusedExisting
             }
             if let wTarget = resolvedTargetWindow {
-                let restoreFrame = stageManager.stageContaining(windowID: wTarget.windowID)?.windowRecords[wTarget.windowID]?.lastKnownFrame
-                    ?? PersistedRect(wTarget.frame)
+                // P3-5: Filter candidate restore frames against isFrameCornerParked so fallback
+                // never writes a window back to the off-screen parked corner.
+                let restoreCandidates: [PersistedRect?] = [
+                    liveWindowVisibilityController.parkedOriginalFrame(for: wTarget.windowID),
+                    tabStackParkedOriginalFramesByWindowID[wTarget.windowID],
+                    stageManager.stageContaining(windowID: wTarget.windowID)?.windowRecords[wTarget.windowID]?.lastKnownFrame,
+                    PersistedRect(wTarget.frame)
+                ]
+                let restoreFrame: PersistedRect = restoreCandidates
+                    .compactMap { $0 }
+                    .first { !liveWindowFrameParker.isFrameCornerParked($0.cgRect) }
+                    ?? {
+                        let monitors = activeNonMirroredMonitors()
+                        let safe = (monitors.first(where: \.isMain) ?? monitors.first)?.safeAreaFrame
+                            ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+                        let w = min(max(wTarget.frame.width, 1.0), max(1.0, safe.width))
+                        let h = min(max(wTarget.frame.height, 1.0), max(1.0, safe.height))
+                        return PersistedRect(CGRect(x: safe.midX - w / 2.0, y: safe.midY - h / 2.0, width: w, height: h))
+                    }()
                 if runtimeConfiguration.orderPanelsOnScreen && NSApp != nil {
-                    _ = liveWindowFrameParker.restoreFrame(
-                        windowID: wTarget.windowID,
-                        pid: pid,
-                        originalFrame: restoreFrame
-                    )
+                    // Bug 4: a brand-new document window that AppKit already opened on screen must not be
+                    // re-written (double move/flash); only restore pre-existing/parked/off-screen targets.
+                    let targetNeedsFrameRestore = inactivePreExistingPIDWindowIDs.contains(wTarget.windowID)
+                        || liveWindowVisibilityController.parkedOriginalFrame(for: wTarget.windowID) != nil
+                        || tabStackParkedOriginalFramesByWindowID[wTarget.windowID] != nil
+                        || liveWindowFrameParker.isWindowTrackedAsParkedOrRolledBack(wTarget.windowID)
+                        || liveWindowFrameParker.isFrameCornerParked(wTarget.frame)
+                        || liveWindowFrameParker.isWindowAlreadyCornerParkedInWindowServer(wTarget.windowID)
+                    if targetNeedsFrameRestore {
+                        _ = liveWindowFrameParker.restoreFrame(
+                            windowID: wTarget.windowID,
+                            pid: pid,
+                            originalFrame: restoreFrame
+                        )
+                    }
                 }
                 _ = windowSpaceBridge.setWindowAlpha(1.0, for: wTarget.windowID)
                 if stageManager.stageContaining(windowID: wTarget.windowID)?.id != activeStageID {
@@ -6397,6 +9034,9 @@ extension AppContainer {
                 let (safeArea, gap) = effectiveLayoutSafeArea(for: mon)
 
                 if isTargetStage {
+                    if effectiveMode == .native && !preferencesStore.tilingAutoBSPEnabled {
+                        clearManagedSubwindowState(forStageID: monStage.id, displayKey: mon.stableKey)
+                    }
                     if effectiveMode == .bentoBox || effectiveMode == .tabbedLayout,
                        let monConfig = resolvedPresetAndTabConfig(for: stage, displayKey: mon.stableKey, effectiveMode: effectiveMode),
                        let monPaneStates = bentoPaneStatesByStageDisplay[sdKey] {
@@ -6476,7 +9116,11 @@ extension AppContainer {
         }
         refreshNativeTabGroupStrips()
         refreshActiveOverlaysFromStoredState()
-        await applyTargetFrames(targetFrames)
+        let preservedFallbacks = preserveActiveAttachedSubwindowFallbacks(in: &targetFrames)
+        await applyTargetFrames(targetFrames, resetDriftAttempts: preservedFallbacks.isEmpty)
+        for fallbackWID in preservedFallbacks {
+            driftRepairScheduler.exhaustAttempts(for: fallbackWID)
+        }
         lastRetileStructureSignature = currentLayoutSignature()
         if !activePaneRaiseSpecs.isEmpty {
             await performOrSchedulePostAnimationRaise(specs: activePaneRaiseSpecs)
@@ -6673,6 +9317,7 @@ extension AppContainer {
         case .tiling: return .tiling
         case .aiStaging: return .aiStaging
         case .apps, .excludeApps, .appRouting, .windowRules: return .apps
+        case .dailyRhythm: return .dailyRhythm
         case .monitors: return .monitors
         case .shortcuts: return .shortcuts
         case .updateSupport: return .updateSupport
@@ -7228,7 +9873,10 @@ extension AppContainer {
                 || retainedAlphaZeroTabWindowIDs.contains(windowID)
                 || tabStackAppHiddenWindowIDs.contains(windowID)
                 || tabStackMinimizedWindowIDs.contains(windowID)
-                || retainedMinimizedTabWindowIDs.contains(windowID)),
+                || retainedMinimizedTabWindowIDs.contains(windowID)
+                || tabStackParkedWindowIDs.contains(windowID)
+                || retainedParkedTabWindowIDs.contains(windowID)
+                || tabStackCoveredBehindWindowIDs.contains(windowID)),
                !collectActiveMonitorTabStackVisibilitySets().inactive.contains(windowID) {
                 restoreTabStackAlphaAndUnhide(windowID, respectAlphaStash: true)
             }
@@ -7259,7 +9907,10 @@ extension AppContainer {
                 || retainedAlphaZeroTabWindowIDs.contains(windowID)
                 || tabStackAppHiddenWindowIDs.contains(windowID)
                 || tabStackMinimizedWindowIDs.contains(windowID)
-                || retainedMinimizedTabWindowIDs.contains(windowID) {
+                || retainedMinimizedTabWindowIDs.contains(windowID)
+                || tabStackParkedWindowIDs.contains(windowID)
+                || retainedParkedTabWindowIDs.contains(windowID)
+                || tabStackCoveredBehindWindowIDs.contains(windowID) {
                 restoreTabStackAlphaAndUnhide(windowID, respectAlphaStash: true)
             }
             if !isSuppressingNativeTabGroupMoveCleanup && nativeTabGroupController.group(containing: windowID) != nil {

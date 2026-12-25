@@ -364,7 +364,7 @@ public final class AIStagingViewModel {
         guard let byoTransport else {
             errorMessage = L10n.string(
                 "aistaging.error.keychain_unavailable",
-                fallback: "Keychain storage is unavailable for custom transport."
+                fallback: "Keychain access is unavailable for this connection."
             )
             return
         }
@@ -417,7 +417,7 @@ public final class AIStagingViewModel {
         guard let byoTransport else {
             connectionTestMessage = L10n.string(
                 "aistaging.error.keychain_unavailable",
-                fallback: "Keychain storage is unavailable for custom transport."
+                fallback: "Keychain access is unavailable for this connection."
             )
             return false
         }

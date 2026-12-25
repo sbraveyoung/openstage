@@ -12,6 +12,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
     private let fallbackAXQueue = DispatchQueue(label: "com.openstage.frameparker.ax.fallback", qos: .userInitiated)
     private let pidLookup: @Sendable (WindowID) -> pid_t?
     private let frameLookup: @Sendable (WindowID) -> CGRect?
+    private let hasCustomFrameLookup: Bool
     private struct State: Sendable {
         var synchronousRestore: Bool = false
         var actionEpochByWindowID: [WindowID: UInt64] = [:]
@@ -26,16 +27,71 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         axClient: any AXClientProviding,
         axThreadRegistry: (any AppAXThreadScheduling)? = nil,
         pidLookup: @escaping @Sendable (WindowID) -> pid_t? = WindowAccessibility.liveWindowServerPIDLookup,
-        frameLookup: @escaping @Sendable (WindowID) -> CGRect? = LiveWindowFrameParker.liveWindowServerFrameLookup,
+        frameLookup: (@Sendable (WindowID) -> CGRect?)? = nil,
         desktopBoundsProvider: (@Sendable () -> CGRect)? = nil,
         displaysProvider: (@Sendable () -> [CGRect])? = nil
     ) {
         self.axClient = axClient
         self.axThreadRegistry = axThreadRegistry
         self.pidLookup = pidLookup
-        self.frameLookup = frameLookup
+        self.hasCustomFrameLookup = (frameLookup != nil)
+        self.frameLookup = frameLookup ?? LiveWindowFrameParker.liveWindowServerFrameLookup
         self.desktopBoundsProvider = desktopBoundsProvider
         self.displaysProvider = displaysProvider
+    }
+
+    /// Expected off-screen corner frame `parkOffscreen*` would target for `sourceRect` (nil when no safe display).
+    public func expectedParkedFrame(for sourceRect: CGRect, avoidAdjacentDisplaySpill: Bool = true) -> CGRect? {
+        Self.selectSafeParkDisplayAndFrame(
+            from: resolvedValidDisplays(from: nil),
+            for: sourceRect,
+            avoidAdjacentDisplaySpill: avoidAdjacentDisplaySpill
+        )?.frame
+    }
+
+    public func isWindowAlreadyCornerParkedInWindowServer(
+        _ windowID: WindowID,
+        in displays: [CGRect]? = nil
+    ) -> Bool {
+        guard hasCustomFrameLookup || (axClient is LiveAXClient),
+              let liveFrame = frameLookup(windowID),
+              !liveFrame.isNull,
+              liveFrame.width > 0,
+              liveFrame.height > 0 else {
+            return false
+        }
+        return Self.isFrameCornerParked(liveFrame, in: resolvedValidDisplays(from: displays))
+    }
+
+    private func applyRestoreTarget(
+        _ targetRect: CGRect,
+        pid: pid_t,
+        windowID: WindowID
+    ) throws -> CGRect {
+        if axClient is LiveAXClient,
+           let liveFrame = frameLookup(windowID),
+           !liveFrame.isNull,
+           abs(liveFrame.width - targetRect.width) <= 1.0,
+           abs(liveFrame.height - targetRect.height) <= 1.0 {
+            let applied = try axClient.setWindowPositionFast(
+                targetRect.origin,
+                fallbackFrame: targetRect,
+                pid: pid,
+                windowID: windowID,
+                acceptAppliedFrame: { applied in
+                    abs(applied.origin.x - targetRect.origin.x) <= 2.0
+                        && abs(applied.origin.y - targetRect.origin.y) <= 2.0
+                        && abs(applied.width - targetRect.width) <= 1.0
+                        && abs(applied.height - targetRect.height) <= 1.0
+                }
+            )
+            if abs(applied.width - targetRect.width) > 1.0
+                || abs(applied.height - targetRect.height) > 1.0 {
+                return try axClient.setWindowFrame(targetRect, pid: pid, windowID: windowID)
+            }
+            return applied
+        }
+        return try axClient.setWindowFrame(targetRect, pid: pid, windowID: windowID)
     }
 
     public func readFrame(of windowID: WindowID) -> PersistedRect? {
@@ -95,11 +151,18 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         guard axClient.isProcessTrusted(), pid > 0 else {
             return false
         }
+        let validDisplays = resolvedValidDisplays(from: nil)
+        if isWindowAlreadyCornerParkedInWindowServer(windowID, in: validDisplays) {
+            lock.withLock { state in
+                state.actionEpochByWindowID[windowID] = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+                state.parkedOrRolledBackWindowIDs.insert(windowID)
+            }
+            return true
+        }
         let sourceRect = originalFrame?.cgRect ?? readFrame(of: windowID)?.cgRect
         guard let sourceRect, !sourceRect.isNull, sourceRect.width > 0, sourceRect.height > 0 else {
             return false
         }
-        let validDisplays = resolvedValidDisplays(from: nil)
         guard let parked = Self.selectSafeParkDisplayAndFrame(
             from: validDisplays,
             for: sourceRect,
@@ -120,7 +183,15 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
                       self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
                     return
                 }
-                guard let applied = try? axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID) else {
+                guard let applied = try? axClient.setWindowPositionFast(
+                    parkedFrame.origin,
+                    fallbackFrame: parkedFrame,
+                    pid: pid,
+                    windowID: windowID,
+                    acceptAppliedFrame: { applied in
+                        applied.width > 0 && applied.height > 0 && Self.isFrameCornerParked(applied, in: validDisplays)
+                    }
+                ) else {
                     let stillCurrent = self.lock.withLock { state -> Bool in
                         guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
                         _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
@@ -161,7 +232,15 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             return true
         }
         do {
-            let applied = try axClient.setWindowFrame(parkedFrame, pid: pid, windowID: windowID)
+            let applied = try axClient.setWindowPositionFast(
+                parkedFrame.origin,
+                fallbackFrame: parkedFrame,
+                pid: pid,
+                windowID: windowID,
+                acceptAppliedFrame: { applied in
+                    applied.width > 0 && applied.height > 0 && Self.isFrameCornerParked(applied, in: validDisplays)
+                }
+            )
             if applied.width <= 0 || applied.height <= 0 {
                 lock.withLock { state in
                     if state.actionEpochByWindowID[windowID] == expectedEpoch {
@@ -197,6 +276,398 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         }
     }
 
+    /// Awaits off-screen corner parking directly on the per-PID AX thread so callers can enforce
+    /// strict ordering (e.g., incoming restore/raise before outgoing park) without racing detached writes.
+    @discardableResult
+    public func parkOffscreenAsync(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect?,
+        avoidAdjacentDisplaySpill: Bool = true,
+        onRejectedByClamp: (@Sendable (WindowID, pid_t) -> Void)? = nil
+    ) async -> Bool {
+        guard axClient.isProcessTrusted(), pid > 0 else {
+            return false
+        }
+        let validDisplays = resolvedValidDisplays(from: nil)
+        if isWindowAlreadyCornerParkedInWindowServer(windowID, in: validDisplays) {
+            lock.withLock { state in
+                state.actionEpochByWindowID[windowID] = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+                state.parkedOrRolledBackWindowIDs.insert(windowID)
+            }
+            return true
+        }
+        let sourceRect = originalFrame?.cgRect ?? readFrame(of: windowID)?.cgRect
+        guard let sourceRect, !sourceRect.isNull, sourceRect.width > 0, sourceRect.height > 0 else {
+            return false
+        }
+        guard let parked = Self.selectSafeParkDisplayAndFrame(
+            from: validDisplays,
+            for: sourceRect,
+            avoidAdjacentDisplaySpill: avoidAdjacentDisplaySpill
+        ) else {
+            return false
+        }
+        let parkedFrame = parked.frame
+        let expectedEpoch = lock.withLock { state -> UInt64 in
+            let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            state.actionEpochByWindowID[windowID] = next
+            state.parkedOrRolledBackWindowIDs.insert(windowID)
+            return next
+        }
+        let performPark: @Sendable () -> Bool = { [weak self, axClient] in
+            guard let self,
+                  self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                return false
+            }
+            guard let applied = try? axClient.setWindowPositionFast(
+                parkedFrame.origin,
+                fallbackFrame: parkedFrame,
+                pid: pid,
+                windowID: windowID,
+                acceptAppliedFrame: { applied in
+                    applied.width > 0 && applied.height > 0 && Self.isFrameCornerParked(applied, in: validDisplays)
+                }
+            ) else {
+                let stillCurrent = self.lock.withLock { state -> Bool in
+                    guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
+                    _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    return true
+                }
+                if stillCurrent {
+                    onRejectedByClamp?(windowID, pid)
+                }
+                return false
+            }
+            if applied.width <= 0 || applied.height <= 0 {
+                self.lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    }
+                }
+                return false
+            }
+            if !self.isFrameCornerParked(applied, in: validDisplays) {
+                let stillCurrent = self.lock.withLock { state -> Bool in
+                    guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
+                    _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    return true
+                }
+                guard stillCurrent else { return false }
+                _ = try? axClient.setWindowFrame(sourceRect, pid: pid, windowID: windowID)
+                OpenStageLog.stage.info(
+                    "Rolled back clamped offscreen park for window \(windowID.rawValue) (pid \(pid)): applied=(\(Int(applied.origin.x)),\(Int(applied.origin.y))) -> source=(\(Int(sourceRect.origin.x)),\(Int(sourceRect.origin.y)))."
+                )
+                onRejectedByClamp?(windowID, pid)
+                return false
+            }
+            return true
+        }
+        if let registry = axThreadRegistry {
+            return (try? await registry.schedule(for: pid) { performPark() }) ?? false
+        }
+        if axClient is LiveAXClient {
+            return await withCheckedContinuation { cont in
+                fallbackAXQueue.async {
+                    cont.resume(returning: performPark())
+                }
+            }
+        }
+        return performPark()
+    }
+
+    @discardableResult
+    public func restoreFrameAsync(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect
+    ) async -> Bool {
+        guard axClient.isProcessTrusted(), pid > 0 else {
+            return false
+        }
+        let targetRect = originalFrame.cgRect
+        let (expectedEpoch, wasTracked) = lock.withLock { state -> (UInt64, Bool) in
+            let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            state.actionEpochByWindowID[windowID] = next
+            let removed = state.parkedOrRolledBackWindowIDs.remove(windowID) != nil
+            return (next, removed)
+        }
+        let performRestore: @Sendable () -> Bool = { [weak self] in
+            guard let self,
+                  self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                return false
+            }
+            do {
+                _ = try self.applyRestoreTarget(targetRect, pid: pid, windowID: windowID)
+                return true
+            } catch {
+                if wasTracked {
+                    self.lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedOrRolledBackWindowIDs.insert(windowID)
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        if let registry = axThreadRegistry {
+            return (try? await registry.schedule(for: pid) { performRestore() }) ?? false
+        }
+        if axClient is LiveAXClient {
+            return await withCheckedContinuation { cont in
+                fallbackAXQueue.async {
+                    cont.resume(returning: performRestore())
+                }
+            }
+        }
+        return performRestore()
+    }
+
+    public enum PreHideParkOutcome: Sendable, Equatable {
+        case parked
+        case rejectedByClamp
+        case timedOut
+        case skipped
+    }
+
+    /// Pre-parks a window at an unshared outer display corner strictly before `NSRunningApplication.hide()`
+    /// so OS-level `LaunchServices` wakeups cannot flash the window across the center of the screen.
+    /// Uses a bounded `axThreadRegistry` wait (Red Line 1 compliant: never runs live AX IPC on main thread).
+    @discardableResult
+    public func parkOffscreenBeforeHide(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect?,
+        avoidAdjacentDisplaySpill: Bool = true,
+        timeout: DispatchTimeInterval = .milliseconds(60),
+        onRejectedByClamp: (@Sendable (WindowID, pid_t) -> Void)? = nil
+    ) -> Bool {
+        parkOffscreenBeforeHideOutcome(
+            windowID: windowID,
+            pid: pid,
+            originalFrame: originalFrame,
+            avoidAdjacentDisplaySpill: avoidAdjacentDisplaySpill,
+            timeout: timeout,
+            onRejectedByClamp: onRejectedByClamp
+        ) == .parked
+    }
+
+    @discardableResult
+    public func parkOffscreenBeforeHideOutcome(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect?,
+        avoidAdjacentDisplaySpill: Bool = true,
+        timeout: DispatchTimeInterval = .milliseconds(60),
+        onRejectedByClamp: (@Sendable (WindowID, pid_t) -> Void)? = nil
+    ) -> PreHideParkOutcome {
+        guard axClient.isProcessTrusted(), pid > 0 else {
+            return .skipped
+        }
+        let validDisplays = resolvedValidDisplays(from: nil)
+        if isWindowAlreadyCornerParkedInWindowServer(windowID, in: validDisplays) {
+            lock.withLock { state in
+                state.actionEpochByWindowID[windowID] = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+                state.parkedOrRolledBackWindowIDs.insert(windowID)
+            }
+            return .parked
+        }
+        let sourceRect: CGRect?
+        if let provided = originalFrame?.cgRect,
+           !provided.isNull, provided.width > 0, provided.height > 0,
+           !Self.isFrameCornerParked(provided, in: validDisplays) {
+            sourceRect = provided
+        } else {
+            sourceRect = readFrame(of: windowID)?.cgRect
+        }
+        guard let sourceRect, !sourceRect.isNull, sourceRect.width > 0, sourceRect.height > 0 else {
+            return .skipped
+        }
+        guard let parked = Self.selectSafeParkDisplayAndFrame(
+            from: validDisplays,
+            for: sourceRect,
+            avoidAdjacentDisplaySpill: avoidAdjacentDisplaySpill
+        ) else {
+            return .skipped
+        }
+        let parkedFrame = parked.frame
+        let expectedEpoch = lock.withLock { state -> UInt64 in
+            let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            state.actionEpochByWindowID[windowID] = next
+            state.parkedOrRolledBackWindowIDs.insert(windowID)
+            return next
+        }
+        let performPark: @Sendable () -> PreHideParkOutcome = { [weak self, axClient] in
+            guard let self,
+                  self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                return .skipped
+            }
+            guard let applied = try? axClient.setWindowPositionFast(
+                parkedFrame.origin,
+                fallbackFrame: parkedFrame,
+                pid: pid,
+                windowID: windowID,
+                acceptAppliedFrame: { applied in
+                    applied.width > 0 && applied.height > 0 && Self.isFrameCornerParked(applied, in: validDisplays)
+                }
+            ) else {
+                let stillCurrent = self.lock.withLock { state -> Bool in
+                    guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
+                    _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    return true
+                }
+                if stillCurrent {
+                    onRejectedByClamp?(windowID, pid)
+                }
+                return .rejectedByClamp
+            }
+            if applied.width <= 0 || applied.height <= 0 {
+                self.lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    }
+                }
+                return .skipped
+            }
+            if !self.isFrameCornerParked(applied, in: validDisplays) {
+                let stillCurrent = self.lock.withLock { state -> Bool in
+                    guard state.actionEpochByWindowID[windowID] == expectedEpoch else { return false }
+                    _ = state.parkedOrRolledBackWindowIDs.remove(windowID)
+                    return true
+                }
+                guard stillCurrent else { return .skipped }
+                _ = try? axClient.setWindowFrame(sourceRect, pid: pid, windowID: windowID)
+                OpenStageLog.stage.info(
+                    "Rolled back clamped pre-hide park for window \(windowID.rawValue) (pid \(pid)): applied=(\(Int(applied.origin.x)),\(Int(applied.origin.y))) -> source=(\(Int(sourceRect.origin.x)),\(Int(sourceRect.origin.y)))."
+                )
+                onRejectedByClamp?(windowID, pid)
+                return .rejectedByClamp
+            }
+            return .parked
+        }
+        if let registry = axThreadRegistry {
+            let semaphore = DispatchSemaphore(value: 0)
+            let resultBox = OSAllocatedUnfairLock<PreHideParkOutcome>(initialState: .timedOut)
+            Task.detached(priority: .userInitiated) {
+                let outcome = (try? await registry.schedule(for: pid) { performPark() }) ?? .skipped
+                resultBox.withLock { $0 = outcome }
+                semaphore.signal()
+            }
+            let waited = semaphore.wait(timeout: .now() + timeout)
+            if waited == .success {
+                return resultBox.withLock { $0 }
+            }
+            // Bump epoch to cancel not-yet-started queued IPC, but KEEP windowID in
+            // parkedOrRolledBackWindowIDs because an in-flight setWindowFrame may finish after timeout.
+            lock.withLock { state in
+                if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                    state.actionEpochByWindowID[windowID] = expectedEpoch &+ 1
+                }
+            }
+            return .timedOut
+        }
+        if Thread.isMainThread && axClient is LiveAXClient {
+            let semaphore = DispatchSemaphore(value: 0)
+            let resultBox = OSAllocatedUnfairLock<PreHideParkOutcome>(initialState: .timedOut)
+            fallbackAXQueue.async {
+                let outcome = performPark()
+                resultBox.withLock { $0 = outcome }
+                semaphore.signal()
+            }
+            let waited = semaphore.wait(timeout: .now() + timeout)
+            if waited == .success {
+                return resultBox.withLock { $0 }
+            }
+            lock.withLock { state in
+                if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                    state.actionEpochByWindowID[windowID] = expectedEpoch &+ 1
+                }
+            }
+            return .timedOut
+        }
+        return performPark()
+    }
+
+    /// Bounded restore issued strictly before `NSRunningApplication.unhide()` so returning
+    /// pre-parked Stage windows regain their original geometry before becoming visible.
+    @discardableResult
+    public func restoreFrameBeforeUnhide(
+        windowID: WindowID,
+        pid: pid_t,
+        originalFrame: PersistedRect,
+        timeout: DispatchTimeInterval = .milliseconds(60)
+    ) -> Bool {
+        guard axClient.isProcessTrusted(), pid > 0 else {
+            return false
+        }
+        let targetRect = originalFrame.cgRect
+        let (expectedEpoch, wasTracked) = lock.withLock { state -> (UInt64, Bool) in
+            let next = (state.actionEpochByWindowID[windowID] ?? 0) &+ 1
+            state.actionEpochByWindowID[windowID] = next
+            let removed = state.parkedOrRolledBackWindowIDs.remove(windowID) != nil
+            return (next, removed)
+        }
+        let performRestore: @Sendable () -> Bool = { [weak self] in
+            guard let self,
+                  self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+                return false
+            }
+            do {
+                _ = try self.applyRestoreTarget(targetRect, pid: pid, windowID: windowID)
+                return true
+            } catch {
+                if wasTracked {
+                    self.lock.withLock { state in
+                        if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                            state.parkedOrRolledBackWindowIDs.insert(windowID)
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        if let registry = axThreadRegistry {
+            let semaphore = DispatchSemaphore(value: 0)
+            let resultBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+            Task.detached(priority: .userInitiated) {
+                let ok = (try? await registry.schedule(for: pid) { performRestore() }) ?? false
+                resultBox.withLock { $0 = ok }
+                semaphore.signal()
+            }
+            let waited = semaphore.wait(timeout: .now() + timeout)
+            let ok = (waited == .success) && resultBox.withLock { $0 }
+            if !ok, wasTracked {
+                lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        state.parkedOrRolledBackWindowIDs.insert(windowID)
+                    }
+                }
+            }
+            return ok
+        }
+        if Thread.isMainThread && axClient is LiveAXClient {
+            let semaphore = DispatchSemaphore(value: 0)
+            let resultBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+            fallbackAXQueue.async {
+                let ok = performRestore()
+                resultBox.withLock { $0 = ok }
+                semaphore.signal()
+            }
+            let waited = semaphore.wait(timeout: .now() + timeout)
+            let ok = (waited == .success) && resultBox.withLock { $0 }
+            if !ok, wasTracked {
+                lock.withLock { state in
+                    if state.actionEpochByWindowID[windowID] == expectedEpoch {
+                        state.parkedOrRolledBackWindowIDs.insert(windowID)
+                    }
+                }
+            }
+            return ok
+        }
+        return performRestore()
+    }
+
     private func resolvedValidDisplays(from displays: [CGRect]?) -> [CGRect] {
         let candidateDisplays = displays
             ?? displaysProvider?()
@@ -229,14 +700,53 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             }
         }
         for display in displays {
-            if rect.origin.x >= display.maxX - 64
+            let nearBottomRight = rect.origin.x >= display.maxX - 64
                 && rect.origin.y >= display.maxY - 80
                 && rect.origin.x <= display.maxX + 64
-                && rect.origin.y <= display.maxY + 80 {
+                && rect.origin.y <= display.maxY + 80
+            let strandedBottomEdge = rect.origin.y >= display.maxY - 48
+                && rect.origin.y <= display.maxY + 80
+                && rect.maxX > display.minX
+                && rect.minX < display.maxX
+            let strandedRightEdge = rect.origin.x >= display.maxX - 48
+                && rect.origin.x <= display.maxX + 64
+                && rect.maxY > display.minY
+                && rect.minY < display.maxY
+            if nearBottomRight || strandedBottomEdge || strandedRightEdge {
                 return true
             }
         }
         return !displays.contains(where: { $0.intersects(rect) })
+    }
+
+    /// Computes a centered, fully onscreen rescue frame inside the closest display safe area
+    /// for windows whose live and saved frames were both stranded off-edge.
+    public static func rescuedOnscreenFrame(for rect: CGRect, in safeAreas: [CGRect]) -> CGRect? {
+        guard rect.origin.x.isFinite,
+              rect.origin.y.isFinite,
+              rect.width.isFinite,
+              rect.height.isFinite,
+              rect.width >= 1,
+              rect.height >= 1 else {
+            return nil
+        }
+        let validSafeAreas = safeAreas.filter { !$0.isNull && !$0.isEmpty && $0.width >= 80 && $0.height >= 60 }
+        guard !validSafeAreas.isEmpty else { return nil }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let targetSafeArea = validSafeAreas.first(where: { $0.contains(center) })
+            ?? validSafeAreas.min(by: { lhs, rhs in
+                let ldx = lhs.midX - center.x
+                let ldy = lhs.midY - center.y
+                let rdx = rhs.midX - center.x
+                let rdy = rhs.midY - center.y
+                return (ldx * ldx + ldy * ldy) < (rdx * rdx + rdy * rdy)
+            })
+            ?? validSafeAreas[0]
+        let clampedW = min(rect.width, targetSafeArea.width)
+        let clampedH = min(rect.height, targetSafeArea.height)
+        let originX = (targetSafeArea.minX + floor((targetSafeArea.width - clampedW) * 0.5)).rounded()
+        let originY = (targetSafeArea.minY + floor((targetSafeArea.height - clampedH) * 0.5)).rounded()
+        return CGRect(x: originX, y: originY, width: clampedW, height: clampedH)
     }
 
     public func isFrameCornerParked(_ rect: CGRect, in displays: [CGRect]? = nil) -> Bool {
@@ -372,13 +882,13 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             let semaphore = DispatchSemaphore(value: 0)
             let stateLock = self.lock
             let succeededBox = OSAllocatedUnfairLock(initialState: false)
-            Task.detached(priority: .userInitiated) { [axClient] in
+            Task.detached(priority: .userInitiated) { [self] in
                 do {
                     let applied = try await registry.schedule(for: pid) { () throws -> Bool in
                         guard stateLock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
                             return false
                         }
-                        _ = try axClient.setWindowFrame(targetRect, pid: pid, windowID: windowID)
+                        _ = try self.applyRestoreTarget(targetRect, pid: pid, windowID: windowID)
                         return true
                     }
                     succeededBox.withLock { $0 = applied }
@@ -399,16 +909,17 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             return ok
         }
         if !syncMode && shouldRouteAXAsynchronously {
-            dispatchAX(for: pid) { [weak self, axClient] in
-                guard self?.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
+            dispatchAX(for: pid) { [weak self] in
+                guard let self,
+                      self.lock.withLock({ $0.actionEpochByWindowID[windowID] }) == expectedEpoch else {
                     return
                 }
-                _ = try? axClient.setWindowFrame(targetRect, pid: pid, windowID: windowID)
+                _ = try? self.applyRestoreTarget(targetRect, pid: pid, windowID: windowID)
             }
             return true
         }
         do {
-            _ = try axClient.setWindowFrame(targetRect, pid: pid, windowID: windowID)
+            _ = try applyRestoreTarget(targetRect, pid: pid, windowID: windowID)
             return true
         } catch {
             if wasTracked {
@@ -485,7 +996,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
 
         for (pid, pidItems) in grouped {
             group.enter()
-            Task.detached(priority: .userInitiated) { [axClient] in
+            Task.detached(priority: .userInitiated) { [self] in
                 defer { group.leave() }
                 for item in pidItems {
                     do {
@@ -493,7 +1004,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
                             guard stateLock.withLock({ $0.actionEpochByWindowID[item.windowID] }) == item.expectedEpoch else {
                                 return false
                             }
-                            _ = try axClient.setWindowFrame(item.targetRect, pid: pid, windowID: item.windowID)
+                            _ = try self.applyRestoreTarget(item.targetRect, pid: pid, windowID: item.windowID)
                             return true
                         }
                         if applied {

@@ -14,6 +14,13 @@ public protocol AXClientProviding: Sendable {
     func readWindowSnapshot(pid: pid_t, windowID: WindowID) throws -> AXWindowSnapshot?
     func readFocusedWindowID(pid: pid_t) throws -> WindowID?
     func setWindowFrame(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect
+    func setWindowPositionFast(
+        _ origin: CGPoint,
+        fallbackFrame: CGRect,
+        pid: pid_t,
+        windowID: WindowID,
+        acceptAppliedFrame: (@Sendable (CGRect) -> Bool)?
+    ) throws -> CGRect
     func raiseWindow(pid: pid_t, windowID: WindowID) throws
     func focusWindow(pid: pid_t, windowID: WindowID) throws
     func closeWindow(pid: pid_t, windowID: WindowID) throws
@@ -27,9 +34,20 @@ public protocol AXClientProviding: Sendable {
     func attachObserver(pid: pid_t, onEvent: @escaping @Sendable (AXObserverNotificationEvent) -> Void) throws
     func detachObserver(pid: pid_t) throws
     func resolveWindowIDFromRemoteToken(_ token: Data) -> WindowID?
+    func adjustHorizontalSplitterIfAvailable(pid: pid_t, windowID: WindowID, targetLeadingWidth: CGFloat) throws -> Bool
+    func healInvertedCompanionOverlaysIfNeeded(pid: pid_t, windowID: WindowID) throws
 }
 
 public extension AXClientProviding {
+    func setWindowPositionFast(
+        _ origin: CGPoint,
+        fallbackFrame: CGRect,
+        pid: pid_t,
+        windowID: WindowID,
+        acceptAppliedFrame: (@Sendable (CGRect) -> Bool)?
+    ) throws -> CGRect {
+        try setWindowFrame(fallbackFrame, pid: pid, windowID: windowID)
+    }
     func setMinimized(_ minimized: Bool, pid: pid_t, windowID: WindowID) throws {}
     func setWindowFullscreen(_ fullscreen: Bool, pid: pid_t, windowID: WindowID) throws {}
     func setApplicationHidden(_ hidden: Bool, pid: pid_t) throws {}
@@ -37,6 +55,10 @@ public extension AXClientProviding {
     func readWindowTitle(pid: pid_t, windowID: WindowID) throws -> String? {
         try readWindowSnapshot(pid: pid, windowID: windowID)?.title
     }
+    func adjustHorizontalSplitterIfAvailable(pid: pid_t, windowID: WindowID, targetLeadingWidth: CGFloat) throws -> Bool {
+        false
+    }
+    func healInvertedCompanionOverlaysIfNeeded(pid: pid_t, windowID: WindowID) throws {}
 }
 
 private struct AXElementBox: @unchecked Sendable {
@@ -194,10 +216,15 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         var provider: (@Sendable () -> Set<WindowID>)?
     }
 
+    private struct ExcludedManagedIDsProviderState: Sendable {
+        var provider: (@Sendable (WindowID) -> Set<WindowID>)?
+    }
+
     public let messagingTimeoutSeconds: Float
     private let now: @Sendable () -> Date
     private let lock = OSAllocatedUnfairLock(initialState: [pid_t: PerPIDState]())
     private let stashedIDsProviderLock = OSAllocatedUnfairLock(initialState: StashedIDsProviderState())
+    private let excludedManagedIDsProviderLock = OSAllocatedUnfairLock(initialState: ExcludedManagedIDsProviderState())
 
     public init(
         messagingTimeoutSeconds: Float = 0.75,
@@ -215,6 +242,12 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     /// so `enumerateWindows` exempts them from `meta.alpha < 0.02` ghost filtering.
     public func setStashedWindowIDsProvider(_ provider: (@Sendable () -> Set<WindowID>)?) {
         stashedIDsProviderLock.withLock { $0.provider = provider }
+    }
+
+    /// Registers a provider returning top-level managed window IDs (excluding the queried parent window)
+    /// so companion overlay Z-order checks ignore independent same-PID managed windows.
+    public func setExcludedManagedWindowIDsProvider(_ provider: (@Sendable (WindowID) -> Set<WindowID>)?) {
+        excludedManagedIDsProviderLock.withLock { $0.provider = provider }
     }
 
     deinit {
@@ -610,15 +643,139 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return applied
     }
 
+    public func setWindowPositionFast(
+        _ origin: CGPoint,
+        fallbackFrame: CGRect,
+        pid: pid_t,
+        windowID: WindowID,
+        acceptAppliedFrame: (@Sendable (CGRect) -> Bool)?
+    ) throws -> CGRect {
+        guard !Self.isSelfPID(pid) else { return fallbackFrame }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        try setCGPointAttribute(origin, on: windowElement, pid: pid, context: "setWindowPositionFast.position")
+        var applied = readFrame(for: windowElement)
+        if acceptAppliedFrame?(applied) == true {
+            return applied
+        }
+        if abs(applied.origin.x - origin.x) > 2.0 || abs(applied.origin.y - origin.y) > 2.0 {
+            try? setCGPointAttribute(origin, on: windowElement, pid: pid, context: "setWindowPositionFast.position2")
+            applied = readFrame(for: windowElement)
+        }
+        return applied
+    }
+
+    public static func parentProcessID(of pid: pid_t) -> pid_t? {
+        guard pid > 0 else { return nil }
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard Darwin.sysctl(&mib, u_int(mib.count), &kp, &size, nil, 0) == 0,
+              size > 0 else {
+            return nil
+        }
+        let ppid = kp.kp_eproc.e_ppid
+        return ppid > 0 ? ppid : nil
+    }
+
+    private func captureFrontToBackLayerZeroEntries() -> [WindowServerSubwindowEntry] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { info -> WindowServerSubwindowEntry? in
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer == 0,
+                  let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  num > 0,
+                  let pidVal = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pidVal > 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width >= 120,
+                  bounds.height >= 120 else {
+                return nil
+            }
+            return WindowServerSubwindowEntry(
+                windowID: WindowID(num),
+                ownerPID: pid_t(pidVal),
+                frame: bounds,
+                layer: layer,
+                isOnScreen: true
+            )
+        }
+    }
+
+    private func evaluateCompanionZOrder(
+        forParentWindowID windowID: WindowID,
+        pid: pid_t
+    ) -> (entries: [WindowServerSubwindowEntry], parentIndex: Int?, companions: [WindowServerSubwindowEntry], evaluation: ParentRaiseZOrderEvaluation) {
+        let entries = captureFrontToBackLayerZeroEntries()
+        guard let parentIdx = entries.firstIndex(where: { $0.windowID == windowID && $0.ownerPID == pid }) else {
+            return (
+                entries,
+                nil,
+                [],
+                ParentRaiseZOrderEvaluation(shouldSkipParentRaise: false, companionsToReRaiseBackToFront: [])
+            )
+        }
+        let parentEntry = entries[parentIdx]
+        var childCache: [pid_t: Bool] = [:]
+        let isChildOfParent: (pid_t) -> Bool = { candidatePID in
+            if let cached = childCache[candidatePID] {
+                return cached
+            }
+            let isChild = Self.parentProcessID(of: candidatePID) == pid
+            childCache[candidatePID] = isChild
+            return isChild
+        }
+        let excludedIDs = excludedManagedIDsProviderLock.withLock { $0.provider }?(windowID) ?? []
+        let companions = AttachedSubwindowGeometry.companionOverlayEntries(
+            parentWindowID: windowID,
+            parentPID: pid,
+            parentFrame: parentEntry.frame,
+            entries: entries,
+            excludedManagedWindowIDs: excludedIDs,
+            childProcessCheck: isChildOfParent
+        )
+        let evaluation = AttachedSubwindowGeometry.evaluateParentRaiseZOrder(
+            parentWindowID: windowID,
+            parentPID: pid,
+            frontToBackEntries: entries,
+            companions: companions,
+            selfPID: ProcessInfo.processInfo.processIdentifier,
+            childProcessCheck: isChildOfParent
+        )
+        return (entries, parentIdx, companions, evaluation)
+    }
+
+    private func raiseWindowIfResolvable(pid: pid_t, windowID: WindowID) {
+        guard pid > 0, !Self.isSelfPID(pid) else { return }
+        guard let windowElement = try? resolveWindowElement(pid: pid, windowID: windowID) else { return }
+        _ = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+    }
+
     public func raiseWindow(pid: pid_t, windowID: WindowID) throws {
         guard !Self.isSelfPID(pid) else { return }
         guard isProcessTrusted() else {
             throw AXClientError.accessibilityNotTrusted
         }
+        let zEval = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid).evaluation
+        if zEval.shouldSkipParentRaise {
+            return
+        }
         let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
         let err = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
         if err != .success && err != .actionUnsupported {
             throw Self.mapAXError(err, context: "raiseWindow(\(windowID.rawValue))", pid: pid)
+        }
+        for comp in zEval.companionsToReRaiseBackToFront {
+            raiseWindowIfResolvable(pid: comp.ownerPID, windowID: comp.windowID)
         }
     }
 
@@ -627,7 +784,8 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         guard isProcessTrusted() else {
             throw AXClientError.accessibilityNotTrusted
         }
-        Self.activateOwningApplication(pid: pid)
+        let zContext = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid)
+        let zEval = zContext.evaluation
 
         let appElement = makeApplicationElement(pid: pid)
         let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
@@ -640,17 +798,58 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         _ = AXUIElementSetAttributeValue(windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, windowElement)
 
-        let raiseErr = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
-        if raiseErr != .success && raiseErr != .actionUnsupported {
-            throw Self.mapAXError(raiseErr, context: "focusWindow.raise(\(windowID.rawValue))", pid: pid)
+        // Perform AXRaise BEFORE activating owning application so app activation keeps child-process
+        // overlays (`WeChatAppEx`) and docked subwindows ordered above the main window.
+        if !zEval.shouldSkipParentRaise {
+            let raiseErr = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+            if raiseErr != .success && raiseErr != .actionUnsupported {
+                throw Self.mapAXError(raiseErr, context: "focusWindow.raise(\(windowID.rawValue))", pid: pid)
+            }
         }
+
+        let postActivationCompanionHeal: (@Sendable () -> Void)?
+        if zContext.companions.isEmpty {
+            postActivationCompanionHeal = nil
+        } else {
+            postActivationCompanionHeal = { [weak self] in
+                guard let self else { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    try? self.healInvertedCompanionOverlaysIfNeeded(pid: pid, windowID: windowID)
+                }
+            }
+        }
+
+        Self.activateOwningApplication(pid: pid, onActivated: postActivationCompanionHeal)
 
         let frontErr = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if frontErr != .success && frontErr != .attributeUnsupported {
             throw Self.mapAXError(frontErr, context: "focusWindow.frontmost(\(pid))", pid: pid)
         }
 
-        Self.reassertActivationIfNeeded(pid: pid)
+        for comp in zEval.companionsToReRaiseBackToFront {
+            raiseWindowIfResolvable(pid: comp.ownerPID, windowID: comp.windowID)
+        }
+
+        Self.reassertActivationIfNeeded(pid: pid, onActivated: postActivationCompanionHeal)
+    }
+
+    public func healInvertedCompanionOverlaysIfNeeded(pid: pid_t, windowID: WindowID) throws {
+        guard !Self.isSelfPID(pid) else { return }
+        guard isProcessTrusted() else { return }
+        let context = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid)
+        guard let parentIdx = context.parentIndex, !context.companions.isEmpty else {
+            return
+        }
+        let hasInvertedCompanion = context.companions.contains { comp in
+            guard let compIdx = context.entries.firstIndex(where: { $0.windowID == comp.windowID }) else {
+                return false
+            }
+            return compIdx > parentIdx
+        }
+        guard hasInvertedCompanion else { return }
+        for comp in context.evaluation.companionsToReRaiseBackToFront {
+            raiseWindowIfResolvable(pid: comp.ownerPID, windowID: comp.windowID)
+        }
     }
 
     public func setMinimized(_ minimized: Bool, pid: pid_t, windowID: WindowID) throws {
@@ -724,24 +923,16 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         }
     }
 
-    private static func activateOwningApplication(pid: pid_t) {
-        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
-        performOnMainAsync {
-            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
-            if app.isHidden {
-                app.unhide()
-            }
-            NSApp?.yieldActivation(to: app)
-            _ = app.activate()
-        }
-    }
-
-    private static func reassertActivationIfNeeded(pid: pid_t) {
+    private static func performAppActivationOnMain(
+        pid: pid_t,
+        requireInactive: Bool,
+        onActivated: (@Sendable () -> Void)? = nil
+    ) {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
         performOnMainAsync {
             guard let app = NSRunningApplication(processIdentifier: pid),
                   !app.isTerminated,
-                  !app.isActive else {
+                  (!requireInactive || !app.isActive) else {
                 return
             }
             if app.isHidden {
@@ -749,7 +940,22 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             }
             NSApp?.yieldActivation(to: app)
             _ = app.activate()
+            onActivated?()
         }
+    }
+
+    private static func activateOwningApplication(
+        pid: pid_t,
+        onActivated: (@Sendable () -> Void)? = nil
+    ) {
+        performAppActivationOnMain(pid: pid, requireInactive: false, onActivated: onActivated)
+    }
+
+    private static func reassertActivationIfNeeded(
+        pid: pid_t,
+        onActivated: (@Sendable () -> Void)? = nil
+    ) {
+        performAppActivationOnMain(pid: pid, requireInactive: true, onActivated: onActivated)
     }
 
     public func closeWindow(pid: pid_t, windowID: WindowID) throws {
@@ -896,6 +1102,111 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             return nil
         }
         return resolveWindowID(for: element)
+    }
+
+    public func adjustHorizontalSplitterIfAvailable(
+        pid: pid_t,
+        windowID: WindowID,
+        targetLeadingWidth: CGFloat
+    ) throws -> Bool {
+        guard !Self.isSelfPID(pid) else { return false }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        let windowFrame = readFrame(for: windowElement)
+        guard windowFrame.width >= 300,
+              targetLeadingWidth >= 200,
+              targetLeadingWidth < windowFrame.width - 200 else {
+            return false
+        }
+
+        let targetX = windowFrame.minX + targetLeadingWidth
+        var queue: [(element: AXUIElement, depth: Int)] = [(windowElement, 0)]
+        var head = 0
+        var visited = 0
+        let maxDepth = 5
+        let maxVisited = 160
+
+        while head < queue.count && visited < maxVisited {
+            let (current, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            let role = readStringAttribute(current, attribute: kAXRoleAttribute as CFString)
+            if role == (kAXSplitGroupRole as String) {
+                let orientation = readStringAttribute(current, attribute: kAXOrientationAttribute as CFString)
+                if orientation == nil || orientation == (kAXHorizontalOrientationValue as String) {
+                    let splitters = readElementArrayAttribute(current, attribute: kAXSplittersAttribute as CFString)
+                    for splitter in splitters {
+                        if tryAdjustVerticalDividerElement(splitter, windowFrame: windowFrame, targetX: targetX, targetLeadingWidth: targetLeadingWidth) {
+                            return true
+                        }
+                    }
+                }
+            } else if role == (kAXSplitterRole as String) {
+                if tryAdjustVerticalDividerElement(current, windowFrame: windowFrame, targetX: targetX, targetLeadingWidth: targetLeadingWidth) {
+                    return true
+                }
+            }
+
+            if depth < maxDepth {
+                let children = readElementArrayAttribute(current, attribute: kAXChildrenAttribute as CFString)
+                for child in children {
+                    if queue.count >= maxVisited { break }
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return false
+    }
+
+    private func tryAdjustVerticalDividerElement(
+        _ splitter: AXUIElement,
+        windowFrame: CGRect,
+        targetX: CGFloat,
+        targetLeadingWidth: CGFloat
+    ) -> Bool {
+        let size = readCGSizeAttribute(splitter, attribute: kAXSizeAttribute as CFString) ?? .zero
+        guard size.height >= windowFrame.height * 0.45, size.width <= 28 else {
+            return false
+        }
+        guard let initialOrigin = readCGPointAttribute(splitter, attribute: kAXPositionAttribute as CFString) else {
+            return false
+        }
+
+        var posSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(splitter, kAXPositionAttribute as CFString, &posSettable) == .success,
+           posSettable.boolValue {
+            var nextPoint = CGPoint(x: targetX, y: initialOrigin.y)
+            if let axVal = AXValueCreate(.cgPoint, &nextPoint),
+               AXUIElementSetAttributeValue(splitter, kAXPositionAttribute as CFString, axVal) == .success,
+               let afterPos = readCGPointAttribute(splitter, attribute: kAXPositionAttribute as CFString) {
+                let movedCloser = abs(afterPos.x - targetX) <= 24
+                    || (abs(initialOrigin.x - targetX) - abs(afterPos.x - targetX)) >= 16
+                if movedCloser {
+                    return true
+                }
+            }
+        }
+
+        var valueSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(splitter, kAXValueAttribute as CFString, &valueSettable) == .success,
+           valueSettable.boolValue {
+            let minVal = readNumberAttribute(splitter, attribute: kAXMinValueAttribute as CFString) ?? 0
+            let maxVal = readNumberAttribute(splitter, attribute: kAXMaxValueAttribute as CFString) ?? windowFrame.width
+            let desiredValue = min(maxVal, max(minVal, targetLeadingWidth))
+            let nsNum = NSNumber(value: Double(desiredValue))
+            if AXUIElementSetAttributeValue(splitter, kAXValueAttribute as CFString, nsNum) == .success,
+               let afterPos = readCGPointAttribute(splitter, attribute: kAXPositionAttribute as CFString) {
+                let movedCloser = abs(afterPos.x - targetX) <= 24
+                    || (abs(initialOrigin.x - targetX) - abs(afterPos.x - targetX)) >= 16
+                if movedCloser {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     // MARK: - Error Mapping & Helpers
@@ -1236,6 +1547,27 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             return nil
         }
         return unsafeDowncast(value, to: AXUIElement.self)
+    }
+
+    private func readElementArrayAttribute(_ element: AXUIElement, attribute: CFString) -> [AXUIElement] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let array = value as? [AnyObject] else {
+            return []
+        }
+        return array.compactMap { item in
+            guard CFGetTypeID(item) == AXUIElementGetTypeID() else { return nil }
+            return unsafeDowncast(item, to: AXUIElement.self)
+        }
+    }
+
+    private func readNumberAttribute(_ element: AXUIElement, attribute: CFString) -> CGFloat? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+              let number = value as? NSNumber else {
+            return nil
+        }
+        return CGFloat(number.doubleValue)
     }
 
     private func readCGPointAttribute(_ element: AXUIElement, attribute: CFString) -> CGPoint? {

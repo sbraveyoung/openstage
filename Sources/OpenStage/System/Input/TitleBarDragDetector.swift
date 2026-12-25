@@ -32,15 +32,21 @@ public struct TitleBarDragConfiguration: Sendable, Equatable {
     public var defaultTitleBarHeight: CGFloat
     public var resizeBorderExclusion: CGFloat
     public var dragHysteresisThreshold: CGFloat
+    public var liveWindowMoveThreshold: CGFloat
+    public var liveFrameProbeMinInterval: TimeInterval
 
     public init(
         defaultTitleBarHeight: CGFloat = 64,
         resizeBorderExclusion: CGFloat = 6,
-        dragHysteresisThreshold: CGFloat = 6
+        dragHysteresisThreshold: CGFloat = 6,
+        liveWindowMoveThreshold: CGFloat = 2.0,
+        liveFrameProbeMinInterval: TimeInterval = 0.012
     ) {
         self.defaultTitleBarHeight = max(12, defaultTitleBarHeight)
         self.resizeBorderExclusion = max(0, resizeBorderExclusion)
         self.dragHysteresisThreshold = max(1, dragHysteresisThreshold)
+        self.liveWindowMoveThreshold = max(0.5, liveWindowMoveThreshold)
+        self.liveFrameProbeMinInterval = max(0, liveFrameProbeMinInterval)
     }
 }
 
@@ -50,16 +56,37 @@ public final class TitleBarDragDetector: @unchecked Sendable {
     private struct State {
         var phase: DragDetectionPhase = .idle
         var configuration: TitleBarDragConfiguration
+        var candidateInitialFrame: CGRect? = nil
+        var lastLiveFrameProbeUptime: TimeInterval = 0
+        var candidateGeneration: UInt64 = 0
+    }
+
+    private struct LiveFrameProbe {
+        let generation: UInt64
+        let baseline: CGRect
+        let moveThreshold: CGFloat
+        let windowID: UInt32
+    }
+
+    private enum DragEvaluationResult {
+        case resolved(DragDetectionPhase)
+        case probeLiveFrame(LiveFrameProbe)
     }
 
     private let hitTester: any WindowHitTesting
+    private let liveWindowFrameProvider: (@Sendable (UInt32) -> CGRect?)?
+    private let uptimeProvider: @Sendable () -> TimeInterval
     private let lock: OSAllocatedUnfairLock<State>
 
     public init(
         hitTester: any WindowHitTesting,
-        configuration: TitleBarDragConfiguration = TitleBarDragConfiguration()
+        configuration: TitleBarDragConfiguration = TitleBarDragConfiguration(),
+        liveWindowFrameProvider: (@Sendable (UInt32) -> CGRect?)? = nil,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.hitTester = hitTester
+        self.liveWindowFrameProvider = liveWindowFrameProvider
+        self.uptimeProvider = uptimeProvider
         self.lock = OSAllocatedUnfairLock(initialState: State(configuration: configuration))
     }
 
@@ -68,7 +95,12 @@ public final class TitleBarDragDetector: @unchecked Sendable {
     }
 
     public func reset() {
-        lock.withLock { $0.phase = .idle }
+        lock.withLock {
+            $0.phase = .idle
+            $0.candidateInitialFrame = nil
+            $0.lastLiveFrameProbeUptime = 0
+            $0.candidateGeneration &+= 1
+        }
     }
 
     /// Evaluates whether `point` lies inside the draggable title-bar strip (excluding resize borders)
@@ -121,6 +153,9 @@ public final class TitleBarDragDetector: @unchecked Sendable {
                 window: window
             )
             state.phase = next
+            state.candidateInitialFrame = nil
+            state.lastLiveFrameProbeUptime = 0
+            state.candidateGeneration &+= 1
             return next
         }
     }
@@ -130,33 +165,71 @@ public final class TitleBarDragDetector: @unchecked Sendable {
     public func processPointerEvent(kind: EventTapEventKind, location: CGPoint) -> DragDetectionPhase {
         switch kind {
         case .leftMouseDown:
-            guard let candidate = hitTester.windowCandidate(at: location),
-                  isPointInDraggableTitleBar(location, window: candidate) else {
-                lock.withLock { $0.phase = .idle }
+            guard let rawCandidate = hitTester.windowCandidate(at: location) else {
+                reset()
                 return .idle
             }
-            let next: DragDetectionPhase = .candidate(startLocation: location, window: candidate)
-            lock.withLock { $0.phase = next }
-            return next
+            let candidate: DraggedWindowCandidate
+            if let liveWindowFrameProvider {
+                guard let liveFrame = liveWindowFrameProvider(rawCandidate.windowID) else {
+                    reset()
+                    return .idle
+                }
+                candidate = DraggedWindowCandidate(
+                    windowID: rawCandidate.windowID,
+                    frame: liveFrame,
+                    titleBarHeight: rawCandidate.titleBarHeight
+                )
+            } else {
+                candidate = rawCandidate
+            }
+            guard isPointInDraggableTitleBar(location, window: candidate) else {
+                reset()
+                return .idle
+            }
+            return lock.withLock { state in
+                state.candidateGeneration &+= 1
+                let next: DragDetectionPhase = .candidate(startLocation: location, window: candidate)
+                state.phase = next
+                state.candidateInitialFrame = (liveWindowFrameProvider != nil) ? candidate.frame : nil
+                state.lastLiveFrameProbeUptime = 0
+                return next
+            }
 
         case .leftMouseDragged:
-            return lock.withLock { state in
+            let now = (liveWindowFrameProvider != nil) ? uptimeProvider() : 0
+            let evaluation: DragEvaluationResult = lock.withLock { state in
                 switch state.phase {
                 case .idle:
-                    return .idle
+                    return .resolved(.idle)
 
                 case let .candidate(startLocation, window):
                     let distance = hypot(location.x - startLocation.x, location.y - startLocation.y)
-                    if distance >= state.configuration.dragHysteresisThreshold {
+                    guard distance >= state.configuration.dragHysteresisThreshold else {
+                        return .resolved(state.phase)
+                    }
+                    guard liveWindowFrameProvider != nil else {
                         let next: DragDetectionPhase = .dragging(
                             startLocation: startLocation,
                             currentLocation: location,
                             window: window
                         )
                         state.phase = next
-                        return next
+                        return .resolved(next)
                     }
-                    return state.phase
+                    if state.lastLiveFrameProbeUptime > 0,
+                       (now - state.lastLiveFrameProbeUptime) < state.configuration.liveFrameProbeMinInterval {
+                        return .resolved(state.phase)
+                    }
+                    state.lastLiveFrameProbeUptime = now
+                    return .probeLiveFrame(
+                        LiveFrameProbe(
+                            generation: state.candidateGeneration,
+                            baseline: state.candidateInitialFrame ?? window.frame,
+                            moveThreshold: state.configuration.liveWindowMoveThreshold,
+                            windowID: window.windowID
+                        )
+                    )
 
                 case let .dragging(startLocation, _, window):
                     let next: DragDetectionPhase = .dragging(
@@ -165,12 +238,63 @@ public final class TitleBarDragDetector: @unchecked Sendable {
                         window: window
                     )
                     state.phase = next
+                    return .resolved(next)
+                }
+            }
+            switch evaluation {
+            case let .resolved(phase):
+                return phase
+            case let .probeLiveFrame(probe):
+                let liveFrame = liveWindowFrameProvider?(probe.windowID)
+                return lock.withLock { state in
+                    guard state.candidateGeneration == probe.generation,
+                          case let .candidate(startLocation, currentWindow) = state.phase else {
+                        return state.phase
+                    }
+                    guard let liveFrame else {
+                        state.phase = .idle
+                        state.candidateInitialFrame = nil
+                        state.lastLiveFrameProbeUptime = 0
+                        state.candidateGeneration &+= 1
+                        return .idle
+                    }
+                    let originDelta = hypot(
+                        liveFrame.origin.x - probe.baseline.origin.x,
+                        liveFrame.origin.y - probe.baseline.origin.y
+                    )
+                    let sizeDelta = abs(liveFrame.width - probe.baseline.width)
+                        + abs(liveFrame.height - probe.baseline.height)
+                    // Reject active window resizes (e.g. top-edge drag) and require genuine window move.
+                    guard sizeDelta <= 2.0 else {
+                        state.phase = .idle
+                        state.candidateInitialFrame = nil
+                        state.lastLiveFrameProbeUptime = 0
+                        state.candidateGeneration &+= 1
+                        return .idle
+                    }
+                    guard originDelta >= probe.moveThreshold else {
+                        return state.phase
+                    }
+                    let movedWindow = DraggedWindowCandidate(
+                        windowID: currentWindow.windowID,
+                        frame: liveFrame,
+                        titleBarHeight: currentWindow.titleBarHeight
+                    )
+                    let next: DragDetectionPhase = .dragging(
+                        startLocation: startLocation,
+                        currentLocation: location,
+                        window: movedWindow
+                    )
+                    state.phase = next
+                    state.candidateInitialFrame = nil
+                    state.lastLiveFrameProbeUptime = 0
+                    state.candidateGeneration &+= 1
                     return next
                 }
             }
 
         case .leftMouseUp:
-            lock.withLock { $0.phase = .idle }
+            reset()
             return .idle
 
         case .keyDown, .keyUp, .flagsChanged,

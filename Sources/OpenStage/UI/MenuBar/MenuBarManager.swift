@@ -473,6 +473,66 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     public var onCheckForUpdates: (@MainActor () -> Void)?
     @ObservationIgnored
     public var onOpenAvailableUpdate: (@MainActor (ReleaseCandidate) -> Void)?
+    @ObservationIgnored
+    public var dailyRhythmStatusSummary: String? {
+        didSet {
+            if dailyRhythmStatusSummary != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var showDailyRhythmWindDownAction: Bool = false {
+        didSet {
+            if showDailyRhythmWindDownAction != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var showDailyRhythmEmergencyPassAction: Bool = false {
+        didSet {
+            if showDailyRhythmEmergencyPassAction != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var isDeepWorkActive: Bool = false {
+        didSet {
+            if isDeepWorkActive != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var deepWorkDurationMinutes: Int = 45 {
+        didSet {
+            if deepWorkDurationMinutes != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var onOpenDailyRhythmSettings: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onOpenDailyRhythmWindDown: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onOpenDailyRhythmEmergencyPass: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onToggleDeepWorkShield: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var remoteWindowActiveAppName: String? {
+        didSet {
+            if remoteWindowActiveAppName != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var onDisconnectRemoteWindow: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onOpenRemoteWindowSettings: (@MainActor () -> Void)?
 
     public var availableUpdateCandidate: ReleaseCandidate? {
         didSet {
@@ -574,6 +634,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
         let presets: [MenuPresetSignature]
         let availableUpdateCandidate: ReleaseCandidate?
         let isCheckingForUpdates: Bool
+        let remoteWindowActiveAppName: String?
     }
 
     @ObservationIgnored
@@ -641,7 +702,8 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
             language: L10n.activeLanguageOverride,
             presets: presets,
             availableUpdateCandidate: availableUpdateCandidate,
-            isCheckingForUpdates: isCheckingForUpdates
+            isCheckingForUpdates: isCheckingForUpdates,
+            remoteWindowActiveAppName: remoteWindowActiveAppName
         )
         if !force && lastMenuRebuildSignature == signature && !menu.items.isEmpty {
             return
@@ -753,11 +815,21 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
             }
         }
 
-        let targetToolTip = String(
+        let baseToolTip = String(
             format: L10n.string("menubar.tooltip_format", fallback: "OpenStage — %@ (%@)"),
             snapshot.activeStageName,
             snapshot.windowModesSummary
         )
+        let targetToolTip: String
+        if let activeRemoteApp = remoteWindowActiveAppName, !activeRemoteApp.isEmpty {
+            let remoteLabel = String(
+                format: L10n.string("menubar.remote_window.active_fmt", fallback: "Remote Window: %@"),
+                activeRemoteApp
+            )
+            targetToolTip = "\(baseToolTip) · ● \(remoteLabel)"
+        } else {
+            targetToolTip = baseToolTip
+        }
         let appearanceKey = StatusItemAppearanceKey(
             usesBundledLogo: usesBundledLogo,
             symbolName: symbolName,
@@ -1031,6 +1103,71 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        if let activeRemoteApp = remoteWindowActiveAppName, !activeRemoteApp.isEmpty {
+            let activeTitle = String(
+                format: L10n.string("menubar.remote_window.active_fmt", fallback: "Remote Window: %@"),
+                activeRemoteApp
+            )
+            let activeItem = NSMenuItem(
+                title: activeTitle,
+                action: #selector(handleOpenRemoteWindowSettingsMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            activeItem.target = self
+            menu.addItem(activeItem)
+
+            let disconnectItem = NSMenuItem(
+                title: L10n.string("menubar.remote_window.disconnect", fallback: "Disconnect Remote Window"),
+                action: #selector(handleDisconnectRemoteWindowMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            disconnectItem.target = self
+            menu.addItem(disconnectItem)
+        }
+
+        if let summary = dailyRhythmStatusSummary, !summary.isEmpty {
+            let rhythmItem = NSMenuItem(
+                title: summary,
+                action: #selector(handleOpenDailyRhythmMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            rhythmItem.target = self
+            menu.addItem(rhythmItem)
+        }
+        if showDailyRhythmWindDownAction {
+            let wdItem = NSMenuItem(
+                title: L10n.string("menubar.daily_rhythm.open_wind_down", fallback: "Open Shutdown Note…"),
+                action: #selector(handleOpenDailyRhythmWindDownMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            wdItem.target = self
+            menu.addItem(wdItem)
+        }
+        if showDailyRhythmEmergencyPassAction {
+            let passItem = NSMenuItem(
+                title: L10n.string("menubar.daily_rhythm.emergency_pass", fallback: "Emergency Pass…"),
+                action: #selector(handleOpenDailyRhythmEmergencyPassMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            passItem.target = self
+            menu.addItem(passItem)
+        }
+        if onToggleDeepWorkShield != nil {
+            let dwTitle = isDeepWorkActive
+                ? L10n.string("menubar.daily_rhythm.stop_deep_work", fallback: "End Deep Work Shield")
+                : String(
+                    format: L10n.string("menubar.daily_rhythm.start_deep_work_fmt", fallback: "Start Deep Work Shield (%dm)"),
+                    deepWorkDurationMinutes
+                )
+            let dwItem = NSMenuItem(
+                title: dwTitle,
+                action: #selector(handleToggleDeepWorkMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            dwItem.target = self
+            menu.addItem(dwItem)
+        }
+
         let settingsItem = NSMenuItem(
             title: L10n.string("menubar.open_settings", fallback: "Settings…"),
             action: #selector(handleOpenSettingsMenuItem(_:)),
@@ -1292,6 +1429,30 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     public func triggerOpenSettings() {
         onOpenSettings?()
+    }
+
+    @objc private func handleOpenDailyRhythmMenuItem(_ sender: NSMenuItem) {
+        onOpenDailyRhythmSettings?()
+    }
+
+    @objc private func handleOpenDailyRhythmWindDownMenuItem(_ sender: NSMenuItem) {
+        onOpenDailyRhythmWindDown?()
+    }
+
+    @objc private func handleOpenDailyRhythmEmergencyPassMenuItem(_ sender: NSMenuItem) {
+        onOpenDailyRhythmEmergencyPass?()
+    }
+
+    @objc private func handleToggleDeepWorkMenuItem(_ sender: NSMenuItem) {
+        onToggleDeepWorkShield?()
+    }
+
+    @objc private func handleOpenRemoteWindowSettingsMenuItem(_ sender: NSMenuItem) {
+        onOpenRemoteWindowSettings?()
+    }
+
+    @objc private func handleDisconnectRemoteWindowMenuItem(_ sender: NSMenuItem) {
+        onDisconnectRemoteWindow?()
     }
 
     public func triggerCheckForUpdates() {

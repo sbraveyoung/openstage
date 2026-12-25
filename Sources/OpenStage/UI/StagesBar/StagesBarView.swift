@@ -73,34 +73,6 @@ public struct StagesBarView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 2) {
-                previewStyleButton(
-                    style: .list,
-                    symbol: "list.bullet",
-                    tooltip: L10n.string("stagesbar.tooltip.show_list", fallback: "Show App List")
-                )
-                previewStyleButton(
-                    style: .thumbnails,
-                    symbol: "square.grid.2x2",
-                    tooltip: L10n.string("stagesbar.tooltip.show_thumbnails", fallback: "Show App Thumbnails")
-                )
-                previewStyleButton(
-                    style: .collage,
-                    symbol: "photo.on.rectangle.angled",
-                    tooltip: L10n.string("stagesbar.tooltip.show_collage", fallback: "2×2 Collage Preview")
-                )
-            }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                    .fill(ObsidianTheme.wellBackground(for: colorScheme))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                            .strokeBorder(ObsidianTheme.border(for: colorScheme), lineWidth: ObsidianTheme.borderWidth)
-                    )
-            )
-            .fixedSize()
-
             Button {
                 viewModel.setPinned(!viewModel.isPinned)
             } label: {
@@ -154,30 +126,6 @@ public struct StagesBarView: View {
                 placement: .bottom
             )
         }
-    }
-
-    private func previewStyleButton(
-        style: StagesBarPreviewStyle,
-        symbol: String,
-        tooltip: String
-    ) -> some View {
-        let isSelected = (viewModel.previewStyle == style)
-        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
-        return Button {
-            viewModel.setPreviewStyle(style)
-        } label: {
-            Image(systemName: symbol)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isSelected ? ObsidianTheme.accentText(for: colorScheme) : ObsidianTheme.secondaryText(for: colorScheme))
-                .frame(width: 18, height: 17)
-                .background(
-                    RoundedRectangle(cornerRadius: ObsidianTheme.keycapCornerRadius, style: .continuous)
-                        .fill(isSelected ? accent.opacity(colorScheme == .dark ? 0.22 : 0.14) : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .compactHoverTooltip(tooltip, placement: .bottom)
     }
 
     @ViewBuilder
@@ -242,8 +190,6 @@ public struct StagesBarView: View {
                 card: card,
                 displayIndex: index,
                 isHorizontal: viewModel.isHorizontal,
-                previewStyle: viewModel.previewStyle,
-                thumbnails: viewModel.thumbnails,
                 canDelete: viewModel.cards.count > 1,
                 canReorder: canReorder,
                 isDropTargeted: !viewModel.isDraggingStage && (targetedStageID == card.id || viewModel.externalDropTargetedStageID == card.id),
@@ -387,8 +333,6 @@ private struct StageCardView: View {
     let card: StageCardViewModel
     let displayIndex: Int
     let isHorizontal: Bool
-    let previewStyle: StagesBarPreviewStyle
-    let thumbnails: [WindowID: CGImage]
     let canDelete: Bool
     let canReorder: Bool
     let isDropTargeted: Bool
@@ -509,16 +453,7 @@ private struct StageCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
             } else {
-                let groups = card.appGroups
-                if previewStyle != .collage && (isHorizontal || groups.count > 5) {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        groupsContent(groups)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: isHorizontal ? .infinity : 220)
-                } else {
-                    groupsContent(groups)
-                }
+                groupsContent(card.appGroups)
             }
         }
         .opacity(isBeingDragged ? 0.28 : 1.0)
@@ -658,86 +593,43 @@ private struct StageCardView: View {
 
     @ViewBuilder
     private func groupsContent(_ groups: [StageCardAppGroup]) -> some View {
-        switch previewStyle {
-        case .list:
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(groups) { group in
-                    let groupWindows = card.windows.filter { group.windowIDs.contains($0.id) }
-                    StageAppRowView(
-                        group: group,
-                        windows: groupWindows,
-                        stageID: card.id,
-                        onFocusWindow: onFocusWindow,
-                        onCloseWindow: onCloseWindow,
-                        allStages: allStages,
-                        assignedStagesProvider: assignedStagesProvider,
-                        isShownInAllStagesProvider: isShownInAllStagesProvider,
-                        ineligibilityProvider: ineligibilityProvider,
-                        onApplyWindowStages: onApplyWindowStages,
-                        onRemoveWindowFromStage: onRemoveWindowFromStage,
-                        onWindowBehavior: onWindowBehavior,
-                        onBeginWindowDrag: onBeginWindowDrag,
-                        onEndWindowDrag: onEndWindowDrag
-                    )
-                }
+        // Option B: centered compact 2x2 pure App Icon grid; >4 apps shows first 3 icons + "+X" overflow cell.
+        let partition = StagesBarPreviewStyle.collagePartition(groups: groups)
+        let cellSize: CGFloat = isHorizontal ? 34 : 40
+        let gridSpacing: CGFloat = isHorizontal ? 5 : 6
+        let columnCount = min(2, max(1, groups.count))
+        let columns = Array(repeating: GridItem(.fixed(cellSize), spacing: gridSpacing), count: columnCount)
+        LazyVGrid(columns: columns, spacing: gridSpacing) {
+            ForEach(partition.visible) { group in
+                StageAppTileView(
+                    group: group,
+                    stageID: card.id,
+                    isHorizontal: isHorizontal,
+                    cellSize: cellSize,
+                    onFocusWindow: onFocusWindow,
+                    onCloseWindow: onCloseWindow,
+                    allStages: allStages,
+                    assignedStagesProvider: assignedStagesProvider,
+                    isShownInAllStagesProvider: isShownInAllStagesProvider,
+                    ineligibilityProvider: ineligibilityProvider,
+                    onApplyWindowStages: onApplyWindowStages,
+                    onRemoveWindowFromStage: onRemoveWindowFromStage,
+                    onWindowBehavior: onWindowBehavior,
+                    onBeginWindowDrag: onBeginWindowDrag,
+                    onEndWindowDrag: onEndWindowDrag
+                )
             }
-        case .thumbnails:
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: isHorizontal ? 84 : 94), spacing: 6)], spacing: 6) {
-                ForEach(groups) { group in
-                    StageAppTileView(
-                        group: group,
-                        stageID: card.id,
-                        isHorizontal: isHorizontal,
-                        thumbnail: thumbnails[group.frontmostWindowID],
-                        onFocusWindow: onFocusWindow,
-                        onCloseWindow: onCloseWindow,
-                        allStages: allStages,
-                        assignedStagesProvider: assignedStagesProvider,
-                        isShownInAllStagesProvider: isShownInAllStagesProvider,
-                        ineligibilityProvider: ineligibilityProvider,
-                        onApplyWindowStages: onApplyWindowStages,
-                        onRemoveWindowFromStage: onRemoveWindowFromStage,
-                        onWindowBehavior: onWindowBehavior,
-                        onBeginWindowDrag: onBeginWindowDrag,
-                        onEndWindowDrag: onEndWindowDrag
-                    )
-                }
-            }
-        case .collage:
-            let partition = StagesBarPreviewStyle.collagePartition(groups: groups)
-            let columns = [
-                GridItem(.flexible(), spacing: 4),
-                GridItem(.flexible(), spacing: 4)
-            ]
-            LazyVGrid(columns: columns, spacing: 4) {
-                ForEach(partition.visible) { group in
-                    StageAppCollageCell(
-                        group: group,
-                        stageID: card.id,
-                        isHorizontal: isHorizontal,
-                        thumbnail: thumbnails[group.frontmostWindowID],
-                        onFocusWindow: onFocusWindow,
-                        onCloseWindow: onCloseWindow,
-                        allStages: allStages,
-                        assignedStagesProvider: assignedStagesProvider,
-                        isShownInAllStagesProvider: isShownInAllStagesProvider,
-                        ineligibilityProvider: ineligibilityProvider,
-                        onApplyWindowStages: onApplyWindowStages,
-                        onRemoveWindowFromStage: onRemoveWindowFromStage,
-                        onWindowBehavior: onWindowBehavior,
-                        onBeginWindowDrag: onBeginWindowDrag,
-                        onEndWindowDrag: onEndWindowDrag
-                    )
-                }
-                if !partition.overflow.isEmpty {
-                    StageAppCollageOverflowCell(
-                        isHorizontal: isHorizontal,
-                        extraGroups: partition.overflow,
-                        onActivateStage: onActivate
-                    )
-                }
+            if !partition.overflow.isEmpty {
+                StageAppOverflowTileView(
+                    cellSize: cellSize,
+                    extraGroups: partition.overflow,
+                    onFocusWindow: onFocusWindow
+                )
             }
         }
+        .fixedSize()
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func modeTitle(_ mode: DefaultWindowMode) -> String {
@@ -763,267 +655,11 @@ private struct StageCardView: View {
     }
 }
 
-private struct StageAppRowView: View {
-    let group: StageCardAppGroup
-    let windows: [StageCardWindowItem]
-    let stageID: StageID
-    let onFocusWindow: (WindowID) -> Void
-    let onCloseWindow: (WindowID) -> Void
-    let allStages: [Stage]
-    let assignedStagesProvider: (WindowID) -> Set<StageID>
-    let isShownInAllStagesProvider: (WindowID) -> Bool
-    let ineligibilityProvider: (WindowID) -> WindowStageSharingIneligibility?
-    let onApplyWindowStages: (WindowID, Set<StageID>, Bool) -> Void
-    let onRemoveWindowFromStage: (WindowID, StageID) -> Void
-    let onWindowBehavior: (WindowID) -> Void
-    let onBeginWindowDrag: (WindowID) -> UUID
-    let onEndWindowDrag: (UUID) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-    @State private var isExpanded = false
-    @State private var stagesPickerWindowID: WindowID?
-
-    var body: some View {
-        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                StageAppIconView(group: group, size: 20)
-
-                Text(group.displayName)
-                    .font(.caption.weight(group.isFocused ? .semibold : .medium))
-                    .lineLimit(1)
-                    .foregroundStyle(group.isFocused ? .primary : .secondary)
-
-                if group.sharedStageCount > 1 {
-                    Button {
-                        stagesPickerWindowID = group.frontmostWindowID
-                    } label: {
-                        HStack(spacing: 2) {
-                            Image(systemName: "square.on.square")
-                                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
-                            Text("\(group.sharedStageCount)")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(accent.opacity(0.14), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.string("window_stages.shared_badge_tooltip"))
-                    .compactHoverTooltip(L10n.string("window_stages.shared_badge_tooltip"), placement: .top)
-                }
-
-                if group.windowCount > 1 {
-                    Button {
-                        withAnimation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion)) {
-                            isExpanded.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("\(group.windowCount)")
-                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(group.displayName)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    onCloseWindow(group.frontmostWindowID)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
-                        .background(Color.primary.opacity(0.08), in: Circle())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-                .accessibilityLabel(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
-                .compactHoverTooltip(
-                    L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
-                    placement: .top
-                )
-            }
-
-            if isExpanded && windows.count > 1 {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(windows) { win in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(win.isFocused ? accent : Color.secondary.opacity(0.4))
-                                .frame(width: 5, height: 5)
-                            Text(win.title.isEmpty ? group.displayName : win.title)
-                                .font(.caption2)
-                                .foregroundStyle(win.isFocused ? .primary : .secondary)
-                                .lineLimit(1)
-                            if win.sharedStageCount > 1 {
-                                Button {
-                                    stagesPickerWindowID = win.id
-                                } label: {
-                                    HStack(spacing: 2) {
-                                        Image(systemName: "square.on.square")
-                                            .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
-                                        Text("\(win.sharedStageCount)")
-                                    }
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(ObsidianTheme.accentText(for: colorScheme))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(accent.opacity(0.14), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(L10n.string("window_stages.shared_badge_tooltip"))
-                                .compactHoverTooltip(
-                                    L10n.string("window_stages.shared_badge_tooltip"),
-                                    placement: .top
-                                )
-                            }
-                            Spacer(minLength: 4)
-                            Button {
-                                onCloseWindow(win.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
-                        }
-                        .padding(.leading, 24)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            onFocusWindow(win.id)
-                        }
-                        .contextMenu {
-                            Button(L10n.string("window_behavior.menu_item", fallback: "Window Behavior…")) {
-                                onWindowBehavior(win.id)
-                            }
-                            if allStages.count > 1 {
-                                Button(L10n.string("window_stages.menu_item")) {
-                                    stagesPickerWindowID = win.id
-                                }
-                                if assignedStagesProvider(win.id).count >= 2 {
-                                    Button(L10n.string("window_stages.remove_from_this_stage")) {
-                                        onRemoveWindowFromStage(win.id, stageID)
-                                    }
-                                }
-                            }
-                            Button(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"), role: .destructive) {
-                                onCloseWindow(win.id)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
-                .fill(
-                    group.isFocused
-                        ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.18)
-                        : (isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.06))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
-                .strokeBorder(
-                    group.isFocused
-                        ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.45)
-                        : (isHovered ? Color.primary.opacity(0.14) : Color.clear),
-                    lineWidth: 1
-                )
-        )
-        .contentShape(Rectangle())
-        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .onTapGesture {
-            onFocusWindow(group.frontmostWindowID)
-        }
-        .contextMenu {
-            Button(L10n.string("window_behavior.menu_item", fallback: "Window Behavior…")) {
-                onWindowBehavior(group.frontmostWindowID)
-            }
-            if allStages.count > 1 {
-                Button(L10n.string("window_stages.menu_item")) {
-                    stagesPickerWindowID = group.frontmostWindowID
-                }
-                if assignedStagesProvider(group.frontmostWindowID).count >= 2 {
-                    Button(L10n.string("window_stages.remove_from_this_stage")) {
-                        onRemoveWindowFromStage(group.frontmostWindowID, stageID)
-                    }
-                }
-            }
-            Button(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"), role: .destructive) {
-                onCloseWindow(group.frontmostWindowID)
-            }
-        }
-        .popover(
-            isPresented: Binding(
-                get: { stagesPickerWindowID != nil },
-                set: { if !$0 { stagesPickerWindowID = nil } }
-            )
-        ) {
-            if let pickerWID = stagesPickerWindowID {
-                let resolvedTitle = windows.first(where: { $0.id == pickerWID })?.title
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .nilIfEmpty ?? group.displayName
-                WindowStagesPickerView(
-                    windowTitle: resolvedTitle,
-                    stages: allStages,
-                    assignedStageIDs: assignedStagesProvider(pickerWID),
-                    initialShowInAllStages: isShownInAllStagesProvider(pickerWID),
-                    ineligibility: ineligibilityProvider(pickerWID),
-                    onCancel: {
-                        stagesPickerWindowID = nil
-                    },
-                    onApply: { selectedIDs, showInAll in
-                        stagesPickerWindowID = nil
-                        onApplyWindowStages(pickerWID, selectedIDs, showInAll)
-                    }
-                )
-            }
-        }
-        .draggable(StagesBarDragPayload(windowID: group.frontmostWindowID, sourceStageID: stageID)) {
-            WindowChipDragPreview(
-                label: group.displayName,
-                onBegin: {
-                    onBeginWindowDrag(group.frontmostWindowID)
-                },
-                onEnd: onEndWindowDrag
-            )
-        }
-    }
-}
-
-private extension String {
-    var nilIfEmpty: String? {
-        isEmpty ? nil : self
-    }
-}
-
 private struct StageAppTileView: View {
     let group: StageCardAppGroup
     let stageID: StageID
     let isHorizontal: Bool
-    let thumbnail: CGImage?
+    let cellSize: CGFloat
     let onFocusWindow: (WindowID) -> Void
     let onCloseWindow: (WindowID) -> Void
     let allStages: [Stage]
@@ -1042,99 +678,61 @@ private struct StageAppTileView: View {
     @State private var stagesPickerWindowID: WindowID?
 
     var body: some View {
-        VStack(spacing: 4) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
-                if let cgImage = thumbnail {
-                    Image(decorative: cgImage, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                } else {
-                    StageAppIconView(group: group, size: 20)
-                }
-            }
-            .frame(height: isHorizontal ? 44 : 52)
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    onCloseWindow(group.frontmostWindowID)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
-                        .background(Color.primary.opacity(0.08), in: Circle())
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-                .accessibilityLabel(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
-                .compactHoverTooltip(
-                    L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
-                    placement: .top
-                )
-                .padding(2)
-            }
-            .overlay(alignment: .bottomLeading) {
-                if group.sharedStageCount > 1 {
-                    Button {
-                        stagesPickerWindowID = group.frontmostWindowID
-                    } label: {
-                        HStack(spacing: 2) {
-                            Image(systemName: "square.on.square")
-                                .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
-                            Text("\(group.sharedStageCount)")
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.90), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.string("window_stages.shared_badge_tooltip"))
-                    .compactHoverTooltip(L10n.string("window_stages.shared_badge_tooltip"), placement: .top)
-                    .padding(3)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if group.windowCount > 1 {
-                    GlassStatusBadge("\(group.windowCount)", tone: .neutral, compact: true)
-                        .padding(3)
-                }
-            }
-
-            HStack(spacing: 4) {
-                StageAppIconView(group: group, size: 12)
-                Text(group.displayName)
-                    .font(.caption2.weight(group.isFocused ? .semibold : .regular))
-                    .lineLimit(1)
-                    .foregroundStyle(group.isFocused ? .primary : .secondary)
-            }
-        }
-        .padding(4)
-        .background(
-            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let cardShape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+        ZStack {
+            cardShape
                 .fill(
                     group.isFocused
-                        ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.18)
-                        : (isHovered ? Color.primary.opacity(0.10) : Color.primary.opacity(0.06))
+                        ? accent.opacity(colorScheme == .dark ? 0.20 : 0.14)
+                        : ObsidianTheme.wellBackground(for: colorScheme)
                 )
-        )
+            StageAppIconView(group: group, size: isHorizontal ? 22 : 26)
+        }
+        .frame(width: cellSize, height: cellSize)
+        .overlay(alignment: .topLeading) {
+            if group.sharedStageCount > 1 {
+                Button {
+                    stagesPickerWindowID = group.frontmostWindowID
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "square.on.square")
+                            .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .semibold))
+                        Text("\(group.sharedStageCount)")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ObsidianTheme.onPrimary(for: colorScheme))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("window_stages.shared_badge_tooltip"))
+                .compactHoverTooltip(L10n.string("window_stages.shared_badge_tooltip"), placement: .top)
+                .padding(2)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if group.windowCount > 1 {
+                GlassStatusBadge("\(group.windowCount)", tone: .neutral, compact: true)
+                    .padding(2)
+            }
+        }
         .overlay(
-            RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
-                .strokeBorder(
-                    group.isFocused
-                        ? ObsidianTheme.primaryAccent(for: colorScheme).opacity(0.45)
-                        : (isHovered ? Color.primary.opacity(0.14) : Color.clear),
-                    lineWidth: 1
-                )
+            cardShape.strokeBorder(
+                group.isFocused
+                    ? accent.opacity(0.65)
+                    : (isHovered ? ObsidianTheme.border(for: colorScheme) : Color.clear),
+                lineWidth: group.isFocused ? ObsidianTheme.activeBorderWidth : 1
+            )
         )
         .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(group.displayName)
+        .accessibilityAddTraits(.isButton)
         .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
+        .compactHoverTooltip(group.displayName, placement: .top)
         .onTapGesture {
             onFocusWindow(group.frontmostWindowID)
         }
@@ -1187,6 +785,102 @@ private struct StageAppTileView: View {
                 },
                 onEnd: onEndWindowDrag
             )
+        }
+    }
+}
+
+private struct StageAppOverflowTileView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let cellSize: CGFloat
+    let extraGroups: [StageCardAppGroup]
+    let onFocusWindow: (WindowID) -> Void
+    @State private var isHovered = false
+    @State private var isPopoverPresented = false
+
+    var body: some View {
+        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
+        let cardShape = RoundedRectangle(cornerRadius: ObsidianTheme.cardCornerRadius, style: .continuous)
+        let overflowText = "+\(extraGroups.count)"
+        let label = String(format: L10n.string("stagesbar.overflow.more_apps_fmt"), extraGroups.count)
+        let tooltip = extraGroups.map(\.displayName).joined(separator: ", ")
+
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            Text(overflowText)
+                .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                .frame(width: cellSize, height: cellSize)
+                .background(
+                    cardShape.fill(
+                        isHovered
+                            ? accent.opacity(colorScheme == .dark ? 0.22 : 0.14)
+                            : ObsidianTheme.wellBackground(for: colorScheme)
+                    )
+                )
+                .overlay(
+                    cardShape.strokeBorder(
+                        isHovered ? accent.opacity(0.55) : ObsidianTheme.border(for: colorScheme),
+                        lineWidth: 1
+                    )
+                )
+                .contentShape(cardShape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(.isButton)
+        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .compactHoverTooltip(tooltip, placement: .top)
+        .popover(isPresented: $isPopoverPresented) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ObsidianTheme.secondaryText(for: colorScheme))
+                    .padding(.horizontal, 4)
+
+                if extraGroups.count > 8 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        overflowRows
+                    }
+                    .frame(maxHeight: 280)
+                } else {
+                    overflowRows
+                }
+            }
+            .padding(10)
+            .frame(minWidth: 180, maxWidth: 240)
+        }
+    }
+
+    private var overflowRows: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(extraGroups) { group in
+                Button {
+                    isPopoverPresented = false
+                    onFocusWindow(group.frontmostWindowID)
+                } label: {
+                    HStack(spacing: 8) {
+                        StageAppIconView(group: group, size: 16)
+                        Text(group.displayName)
+                            .font(.caption.weight(group.isFocused ? .semibold : .regular))
+                            .foregroundStyle(ObsidianTheme.primaryText(for: colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        if group.windowCount > 1 {
+                            GlassStatusBadge("\(group.windowCount)", tone: .neutral, compact: true)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(group.displayName)
+            }
         }
     }
 }
@@ -1610,194 +1304,5 @@ private struct WindowChipDragPreview: View {
                     }
                 }
             }
-    }
-}
-
-private struct StageAppCollageCell: View {
-    let group: StageCardAppGroup
-    let stageID: StageID
-    let isHorizontal: Bool
-    let thumbnail: CGImage?
-    let onFocusWindow: (WindowID) -> Void
-    let onCloseWindow: (WindowID) -> Void
-    let allStages: [Stage]
-    let assignedStagesProvider: (WindowID) -> Set<StageID>
-    let isShownInAllStagesProvider: (WindowID) -> Bool
-    let ineligibilityProvider: (WindowID) -> WindowStageSharingIneligibility?
-    let onApplyWindowStages: (WindowID, Set<StageID>, Bool) -> Void
-    let onRemoveWindowFromStage: (WindowID, StageID) -> Void
-    let onWindowBehavior: (WindowID) -> Void
-    let onBeginWindowDrag: (WindowID) -> UUID
-    let onEndWindowDrag: (UUID) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-    @State private var stagesPickerWindowID: WindowID?
-
-    var body: some View {
-        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
-        let cellHeight: CGFloat = isHorizontal ? 38 : 44
-        let badgeIconSize: CGFloat = 10
-        ZStack {
-            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                .fill(Color.primary.opacity(0.08))
-            if let cgImage = thumbnail {
-                Image(decorative: cgImage, scale: 1.0)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous))
-            } else {
-                StageAppIconView(group: group, size: isHorizontal ? 18 : 20)
-            }
-        }
-        .frame(height: cellHeight)
-        .clipShape(RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous))
-        .overlay(alignment: .bottomLeading) {
-            HStack(spacing: 2.5) {
-                StageAppIconView(group: group, size: badgeIconSize)
-                Text(group.displayName)
-                    .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: group.isFocused ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1.5)
-            .background(.ultraThinMaterial, in: Capsule())
-            .padding(3)
-        }
-        .overlay(alignment: .topTrailing) {
-            Button {
-                onCloseWindow(group.frontmostWindowID)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: ObsidianTheme.hudTinyFontSize, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: ObsidianTheme.iconButtonMinHitSize, height: ObsidianTheme.iconButtonMinHitSize)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .opacity(isHovered ? 1 : 0)
-            .allowsHitTesting(isHovered)
-            .accessibilityLabel(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"))
-            .compactHoverTooltip(
-                L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"),
-                placement: .top
-            )
-            .padding(2)
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                .strokeBorder(
-                    group.isFocused
-                        ? accent.opacity(0.70)
-                        : (isHovered ? Color.primary.opacity(0.22) : Color.primary.opacity(0.10)),
-                    lineWidth: group.isFocused ? ObsidianTheme.activeBorderWidth : 0.75
-                )
-        )
-        .contentShape(Rectangle())
-        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .compactHoverTooltip(group.displayName, placement: .top)
-        .onTapGesture {
-            onFocusWindow(group.frontmostWindowID)
-        }
-        .contextMenu {
-            Button(L10n.string("window_behavior.menu_item", fallback: "Window Behavior…")) {
-                onWindowBehavior(group.frontmostWindowID)
-            }
-            if allStages.count > 1 {
-                Button(L10n.string("window_stages.menu_item")) {
-                    stagesPickerWindowID = group.frontmostWindowID
-                }
-                if assignedStagesProvider(group.frontmostWindowID).count >= 2 {
-                    Button(L10n.string("window_stages.remove_from_this_stage")) {
-                        onRemoveWindowFromStage(group.frontmostWindowID, stageID)
-                    }
-                }
-            }
-            Button(L10n.string("stagesbar.tooltip.close_window", fallback: "Close Window"), role: .destructive) {
-                onCloseWindow(group.frontmostWindowID)
-            }
-        }
-        .popover(
-            isPresented: Binding(
-                get: { stagesPickerWindowID != nil },
-                set: { if !$0 { stagesPickerWindowID = nil } }
-            )
-        ) {
-            if let pickerWID = stagesPickerWindowID {
-                WindowStagesPickerView(
-                    windowTitle: group.displayName,
-                    stages: allStages,
-                    assignedStageIDs: assignedStagesProvider(pickerWID),
-                    initialShowInAllStages: isShownInAllStagesProvider(pickerWID),
-                    ineligibility: ineligibilityProvider(pickerWID),
-                    onCancel: {
-                        stagesPickerWindowID = nil
-                    },
-                    onApply: { selectedIDs, showInAll in
-                        stagesPickerWindowID = nil
-                        onApplyWindowStages(pickerWID, selectedIDs, showInAll)
-                    }
-                )
-            }
-        }
-        .draggable(StagesBarDragPayload(windowID: group.frontmostWindowID, sourceStageID: stageID)) {
-            WindowChipDragPreview(
-                label: group.displayName,
-                onBegin: {
-                    onBeginWindowDrag(group.frontmostWindowID)
-                },
-                onEnd: onEndWindowDrag
-            )
-        }
-    }
-}
-
-private struct StageAppCollageOverflowCell: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let isHorizontal: Bool
-    let extraGroups: [StageCardAppGroup]
-    let onActivateStage: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        let accent = ObsidianTheme.primaryAccent(for: colorScheme)
-        let overflowLabel = "+\(extraGroups.count)"
-        VStack(spacing: 3) {
-            Text(overflowLabel)
-                .font(.system(size: ObsidianTheme.hudLabelFontSize, weight: .bold, design: .rounded))
-                .foregroundStyle(.primary)
-
-            HStack(spacing: -3) {
-                ForEach(extraGroups.prefix(3)) { group in
-                    StageAppIconView(group: group, size: 11)
-                        .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.65)))
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: isHorizontal ? 38 : 44)
-        .background(
-            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                .fill(isHovered ? accent.opacity(0.16) : Color.primary.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ObsidianTheme.tabCornerRadius, style: .continuous)
-                .strokeBorder(
-                    isHovered ? accent.opacity(0.45) : Color.primary.opacity(0.12),
-                    lineWidth: 0.75
-                )
-        )
-        .contentShape(Rectangle())
-        .animation(ObsidianTheme.transitionAnimation(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .compactHoverTooltip(extraGroups.map(\.displayName).joined(separator: ", "), placement: .top)
-        .onTapGesture(perform: onActivateStage)
     }
 }

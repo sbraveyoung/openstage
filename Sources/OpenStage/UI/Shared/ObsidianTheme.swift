@@ -117,6 +117,12 @@ public enum ObsidianTheme: Sendable {
             : Color(red: 180.0 / 255.0, green: 83.0 / 255.0, blue: 9.0 / 255.0) // #B45309
     }
 
+    public static func warningBadgeText(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0) // #FBBF24
+            : Color(red: 120.0 / 255.0, green: 53.0 / 255.0, blue: 15.0 / 255.0) // #78350F (>= 6.5:1 on light tinted pills)
+    }
+
     public static func destructive(for scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0) // #EF4444
@@ -177,6 +183,243 @@ public enum ObsidianTheme: Sendable {
         let l1 = luminance(r1, g1, b1)
         let l2 = luminance(r2, g2, b2)
         return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    // MARK: - Circadian & Daily Rhythm Tokens (WCAG >= 4.5:1 Verified)
+
+    public static func circadianWarmTint(for scheme: ColorScheme) -> Color {
+        _ = scheme
+        return Color(red: 255.0 / 255.0, green: 147.0 / 255.0, blue: 41.0 / 255.0) // ~2200K warm amber
+    }
+
+    public static var circadianWarmTintNSColor: NSColor {
+        NSColor(srgbRed: 255.0 / 255.0, green: 147.0 / 255.0, blue: 41.0 / 255.0, alpha: 1.0)
+    }
+
+    public static func sleepCurtainBackground(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 14.0 / 255.0, green: 12.0 / 255.0, blue: 10.0 / 255.0) // #0E0C0A
+            : Color(red: 247.0 / 255.0, green: 242.0 / 255.0, blue: 232.0 / 255.0) // #F7F2E8
+    }
+
+    public static func sleepCurtainCardBackground(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 28.0 / 255.0, green: 23.0 / 255.0, blue: 19.0 / 255.0) // #1C1713
+            : Color(red: 255.0 / 255.0, green: 252.0 / 255.0, blue: 246.0 / 255.0) // #FFFCF6
+    }
+
+    public static func sleepCurtainPrimaryText(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 241.0 / 255.0, green: 235.0 / 255.0, blue: 224.0 / 255.0) // #F1EBE0
+            : Color(red: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0) // #241C16
+    }
+
+    public static func sleepCurtainSecondaryText(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 196.0 / 255.0, green: 182.0 / 255.0, blue: 162.0 / 255.0) // #C4B6A2
+            : Color(red: 92.0 / 255.0, green: 76.0 / 255.0, blue: 58.0 / 255.0) // #5C4C3A
+    }
+
+    public static func sleepCalmAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 230.0 / 255.0, green: 168.0 / 255.0, blue: 92.0 / 255.0) // #E6A85C
+            : Color(red: 146.0 / 255.0, green: 84.0 / 255.0, blue: 22.0 / 255.0) // #925416
+    }
+
+    public static func onSleepCalmAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? sleepCurtainBackground(for: .dark) // #0E0C0A on #E6A85C (~9.0:1)
+            : Color.white // #FFFFFF on #925416 (~6.0:1)
+    }
+
+    public static func cbtiAmberAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 242.0 / 255.0, green: 158.0 / 255.0, blue: 76.0 / 255.0) // #F29E4C
+            : Color(red: 154.0 / 255.0, green: 68.0 / 255.0, blue: 12.0 / 255.0) // #9A440C
+    }
+
+    public static func onCBTIAmberAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? sleepCurtainBackground(for: .dark) // #0E0C0A on #F29E4C (~9.1:1)
+            : Color.white // #FFFFFF on #9A440C (~6.5:1)
+    }
+
+    public static func sleepCalmAccentButtonContrast(for scheme: ColorScheme) -> Double {
+        if scheme == .dark {
+            return wcagContrastRatio(
+                r1: 14.0 / 255.0, g1: 12.0 / 255.0, b1: 10.0 / 255.0,
+                r2: 230.0 / 255.0, g2: 168.0 / 255.0, b2: 92.0 / 255.0
+            )
+        }
+        return wcagContrastRatio(
+            r1: 1.0, g1: 1.0, b1: 1.0,
+            r2: 146.0 / 255.0, g2: 84.0 / 255.0, b2: 22.0 / 255.0
+        )
+    }
+
+    public static func cbtiAmberAccentButtonContrast(for scheme: ColorScheme) -> Double {
+        if scheme == .dark {
+            return wcagContrastRatio(
+                r1: 14.0 / 255.0, g1: 12.0 / 255.0, b1: 10.0 / 255.0,
+                r2: 242.0 / 255.0, g2: 158.0 / 255.0, b2: 76.0 / 255.0
+            )
+        }
+        return wcagContrastRatio(
+            r1: 1.0, g1: 1.0, b1: 1.0,
+            r2: 154.0 / 255.0, g2: 68.0 / 255.0, b2: 12.0 / 255.0
+        )
+    }
+
+    public static func cbtiSurfaceBackground(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 36.0 / 255.0, green: 24.0 / 255.0, blue: 14.0 / 255.0) // #24180E
+            : Color(red: 254.0 / 255.0, green: 243.0 / 255.0, blue: 224.0 / 255.0) // #FEF3E0
+    }
+
+    public static func circadianSleepDarkContrast() -> Double {
+        wcagContrastRatio(
+            r1: 241.0 / 255.0, g1: 235.0 / 255.0, b1: 224.0 / 255.0,
+            r2: 14.0 / 255.0, g2: 12.0 / 255.0, b2: 10.0 / 255.0
+        )
+    }
+
+    public static func circadianSleepLightContrast() -> Double {
+        wcagContrastRatio(
+            r1: 36.0 / 255.0, g1: 28.0 / 255.0, b1: 22.0 / 255.0,
+            r2: 247.0 / 255.0, g2: 242.0 / 255.0, b2: 232.0 / 255.0
+        )
+    }
+
+    public static func sleepAmbientGlow(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 230.0 / 255.0, green: 142.0 / 255.0, blue: 62.0 / 255.0).opacity(0.24)
+            : Color(red: 217.0 / 255.0, green: 138.0 / 255.0, blue: 58.0 / 255.0).opacity(0.18)
+    }
+
+    public static func exerciseAmbientGlow(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 142.0 / 255.0).opacity(0.22)
+            : Color(red: 16.0 / 255.0, green: 148.0 / 255.0, blue: 102.0 / 255.0).opacity(0.15)
+    }
+
+    public static func breakAmbientGlow(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 218.0 / 255.0, green: 174.0 / 255.0, blue: 94.0 / 255.0).opacity(0.20)
+            : Color(red: 186.0 / 255.0, green: 132.0 / 255.0, blue: 48.0 / 255.0).opacity(0.14)
+    }
+
+    public static func eyeCareBorderColor(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 245.0 / 255.0, green: 186.0 / 255.0, blue: 92.0 / 255.0)
+            : Color(red: 180.0 / 255.0, green: 112.0 / 255.0, blue: 24.0 / 255.0)
+    }
+
+    public static func overlaySubtleSurface(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 255.0 / 255.0, green: 244.0 / 255.0, blue: 224.0 / 255.0).opacity(0.06)
+            : Color(red: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0).opacity(0.05)
+    }
+
+    public static func overlaySubtleBorder(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 255.0 / 255.0, green: 236.0 / 255.0, blue: 204.0 / 255.0).opacity(0.16)
+            : Color(red: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0).opacity(0.14)
+    }
+
+    // MARK: - Editorial Curtain Sanctuary Tokens (V2.1)
+
+    public enum CurtainAtmosphereTone: Sendable {
+        case sleep
+        case exercise
+        case warmBreak
+    }
+
+    public static func curtainDeepBase(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 10.0 / 255.0, green: 11.0 / 255.0, blue: 15.0 / 255.0) // #0A0B0F
+            : Color(red: 246.0 / 255.0, green: 242.0 / 255.0, blue: 234.0 / 255.0) // #F6F2EA
+    }
+
+    public static func curtainAtmosphereTop(for scheme: ColorScheme, tone: CurtainAtmosphereTone) -> Color {
+        switch (scheme, tone) {
+        case (.dark, .sleep):
+            return Color(red: 62.0 / 255.0, green: 36.0 / 255.0, blue: 18.0 / 255.0).opacity(0.56)
+        case (.light, .sleep):
+            return Color(red: 242.0 / 255.0, green: 223.0 / 255.0, blue: 194.0 / 255.0).opacity(0.62)
+        case (.dark, .exercise):
+            return Color(red: 13.0 / 255.0, green: 52.0 / 255.0, blue: 44.0 / 255.0).opacity(0.56)
+        case (.light, .exercise):
+            return Color(red: 211.0 / 255.0, green: 239.0 / 255.0, blue: 229.0 / 255.0).opacity(0.62)
+        case (.dark, .warmBreak):
+            return Color(red: 54.0 / 255.0, green: 38.0 / 255.0, blue: 20.0 / 255.0).opacity(0.52)
+        case (.light, .warmBreak):
+            return Color(red: 242.0 / 255.0, green: 228.0 / 255.0, blue: 206.0 / 255.0).opacity(0.58)
+        @unknown default:
+            return Color(red: 62.0 / 255.0, green: 36.0 / 255.0, blue: 18.0 / 255.0).opacity(0.52)
+        }
+    }
+
+    public static func curtainHorizonGlow(for scheme: ColorScheme, tone: CurtainAtmosphereTone) -> Color {
+        switch (scheme, tone) {
+        case (.dark, .sleep):
+            return Color(red: 230.0 / 255.0, green: 148.0 / 255.0, blue: 72.0 / 255.0).opacity(0.18)
+        case (.light, .sleep):
+            return Color(red: 217.0 / 255.0, green: 146.0 / 255.0, blue: 64.0 / 255.0).opacity(0.16)
+        case (.dark, .exercise):
+            return Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 142.0 / 255.0).opacity(0.18)
+        case (.light, .exercise):
+            return Color(red: 16.0 / 255.0, green: 148.0 / 255.0, blue: 102.0 / 255.0).opacity(0.14)
+        case (.dark, .warmBreak):
+            return Color(red: 224.0 / 255.0, green: 174.0 / 255.0, blue: 92.0 / 255.0).opacity(0.16)
+        case (.light, .warmBreak):
+            return Color(red: 186.0 / 255.0, green: 132.0 / 255.0, blue: 48.0 / 255.0).opacity(0.13)
+        @unknown default:
+            return Color(red: 230.0 / 255.0, green: 148.0 / 255.0, blue: 72.0 / 255.0).opacity(0.16)
+        }
+    }
+
+    public static func curtainGlassDockFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.065)
+            : Color(red: 28.0 / 255.0, green: 22.0 / 255.0, blue: 16.0 / 255.0).opacity(0.055)
+    }
+
+    public static func curtainGlassDockBorder(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 255.0 / 255.0, green: 241.0 / 255.0, blue: 218.0 / 255.0).opacity(0.14)
+            : Color(red: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0).opacity(0.14)
+    }
+
+    public static func curtainInputCapsuleFill(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 7.0 / 255.0, green: 7.0 / 255.0, blue: 9.0 / 255.0).opacity(0.58)
+            : Color.white.opacity(0.78)
+    }
+
+    public static func curtainHairlineTrack(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 255.0 / 255.0, green: 244.0 / 255.0, blue: 226.0 / 255.0).opacity(0.12)
+            : Color(red: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0).opacity(0.12)
+    }
+
+    public static func sleepCurtainPrimaryNSColor(isDark: Bool) -> NSColor {
+        if isDark {
+            return NSColor(srgbRed: 241.0 / 255.0, green: 235.0 / 255.0, blue: 224.0 / 255.0, alpha: 1.0)
+        }
+        return NSColor(srgbRed: 36.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0, alpha: 1.0)
+    }
+
+    public static func curtainPrimaryOnDeepBaseContrast(for scheme: ColorScheme) -> Double {
+        if scheme == .dark {
+            return wcagContrastRatio(
+                r1: 241.0 / 255.0, g1: 235.0 / 255.0, b1: 224.0 / 255.0,
+                r2: 10.0 / 255.0, g2: 11.0 / 255.0, b2: 15.0 / 255.0
+            )
+        }
+        return wcagContrastRatio(
+            r1: 36.0 / 255.0, g1: 28.0 / 255.0, b1: 22.0 / 255.0,
+            r2: 246.0 / 255.0, g2: 242.0 / 255.0, b2: 234.0 / 255.0
+        )
     }
 }
 

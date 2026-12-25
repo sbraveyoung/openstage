@@ -59,3 +59,20 @@ open class LiquidGlassPanel: NSPanel {
         close()
     }
 }
+
+/// Key-window-capable variant of `LiquidGlassPanel` for floating cards containing editable text inputs
+/// (such as Wind-Down Shutdown Notes), without altering the non-activating behavior of StagesBar/SnapWheel/Switcher.
+@MainActor
+public final class KeyableLiquidGlassPanel: LiquidGlassPanel {
+    public var onEscapePressed: (() -> Void)?
+    public override var canBecomeKey: Bool { true }
+    public override var canBecomeMain: Bool { true }
+
+    public override func cancelOperation(_ sender: Any?) {
+        if let onEscapePressed {
+            onEscapePressed()
+        } else {
+            super.cancelOperation(sender)
+        }
+    }
+}
