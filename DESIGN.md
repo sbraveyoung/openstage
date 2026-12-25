@@ -118,3 +118,17 @@
 2. **保留特征与低优先级跟踪项**：
    - **双端色彩与材质协同**：原生 App 与静态官网 `site/` 均已统一采用 **Obsidian + 翡翠绿**（Dark `#22C55E` / Light `#15803D`）主交互色与无蓝紫渐变的高对比中性底色；`site/docs.html` 已消除内联 `<style>`，全部规则统一收敛至 `site/styles.css`。
    - **常规文本/边框微调**：`Sources/OpenStage/UI/` 中仅余 3 个轻量文本/包装文件（`AIInstructionsWizardView.swift`、`WindowStagesPickerController.swift`、`CompactHoverTooltip.swift`）直接使用系统 `.primary`/`.secondary` 与默认面板容器，以及少量语义圆角字面量（如 `10pt` `18` 处）。上述均不影响语义一致性，后续仅按需局部渐进收敛。
+
+---
+
+## 7. 界面文案零废话规范（UI Copy Hygiene）
+
+原生 App、手机伴侣 PWA 页与静态官网 `site/` 统一遵守以下 5 条文案红线（完整契约见 `AGENTS.md` §5.1）：
+
+1. **禁写布局与交互自白**：控件、标签页与按钮表意充分时零副标题，不写「点击查看详情」「点击前置」「点击体验」「按场景聚合」等操作说明。
+2. **禁写默认机制与合规自夸小字**：默认关闭、零追踪与本地保存直接落实到实现，不在界面写「默认关闭」「纯本地运行」「仅安全存储」「无远程解锁入口」「无 VNC」等自证清白文案（完整法定说明放入 `PRIVACY.md`）。
+3. **禁暴露内部研发/架构黑话**：用户界面禁止出现内部类名、框架名或源码文件名（如 `DisplayHoldingStage`、`CVDisplayLink`、`ScreenCaptureKit`、`isLocal`、`ShortcutPreset.swift`、「管理器尚未挂载」「3 钩子」「反向门禁」）。
+4. **禁写负面约束与墓碑文案（防指令泄漏）**：移除或隐藏的能力彻底不呈现，禁止出现「未实现」「暂不支持」「暂未开放」「已按要求隐藏」「已过滤」「不包含」「仅展示」「无需智能插座」「隐私脱敏」等面向开发者的回执。
+5. **删字检验**：删掉某句副标题、提示语或标签后用户仍能一眼看懂并顺畅操作时，一律删除。
+
+静态防线已接入 `M4LocalizationAndUIPolishTests.zeroTombstoneOrFluffCopyInUserFacingSurfaces` 与 `scripts/verify_e2e.sh` Step 5。

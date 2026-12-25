@@ -306,6 +306,7 @@ else
     ZH_JSON="$(plutil -convert json -o - "$ZH_STRINGS")"
     python3 - "$EN_JSON" "$ZH_JSON" <<'PY'
 import json
+import re
 import sys
 
 en = json.loads(sys.argv[1])
@@ -333,7 +334,66 @@ for lang, mapping in (("en", en), ("zh-Hans", zh)):
         sys.stderr.write(f"Empty localization values in {lang}: {empty_keys[:10]}\n")
         sys.exit(1)
 
-print(f"    Verified {len(en_keys)} localization keys with 100% en/zh-Hans parity")
+banned_zh = [
+    "未实现", "暂不支持", "暂未开放", "敬请期待", "即将推出",
+    "已按要求隐藏", "按要求隐藏", "已过滤", "不包含", "仅展示", "仅显示",
+    "无远程解锁", "无需智能插座", "隐私脱敏",
+    "点击查看详情", "点击修改", "点击前置", "点击体验", "点击 Restore", "点击绿灯", "点击标签条",
+    "按场景聚合", "自动汇总", "管理器尚未挂载", "默认关闭", "纯本地运行", "仅安全存储", "无 VNC",
+    "只读视图", "只读状态视图", "不影响离线", "不受影响",
+    "3 层协同", "3 钩子", "反向门禁", "禁开新大坑",
+    "DisplayHoldingStage", "CVDisplayLink", "ScreenCaptureKit",
+    "KeychainSecretStore", "SymbolicHotKeyGuard", "WindowStashWatchdog",
+    "NSApplication.didBecomeActiveNotification", "MultitouchSupport.framework",
+]
+banned_en = [
+    re.compile(r"\bnot (?:yet )?implemented\b", re.I),
+    re.compile(r"\bnot supported yet\b", re.I),
+    re.compile(r"\bcoming soon\b", re.I),
+    re.compile(r"\bhidden as requested\b", re.I),
+    re.compile(r"\bfiltered out\b", re.I),
+    re.compile(r"\bonly (?:displays|shows)\b", re.I),
+    re.compile(r"\bno remote unlock\b", re.I),
+    re.compile(r"\b(?:zero|no) smart plugs?\b", re.I),
+    re.compile(r"\bprivacy-sanitized\b", re.I),
+    re.compile(r"\bclick to (?:view details|edit|focus|bring to front|switch foreground)\b", re.I),
+    re.compile(r"\bclick (?:restore|green traffic light|tab bar)\b", re.I),
+    re.compile(r"\bmanager is not attached\b", re.I),
+    re.compile(r"\boff by default\b", re.I),
+    re.compile(r"\bdefault off\b", re.I),
+    re.compile(r"\bzero vnc\b", re.I),
+    re.compile(r"\bstored strictly in\b", re.I),
+    re.compile(r"\bread-only (?:view|status|live)\b", re.I),
+    re.compile(r"\bkeeps offline tasks alive\b", re.I),
+    re.compile(r"\bstay untouched\b", re.I),
+    re.compile(r"\bremain undisturbed\b", re.I),
+    re.compile(r"\b3 hooks\b", re.I),
+    re.compile(r"DisplayHoldingStage", re.I),
+    re.compile(r"CVDisplayLink", re.I),
+    re.compile(r"ScreenCaptureKit", re.I),
+    re.compile(r"KeychainSecretStore", re.I),
+    re.compile(r"SymbolicHotKeyGuard", re.I),
+    re.compile(r"WindowStashWatchdog", re.I),
+    re.compile(r"NSApplication\.didBecomeActiveNotification", re.I),
+    re.compile(r"MultitouchSupport\.framework", re.I),
+]
+
+copy_violations = []
+for lang, mapping in (("en", en), ("zh-Hans", zh)):
+    for key in sorted(mapping.keys()):
+        val = mapping[key]
+        for term in banned_zh:
+            if term in val:
+                copy_violations.append(f"{lang}:{key} [{term}] -> {val}")
+        for pat in banned_en:
+            if pat.search(val):
+                copy_violations.append(f"{lang}:{key} [{pat.pattern}] -> {val}")
+
+if copy_violations:
+    sys.stderr.write("UI copy hygiene violations detected:\n  " + "\n  ".join(copy_violations[:20]) + "\n")
+    sys.exit(1)
+
+print(f"    Verified {len(en_keys)} localization keys with 100% en/zh-Hans parity and zero-fluff copy check")
 PY
     log_pass "en.lproj and zh-Hans.lproj Localizable.strings verified"
 fi

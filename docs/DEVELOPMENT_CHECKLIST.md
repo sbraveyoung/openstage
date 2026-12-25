@@ -59,7 +59,7 @@ Root directory: `~/Library/Application Support/OpenStage/` (injectable via `AppS
 - **65 Shortcut Actions** (`ShortcutAction`): stage switching/CRUD/pinning, window snap (16 zones), BSP tile actions (focus/swap/resize/split/auto/undo/retile), layout mode switches, bento tab navigation, switcher/snap-wheel/stages-bar/AI-staging triggers, workspace save/restore, user actions, app/window focus & close.
 - **38 Trackpad Gestures** (`TrackpadGesture`): 2/3/4/5-finger swipes, pinches, rotations, TipTap left/right/middle anti-misfire gestures, edge slides, and force/tap bindings.
 - **15 AI Staging Actions** (`AIStagingAction`): create/rename/close stage, move/focus/close/minimize window, set stage mode, snap window, apply bento/tabbed preset, tile split/balance, open/launch app, tile-ignore/float toggle.
-- **12 Settings Panels** (`SettingsPanelID` in 4 groups, with 15 `SettingsPanelRoute` aliases): `general`, `stages`, `workspaces`, `snapWheel`, `switcher`, `bentoBox`, `tiling`, `aiStaging`, `apps` (`Routing` / `Exceptions` / `Window Rules`), `monitors`, `shortcuts`, `updateSupport`.
+- **13 Settings Panels** (`SettingsPanelID` in 4 groups, with 16 `SettingsPanelRoute` aliases): `general`, `stages`, `workspaces`, `snapWheel`, `switcher`, `bentoBox`, `tiling`, `aiStaging`, `apps` (`Routing` / `Exceptions` / `Window Rules`), `dailyRhythm`, `monitors`, `shortcuts`, `updateSupport`.
 - **7 Supported Browsers** (`BrowserTabScripting`): Safari, Google Chrome, Arc, Brave, Microsoft Edge, Vivaldi, Zen / Firefox.
 
 ---

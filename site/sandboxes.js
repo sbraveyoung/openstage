@@ -271,7 +271,7 @@
             '</div>' +
             '<div class="sim-web-body">' +
               '<div class="sim-web-h">' + (appName === 'Google Chrome' ? 'OpenStage · Pull Request #42' : 'Window & Space APIs') + '</div>' +
-              '<div class="sim-web-p">' + (appName === 'Google Chrome' ? 'All 9 CI checks passed · GPL-3.0' : 'ScreenCaptureKit · AXUIElement') + '</div>' +
+              '<div class="sim-web-p">' + (appName === 'Google Chrome' ? 'All 9 CI checks passed · GPL-3.0' : 'Windowing · Spaces') + '</div>' +
               '<div class="sim-skel-row is-wide"></div>' +
               (compact ? '' : '<div class="sim-skel-row is-mid"></div>') +
             '</div>' +
@@ -825,7 +825,7 @@
       state.panes.push(newPane);
       normalizeWeights();
       state.zoomedPaneId = null;
-      state.statusText = L('已新增空窗格（可拖入窗口或点击快捷启动）', 'Added Empty Pane (drag a window or launch app)');
+      state.statusText = L('已新增空窗格', 'Added empty pane');
       render();
     }
 
@@ -931,7 +931,7 @@
         state.centeredPaneId = null;
         state.zoomedPaneId = state.zoomedPaneId === paneId ? null : paneId;
         state.statusText = state.zoomedPaneId
-          ? L('Zoom Pane · 已全屏放大当前窗格（点击 Restore 恢复）', 'Zoom Pane · Pane maximized (click Restore to exit)')
+          ? L('Zoom Pane · 已放大当前窗格', 'Zoom Pane · Pane maximized')
           : L('Restore Panes · 已恢复分屏窗格树', 'Restore Panes · Restored pane layout');
         render();
         return;
@@ -941,7 +941,7 @@
         state.arrangement = 'row';
         state.centeredPaneId = null;
         state.zoomedPaneId = paneId;
-        state.statusText = L('Fill · 已铺满工作区（可点击 Restore 恢复分屏）', 'Fill · Expanded pane to fill workspace');
+        state.statusText = L('Fill · 已铺满工作区', 'Fill · Expanded pane to fill workspace');
         render();
         return;
       }
@@ -1272,7 +1272,7 @@
         '</div>' +
 
         '<div class="sandbox-status-bar">' +
-          '<span>' + esc(state.statusText || L('提示：拖动窗格分隔线查看 Ghost Frame 像素尺寸，点击绿灯打开 Move & Resize / Zoom 菜单。', 'Tip: Drag divider for live W × H px Ghost Frame, or click green traffic light for Move & Resize / Zoom.')) + '</span>' +
+          '<span>' + esc(state.statusText || L('就绪', 'Ready')) + '</span>' +
           '<span>' + L('支持 TabStack ↔ NativeStack 无损双向转换', 'Lossless TabStack ↔ NativeStack conversion') + '</span>' +
         '</div>';
 
@@ -1625,8 +1625,8 @@
       previewRect: { left: 16, top: 14, width: 66, height: 72 },
       activeAction: {
         icon: '⊞',
-        zh: '快捷面板待命 · 悬停或点击矩阵格快速吸附窗口',
-        en: 'SnapDeck ready · Hover or click a screen tile to snap window',
+        zh: '选择分屏位置或快捷动作',
+        en: 'Choose a layout or action',
         kbd: '⌃⌥;'
       }
     };
@@ -1690,7 +1690,7 @@
         { id: 'out-switch', icon: '◫', labelZh: '切换台', labelEn: 'Stage', zh: '快速切换工作台或新建 Stage', en: 'Switch Stage or Create New Stage', kbd: '⌥1–9', submenu: 'switch' },
         { id: 'out-settings', icon: '⚙', labelZh: '设置', labelEn: 'Settings', zh: '打开 OpenStage 设置（4 大分组）', en: 'Open OpenStage Settings', kbd: '⌃⌥,', action: 'settings' },
         { id: 'out-ws', icon: '✦', labelZh: '工作区', labelEn: 'AI & WS', zh: 'Workspaces & AI Staging（⌥Z）', en: 'Workspaces & AI Staging (⌥Z)', kbd: '⌥Z', submenu: 'ws' },
-        { id: 'out-modes', icon: '◩', labelZh: modeLabelZh, labelEn: modeLabelEn, zh: '当前模式: ' + modeLabelZh + '（点击切换）', en: 'Window Modes… (Active: ' + modeLabelEn + ')', kbd: '⌥B', submenu: 'modes' }
+        { id: 'out-modes', icon: '◩', labelZh: modeLabelZh, labelEn: modeLabelEn, zh: '窗口模式: ' + modeLabelZh, en: 'Window Modes… (Active: ' + modeLabelEn + ')', kbd: '⌥B', submenu: 'modes' }
       ];
     }
 
@@ -1890,7 +1890,7 @@
 
             '<div>' +
               '<div style="font-size:0.76rem;color:var(--text-secondary);margin-bottom:6px;">' +
-                L('折叠子菜单抽屉（点击下方指令胶囊立即执行）：', 'Inline Submenu Drawer (click pill to apply):') +
+                L('子菜单选项', 'Submenu Options') +
               '</div>' +
               '<div class="wheel-submenu-bar">' + subHtml + '</div>' +
             '</div>' +
@@ -2062,8 +2062,8 @@
             id: 'sw-safari', app: 'Safari', title: 'SkyLight & AX Reference',
             stageId: 'dev', display: 'Studio Display 27"',
             tabstackHidden: true, minimized: false, unsaved: false, needsAttention: false,
-            previewZh: 'TabStack 后台标签 · 点击立即切至前台',
-            previewEn: 'Hidden TabStack tab · Click to switch foreground'
+            previewZh: 'TabStack 后台标签',
+            previewEn: 'Hidden TabStack tab'
           },
           {
             id: 'sw-figma', app: 'Figma', title: 'Studio Glass Components',

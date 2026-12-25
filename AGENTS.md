@@ -31,6 +31,16 @@
 - **材质与对比度**：禁用双层玻璃嵌套（`LiquidGlassPanel` / `SystemGlassBackground` 内不得再包第二层 `NSGlassEffectView`，内层卡片统一使用 `.glassCard(...)`）；常规文本对比度 >= 4.5:1，大文本与非文本控件边框 >= 3:1，且同时验证深色/浅色双模式。
 - **全状态与人体工学底线**：所有视图必须显式处理空态、加载态、报错态、极值文本截断（`lineLimit` / `.truncationMode` / `fixedSize`）、舒适点击热区（触控等价视图 >= 44pt）、`accessibilityReduceMotion` 降级，以及中文/CJK 输入法合成期保护（不得拦截 `NSTextView.hasMarkedText()`）。
 
+### 5.1 产品界面零废话铁律（App / 手机伴侣页 / 官网全端强制）
+面向终端用户的 UI 文案（`Localizable.strings`、`Sources/OpenStage/UI/` fallback、`mobilePWAHTML`、`site/`）严禁添加自我解释、交互自白、默认机制自夸或内部工程黑话：
+1. **禁写布局与交互方式的自白**：控件本身表意充分时，不写「按场景聚合」「点击查看详情」「点击前置」「点击体验」等操作教程。
+2. **禁写默认状态与底层合规机制的自夸小字**：默认关闭、零追踪、仅本地保存等直接按正确行为落地即可，不在界面写「默认关闭，零网络请求」「仅安全存储于 Keychain」「无远程解锁入口」「无 VNC」等自证清白文案（完整法定披露只留正式《隐私政策》正文 `PRIVACY.md`）。
+3. **禁暴露内部研发/架构黑话**：严禁在用户界面出现 `DisplayHoldingStage`、`CVDisplayLink`、`ScreenCaptureKit`、`isLocal: true`、`ShortcutPreset.swift`、「管理器尚未挂载」「3 钩子」「3 层协同」「反向门禁」等内部术语或源码文件名。
+4. **禁将负面开发约束与功能缺席写进界面（防指令泄漏）**：删掉或隐藏的能力直接不呈现，严禁留下「未实现」「暂不支持」「暂未开放」「已按要求隐藏」「已过滤」「不包含」「仅展示」「无需智能插座」「隐私脱敏」等墓碑文案或开发回执。
+5. **删字检验**：凡删掉某句副标题、提示语或标签后，用户仍能一眼看懂并顺畅操作，这句话就必须删除。
+
+- **自动化静态防线**：`M4LocalizationAndUIPolishTests.zeroTombstoneOrFluffCopyInUserFacingSurfaces`（全端扫描 `Localizable.strings`、`UI/` fallback、`mobilePWAHTML`、`site/`）与 `scripts/verify_e2e.sh` Step 5（App 包 `.strings` 禁词门禁）。
+
 ## 6. 确定性验证与安全门禁（Harness & HITL）
 ### 6.1 macOS App 实机产品与 GUI/UX 验收门禁（UI/输入/窗口改动交付前必做）
 单元测试与 Mock E2E 不能替代真实窗口体验；必须执行 `./scripts/build_app.sh` 并复核代码签名未退化为 Ad-hoc 后，**自动覆盖安装 `/Applications/OpenStage.app` 并启动 `/Applications/OpenStage.app`**（先 `osascript` 优雅退出旧进程，再用 `ditto` 安装并复核 `codesign`），逐项实测：

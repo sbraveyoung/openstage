@@ -96,7 +96,7 @@
                 preload="auto"
                 poster="assets/demo-poster.jpg"
                 data-i18n-aria="demo.hero_aria"
-                aria-label="OpenStage v0.0.1 隐私脱敏产品演示视频"
+                aria-label="OpenStage v0.0.1 产品演示视频"
               >
                 <source src="assets/openstage-demo.mp4" type="video/mp4">
               </video>
@@ -138,7 +138,6 @@
                 </button>
               </div>
             </div>
-            <figcaption class="video-caption" data-i18n="demo.privacy_note">1080p · 30fps 隐私脱敏演示视频 · 基于合成示例工作区录制（仅含通用开发应用与开源示例，不含任何真实个人数据）</figcaption>
           </figure>
 
           <aside class="hero-spec-strip" aria-label="Technical specifications">
@@ -175,7 +174,7 @@
       <div class="feature-grid">
         <article class="glass-card feature-card">
           <h3 data-i18n="ov.card1_t">6 模块无环原生架构</h3>
-          <p data-i18n="ov.card1_d">Persistence → System → Layout → Core → UI → App 严格单向依赖，零 SwiftPM 第三方包，系统级 AX/SkyLight/ScreenCaptureKit 隔离执行。</p>
+          <p data-i18n="ov.card1_d">Persistence → System → Layout → Core → UI → App 严格单向依赖，零 SwiftPM 第三方包，系统级 AX / SkyLight 与窗口捕获隔离执行。</p>
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="ov.card2_t">休眠唤醒与热插拔连续性</h3>
@@ -375,7 +374,7 @@
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="layouts.f2_t">四边停靠、尺寸自适应 & 标签栏自动隐藏</h3>
-          <p data-i18n="layouts.f2_d">整个窗格标签栏支持四边停靠、32–48pt Icons Only 窄条，并可在「设置 ⌃⌥, → 分格布局」开启自动隐藏（悬停边缘拉手展开，默认关闭）或单窗口窗格隐藏标签栏；遇有尺寸上限的应用自动适配标签框宽高。</p>
+          <p data-i18n="layouts.f2_d">整个窗格标签栏支持四边停靠、32–48pt Icons Only 窄条，并可在「设置 ⌃⌥, → 分格布局」开启自动隐藏（悬停边缘拉手展开）或单窗口窗格隐藏标签栏；遇有尺寸上限的应用自动适配标签框宽高。</p>
         </article>
         <article class="glass-card feature-card">
           <h3 data-i18n="layouts.f3_t">全屏总览（⌃⌥O）& 绿灯菜单</h3>
@@ -655,7 +654,7 @@
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p2_t">屏幕录制（Screen Recording）— 可选</h3>
-            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器、工作台栏（StageStrip）与 TabStack 全屏总览打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
+            <p data-i18n="privacy.p2_d">仅用于在 ⌘Tab 切换器、工作台栏（StageStrip）与 TabStack 全屏总览打开时采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。</p>
           </article>
           <article class="glass-card feature-card">
             <h3 data-i18n="privacy.p3_t">自动化（Automation）— 可选 & 零遥测</h3>
@@ -681,7 +680,7 @@
       <div class="feature-grid-2">
         <div class="glass-card">
           <div class="copy-row">
-            <h3 class="card-heading-sm" data-i18n="install.build_title">从源码编译与 9 门禁验收</h3>
+            <h3 class="card-heading-sm" data-i18n="install.build_title">从源码编译与签名校验</h3>
             <button class="btn btn-xs" type="button" data-copy-target="build-commands" data-i18n="install.copy_btn">复制命令</button>
           </div>
           <pre id="build-commands" class="code-block">git clone https://github.com/sbraveyoung/openstage.git
@@ -729,7 +728,7 @@ codesign --verify --deep --strict build/OpenStage.app
               <span data-i18n="faq.q4">接管 ⌘Tab 后会影响系统自带的应用程序切换器吗？</span>
               <span class="faq-glyph" aria-hidden="true">+</span>
             </button>
-            <div id="faq-a4" class="faq-body" hidden data-i18n="faq.a4">不会永久修改系统。OpenStage 的 ⌘Tab 切换器默认关闭；开启后会通过 SymbolicHotKeyGuard 接管，支持在设置中一键恢复系统原生 ⌘Tab，也可以把 OpenStage 切换器改绑为 ⌃Tab 等任意组合，同时把 ⌘Tab 完好归还系统。</div>
+            <div id="faq-a4" class="faq-body" hidden data-i18n="faq.a4">不会永久修改系统。OpenStage 的 ⌘Tab 切换器默认关闭；开启后支持在设置中一键恢复系统原生 ⌘Tab，也可以把 OpenStage 切换器改绑为 ⌃Tab 等任意组合，同时把 ⌘Tab 完好归还系统。</div>
           </div>
         </div>
       </div>

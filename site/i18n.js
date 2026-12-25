@@ -31,8 +31,8 @@
       'hero.cta_github': 'GitHub 源码仓库',
       'hero.cta_docs': '快捷键与文档',
       'hero.cta_try': '观看演示视频',
-      'hero.shortcut_hint': '在页面任意位置按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可瞬间跳转对应章节（在搜索框内输入时自动避让）。',
-      'demo.hero_aria': 'OpenStage v0.0.1 隐私脱敏产品演示视频',
+      'hero.shortcut_hint': '按 <kbd>⌥1</kbd> – <kbd>⌥6</kbd> 可快速跳转对应章节。',
+      'demo.hero_aria': 'OpenStage v0.0.1 产品演示视频',
       'demo.chapters_aria': '演示章节',
       'demo.ch1': '工作台与排序',
       'demo.ch2': 'TabStack 与自动隐藏',
@@ -46,7 +46,6 @@
       'demo.exit_fullscreen': '退出全屏',
       'demo.fullscreen_aria': '全屏观看',
       'demo.exit_fullscreen_aria': '退出全屏',
-      'demo.privacy_note': '1080p · 30fps 隐私脱敏演示视频 · 基于合成示例工作区录制（仅含通用开发应用与开源示例，不含任何真实个人数据）',
       'hero.spec_version_k': '当前版本',
       'hero.spec_version_v': 'v0.0.1 (GPL-3.0)',
       'hero.spec_platform_k': '系统平台',
@@ -61,7 +60,7 @@
       'hero.spec_telemetry_v': '零账号 · 零遥测 · 100% 免费开源',
 
       'ov.card1_t': '6 模块无环原生架构',
-      'ov.card1_d': 'Persistence → System → Layout → Core → UI → App 严格单向依赖，零 SwiftPM 第三方包，系统级 AX/SkyLight/ScreenCaptureKit 隔离执行。',
+      'ov.card1_d': 'Persistence → System → Layout → Core → UI → App 严格单向依赖，零 SwiftPM 第三方包，系统级 AX / SkyLight 与窗口捕获隔离执行。',
       'ov.card2_t': '休眠唤醒与热插拔连续性',
       'ov.card2_d': '基于硬件序列号 / EDID 指纹记录各屏幕拓扑与独立间距，断连保留 7 天提醒，Saved Workspaces 一键还原窗口与 7 款浏览器标签。',
       'ov.card3_t': '三轨快捷键与中英文全同步',
@@ -91,7 +90,7 @@
       'layouts.f1_t': '多选标签拖拽 & 双目标热区',
       'layouts.f1_d': '支持 ⌘/⇧ 多选批量拖动、未聚焦标签直接拖拽与单窗格独立移动；拖入中心合并、⌥ 对齐虚线 Swap 交换、拖向四边实时预览 Split 50%。',
       'layouts.f2_t': '四边停靠、尺寸自适应 & 标签栏自动隐藏',
-      'layouts.f2_d': '整个窗格标签栏支持四边停靠、32–48pt Icons Only 窄条，并可在「设置 ⌃⌥, → 分格布局」开启自动隐藏（悬停边缘拉手展开，默认关闭）或单窗口窗格隐藏标签栏；遇有尺寸上限的应用自动适配标签框宽高。',
+      'layouts.f2_d': '整个窗格标签栏支持四边停靠、32–48pt Icons Only 窄条，并可在「设置 ⌃⌥, → 分格布局」开启自动隐藏（悬停边缘拉手展开）或单窗口窗格隐藏标签栏；遇有尺寸上限的应用自动适配标签框宽高。',
       'layouts.f3_t': '全屏总览（⌃⌥O）& 绿灯菜单',
       'layouts.f3_d': '四指上滑调度中心或按 ⌃⌥O 唤出 TabStack 总览，含 Retina 缩略图、未读角标与首击直达的浮动窗口托盘；绿灯悬停支持缩放与无损切回 Native。',
 
@@ -180,7 +179,7 @@
       'privacy.p1_t': '辅助功能（Accessibility）— 必需',
       'privacy.p1_d': '用于读取窗口坐标、在工作台/热区/TabStack 中调整窗口位置与大小。切回应用自动刷新权限状态，内置自签名重编后的一键 TCC 重置入口。无需关闭 SIP，无需输入监控权限。',
       'privacy.p2_t': '屏幕录制（Screen Recording）— 可选',
-      'privacy.p2_d': '仅用于在 ⌘Tab 切换器、工作台栏（StageStrip）与 TabStack 全屏总览打开时通过 ScreenCaptureKit 采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。',
+      'privacy.p2_d': '仅用于在 ⌘Tab 切换器、工作台栏（StageStrip）与 TabStack 全屏总览打开时采集内存实时缩略图。图像从不写盘、从不录制、从不上传；不授权时自动回退为清晰应用图标。',
       'privacy.p3_t': '自动化（Automation）— 可选 & 零遥测',
       'privacy.p3_d': '仅在你使用 Saved Workspaces 保存/恢复 7 款浏览器（Safari / Chrome / Arc / Brave / Edge / Vivaldi / Zen）标签页或终端动作时按应用单独请求。全应用零账号、零统计 Cookie、零网络遥测。',
       'privacy.p4_t': 'BYO-Key AI 编排数据范围（仅手动触发）',
@@ -188,7 +187,7 @@
 
       'install.title': '源码构建、文档索引与常见问题',
       'install.lead': '使用 Xcode 16+ / Swift 6.0 在本地直接编译、签名并运行 Release 版 OpenStage.app，或查阅完整快捷键与 AI 服务商清单。',
-      'install.build_title': '从源码编译与 9 门禁验收',
+      'install.build_title': '从源码编译与签名校验',
       'install.copy_btn': '复制命令',
       'install.copied': '已复制',
       'install.copy_failed': '复制失败',
@@ -206,7 +205,7 @@
       'faq.q3': '如果不配置任何 AI API Key，AI 编排界面还能用吗？',
       'faq.a3': '可以。在未填写 API Key 的情况下，你依然可以打开 AI 编排面板使用 Prompt 预览抽屉与排除应用标题脱敏自检，也可以直接连接本地免 Key 的 Ollama 或 LM Studio（127.0.0.1）离线生成方案。',
       'faq.q4': '接管 ⌘Tab 后会影响系统自带的应用程序切换器吗？',
-      'faq.a4': '不会永久修改系统。OpenStage 的 ⌘Tab 切换器默认关闭；开启后会通过 SymbolicHotKeyGuard 接管，支持在设置中一键恢复系统原生 ⌘Tab，也可以把 OpenStage 切换器改绑为 ⌃Tab 等任意组合，同时把 ⌘Tab 完好归还系统。',
+      'faq.a4': '不会永久修改系统。OpenStage 的 ⌘Tab 切换器默认关闭；开启后支持在设置中一键恢复系统原生 ⌘Tab，也可以把 OpenStage 切换器改绑为 ⌃Tab 等任意组合，同时把 ⌘Tab 完好归还系统。',
 
       'footer.meta': 'OpenStage v0.0.1 · GNU GPL-3.0 开源软件 · 零遥测、零 Cookie、纯静态站点',
       'footer.repo': 'GitHub 仓库',
@@ -231,7 +230,7 @@
       'docs.modes_body': 'OpenStage 为每个 Stage 的每块显示器独立记忆窗口模式：Enhanced Native（支持 NativeStack ⌥ 拖拽叠组与双标签 Split View）、TabStack（BSP/预设窗格树、四边标签栏、Icons Only 窄条、Auto-hide、Ghost Frame 像素预览）以及分格布局 TileGrid（经典网格预设）。',
       'docs.url_title': 'openstage:// URL Scheme 自动化路由',
       'docs.ai_title': '28 家 BYO-Key AI 编排预设（含国内/国际端点与本地模型）',
-      'docs.ai_note': '所有 API Key 仅保存于 macOS 钥匙串（KeychainSecretStore），绝不写入配置文件或日志；Ollama / LM Studio（127.0.0.1）免 Key 离线可用，且未填 Key 时也可使用 Prompt 预览与排除应用标题脱敏检查。'
+      'docs.ai_note': 'API Key 存入 macOS 钥匙串，不写入配置文件或日志；Ollama / LM Studio（127.0.0.1）免 Key 离线可用，未填 Key 时也可使用 Prompt 预览与排除应用标题脱敏检查。'
     },
 
     'en': {
@@ -260,8 +259,8 @@
       'hero.cta_github': 'GitHub Repository',
       'hero.cta_docs': 'Docs & Shortcuts',
       'hero.cta_try': 'Watch Demo Video',
-      'hero.shortcut_hint': 'Press <kbd>⌥1</kbd> – <kbd>⌥6</kbd> anywhere on the page to jump directly to a section (automatically yields while typing in inputs).',
-      'demo.hero_aria': 'OpenStage v0.0.1 privacy-sanitized product demo video',
+      'hero.shortcut_hint': 'Press <kbd>⌥1</kbd> – <kbd>⌥6</kbd> to jump directly to a section.',
+      'demo.hero_aria': 'OpenStage v0.0.1 product demo video',
       'demo.chapters_aria': 'Demo chapters',
       'demo.ch1': 'Stages & Reorder',
       'demo.ch2': 'TabStack & Auto-Hide',
@@ -275,7 +274,6 @@
       'demo.exit_fullscreen': 'Exit',
       'demo.fullscreen_aria': 'Watch fullscreen',
       'demo.exit_fullscreen_aria': 'Exit fullscreen',
-      'demo.privacy_note': '1080p · 30fps privacy-sanitized demo video · Rendered from a synthetic sample workspace with generic developer apps and zero personal data',
       'hero.spec_version_k': 'Release',
       'hero.spec_version_v': 'v0.0.1 (GPL-3.0)',
       'hero.spec_platform_k': 'Platform',
@@ -320,7 +318,7 @@
       'layouts.f1_t': 'Multi-Select Tab Drag & Dual Targets',
       'layouts.f1_d': 'Multi-select tabs (⌘/⇧), drag unfocused tabs directly, or move a single pane independently. Drop center to Join, ⌥ for cursor-aligned Swap, or edges for Split 50%.',
       'layouts.f2_t': '4-Edge Tab Bar, Adaptive Sizing & Auto-Hide Bar',
-      'layouts.f2_d': 'Dock the pane tab bar on any edge with a 32–48pt Icons Only rail, enable Auto-Hide Tab Bar (hover edge handle to reveal, off by default) or single-window hide in Settings ⌃⌥, → Bento Box, and auto-adapt tab frames to size-limited apps.',
+      'layouts.f2_d': 'Dock the pane tab bar on any edge with a 32–48pt Icons Only rail, enable Auto-Hide Tab Bar (hover edge handle to reveal) or single-window hide in Settings ⌃⌥, → Bento Box, and auto-adapt tab frames to size-limited apps.',
       'layouts.f3_t': 'TabStack Overview (⌃⌥O) & Green Menu',
       'layouts.f3_d': 'Swipe up into Mission Control or press ⌃⌥O for a full-screen overview with Retina thumbnails, unread badges, and a first-mouse floating-window tray.',
 
@@ -409,7 +407,7 @@
       'privacy.p1_t': 'Accessibility — Required',
       'privacy.p1_d': 'Reads window frames and moves/resizes windows across Stages, Snap Zones, and TabStack panes. Auto-refreshes when returning to OpenStage and includes a one-click ad-hoc TCC reset helper. No SIP disable or Input Monitoring required.',
       'privacy.p2_t': 'Screen Recording — Optional',
-      'privacy.p2_d': 'Used only while the Switcher, StageStrip thumbnails, or TabStack Overview is open to capture live ScreenCaptureKit previews in memory. Never saved to disk, recorded, or transmitted; falls back cleanly to app icons.',
+      'privacy.p2_d': 'Used only while the Switcher, StageStrip thumbnails, or TabStack Overview is open to capture live previews in memory. Never saved to disk, recorded, or transmitted; falls back cleanly to app icons.',
       'privacy.p3_t': 'Automation — Optional & Zero Telemetry',
       'privacy.p3_d': 'Prompted per browser only if you save/restore tabs across the 7 supported browsers (Safari, Chrome, Arc, Brave, Edge, Vivaldi, Zen) or run Terminal Custom Actions. Zero accounts, zero analytics cookies, zero telemetry.',
       'privacy.p4_t': 'BYO-Key AI Staging Data Scope (Manual Trigger Only)',
@@ -417,7 +415,7 @@
 
       'install.title': 'Build from Source, Documentation & FAQ',
       'install.lead': 'Compile, codesign, and launch OpenStage.app locally with Xcode 16+ / Swift 6.0, or browse the interactive shortcuts and AI provider reference.',
-      'install.build_title': 'Build, Sign & 9-Gate E2E Verification',
+      'install.build_title': 'Build, Sign & Verify from Source',
       'install.copy_btn': 'Copy commands',
       'install.copied': 'Copied',
       'install.copy_failed': 'Copy failed',
@@ -431,11 +429,11 @@
 
       'faq.title': 'Frequently Asked Questions',
       'faq.q1': 'Does OpenStage require disabling System Integrity Protection (SIP)?',
-      'faq.a1': 'No. OpenStage runs with SIP fully enabled on macOS 14.0 Sonoma through macOS 26 Tahoe across Stages, TabStack, SnapDeck, and the Switcher. If private Space SPI is restricted, it degrades gracefully and keeps stashed windows safe via WindowStashWatchdog.',
+      'faq.a1': 'No. OpenStage runs with SIP fully enabled on macOS 14.0 Sonoma through macOS 26 Tahoe across Stages, TabStack, SnapDeck, and the Switcher. If private Space SPI is restricted, it degrades gracefully and keeps stashed windows safe via Watchdog.',
       'faq.q3': 'Can I inspect AI Staging without entering an API key?',
       'faq.a3': 'Yes. Even without an API key, you can open AI Staging to use the Prompt Preview drawer and excluded-app title redaction audit, or connect directly to local offline Ollama / LM Studio (127.0.0.1).',
       'faq.q4': 'Will enabling the ⌘Tab Switcher permanently break macOS native ⌘Tab?',
-      'faq.a4': 'No. The Switcher is off by default, cleanly intercepts and restores native ⌘Tab via SymbolicHotKeyGuard when toggled, and can also be rebound to any Tab combo (such as ⌃Tab) so macOS keeps ⌘Tab untouched.',
+      'faq.a4': 'No. The Switcher is off by default, cleanly intercepts and restores native ⌘Tab when toggled, and can also be rebound to any Tab combo (such as ⌃Tab) so macOS keeps ⌘Tab untouched.',
 
       'footer.meta': 'OpenStage v0.0.1 · GNU GPL-3.0 Open Source · Zero Telemetry, Zero Cookies, Pure Static Site',
       'footer.repo': 'GitHub Repo',
@@ -460,7 +458,7 @@
       'docs.modes_body': 'OpenStage remembers the Window Mode per Stage and per display: Enhanced Native (with NativeStack ⌥-drag stacking & 2-tab Split View), TabStack (resizable BSP/preset pane tree, 4-edge tab bar, Icons Only rail, Auto-hide, Ghost Frame pixels), and TileGrid (classic preset grid).',
       'docs.url_title': 'openstage:// URL Scheme Automation Routes',
       'docs.ai_title': '28 BYO-Key AI Staging Provider Presets (Domestic, International & Local)',
-      'docs.ai_note': 'API keys are stored exclusively in macOS Keychain (KeychainSecretStore) and never written to JSON backups or diagnostic logs. Ollama & LM Studio (127.0.0.1) run offline with no key required, and Prompt Preview + title redaction audit work key-free.'
+      'docs.ai_note': 'API keys are kept in macOS Keychain, outside JSON backups and diagnostic logs. Ollama & LM Studio (127.0.0.1) run offline without a key, and Prompt Preview + title redaction audit work key-free.'
     }
   };
 
