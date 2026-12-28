@@ -177,6 +177,10 @@ struct AIStagingV2AndContextTriggerTests {
         return dir
     }
 
+    private func pumpMainRunLoopOnce() {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+
     private func makeMonitor(
         displayID: CGDirectDisplayID,
         uuid: String,
@@ -746,19 +750,32 @@ struct AIStagingV2AndContextTriggerTests {
             config.autoRebalanceOnTopologyChange = true
         }
 
+        func waitForTopologySettle(expectedRebalanceCount: Int, timeoutSeconds: TimeInterval = 2.0) async throws {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while Date() < deadline {
+                pumpMainRunLoopOnce()
+                try await Task.sleep(for: .milliseconds(10))
+                if rebalanceCount >= expectedRebalanceCount && !coordinator.hasPendingTopologyDebounce {
+                    return
+                }
+            }
+            pumpMainRunLoopOnce()
+        }
+
         // Plug in external monitor
         topology.setMonitors([builtIn, external], events: [.connected(external)])
-        try await Task.sleep(for: .milliseconds(80))
+        try await waitForTopologySettle(expectedRebalanceCount: 1)
 
         #expect(appliedPresets.count == 1)
-        #expect(appliedPresets[0].0 == .eveningWarm)
-        #expect(appliedPresets[0].1 == external.stableKey)
+        let firstApplied = try #require(appliedPresets.first)
+        #expect(firstApplied.0 == .eveningWarm)
+        #expect(firstApplied.1 == external.stableKey)
         #expect(rebalanceCount == 1)
         #expect(coordinator.hasPendingTopologyDebounce == false)
 
         // Unplug external monitor: warm preset should NOT fire again on disconnect
         topology.setMonitors([builtIn], events: [.disconnected(external)])
-        try await Task.sleep(for: .milliseconds(80))
+        try await waitForTopologySettle(expectedRebalanceCount: 2)
 
         #expect(appliedPresets.count == 1)
         #expect(rebalanceCount == 2)
@@ -1084,6 +1101,7 @@ struct AIStagingV2AndContextTriggerTests {
             }
             #expect(coordinator.hasActiveUltradianTimer == true)
             topology.setMonitors([builtIn, external], events: [.connected(external)])
+            pumpMainRunLoopOnce()
             await Task.yield()
         }
 
