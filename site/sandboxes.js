@@ -2478,7 +2478,7 @@
               '</div>' +
 
               '<div class="switcher-search-row">' +
-                '<input type="search" id="sw-search-input" class="switcher-input" value="' + esc(state.query) + '" placeholder="' + esc(L('模糊搜索窗口或应用（试试输入 xc、gc、Preview、Draft）…', 'Fuzzy search windows or apps (try xc, gc, Preview, Draft)…')) + '">' +
+                '<input type="search" id="sw-search-input" class="switcher-input" value="' + esc(state.query) + '" aria-label="' + esc(L('搜索窗口或应用', 'Search windows or apps')) + '" placeholder="' + esc(L('模糊搜索窗口或应用（试试输入 xc、gc、Preview、Draft）…', 'Fuzzy search windows or apps (try xc, gc, Preview, Draft)…')) + '">' +
                 '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
                   '<button type="button" class="btn btn-xs' + (state.activeStageId === 'dev' ? ' is-active' : '') + '" data-sw-jump="dev"><kbd>⌘1</kbd> Dev</button>' +
                   '<button type="button" class="btn btn-xs' + (state.activeStageId === 'design' ? ' is-active' : '') + '" data-sw-jump="design"><kbd>⌘2</kbd> Design</button>' +

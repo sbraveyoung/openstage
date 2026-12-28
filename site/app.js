@@ -845,6 +845,90 @@
     });
   }
 
+  function setupMobileNavigation() {
+    var toggle = document.getElementById('mobile-nav-toggle');
+    var nav = document.getElementById('site-nav');
+    if (!toggle || !nav) return;
+
+    function setOpen(open) {
+      if (nav.classList && typeof nav.classList.toggle === 'function') {
+        nav.classList.toggle('is-open', !!open);
+      }
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    toggle.addEventListener('click', function () {
+      var expanded = toggle.getAttribute('aria-expanded') === 'true';
+      setOpen(!expanded);
+    });
+
+    if (typeof nav.querySelectorAll === 'function') {
+      nav.querySelectorAll('a').forEach(function (link) {
+        link.addEventListener('click', function () {
+          setOpen(false);
+        });
+      });
+    }
+
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', function (e) {
+        if (e && e.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+          setOpen(false);
+          if (typeof toggle.focus === 'function') toggle.focus();
+        }
+      });
+    }
+
+    if (typeof global.addEventListener === 'function') {
+      global.addEventListener('resize', function () {
+        if (typeof global.innerWidth === 'number' && global.innerWidth > 860) {
+          setOpen(false);
+        }
+      });
+    }
+  }
+
+  function setupDocsTocDrawer() {
+    var drawer = document.querySelector ? document.querySelector('.docs-toc-drawer') : null;
+    if (!drawer) return;
+
+    function syncDrawerForViewport() {
+      if (typeof global.innerWidth !== 'number') return;
+      if (global.innerWidth > 960) {
+        drawer.setAttribute('open', '');
+        drawer.open = true;
+      } else {
+        if (typeof drawer.removeAttribute === 'function') drawer.removeAttribute('open');
+        drawer.open = false;
+      }
+    }
+
+    syncDrawerForViewport();
+
+    var lastDesktop = typeof global.innerWidth === 'number' ? global.innerWidth > 960 : true;
+    if (typeof global.addEventListener === 'function') {
+      global.addEventListener('resize', function () {
+        if (typeof global.innerWidth !== 'number') return;
+        var isDesktop = global.innerWidth > 960;
+        if (isDesktop !== lastDesktop) {
+          lastDesktop = isDesktop;
+          syncDrawerForViewport();
+        }
+      });
+    }
+
+    if (typeof drawer.querySelectorAll === 'function') {
+      drawer.querySelectorAll('.docs-nav-link').forEach(function (link) {
+        link.addEventListener('click', function () {
+          if (typeof global.innerWidth === 'number' && global.innerWidth <= 960) {
+            if (typeof drawer.removeAttribute === 'function') drawer.removeAttribute('open');
+            drawer.open = false;
+          }
+        });
+      });
+    }
+  }
+
   function init() {
     applyTheme(getStoredTheme());
 
@@ -864,6 +948,8 @@
       applyTheme(document.documentElement.getAttribute('data-theme') || 'auto');
     });
 
+    setupMobileNavigation();
+    setupDocsTocDrawer();
     setupScrollSpy();
     setupKeyboardNavigation();
     setupCopyButtons();
