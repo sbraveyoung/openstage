@@ -334,7 +334,7 @@ struct SingleWindowRemoteTests {
         }
 
         // Fragmented data frame (FIN=0) and continuation frame rejected with 1002
-        let fragText = Data([0x01, 0x81, 1, 2, 3, 4, 0x41 ^ 1])
+        let fragText = Data([0x01, 0x81, 1, 2, 3, 4, UInt8(0x41) ^ 1])
         if case let .error(code, _) = RemoteWebSocketCodec.decodeClientFrame(from: fragText) {
             #expect(code == .protocolError)
         } else {

@@ -8,7 +8,7 @@ struct DailyRhythmSystemAdaptersTests {
     @Test("DDC/CI packet codec encodes VCP 0x10 get/set packets with valid XOR checksum and decodes replies")
     func ddcPacketCodecRoundTripAndClamping() {
         let getPacket = DisplayDDCPacketCodec.buildGetVCPPacket(vcpCode: DisplayDDCPacketCodec.vcpBrightness)
-        #expect(getPacket == [0x82, 0x01, 0x10, 0x6E ^ 0x51 ^ 0x82 ^ 0x01 ^ 0x10])
+        #expect(getPacket == [0x82, 0x01, 0x10, UInt8(0x6E) ^ 0x51 ^ 0x82 ^ 0x01 ^ 0x10])
 
         let setPacket = DisplayDDCPacketCodec.buildSetVCPPacket(
             vcpCode: DisplayDDCPacketCodec.vcpBrightness,
