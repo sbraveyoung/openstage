@@ -18,6 +18,17 @@ struct SingleWindowRemoteTests {
         init(_ date: Date) { self.now = date }
     }
 
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        pollInterval: Duration = .milliseconds(15),
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
     private func makeFixture(
         initialConfig: RemoteWindowControlConfigRecord = .default,
         eligibleWindows: [EligibleWindowDescriptor] = [
@@ -627,7 +638,7 @@ struct SingleWindowRemoteTests {
             ],
             stageMap: [1: [lockedStage], 2: [freeStage], 5: [freeStage, lockedStage]],
             bundleMap: [1: "com.work.app", 2: "com.apple.Notes", 3: "com.openstage.macos", 4: "com.tiny.helper", 5: "com.shared.app"],
-            idleTimeoutOverrideSeconds: 0.12
+            idleTimeoutOverrideSeconds: 0.45
         )
 
         // Default-off
@@ -659,7 +670,10 @@ struct SingleWindowRemoteTests {
         // Client selects eligible window -> starts capture & transitions to streaming
         fixture.server.simulateClientConnected()
         fixture.manager.handleClientMessage(#"{"type":"selectWindow","windowID":2}"#)
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil {
+            fixture.manager.status.phase == .streaming
+                && fixture.capture.activeWindowID == 2
+        }
         #expect(fixture.capture.startCount == 1)
         #expect(fixture.capture.activeWindowID == 2)
         #expect(fixture.manager.status.phase == .streaming)
@@ -679,14 +693,16 @@ struct SingleWindowRemoteTests {
         #expect(fixture.capture.activeWindowID == 2)
 
         // Idle timeout stops capture cleanly
-        try await Task.sleep(for: .milliseconds(220))
+        await waitUntil(timeout: .seconds(3)) {
+            fixture.capture.stopCount >= 1 && fixture.manager.status.phase == .ready
+        }
         #expect(fixture.capture.stopCount >= 1)
         #expect(fixture.manager.status.phase == .ready)
 
         // Re-select window, then Sleep Strict Curfew -> immediate 4403 + stop capture + .curfewLocked
         fixture.server.simulateClientConnected()
         fixture.manager.handleClientMessage(#"{"type":"selectWindow","windowID":2}"#)
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil { fixture.manager.status.phase == .streaming }
         let stopsBeforeCurfew = fixture.capture.stopCount
         fixture.manager.syncCurfewPolicy(
             RemoteCurfewLockState(
@@ -697,7 +713,10 @@ struct SingleWindowRemoteTests {
                 lockedStageIDs: []
             )
         )
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil {
+            fixture.manager.status.phase == .curfewLocked
+                && fixture.capture.stopCount > stopsBeforeCurfew
+        }
         #expect(fixture.manager.status.phase == .curfewLocked)
         #expect(fixture.capture.stopCount > stopsBeforeCurfew)
         #expect(fixture.server.lastCloseCode == RemoteWebSocketCloseCode.curfewLocked.rawValue)
@@ -723,7 +742,10 @@ struct SingleWindowRemoteTests {
         // System lock pauses active stream, blocks selectWindow/setMode, and unlock resumes connected client to .ready
         fixture.server.simulateClientConnected()
         fixture.manager.handleClientMessage(#"{"type":"selectWindow","windowID":2}"#)
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil {
+            fixture.manager.status.phase == .streaming
+                && fixture.manager.status.activeWindowID == 2
+        }
         await fixture.manager.handleSystemLifecycleEvent(.screenLocked)
         #expect(fixture.manager.status.phase == .paused(reason: "screenLocked"))
         #expect(fixture.manager.status.activeWindowID == nil)
@@ -740,15 +762,26 @@ struct SingleWindowRemoteTests {
         #expect(fixture.manager.eligibleWindows().map(\.windowID) == [1, 2, 5])
 
         // JPEG mode preference resets cleanly after disconnect
+        let startsBeforeJPEG = fixture.capture.startCount
         fixture.manager.handleClientMessage(#"{"type":"setMode","mode":"jpeg"}"#)
         fixture.manager.handleClientMessage(#"{"type":"selectWindow","windowID":2}"#)
-        try await Task.sleep(for: .milliseconds(25))
+        await waitUntil {
+            fixture.capture.startCount > startsBeforeJPEG
+                && fixture.manager.status.phase == .streaming
+        }
         #expect(fixture.capture.lastPreferJPEG == true)
         fixture.server.simulateClientDisconnected()
-        try await Task.sleep(for: .milliseconds(25))
+        await waitUntil {
+            fixture.manager.status.phase == .ready
+                && fixture.manager.status.activeWindowID == nil
+        }
+        let startsBeforeReconnect = fixture.capture.startCount
         fixture.server.simulateClientConnected()
         fixture.manager.handleClientMessage(#"{"type":"selectWindow","windowID":2}"#)
-        try await Task.sleep(for: .milliseconds(25))
+        await waitUntil {
+            fixture.capture.startCount > startsBeforeReconnect
+                && fixture.manager.status.phase == .streaming
+        }
         #expect(fixture.capture.lastPreferJPEG == false)
 
         // Safe Recovery disables, clears PIN, stops server

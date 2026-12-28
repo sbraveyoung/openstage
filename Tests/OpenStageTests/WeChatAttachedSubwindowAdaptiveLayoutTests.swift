@@ -2094,6 +2094,9 @@ struct WeChatAttachedSubwindowAdaptiveLayoutTests {
     @Test("T14: Pre-balanced startup registration, WindowServer lag / transient close-restore retry, tiled-to-tiled Stage preservation, and sibling spring isolation")
     @MainActor
     func reviewFindingsPreBalancedLagTiledSwitchAndSiblingSpringIsolation() async throws {
+        OpenStageMotionPreferences.setOverrideForTesting(false)
+        defer { OpenStageMotionPreferences.setOverrideForTesting(nil) }
+
         // Sub-tests A & B: Pre-balanced registration [P2-3], transient restore retry [P1-1], and sibling spring isolation [P1-3].
         do {
             let harness = M8AppTestHarness(displays: makeSingle5KDisplay())

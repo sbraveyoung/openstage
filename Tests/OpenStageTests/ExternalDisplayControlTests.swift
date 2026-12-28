@@ -20,6 +20,18 @@ private func countGlassViews(in view: NSView?) -> Int {
     return count
 }
 
+@MainActor
+private func waitUntil(
+    timeout: Duration = .seconds(2),
+    pollInterval: Duration = .milliseconds(15),
+    _ condition: @MainActor () -> Bool
+) async {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while !condition() && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: pollInterval)
+    }
+}
+
 @Suite("Feature 005 Wave 2 — External Display Control, Resolution Auto-Revert & Anti-Drift Tests", .serialized)
 struct ExternalDisplayControlTests {
 
@@ -272,7 +284,11 @@ struct ExternalDisplayControlTests {
         #expect(Int(token.revertDeadline.timeIntervalSince(token.appliedAt).rounded()) == 15)
         #expect(mockModeController.currentMode(forDisplayID: 200) == mode4K)
 
-        try await Task.sleep(for: .milliseconds(160))
+        await waitUntil {
+            autoRevertedBox.withLock { $0 }
+                && revertManager.pendingToken == nil
+                && mockModeController.revertCallCount == 1
+        }
         #expect(autoRevertedBox.withLock { $0 } == true)
         #expect(revertManager.pendingToken == nil)
         #expect(mockModeController.currentMode(forDisplayID: 200) == mode1440)
@@ -867,7 +883,9 @@ struct ExternalDisplayControlTests {
         #expect(failedTokenC == nil)
         #expect(revertManager.pendingToken?.id == tokenB.id)
 
-        try await Task.sleep(for: .milliseconds(160))
+        await waitUntil {
+            revertedFlag.withLock { $0 } && revertManager.pendingToken == nil
+        }
         #expect(revertedFlag.withLock { $0 } == true)
         #expect(revertManager.pendingToken == nil)
         #expect(controller.currentMode(forDisplayID: 200) == modeA)
@@ -993,7 +1011,11 @@ struct ExternalDisplayControlTests {
         coordinator.setContrast(40, forDisplayKey: ext.stableKey)
         coordinator.setSpeakerVolume(50, forDisplayKey: ext.stableKey)
 
-        try await Task.sleep(for: .milliseconds(80))
+        await waitUntil {
+            hardware.recordedWrites.contains(where: { $0.feature == .brightness })
+                && hardware.recordedWrites.contains(where: { $0.feature == .contrast })
+                && hardware.recordedWrites.contains(where: { $0.feature == .speakerVolume })
+        }
         let bWrite = try #require(hardware.recordedWrites.last(where: { $0.feature == .brightness }))
         let cWrite = try #require(hardware.recordedWrites.last(where: { $0.feature == .contrast }))
         let vWrite = try #require(hardware.recordedWrites.last(where: { $0.feature == .speakerVolume }))

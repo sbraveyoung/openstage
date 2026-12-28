@@ -756,7 +756,11 @@ struct UpdateReminderAndPersistenceTests {
 
         // Background scheduling checks promptly without sleeping 24h on old stable cooldown
         coordinator.startAutomaticScheduling()
-        try await Task.sleep(for: .milliseconds(80))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while (fetcher.recordedRequests.count < 2 || coordinator.isChecking || coordinator.state == .idle)
+            && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
         coordinator.stopAutomaticScheduling()
         #expect(fetcher.recordedRequests.count == 2)
         if case let .updateAvailable(candidate, _) = coordinator.state {

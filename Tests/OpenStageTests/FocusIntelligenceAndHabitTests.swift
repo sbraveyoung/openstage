@@ -25,6 +25,17 @@ struct FocusIntelligenceAndHabitTests {
         return (cal.date(from: comps)!, cal)
     }
 
+    private static func waitUntil(
+        timeout: Duration = .seconds(2),
+        pollInterval: Duration = .milliseconds(15),
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
     // MARK: - 1. Persistence DTO Validation, Corrupt Quarantine & Backward Compatibility
 
     @Test("DTO clamping enforces breadcrumb <=160 chars, <=3 principles <=120 chars, budget 10...720, soundscape bounds, and spotlight opacity 0.08...0.45")
@@ -841,7 +852,7 @@ struct FocusIntelligenceAndHabitTests {
         controller.hide(reduceMotion: false)
         controller.hide(reduceMotion: false)
         #expect(controller.fadeOutScheduleCount == 1)
-        try await Task.sleep(for: .milliseconds(230))
+        await Self.waitUntil { controller.activeWindowCount == 0 }
         #expect(controller.activeWindowCount == 0)
     }
 
@@ -900,7 +911,7 @@ struct FocusIntelligenceAndHabitTests {
         )
         // Advance clock past the 10-minute budget (already have 2m + 9m = 11m) while remaining in stageID
         nowBox.withLock { $0 = startDay.addingTimeInterval(720 + 540) }
-        try await Task.sleep(for: .milliseconds(120))
+        await Self.waitUntil { fired != nil }
         #expect(fired?.0 == stageID)
         #expect(fired?.2 == 10)
     }
