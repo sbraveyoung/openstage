@@ -15,6 +15,17 @@ struct PhoneStatusAndLockSynergyTests {
         init(_ date: Date) { self.now = date }
     }
 
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        pollInterval: Duration = .milliseconds(15),
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
     private func makeFixture(
         sleepSettleDelayOverrideSeconds: TimeInterval? = 0.08
     ) async throws -> (
@@ -352,14 +363,14 @@ struct PhoneStatusAndLockSynergyTests {
 
         fx.manager.setCurtainPassModalOpen(false)
         fx.manager.notifyCurtainUserInteraction()
-        try await Task.sleep(for: .milliseconds(180))
+        await waitUntil { fx.lock.displaySleepCalls == 1 }
         #expect(fx.lock.displaySleepCalls == 1)
         #expect(fx.lock.isDisplayAwakeAssertionHeld == false)
 
         // Switch autoAction to .lockScreen
         try fx.manager.updateCurtainLockPolicy { $0.autoActionOnSleepSettle = .lockScreen }
         fx.manager.notifyCurtainUserInteraction()
-        try await Task.sleep(for: .milliseconds(180))
+        await waitUntil { fx.lock.lockScreenCalls == 1 }
         #expect(fx.lock.lockScreenCalls == 1)
 
         // Wake while still on OS lock screen MUST keep isSystemScreenLocked == true and skip premature re-cover
@@ -378,7 +389,7 @@ struct PhoneStatusAndLockSynergyTests {
         let lockCallsBefore = fx.lock.lockScreenCalls
         try fx.manager.updateCurtainLockPolicy { $0.autoActionOnSleepSettle = .displaySleep }
         try fx.manager.updateCurtainLockPolicy { $0.autoActionOnSleepSettle = .lockScreen }
-        try await Task.sleep(for: .milliseconds(180))
+        await waitUntil { fx.lock.lockScreenCalls == lockCallsBefore + 1 }
         #expect(fx.lock.lockScreenCalls == lockCallsBefore + 1)
 
         // Advance past morning end while locked -> unlock reconciles into Morning Handoff WITHOUT re-cover.

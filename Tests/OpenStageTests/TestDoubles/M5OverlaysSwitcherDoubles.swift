@@ -690,6 +690,7 @@ public final class CancellationTrackingCaptureProvider: ScreenCaptureProviding, 
         var cancelledCount: Int = 0
         var activeCount: Int = 0
         var released: Bool = false
+        var countedCancelledWaiterIDs: Set<UUID> = []
         var cancelledWaiterIDs: Set<UUID> = []
         var resumeWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
         var idleWaiters: [CheckedContinuation<Void, Never>] = []
@@ -707,6 +708,10 @@ public final class CancellationTrackingCaptureProvider: ScreenCaptureProviding, 
 
     public var cancelledCount: Int {
         lock.withLock { $0.cancelledCount }
+    }
+
+    public var countsSnapshot: (started: Int, cancelled: Int, active: Int) {
+        lock.withLock { ($0.startedCount, $0.cancelledCount, $0.activeCount) }
     }
 
     public func releaseAll() {
@@ -779,6 +784,9 @@ public final class CancellationTrackingCaptureProvider: ScreenCaptureProviding, 
             }
         } onCancel: {
             let cancelledContinuation = self.lock.withLock { state -> CheckedContinuation<Void, Error>? in
+                guard state.countedCancelledWaiterIDs.insert(waiterID).inserted else {
+                    return nil
+                }
                 state.cancelledCount += 1
                 guard let idx = state.resumeWaiters.firstIndex(where: { $0.id == waiterID }) else {
                     state.cancelledWaiterIDs.insert(waiterID)

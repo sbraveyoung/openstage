@@ -336,6 +336,15 @@ struct WindowThumbnailProviderTests {
         }
 
         await capture.waitUntilAllCapturesFinish()
-        #expect(capture.cancelledCount == capture.startedCount)
+        let drainDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < drainDeadline {
+            let snap = capture.countsSnapshot
+            if snap.active == 0 && snap.cancelled == snap.started {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let finalCounts = capture.countsSnapshot
+        #expect(finalCounts.cancelled == finalCounts.started)
     }
 }
