@@ -367,9 +367,21 @@ struct Phase2M4UIGlassL10nE2ETests {
         }
 
         // Zero unused keys outside explicit E2E contract allowlist.
-        let combinedSources = try Self.swiftFiles(under: sourcesDir)
-            .map { try String(contentsOf: $0, encoding: .utf8) }
-            .joined(separator: "\n")
+        // Pre-index quoted string literals once per file in O(N) instead of repeating O(N) Unicode
+        // `String.contains` across 1,200+ keys on ~8 MB of concatenated Swift source.
+        var referencedQuotedLiterals = Set<String>()
+        var combinedSources = ""
+        let quotedLiteralRegex = try NSRegularExpression(pattern: #""([^"\r\n\\]+)""#)
+        for fileURL in try Self.swiftFiles(under: sourcesDir) {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            combinedSources.append(source)
+            combinedSources.append("\n")
+            let nsSource = source as NSString
+            let fullRange = NSRange(location: 0, length: nsSource.length)
+            for match in quotedLiteralRegex.matches(in: source, range: fullRange) {
+                referencedQuotedLiterals.insert(nsSource.substring(with: match.range(at: 1)))
+            }
+        }
         var dynamicKeys = Set<String>()
         for action in ShortcutAction.allCases { dynamicKeys.insert("shortcut.action.\(action.rawValue)") }
         for category in ShortcutActionCategory.allCases { dynamicKeys.insert("shortcut.category.\(category.rawValue)") }
@@ -380,7 +392,9 @@ struct Phase2M4UIGlassL10nE2ETests {
         let allowlist: Set<String> = ["error.invalid_url"]
 
         for key in enTable.keys.sorted() where !dynamicKeys.contains(key) && !allowlist.contains(key) {
-            #expect(combinedSources.contains("\"\(key)\""), "Unused localization key: \(key)")
+            let isReferenced = referencedQuotedLiterals.contains(key)
+                || combinedSources.contains("\"\(key)\"")
+            #expect(isReferenced, "Unused localization key: \(key)")
         }
 
         // Verify live zh-Hans MenuBar labels.
