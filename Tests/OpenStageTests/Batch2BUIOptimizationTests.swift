@@ -26,11 +26,12 @@ private final class Batch2BCallCountBox: @unchecked Sendable {
 @MainActor
 struct Batch2BUIOptimizationTests {
     @Test("SnapOverlay diffing, 40-item submenu layout clamp, SnapWheel selection timestamp dedupe & editor icon auto-update")
-    func snapDeckAndSnapOverlayRegressions() {
+    func snapDeckAndSnapOverlayRegressions() async throws {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
 
-        let monitor = harness.container.monitorManager.connectedMonitors()[0]
+        _ = await harness.container.monitorManager.refresh()
+        let monitor = try #require(harness.container.monitorManager.connectedMonitors().first)
 
         // 1. SnapOverlay skips redundant present() when model matches activeModel
         let snapOverlay = SnapOverlayController(forceVisualEffectFallback: true, orderPanelsOnScreen: false)
