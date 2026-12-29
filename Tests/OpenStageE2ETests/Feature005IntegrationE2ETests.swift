@@ -9,6 +9,17 @@ import Testing
 @Suite("Feature 005 Wave 1 & Wave 3 End-to-End Integration Tests")
 @MainActor
 struct Feature005IntegrationE2ETests {
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        pollInterval: Duration = .milliseconds(15),
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition() && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
     @Test("E2EM8AppHarness wires Phone Live Status toggle/snapshots, stageSleepWakeGate lock/unlock routing, and Safe Recovery teardown")
     func wave1EndToEndWiringAndRecovery() async throws {
         let harness = E2EM8AppHarness(prefix: "f005-w1-e2e")
@@ -39,10 +50,10 @@ struct Feature005IntegrationE2ETests {
 
         // Route screenLocked -> screenUnlocked through stageSleepWakeGate
         harness.container.stageSleepWakeGate.handleEvent(.screenLocked)
-        try await Task.sleep(for: .milliseconds(60))
+        await waitUntil { manager.isSystemScreenLocked == true }
         #expect(manager.isSystemScreenLocked == true)
         harness.container.stageSleepWakeGate.handleEvent(.screenUnlocked)
-        try await Task.sleep(for: .milliseconds(60))
+        await waitUntil { manager.isSystemScreenLocked == false }
         #expect(manager.isSystemScreenLocked == false)
 
         // Safe Recovery stops phone status listener and releases any awake assertion
@@ -80,7 +91,7 @@ struct Feature005IntegrationE2ETests {
             )
         )
         _ = try await container.stageManager.switchToStage(stage2.id, reason: .userAction)
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { focus.activeStageIntentionCard?.stageID == stage2.id.rawValue }
         #expect(focus.activeStageIntentionCard?.stageID == stage2.id.rawValue)
         #expect(focus.activeStageIntentionCard?.principles == ["Write tests first", "Zero scope creep"])
         #expect(container.morningHandoffController.viewModel.stageIntentionCard?.stageID == stage2.id.rawValue)
@@ -191,21 +202,21 @@ struct Feature005IntegrationE2ETests {
 
         // 8. P1-7: Lock/sleep pauses StageFocusTimeTracker via stageSleepWakeGate, and wake-while-locked MUST keep it paused until screenUnlocked
         container.stageSleepWakeGate.handleEvent(.screenLocked)
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { focus.focusTracker.isPaused == true }
         #expect(focus.focusTracker.isPaused == true)
         container.stageSleepWakeGate.handleEvent(.screensDidWake)
         try await Task.sleep(for: .milliseconds(50))
         #expect(focus.focusTracker.isPaused == true)
         container.stageSleepWakeGate.handleEvent(.screenUnlocked)
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { focus.focusTracker.isPaused == false }
         #expect(focus.focusTracker.isPaused == false)
 
         // 8b. P1-3: Soundscape external stop (device disconnect) updates SettingsViewModel.isAmbientSoundscapePlaying immediately
         focus.soundscapeEngine.play(kind: .pinkNoise, volume: 0.4, fadeInSeconds: 1.0)
-        try await Task.sleep(for: .milliseconds(40))
+        await waitUntil { container.settingsViewModel.isAmbientSoundscapePlaying == true }
         #expect(container.settingsViewModel.isAmbientSoundscapePlaying == true)
         (focus.soundscapeEngine as? NoOpAmbientSoundscapeSynthesizer)?.simulateExternalStopForTesting()
-        try await Task.sleep(for: .milliseconds(40))
+        await waitUntil { container.settingsViewModel.isAmbientSoundscapePlaying == false }
         #expect(container.settingsViewModel.isAmbientSoundscapePlaying == false)
 
         // 9. Safe Recovery clears spotlight, stops soundscape, and dismisses wrap-up cleanly without wiping history
