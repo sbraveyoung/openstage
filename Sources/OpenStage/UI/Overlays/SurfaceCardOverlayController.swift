@@ -45,11 +45,17 @@ public final class SurfaceCardOverlayController {
             return prev
         }
         taken.autoDismissTask?.cancel()
-        if let p = taken.panel {
+        if taken.panel != nil {
             if Thread.isMainThread {
-                MainActor.assumeIsolated { p.orderOut(nil); p.close() }
+                MainActor.assumeIsolated {
+                    taken.panel?.orderOut(nil)
+                    taken.panel?.close()
+                }
             } else {
-                Task { @MainActor in p.orderOut(nil); p.close() }
+                Task { @MainActor in
+                    taken.panel?.orderOut(nil)
+                    taken.panel?.close()
+                }
             }
         }
     }

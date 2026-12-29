@@ -1031,7 +1031,7 @@ public final class LiveWindowVisibilityController: WindowVisibilityContextUpdati
                                         )
                                     }
                                 }
-                                let performMainHideAndVerify: @MainActor () -> Void = { [weak self] in
+                                let performMainHideAndVerify: @MainActor @Sendable () -> Void = { [weak self] in
                                     guard let self, isRetryStillValid() else { return }
                                     let status = driver.visibilityStatus(for: rejectedPID)
                                     guard status != .notRunningOrNonRegular else { return }

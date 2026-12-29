@@ -93,19 +93,13 @@ private final class WorkspaceAppBadgeCache {
             }
             let pid = app.processIdentifier
             guard pid > 0 else { return }
-            let needsRefresh = MainActor.assumeIsolated { () -> Bool in
-                guard let self else { return false }
-                guard let existing = self.entriesByPID[pid] else { return true }
-                return existing.isProhibited || existing.lowerTitle == nil || existing.bundleID == nil
-            }
-            guard needsRefresh else { return }
             let trimmedName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let lowerTitle = (trimmedName?.isEmpty == false) ? trimmedName : nil
             let rawBundleID = app.bundleIdentifier
             let bundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
             let isProhibited = (app.activationPolicy == .prohibited)
             MainActor.assumeIsolated {
-                self?.record(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
+                self?.recordIfIncomplete(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
             }
         }
         terminateObserver = center.addObserver(
@@ -122,6 +116,16 @@ private final class WorkspaceAppBadgeCache {
                 self?.remove(pid: pid)
             }
         }
+    }
+
+    private func recordIfIncomplete(pid: pid_t, lowerTitle: String?, bundleID: String?, isProhibited: Bool) {
+        if let existing = entriesByPID[pid],
+           !existing.isProhibited,
+           existing.lowerTitle != nil,
+           existing.bundleID != nil {
+            return
+        }
+        record(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
     }
 
     private func record(pid: pid_t, lowerTitle: String?, bundleID: String?, isProhibited: Bool) {

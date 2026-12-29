@@ -48,14 +48,13 @@ public final class SurfaceRimGlowOverlayController {
         }
         taken.countdownTask?.cancel()
         if !taken.windows.isEmpty {
-            let list = taken.windows
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    for w in list { w.orderOut(nil); w.close() }
+                    for w in taken.windows { w.orderOut(nil); w.close() }
                 }
             } else {
                 Task { @MainActor in
-                    for w in list { w.orderOut(nil); w.close() }
+                    for w in taken.windows { w.orderOut(nil); w.close() }
                 }
             }
         }

@@ -12,10 +12,6 @@ import os
 /// `edgePark` / TabBar replacement behind it, dissolving cleanly once incoming windows are ready.
 @MainActor
 public final class StageTransitionCurtainController {
-    private struct UnsafeWindowSendableBox: @unchecked Sendable {
-        let windows: [NSWindow]
-    }
-
     private struct TeardownBox: @unchecked Sendable {
         var windowsByDisplayID: [CGDirectDisplayID: NSWindow] = [:]
         var releaseTask: Task<Void, Never>?
@@ -89,20 +85,18 @@ public final class StageTransitionCurtainController {
         taken.releaseTask?.cancel()
         taken.watchdogTask?.cancel()
         taken.fadeTask?.cancel()
-        let windows = Array(taken.windowsByDisplayID.values)
-        guard !windows.isEmpty else { return }
+        guard !taken.windowsByDisplayID.isEmpty else { return }
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                for window in windows {
+                for window in taken.windowsByDisplayID.values {
                     window.orderOut(nil)
                     window.contentView = nil
                     window.close()
                 }
             }
         } else {
-            let box = UnsafeWindowSendableBox(windows: windows)
             Task { @MainActor in
-                for window in box.windows {
+                for window in taken.windowsByDisplayID.values {
                     window.orderOut(nil)
                     window.contentView = nil
                     window.close()
