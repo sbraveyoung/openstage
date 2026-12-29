@@ -134,18 +134,34 @@ struct StageTransitionCurtainAndHideStrategyTests {
         let settledFrame = CGRect(x: 100, y: 100, width: 900, height: 600)
         let frameBox = OSAllocatedUnfairLock<CGRect>(initialState: parkedFrame)
         let outgoingFrameBox = OSAllocatedUnfairLock<CGRect>(initialState: settledFrame)
+        struct PollCounters: Sendable {
+            var total = 0
+            var settledIncomingOnly = 0
+            var bothReady = 0
+        }
+        let countersBox = OSAllocatedUnfairLock<PollCounters>(initialState: PollCounters())
 
         let controller = StageTransitionCurtainController(
             capturer: capturer,
             orderPanelsOnScreen: false,
             reduceMotionProvider: { true },
             windowInfosLookup: { ids in
+                let widFrame = frameBox.withLock { $0 }
+                let outgoingFrame = outgoingFrameBox.withLock { $0 }
+                countersBox.withLock { c in
+                    c.total += 1
+                    if widFrame == settledFrame && outgoingFrame == settledFrame {
+                        c.settledIncomingOnly += 1
+                    } else if widFrame == settledFrame && outgoingFrame == parkedFrame {
+                        c.bothReady += 1
+                    }
+                }
                 var result: [WindowID: WindowServerWindowInfo] = [:]
                 if ids.contains(wid) {
                     result[wid] = WindowServerWindowInfo(
                         windowID: wid,
                         pid: 4001,
-                        frame: frameBox.withLock { $0 },
+                        frame: widFrame,
                         layer: 0,
                         isOnscreen: true,
                         alpha: 1.0
@@ -155,7 +171,7 @@ struct StageTransitionCurtainAndHideStrategyTests {
                     result[outgoingWID] = WindowServerWindowInfo(
                         windowID: outgoingWID,
                         pid: 4002,
-                        frame: outgoingFrameBox.withLock { $0 },
+                        frame: outgoingFrame,
                         layer: 0,
                         isOnscreen: true,
                         alpha: 1.0
@@ -163,7 +179,7 @@ struct StageTransitionCurtainAndHideStrategyTests {
                 }
                 return result
             },
-            maxLifetime: 0.45,
+            maxLifetime: 1.5,
             fadeDuration: 0.05
         )
 
@@ -187,25 +203,39 @@ struct StageTransitionCurtainAndHideStrategyTests {
         #expect(capturer.captureCalls.count == 1)
 
         // Release while incoming is edge-parked AND outgoing is still onscreen must keep curtain up.
+        // Use hasInFlightReopen: true (maxWaitMs = 320ms) + maxLifetime = 1.5s so readiness dismissal
+        // is proven via PollCounters rather than timeout/watchdog expiry.
         controller.releaseWhenReady(
             expectedVisibleWindowIDs: [wid],
             expectedHiddenOrParkedWindowIDs: [outgoingWID],
-            hasInFlightReopen: false,
+            hasInFlightReopen: true,
             usedEdgePark: true,
             monitorBounds: [monitor.frame]
         )
-        try? await Task.sleep(for: .milliseconds(45))
+        for _ in 0..<100 {
+            if countersBox.withLock({ $0.total }) >= 2 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(countersBox.withLock({ $0.total }) >= 2)
         #expect(controller.isPresented == true)
 
         // Unparking incoming alone still keeps curtain up while outgoing remains onscreen non-parked.
         frameBox.withLock { $0 = settledFrame }
-        try? await Task.sleep(for: .milliseconds(45))
+        for _ in 0..<100 {
+            if countersBox.withLock({ $0.settledIncomingOnly }) >= 3 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(countersBox.withLock({ $0.settledIncomingOnly }) >= 3)
         #expect(controller.isPresented == true)
 
-        // Once outgoing moves to corner-parked, curtain settles 1 frame and dismisses immediately (Reduce Motion = true).
+        // Once outgoing moves to corner-parked, readiness breaks on the first ready lookup and dismisses (Reduce Motion = true).
         outgoingFrameBox.withLock { $0 = parkedFrame }
-        try? await Task.sleep(for: .milliseconds(80))
+        for _ in 0..<100 {
+            if !controller.isPresented { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(controller.isPresented == false)
+        #expect(countersBox.withLock({ $0.bothReady }) == 1)
 
         // Rapid scope-widening ([D1] -> [D1, D2]) uses visibleFrame.minY (ignoring extra outer safeArea inset),
         // captures ONLY D2, and partial failure dismisses D1 so no display is ever left orphaned behind a curtain.
@@ -274,7 +304,10 @@ struct StageTransitionCurtainAndHideStrategyTests {
         )
         #expect(okResult == true)
         #expect(controller.isPresented == true)
-        try? await Task.sleep(for: .milliseconds(160))
+        for _ in 0..<60 {
+            if !controller.isPresented { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(controller.isPresented == false)
     }
 

@@ -897,14 +897,14 @@ struct UpdateReminderAndPersistenceTests {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let fetcher = ScriptedReleaseHTTPFetcher(steps: [
-            // Task 1: finishes at ~60ms after Task 2 has already started
+            // Task 1: finishes at ~100ms after Task 2 has already started
             .init(
-                delayNanoseconds: 60_000_000,
+                delayNanoseconds: 100_000_000,
                 result: .success(ReleaseHTTPResponse(statusCode: 200, data: Data("[]".utf8)))
             ),
-            // Task 2: stays active until ~180ms so we can inspect state after Task 1 exits
+            // Task 2: stays active until ~600ms so we can inspect state after Task 1 exits
             .init(
-                delayNanoseconds: 180_000_000,
+                delayNanoseconds: 600_000_000,
                 result: .success(ReleaseHTTPResponse(statusCode: 200, data: Self.makeReleasesJSON(tag: "v0.0.2")))
             )
         ])
@@ -918,7 +918,10 @@ struct UpdateReminderAndPersistenceTests {
         let task1 = Task { @MainActor in
             await coordinator.checkForUpdates(trigger: .automatic)
         }
-        try await Task.sleep(for: .milliseconds(15))
+        for _ in 0..<50 {
+            if coordinator.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(coordinator.isChecking == true)
 
         // Disable auto-check -> cancels task 1, then immediately start manual task 2
@@ -926,10 +929,13 @@ struct UpdateReminderAndPersistenceTests {
         let task2 = Task { @MainActor in
             await coordinator.checkForUpdates(trigger: .manual)
         }
-        try await Task.sleep(for: .milliseconds(15))
+        for _ in 0..<50 {
+            if coordinator.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(coordinator.isChecking == true)
 
-        // Wait past task 1's 60ms delay while task 2 is still in-flight
+        // Wait past task 1's 100ms delay while task 2 is still in-flight
         _ = await task1.value
         #expect(coordinator.isChecking == true)
         #expect(coordinator.state == .checking)

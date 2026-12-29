@@ -394,11 +394,14 @@ struct PerformanceWave3RegressionTests {
         let harness = M8AppTestHarness()
         defer { harness.cleanup() }
         let stageManager = harness.container.stageManager
+        #expect(StageManager.postStashSweepReopenCooldownSeconds >= 0.3)
         #expect(stageManager.effectivePostStashSweepReopenCooldownSeconds == StageManager.postStashSweepReopenCooldownSeconds)
         stageManager.postSwitchVerificationDelay = .milliseconds(280)
+        #expect(StageManager.postStashSweepReopenCooldownSeconds >= 0.3)
         #expect(stageManager.effectivePostStashSweepReopenCooldownSeconds == StageManager.postStashSweepReopenCooldownSeconds)
         stageManager.postSwitchVerificationDelay = nil
         stageManager.deferPostSwitchReopenToBackgroundOverride = true
+        stageManager.postStashSweepReopenCooldownOverride = 10.0
 
         let s1 = try await stageManager.createStage(name: "S1", switchToNewStage: true)
         let s2 = try await stageManager.createStage(name: "S2", switchToNewStage: false)
@@ -437,7 +440,7 @@ struct PerformanceWave3RegressionTests {
                 return c
             }
             if count == 1 {
-                for _ in 0..<40 {
+                for _ in 0..<200 {
                     if releaseFirstReopen.withLock({ $0 }) { break }
                     try? await Task.sleep(for: .milliseconds(10))
                 }
@@ -451,7 +454,10 @@ struct PerformanceWave3RegressionTests {
 
         // Switch back to s2: deferred reopen starts and stays in-flight.
         _ = try await stageManager.switchToStage(s2.id)
-        try? await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<100 {
+            if reopenCount.withLock({ $0 }) >= 1 && stageManager.isPostSwitchReopenInFlightForCurrentSwitch { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(reopenCount.withLock { $0 } == 1)
         #expect(stageManager.isPostSwitchReopenInFlightForCurrentSwitch == true)
 
@@ -461,14 +467,14 @@ struct PerformanceWave3RegressionTests {
 
         // Let the first reopen finish (including its 6x45ms post-reopen visibility poll) and stamp lastReopenAttemptUptime.
         releaseFirstReopen.withLock { $0 = true }
-        for _ in 0..<40 {
+        for _ in 0..<120 {
             if !stageManager.isPostSwitchReopenInFlightForCurrentSwitch { break }
             try? await Task.sleep(for: .milliseconds(25))
         }
         #expect(stageManager.isPostSwitchReopenInFlightForCurrentSwitch == false)
         #expect(reopenCount.withLock { $0 } == 1)
 
-        // Verification sweep inside 0.45s cooldown must NOT fire a duplicate reopen.
+        // Verification sweep inside configured cooldown must NOT fire a duplicate reopen.
         await stageManager.performPostSwitchVerificationSweep()
         #expect(reopenCount.withLock { $0 } == 1)
 
