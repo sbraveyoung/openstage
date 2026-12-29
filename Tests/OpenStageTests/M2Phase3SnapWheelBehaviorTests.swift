@@ -490,7 +490,7 @@ struct M2Phase3SnapWheelBehaviorTests {
         container.windowBehaviorPopoverController.onManageAllRules?()
         #expect(container.settingsViewModel.selectedPanel == .apps)
         #expect(container.settingsViewModel.selectedAppsTab == .windowRules)
-        #expect(SettingsPanelID.allCases.count == 13)
+        #expect(SettingsPanelID.allCases.count == 14)
         #expect(ShortcutAction.allCases.count == 68)
 
         container.settingsViewModel.deleteWindowBehaviorRule(id: rule.id)

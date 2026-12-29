@@ -14,6 +14,10 @@ private struct CancellableBox: @unchecked Sendable {
     let rawValue: AnyCancellable
 }
 
+private struct KeyValueObservationBox: @unchecked Sendable {
+    let rawValue: NSKeyValueObservation
+}
+
 private final class TrackerResources: @unchecked Sendable {
     private struct State: Sendable {
         var inventoryStreamTask: Task<Void, Never>?
@@ -21,7 +25,9 @@ private final class TrackerResources: @unchecked Sendable {
         var recoveryTask: Task<Void, Never>?
         var topologyRefreshTask: Task<Void, Never>?
         var unattachedReconcileTask: Task<Void, Never>?
+        var kvoReconcileTask: Task<Void, Never>?
         var topologyCancellable: CancellableBox?
+        var runningAppsObservation: KeyValueObservationBox?
         var launchObserver: WorkspaceObserverBox?
         var terminateObserver: WorkspaceObserverBox?
         var activateObserver: WorkspaceObserverBox?
@@ -116,6 +122,24 @@ private final class TrackerResources: @unchecked Sendable {
         old?.cancel()
     }
 
+    func setKVOReconcileTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.kvoReconcileTask
+            state.kvoReconcileTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
+    func setRunningAppsObservation(_ observation: KeyValueObservationBox?) {
+        let old = lock.withLock { state -> KeyValueObservationBox? in
+            let prev = state.runningAppsObservation
+            state.runningAppsObservation = observation
+            return prev
+        }
+        old?.rawValue.invalidate()
+    }
+
     func cancelAndCleanup() {
         let resources = lock.withLock { state -> State in
             let current = state
@@ -127,7 +151,9 @@ private final class TrackerResources: @unchecked Sendable {
         resources.recoveryTask?.cancel()
         resources.topologyRefreshTask?.cancel()
         resources.unattachedReconcileTask?.cancel()
+        resources.kvoReconcileTask?.cancel()
         resources.topologyCancellable?.rawValue.cancel()
+        resources.runningAppsObservation?.rawValue.invalidate()
         if let launch = resources.launchObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(launch.rawValue)
         }
@@ -148,6 +174,8 @@ private final class TrackerResources: @unchecked Sendable {
 @MainActor
 @Observable
 public final class WindowTracker {
+    public static let defaultUnattachedReconcileInterval: Duration = .seconds(30)
+
     public private(set) var windows: [TrackedWindow] = []
     public private(set) var focusedWindowID: WindowID?
     public private(set) var isTracking: Bool = false
@@ -167,6 +195,12 @@ public final class WindowTracker {
     private let permissionsManager: PermissionsManager?
     @ObservationIgnored
     private let observeWorkspaceNotifications: Bool
+    @ObservationIgnored
+    private let unattachedReconcileInterval: Duration
+    @ObservationIgnored
+    internal var kvoReconcileDebounce: Duration = .milliseconds(250)
+    @ObservationIgnored
+    internal private(set) var kvoReconcileExecutionCount: Int = 0
 
     @ObservationIgnored
     private let windowsSubject = CurrentValueSubject<[TrackedWindow], Never>([])
@@ -180,6 +214,10 @@ public final class WindowTracker {
     private var trackingEpoch: UInt64 = 0
     @ObservationIgnored
     private var windowsByID: [WindowID: TrackedWindow] = [:]
+    @ObservationIgnored
+    private var lastEmptyReconcileUptimeByPID: [pid_t: TimeInterval] = [:]
+    @ObservationIgnored
+    private let attachedWindowlessBackoffSeconds: TimeInterval = 30.0
 
     public var windowsPublisher: AnyPublisher<[TrackedWindow], Never> {
         windowsSubject.eraseToAnyPublisher()
@@ -195,7 +233,8 @@ public final class WindowTracker {
         topologyProvider: any DisplayTopologyProviding,
         appProvider: any RunningApplicationProviding = LiveRunningApplicationProvider(),
         permissionsManager: PermissionsManager? = nil,
-        observeWorkspaceNotifications: Bool = true
+        observeWorkspaceNotifications: Bool = true,
+        unattachedReconcileInterval: Duration = WindowTracker.defaultUnattachedReconcileInterval
     ) {
         self.coordinator = coordinator
         self.observerAuthority = observerAuthority
@@ -203,6 +242,7 @@ public final class WindowTracker {
         self.appProvider = appProvider
         self.permissionsManager = permissionsManager
         self.observeWorkspaceNotifications = observeWorkspaceNotifications
+        self.unattachedReconcileInterval = unattachedReconcileInterval
 
         installPermissionHooks()
     }
@@ -259,6 +299,7 @@ public final class WindowTracker {
         guard isTracking else { return }
         trackingEpoch &+= 1
         isTracking = false
+        lastEmptyReconcileUptimeByPID.removeAll()
         resources.cancelAndCleanup()
         await observerAuthority.detachAll()
     }
@@ -266,6 +307,7 @@ public final class WindowTracker {
     @discardableResult
     public func refreshAll() async -> [TrackedWindow] {
         guard !isPausedForPermissionLoss else { return windows }
+        lastEmptyReconcileUptimeByPID.removeAll()
         if isTracking {
             let startEpoch = trackingEpoch
             let attached = observerAuthority.attachedPIDs()
@@ -282,21 +324,33 @@ public final class WindowTracker {
         return result.windows
     }
 
-    public func reconcileUnattachedRegularApplications() async {
+    public func reconcileUnattachedRegularApplications(includeAttachedWindowless: Bool = true) async {
         guard isTracking, !isPausedForPermissionLoss else { return }
         let startEpoch = trackingEpoch
         let attached = observerAuthority.attachedPIDs()
         let selfPID = ProcessInfo.processInfo.processIdentifier
-        let regularApps = appProvider.runningApplications().filter {
-            $0.isRegularActivationPolicy
-                && $0.pid != selfPID
+        let regularApps = appProvider.regularRunningApplications().filter {
+            $0.pid != selfPID
                 && $0.bundleIdentifier?.lowercased() != "com.openstage.macos"
         }
-        for app in regularApps where !attached.contains(app.pid) || windows(for: app.pid).isEmpty {
+        for app in regularApps {
+            let isAttached = attached.contains(app.pid)
+            let hasNoWindows = windows(for: app.pid).isEmpty
+            if !hasNoWindows {
+                lastEmptyReconcileUptimeByPID.removeValue(forKey: app.pid)
+            }
+            guard !isAttached || hasNoWindows else { continue }
+            if isAttached && hasNoWindows && !includeAttachedWindowless {
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                if nowUptime - (lastEmptyReconcileUptimeByPID[app.pid] ?? -.infinity) < attachedWindowlessBackoffSeconds {
+                    continue
+                }
+                lastEmptyReconcileUptimeByPID[app.pid] = nowUptime
+            }
             guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled, trackingEpoch == startEpoch else {
                 return
             }
-            if !attached.contains(app.pid) {
+            if !isAttached {
                 try? await observerAuthority.attach(pid: app.pid)
                 guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled, trackingEpoch == startEpoch else {
                     return
@@ -474,6 +528,38 @@ public final class WindowTracker {
         return CancellableBox(rawValue: cancellable)
     }
 
+    private nonisolated static func observeRunningApplications(
+        tracker: WindowTracker
+    ) -> KeyValueObservationBox {
+        let observation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak tracker] _, _ in
+            Task { @MainActor [weak tracker] in
+                tracker?.handleRunningApplicationsChanged()
+            }
+        }
+        return KeyValueObservationBox(rawValue: observation)
+    }
+
+    internal func handleRunningApplicationsChanged() {
+        guard isTracking, !isPausedForPermissionLoss else { return }
+        let debounce = kvoReconcileDebounce
+        let startEpoch = trackingEpoch
+        let task = Task { @MainActor [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
+            guard let self,
+                  self.isTracking,
+                  !self.isPausedForPermissionLoss,
+                  self.trackingEpoch == startEpoch,
+                  !Task.isCancelled else {
+                return
+            }
+            self.kvoReconcileExecutionCount += 1
+            await self.reconcileUnattachedRegularApplications(includeAttachedWindowless: false)
+        }
+        resources.setKVOReconcileTask(task)
+    }
+
     private func handleTopologyChanged() async {
         let startEpoch = trackingEpoch
         guard isTracking, !isPausedForPermissionLoss, !Task.isCancelled else { return }
@@ -552,8 +638,10 @@ public final class WindowTracker {
                 return
             }
             let pid = app.processIdentifier
+            LiveRunningApplicationProvider.evictCachedMetadata(forPID: pid)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastEmptyReconcileUptimeByPID.removeValue(forKey: pid)
                 let startEpoch = self.trackingEpoch
                 for delayMs in [0, 400, 1000, 1500, 2500] {
                     if delayMs > 0 {
@@ -596,6 +684,7 @@ public final class WindowTracker {
                 guard let self,
                       self.isTracking,
                       !self.isPausedForPermissionLoss else { return }
+                self.lastEmptyReconcileUptimeByPID.removeValue(forKey: pid)
                 if !self.observerAuthority.attachedPIDs().contains(pid) || self.windows(for: pid).isEmpty {
                     let startEpoch = self.trackingEpoch
                     try? await self.observerAuthority.attach(pid: pid)
@@ -628,8 +717,10 @@ public final class WindowTracker {
                 return
             }
             let pid = app.processIdentifier
+            LiveRunningApplicationProvider.evictCachedMetadata(forPID: pid)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.lastEmptyReconcileUptimeByPID.removeValue(forKey: pid)
                 var running = Set(self.appProvider.runningApplications().map(\.pid))
                 running.remove(pid)
                 await self.observerAuthority.reapTerminatedPIDs(runningPIDs: running)
@@ -644,12 +735,19 @@ public final class WindowTracker {
             activate: activateToken,
             unhide: unhideToken
         )
+        resources.setRunningAppsObservation(Self.observeRunningApplications(tracker: self))
 
+        let interval = unattachedReconcileInterval
+        let tolerance: Duration? = interval >= .seconds(10) ? .seconds(5) : nil
         let reconcileTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                if let tolerance {
+                    try? await Task.sleep(for: interval, tolerance: tolerance)
+                } else {
+                    try? await Task.sleep(for: interval)
+                }
                 guard let self, !Task.isCancelled, self.isTracking else { break }
-                await self.reconcileUnattachedRegularApplications()
+                await self.reconcileUnattachedRegularApplications(includeAttachedWindowless: false)
             }
         }
         resources.setUnattachedReconcileTask(reconcileTask)

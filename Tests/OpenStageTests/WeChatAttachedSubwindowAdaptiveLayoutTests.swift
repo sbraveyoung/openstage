@@ -3835,6 +3835,7 @@ struct WeChatAttachedSubwindowAdaptiveLayoutTests {
             let simulatedUptimeLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 1000.0)
             setup.manager.uptimeProvider = { simulatedUptimeLock.withLock { $0 } }
             setup.manager.postSwitchVerificationDelay = Duration.milliseconds(50)
+            setup.manager.postStashSweepReopenCooldownOverride = 0
             try await setup.manager.bootstrap()
 
             let stage1ID = setup.manager.stages[0].id
@@ -4091,6 +4092,7 @@ struct WeChatAttachedSubwindowAdaptiveLayoutTests {
             )
             defer { try? FileManager.default.removeItem(at: setup.rootDir) }
             setup.manager.postSwitchVerificationDelay = Duration.milliseconds(40)
+            setup.manager.postStashSweepReopenCooldownOverride = 0
             try await setup.manager.bootstrap()
 
             let stage1ID = setup.manager.stages[0].id

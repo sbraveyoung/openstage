@@ -102,8 +102,13 @@ extension AppContainer {
     @MainActor
     public func presentTabStackOverview(openedByMissionControl: Bool = false) {
         let snapshots = buildTabStackOverviewSnapshots()
-        let hasAnyTabStackWindows = snapshots.contains { $0.isTabbedMode && $0.totalWindowCount > 0 }
-        if openedByMissionControl && !hasAnyTabStackWindows {
+        let hasTakeoverContent: Bool = {
+            if preferencesStore.stageWindowHideStrategy == .edgePark {
+                return snapshots.contains { $0.totalWindowCount > 0 }
+            }
+            return snapshots.contains { $0.isTabbedMode && $0.totalWindowCount > 0 }
+        }()
+        if openedByMissionControl && !hasTakeoverContent {
             return
         }
         let preferredDisplayKey = resolvedFocusedOrMainMonitor()?.stableKey

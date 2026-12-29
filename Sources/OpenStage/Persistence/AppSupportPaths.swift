@@ -87,6 +87,18 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("cli.sock", isDirectory: false)
     }
 
+    public var eventsSocketURL: URL {
+        rootURL.appendingPathComponent("events.sock", isDirectory: false)
+    }
+
+    public var ritualPacksConfigURL: URL {
+        rootURL.appendingPathComponent("ritual-packs.json", isDirectory: false)
+    }
+
+    public var ritualPacksJournalURL: URL {
+        rootURL.appendingPathComponent("ritual-packs-journal.json", isDirectory: false)
+    }
+
     public var dailyRhythmDirectory: URL {
         rootURL.appendingPathComponent("daily-rhythm", isDirectory: true)
     }

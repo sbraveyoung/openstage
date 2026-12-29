@@ -175,6 +175,9 @@ extension AppContainer {
 
         // 9. Synchronize Feature 005 Wave 3 Focus Intelligence (Visual Spotlight, Daily Wrap-Up, Soundscape status)
         focusIntelligenceCoordinator.syncForDailyRhythmChange(container: self)
+
+        // 10. Synchronize Feature 007 Extensions (curfew clear + rhythm.phase_changed event)
+        extensionsCoordinator.notifyDailyRhythmChanged()
     }
 
     public static func dailyRhythmPhaseTitle(_ phase: CurfewPhase, language: AppLanguage) -> String {

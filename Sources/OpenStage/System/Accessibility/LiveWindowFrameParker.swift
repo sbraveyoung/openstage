@@ -21,6 +21,7 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
 
     private let desktopBoundsProvider: (@Sendable () -> CGRect)?
     private let displaysProvider: (@Sendable () -> [CGRect])?
+    private let enhancedUILock = OSAllocatedUnfairLock<(any EnhancedUILeasing)?>(initialState: nil)
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     public init(
@@ -29,7 +30,8 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         pidLookup: @escaping @Sendable (WindowID) -> pid_t? = WindowAccessibility.liveWindowServerPIDLookup,
         frameLookup: (@Sendable (WindowID) -> CGRect?)? = nil,
         desktopBoundsProvider: (@Sendable () -> CGRect)? = nil,
-        displaysProvider: (@Sendable () -> [CGRect])? = nil
+        displaysProvider: (@Sendable () -> [CGRect])? = nil,
+        enhancedUICoordinator: (any EnhancedUILeasing)? = nil
     ) {
         self.axClient = axClient
         self.axThreadRegistry = axThreadRegistry
@@ -38,6 +40,13 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         self.frameLookup = frameLookup ?? LiveWindowFrameParker.liveWindowServerFrameLookup
         self.desktopBoundsProvider = desktopBoundsProvider
         self.displaysProvider = displaysProvider
+        if let enhancedUICoordinator {
+            self.enhancedUILock.withLock { $0 = enhancedUICoordinator }
+        }
+    }
+
+    public func setEnhancedUICoordinator(_ coordinator: (any EnhancedUILeasing)?) {
+        enhancedUILock.withLock { $0 = coordinator }
     }
 
     /// Expected off-screen corner frame `parkOffscreen*` would target for `sourceRect` (nil when no safe display).
@@ -49,12 +58,34 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
         )?.frame
     }
 
+    internal var usesLiveWindowServerLookup: Bool {
+        !hasCustomFrameLookup && (axClient is LiveAXClient)
+    }
+
     public func isWindowAlreadyCornerParkedInWindowServer(
         _ windowID: WindowID,
         in displays: [CGRect]? = nil
     ) -> Bool {
         guard hasCustomFrameLookup || (axClient is LiveAXClient),
               let liveFrame = frameLookup(windowID),
+              !liveFrame.isNull,
+              liveFrame.width > 0,
+              liveFrame.height > 0 else {
+            return false
+        }
+        return Self.isFrameCornerParked(liveFrame, in: resolvedValidDisplays(from: displays))
+    }
+
+    internal func isWindowAlreadyCornerParked(
+        _ windowID: WindowID,
+        preFetchedFrame: CGRect?,
+        in displays: [CGRect]? = nil
+    ) -> Bool {
+        guard hasCustomFrameLookup || (axClient is LiveAXClient) else {
+            return false
+        }
+        let resolvedFrame = preFetchedFrame ?? frameLookup(windowID)
+        guard let liveFrame = resolvedFrame,
               !liveFrame.isNull,
               liveFrame.width > 0,
               liveFrame.height > 0 else {
@@ -961,10 +992,11 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
             let targetRect: CGRect
             let expectedEpoch: UInt64
             let wasTracked: Bool
+            let liveFrame: CGRect?
         }
 
-        var prepared: [PreparedItem] = []
-        prepared.reserveCapacity(items.count)
+        var staged: [(windowID: WindowID, pid: pid_t, targetRect: CGRect, expectedEpoch: UInt64, wasTracked: Bool)] = []
+        staged.reserveCapacity(items.count)
         var initialResults: [WindowID: Bool] = [:]
         for item in items {
             guard item.pid > 0 else {
@@ -977,16 +1009,29 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
                 let removed = state.parkedOrRolledBackWindowIDs.remove(item.windowID) != nil
                 return (next, removed)
             }
-            prepared.append(
-                PreparedItem(
-                    windowID: item.windowID,
-                    pid: item.pid,
-                    targetRect: item.originalFrame.cgRect,
-                    expectedEpoch: expectedEpoch,
-                    wasTracked: wasTracked
-                )
-            )
+            staged.append((
+                windowID: item.windowID,
+                pid: item.pid,
+                targetRect: item.originalFrame.cgRect,
+                expectedEpoch: expectedEpoch,
+                wasTracked: wasTracked
+            ))
             initialResults[item.windowID] = false
+        }
+
+        guard !staged.isEmpty else { return initialResults }
+        let preFetchedFrames: [WindowID: CGRect] = usesLiveWindowServerLookup
+            ? Self.liveWindowServerFramesLookup(staged.map(\.windowID))
+            : [:]
+        let prepared = staged.map { item in
+            PreparedItem(
+                windowID: item.windowID,
+                pid: item.pid,
+                targetRect: item.targetRect,
+                expectedEpoch: item.expectedEpoch,
+                wasTracked: item.wasTracked,
+                liveFrame: preFetchedFrames[item.windowID]
+            )
         }
 
         let resultsLock = OSAllocatedUnfairLock(initialState: initialResults)
@@ -996,23 +1041,52 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
 
         for (pid, pidItems) in grouped {
             group.enter()
+            let enhancedUI = enhancedUILock.withLock { $0 }
+            let needsResizeInGroup = pidItems.contains { item in
+                guard let liveFrame = item.liveFrame, !liveFrame.isNull else { return true }
+                return abs(liveFrame.width - item.targetRect.width) > 1.0
+                    || abs(liveFrame.height - item.targetRect.height) > 1.0
+            }
             Task.detached(priority: .userInitiated) { [self] in
                 defer { group.leave() }
-                for item in pidItems {
-                    do {
-                        let applied = try await registry.schedule(for: pid) { () throws -> Bool in
-                            guard stateLock.withLock({ $0.actionEpochByWindowID[item.windowID] }) == item.expectedEpoch else {
-                                return false
+                let runItems: @Sendable () async -> Void = {
+                    for item in pidItems {
+                        do {
+                            let applied = try await registry.schedule(for: pid) { () throws -> Bool in
+                                guard stateLock.withLock({ $0.actionEpochByWindowID[item.windowID] }) == item.expectedEpoch else {
+                                    return false
+                                }
+                                if self.axClient is LiveAXClient {
+                                    let sizeMatches: Bool = {
+                                        guard let liveFrame = item.liveFrame, !liveFrame.isNull else { return false }
+                                        return abs(liveFrame.width - item.targetRect.width) <= 1.0
+                                            && abs(liveFrame.height - item.targetRect.height) <= 1.0
+                                    }()
+                                    _ = try self.axClient.setWindowFrameOneShotUnchecked(
+                                        item.targetRect,
+                                        positionOnly: sizeMatches,
+                                        pid: item.pid,
+                                        windowID: item.windowID
+                                    )
+                                } else {
+                                    _ = try self.applyRestoreTarget(item.targetRect, pid: pid, windowID: item.windowID)
+                                }
+                                return true
                             }
-                            _ = try self.applyRestoreTarget(item.targetRect, pid: pid, windowID: item.windowID)
-                            return true
+                            if applied {
+                                resultsLock.withLock { $0[item.windowID] = true }
+                            }
+                        } catch {
+                            // Leave false in resultsLock so caller preserves rescue journal entry.
                         }
-                        if applied {
-                            resultsLock.withLock { $0[item.windowID] = true }
-                        }
-                    } catch {
-                        // Leave false in resultsLock so caller preserves rescue journal entry.
                     }
+                }
+                if needsResizeInGroup, let enhancedUI {
+                    try? await enhancedUI.withLease(for: pid, freezeCompositor: false) {
+                        await runItems()
+                    }
+                } else {
+                    await runItems()
                 }
             }
         }
@@ -1046,29 +1120,11 @@ public final class LiveWindowFrameParker: WindowFrameParking, @unchecked Sendabl
     }
 
     public static func liveWindowServerFrameLookup(_ windowID: WindowID) -> CGRect? {
-        if let rect = matchFrame(
-            in: CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowID.rawValue)) as? [[String: Any]],
-            windowID: windowID
-        ) {
-            return rect
-        }
-        return matchFrame(
-            in: CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]],
-            windowID: windowID
-        )
+        WindowServerWindowQuery.frame(for: windowID)
     }
 
-    private static func matchFrame(in list: [[String: Any]]?, windowID: WindowID) -> CGRect? {
-        guard let list else { return nil }
-        for info in list {
-            if let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-               num == windowID.rawValue,
-               let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-               let rect = CGRect(dictionaryRepresentation: boundsDict) {
-                return rect
-            }
-        }
-        return nil
+    public static func liveWindowServerFramesLookup(_ windowIDs: [WindowID]) -> [WindowID: CGRect] {
+        WindowServerWindowQuery.frames(for: windowIDs)
     }
 
     public static func liveDisplayBounds() -> [CGRect] {

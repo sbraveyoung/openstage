@@ -351,6 +351,30 @@ public struct StagesSettingsPanel: View {
                         set: { viewModel.preferencesStore.confirmCloseStageShortcut = $0 }
                     )
                 )
+                LabeledContent(L10n.string("settings.stages.behavior.hide_strategy", language: language, fallback: "Window Hiding")) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { viewModel.preferencesStore.stageWindowHideStrategy },
+                            set: { viewModel.setStageWindowHideStrategy($0) }
+                        )
+                    ) {
+                        Text(L10n.string("settings.stages.behavior.hide_strategy.app_hide", language: language, fallback: "App Hide"))
+                            .tag(StageWindowHideStrategy.appHide)
+                        Text(L10n.string("settings.stages.behavior.hide_strategy.edge_park", language: language, fallback: "Edge Park"))
+                            .tag(StageWindowHideStrategy.edgePark)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 240)
+                }
+                Toggle(
+                    L10n.string("settings.stages.behavior.transition_curtain", language: language, fallback: "Transition Curtain"),
+                    isOn: Binding(
+                        get: { viewModel.preferencesStore.stageSwitchTransitionCurtainEnabled },
+                        set: { viewModel.setStageSwitchTransitionCurtainEnabled($0) }
+                    )
+                )
             }
         }
         .scrollContentBackground(.hidden)

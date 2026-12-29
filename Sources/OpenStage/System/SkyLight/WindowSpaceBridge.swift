@@ -127,7 +127,21 @@ public final class WindowSpaceBridge: @unchecked Sendable {
     }
 
     /// Executes `body` under a balanced compositor freeze, guaranteeing `thawCompositor()` even on throw.
+    @TaskLocal
+    private static var isFreezeSuppressedInCurrentTask: Bool = false
+
+    /// Runs `body` with `withCompositorFrozen` / `withCompositorFrozenAsync` suppressed on the current task
+    /// (used while a full-screen GPU transition curtain already masks intermediate window mutations).
+    public static func withCompositorFreezeSuppressed<T>(_ body: () throws -> T) rethrows -> T {
+        try $isFreezeSuppressedInCurrentTask.withValue(true) {
+            try body()
+        }
+    }
+
     public func withCompositorFrozen<T>(_ body: () throws -> T) rethrows -> T {
+        if Self.isFreezeSuppressedInCurrentTask {
+            return try body()
+        }
         let acquired = freezeCompositor()
         defer {
             if acquired {
@@ -138,6 +152,9 @@ public final class WindowSpaceBridge: @unchecked Sendable {
     }
 
     public func withCompositorFrozenAsync<T>(_ body: () async throws -> T) async rethrows -> T {
+        if Self.isFreezeSuppressedInCurrentTask {
+            return try await body()
+        }
         let acquired = freezeCompositor()
         defer {
             if acquired {

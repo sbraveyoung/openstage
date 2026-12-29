@@ -17,6 +17,7 @@ extension AppContainer {
         switch event.kind {
         case .began, .moved:
             isDragInteractionActive = true
+            clearStageSwitchSettleWindow()
         case .ended:
             isDragInteractionActive = false
             readyHoverTargetID = nativeStackHoverReadyTargetWindowID
@@ -1632,7 +1633,7 @@ extension AppContainer {
             return
         }
 
-        var freezeToken = windowSpaceBridge.freezeCompositorToken(maxDuration: 0.12)
+        var freezeToken = windowSpaceBridge.freezeCompositorToken(maxDuration: 0.25)
         defer {
             if let token = freezeToken {
                 _ = windowSpaceBridge.thawCompositor(token: token)

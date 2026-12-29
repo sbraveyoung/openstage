@@ -68,6 +68,8 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         public var lastUpdateCheckEpoch: TimeInterval? = nil
         public var cachedUpdateCandidate: ReleaseCandidate? = nil
         public var presetApplyTargetModeRaw: String = PresetApplyTargetMode.tabbedLayout.rawValue
+        public var stageWindowHideStrategyRaw: String = StageWindowHideStrategy.appHide.rawValue
+        public var stageSwitchTransitionCurtainEnabled: Bool = true
 
         private enum CodingKeys: String, CodingKey {
             case menuBarIndicatorStyleRaw, stagesBarPreviewStyleRaw
@@ -84,6 +86,7 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
             case updateChannelRaw, skippedUpdateIdentifier
             case updateRemindLaterUntilEpoch, cachedUpdateETag, lastUpdateCheckEpoch, cachedUpdateCandidate
             case presetApplyTargetModeRaw
+            case stageWindowHideStrategyRaw, stageSwitchTransitionCurtainEnabled
         }
 
         private enum LegacyCodingKeys: String, CodingKey {
@@ -130,6 +133,8 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
             self.lastUpdateCheckEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckEpoch)
             self.cachedUpdateCandidate = try c.decodeIfPresent(ReleaseCandidate.self, forKey: .cachedUpdateCandidate)
             self.presetApplyTargetModeRaw = try c.decodeIfPresent(String.self, forKey: .presetApplyTargetModeRaw) ?? PresetApplyTargetMode.tabbedLayout.rawValue
+            self.stageWindowHideStrategyRaw = try c.decodeIfPresent(String.self, forKey: .stageWindowHideStrategyRaw) ?? StageWindowHideStrategy.appHide.rawValue
+            self.stageSwitchTransitionCurtainEnabled = try c.decodeIfPresent(Bool.self, forKey: .stageSwitchTransitionCurtainEnabled) ?? true
         }
 
         public init() {}
@@ -498,6 +503,12 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
     public var presetApplyTargetMode: PresetApplyTargetMode {
         didSet { persist() }
     }
+    public var stageWindowHideStrategy: StageWindowHideStrategy {
+        didSet { persist() }
+    }
+    public var stageSwitchTransitionCurtainEnabled: Bool {
+        didSet { persist() }
+    }
 
     public var updateRemindLaterUntil: Date? {
         get { updateRemindLaterUntilEpoch.map(Date.init(timeIntervalSince1970:)) }
@@ -786,6 +797,8 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         self.lastUpdateCheckEpoch = ext.lastUpdateCheckEpoch
         self.cachedUpdateCandidate = ext.cachedUpdateCandidate
         self.presetApplyTargetMode = PresetApplyTargetMode(rawValue: ext.presetApplyTargetModeRaw) ?? .tabbedLayout
+        self.stageWindowHideStrategy = StageWindowHideStrategy(rawValue: ext.stageWindowHideStrategyRaw) ?? .appHide
+        self.stageSwitchTransitionCurtainEnabled = ext.stageSwitchTransitionCurtainEnabled
 
         let flushPaddingMigrationKey = "openstage.migrated.flushTabBarPaddingV1"
         if userDefaults === UserDefaults.standard, !userDefaults.bool(forKey: flushPaddingMigrationKey) {
@@ -1110,6 +1123,8 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         lastUpdateCheckEpoch = nil
         cachedUpdateCandidate = nil
         presetApplyTargetMode = .tabbedLayout
+        stageWindowHideStrategy = .appHide
+        stageSwitchTransitionCurtainEnabled = true
         isApplyingBulkUpdate = false
         apply(GeneralPreferencesRecord())
     }
@@ -1154,6 +1169,8 @@ public final class SettingsPreferencesStore: ReleaseUpdatePreferencesStoring {
         ext.lastUpdateCheckEpoch = lastUpdateCheckEpoch
         ext.cachedUpdateCandidate = cachedUpdateCandidate
         ext.presetApplyTargetModeRaw = presetApplyTargetMode.rawValue
+        ext.stageWindowHideStrategyRaw = stageWindowHideStrategy.rawValue
+        ext.stageSwitchTransitionCurtainEnabled = stageSwitchTransitionCurtainEnabled
         if let extData = try? JSONEncoder().encode(ext) {
             userDefaults.set(extData, forKey: Keys.extendedPreferencesData)
         }

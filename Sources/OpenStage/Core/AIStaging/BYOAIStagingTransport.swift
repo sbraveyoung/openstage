@@ -361,7 +361,12 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
             )
         }
 
-        let extracted = try extractTextAndUsage(from: data, request: request, endpointURL: endpointURL)
+        let extracted = try extractTextAndUsage(
+            from: data,
+            provider: request.provider,
+            useOpenAIResponsesAPI: request.useOpenAIResponsesAPI,
+            endpointURL: endpointURL
+        )
         let plan = try Self.decodePlanPayload(fromRawText: extracted.text)
 
         return AIStagingTransportResponse(
@@ -699,14 +704,15 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
 
     private func extractTextAndUsage(
         from data: Data,
-        request: AIStagingTransportRequest,
+        provider: AIProviderKind,
+        useOpenAIResponsesAPI: Bool,
         endpointURL: URL
     ) throws -> (text: String, usage: AITokenUsage?) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AIStagingTransportError.invalidResponseFormat("Top-level HTTP body is not a JSON object.")
         }
 
-        switch request.provider {
+        switch provider {
         case .appleIntelligence:
             throw AIStagingTransportError.invalidResponseFormat("On-device requests do not use HTTP response extraction.")
 
@@ -740,7 +746,7 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
                 )
             }
 
-            let isResponses = request.useOpenAIResponsesAPI || Self.isResponsesEndpoint(endpointURL)
+            let isResponses = useOpenAIResponsesAPI || Self.isResponsesEndpoint(endpointURL)
             if isResponses || root["output_text"] != nil || root["output"] != nil {
                 if let outputText = root["output_text"] as? String,
                    !outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -772,6 +778,138 @@ public final class BYOAIStagingTransport: AIStagingTransporting, @unchecked Send
             }
             return (content, usage)
         }
+    }
+
+    /// Sends a lightweight single-turn JSON completion request reusing configured provider, endpoint, and Keychain credentials.
+    public func completeRawJSON(
+        systemPrompt: String,
+        userPrompt: String,
+        provider: AIProviderKind,
+        endpointURLString: String?,
+        modelIdentifier: String,
+        useOpenAIResponsesAPI: Bool = false,
+        maxTokens: Int = 1024,
+        temperature: Double = 0.1
+    ) async throws -> String {
+        guard provider != .appleIntelligence else {
+            throw AIStagingTransportError.invalidEndpoint("appleIntelligence")
+        }
+        let model = modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else {
+            throw AIStagingTransportError.emptyModelIdentifier
+        }
+        let endpointURL = try Self.resolveEndpointURL(
+            provider: provider,
+            endpointURLString: endpointURLString,
+            useOpenAIResponsesAPI: useOpenAIResponsesAPI
+        )
+        let apiKey = try loadAPIKey(for: provider)
+        if apiKey == nil {
+            let isLoopbackLocal = provider == .openAICompatible
+                && allowUnauthenticatedLocalEndpoint
+                && Self.isLoopbackHost(endpointURL.host)
+            if !isLoopbackLocal {
+                throw AIStagingTransportError.missingAPIKey(provider)
+            }
+        }
+
+        var urlRequest = URLRequest(url: endpointURL)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = requestTimeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let isReasoning = Self.isReasoningModel(model)
+        let bodyObject: [String: Any]
+        switch provider {
+        case .appleIntelligence:
+            throw AIStagingTransportError.invalidEndpoint("appleIntelligence")
+        case .anthropic:
+            if let apiKey {
+                urlRequest.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+            urlRequest.setValue(Self.defaultAnthropicVersion, forHTTPHeaderField: "anthropic-version")
+            bodyObject = [
+                "model": model,
+                "max_tokens": maxTokens,
+                "temperature": temperature,
+                "system": systemPrompt,
+                "messages": [["role": "user", "content": userPrompt]]
+            ]
+        case .openAI, .openAICompatible:
+            if let apiKey {
+                urlRequest.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            let useResponses = useOpenAIResponsesAPI || Self.isResponsesEndpoint(endpointURL)
+            if useResponses {
+                var obj: [String: Any] = [
+                    "model": model,
+                    "instructions": systemPrompt,
+                    "input": userPrompt,
+                    "max_output_tokens": maxTokens
+                ]
+                if !isReasoning {
+                    obj["temperature"] = temperature
+                }
+                bodyObject = obj
+            } else {
+                var obj: [String: Any] = [
+                    "model": model,
+                    "response_format": ["type": "json_object"],
+                    "messages": [
+                        ["role": "system", "content": systemPrompt],
+                        ["role": "user", "content": userPrompt]
+                    ]
+                ]
+                if isReasoning {
+                    obj["max_completion_tokens"] = maxTokens
+                } else {
+                    obj["temperature"] = temperature
+                    obj["max_tokens"] = maxTokens
+                }
+                bodyObject = obj
+            }
+        }
+
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: bodyObject, options: [.sortedKeys])
+        let (data, response) = try await httpTransport.data(for: urlRequest)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw AIStagingTransportError.invalidResponseFormat("Response was not an HTTPURLResponse.")
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            let errorSnippet = Self.extractErrorMessage(from: data) ?? String(decoding: data, as: UTF8.self)
+            throw AIStagingTransportError.httpError(
+                statusCode: httpResponse.statusCode,
+                message: String(errorSnippet.prefix(300))
+            )
+        }
+        let extracted = try extractTextAndUsage(
+            from: data,
+            provider: provider,
+            useOpenAIResponsesAPI: useOpenAIResponsesAPI,
+            endpointURL: endpointURL
+        )
+        return extracted.text
+    }
+
+    public static func extractJSONCandidates(fromRawText rawText: String) -> [String] {
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = stripMarkdownCodeFences(rawText)
+        var candidates: [String] = []
+        var seen = Set<String>()
+        func appendCandidate(_ text: String) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                candidates.append(trimmed)
+            }
+        }
+        let fencedBlocks = extractFencedBlocks(in: rawText)
+        for block in fencedBlocks where block.language == "json" { appendCandidate(block.content) }
+        for block in fencedBlocks where block.language != "json" { appendCandidate(block.content) }
+        appendCandidate(cleaned)
+        appendCandidate(trimmedRaw)
+        for obj in extractBalancedJSONObjects(in: cleaned) { appendCandidate(obj) }
+        for obj in extractBalancedJSONObjects(in: trimmedRaw) { appendCandidate(obj) }
+        return candidates
     }
 
     public static func decodePlanPayload(fromRawText rawText: String) throws -> AIStagingPlanPayload {

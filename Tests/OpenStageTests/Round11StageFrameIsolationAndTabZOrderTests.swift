@@ -309,19 +309,16 @@ struct Round11StageFrameIsolationAndTabZOrderTests {
         #expect(controller.miniaturize(windowID: wid) == true)
         #expect(driver.hideCalls == [pid, pid])
         #expect(axClient.hiddenCalls == [SpyRound11AXClient.HiddenCall(hidden: true, pid: pid)])
-        #expect(axClient.setFrameCalls.count == 1)
-        #expect(axClient.setFrameCalls.first?.windowID == wid)
-        #expect(LiveWindowFrameParker.isFrameCornerParked(axClient.setFrameCalls[0].frame, in: [displayBounds]) == true)
+        #expect(axClient.setFrameCalls.isEmpty)
         #expect(controller.isPIDHiddenByOpenStage(pid) == true)
 
-        // When AXHidden itself throws, fall back to the already pre-parked off-screen frame without double-parking.
+        // When AXHidden itself throws, fall back cleanly to corner-parking without pre-parking on successful hide.
         axClient.setFailSetApplicationHidden(true)
         #expect(controller.unminiaturize(windowID: wid) == true)
-        #expect(axClient.setFrameCalls.count == 2)
-        #expect(axClient.setFrameCalls.last?.frame == wechatFrame)
+        #expect(axClient.setFrameCalls.isEmpty)
         driver.setStatus(.visible, for: pid)
         #expect(controller.miniaturize(windowID: wid) == true)
-        #expect(axClient.setFrameCalls.count == 3)
+        #expect(axClient.setFrameCalls.count == 1)
         #expect(axClient.setFrameCalls.last?.windowID == wid)
         #expect(LiveWindowFrameParker.isFrameCornerParked(axClient.setFrameCalls.last!.frame, in: [displayBounds]) == true)
         #expect(controller.isPIDHiddenByOpenStage(pid) == false)

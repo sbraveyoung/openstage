@@ -659,6 +659,10 @@ extension AppContainer {
         return try? encoder.encode(normalized)
     }
 
+    private var compactWorkspaceLayoutFile: DurableFile {
+        DurableFile(useFullFsync: durableFile.useFullFsync, prettyPrinted: false)
+    }
+
     @discardableResult
     func persistWorkspaceLayoutRecordSynchronously(
         _ record: RuntimeWorkspaceLayoutRecord,
@@ -666,7 +670,7 @@ extension AppContainer {
     ) -> Bool {
         let digest = Self.workspaceLayoutSemanticDigest(for: record)
         let fileURL = paths.workspaceLayoutURL
-        let file = durableFile
+        let file = compactWorkspaceLayoutFile
         var writeSucceeded = false
         workspaceSaveWriteQueue.sync {
             do {
@@ -718,7 +722,7 @@ extension AppContainer {
            digest == lastPersistedWorkspaceLayoutDigest {
             return
         }
-        let file = durableFile
+        let file = compactWorkspaceLayoutFile
         let writeQueue = workspaceSaveWriteQueue
         writeQueue.async { [weak self] in
             var writeSucceeded = false
@@ -762,7 +766,14 @@ extension AppContainer {
             let record = self.captureWorkspaceLayoutRecord()
             let digest = Self.workspaceLayoutSemanticDigest(for: record)
             let fileURL = self.paths.workspaceLayoutURL
-            let file = self.durableFile
+            let fileExists = FileManager.default.fileExists(atPath: fileURL.path)
+            if reason == .periodic,
+               fileExists,
+               let digest,
+               digest == self.lastPersistedWorkspaceLayoutDigest {
+                return
+            }
+            let file = self.compactWorkspaceLayoutFile
             let writeQueue = self.workspaceSaveWriteQueue
             writeQueue.async { [weak self] in
                 var writeSucceeded = false

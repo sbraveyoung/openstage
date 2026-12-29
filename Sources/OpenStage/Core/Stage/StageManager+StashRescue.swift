@@ -170,6 +170,20 @@ extension StageManager {
                     updateWindowFrameRecord(windowID, inStageID: owningStage.id, frame: PersistedRect(applied))
                 }
             }
+        } else if let liveFrame,
+                  !liveFrame.isNull,
+                  liveFrame.width >= 1,
+                  liveFrame.height >= 1,
+                  let savedFrame,
+                  let owningStage {
+            let boundsOrNil: [CGRect]? = monitorBounds.isEmpty ? nil : monitorBounds
+            let liveIsParked = parker?.isFrameCornerParked(liveFrame, in: boundsOrNil)
+                ?? LiveWindowFrameParker.isFrameCornerParked(liveFrame, in: monitorBounds)
+            let savedIsParked = parker?.isFrameCornerParked(savedFrame, in: boundsOrNil)
+                ?? LiveWindowFrameParker.isFrameCornerParked(savedFrame, in: monitorBounds)
+            if !liveIsParked && savedIsParked {
+                updateWindowFrameRecord(windowID, inStageID: owningStage.id, frame: PersistedRect(liveFrame))
+            }
         }
     }
 
@@ -178,7 +192,13 @@ extension StageManager {
         owningStage: Stage,
         stashedEntry: StashedWindowRecord?,
         forceAllowFocused: Bool = false,
-        bypassSwitchGrace: Bool = false
+        bypassSwitchGrace: Bool = false,
+        wsSnapshot: [WindowID: WindowServerSnapshotEntry]? = nil,
+        precomputedElevatedEntries: [ElevatedWindowServerEntry]? = nil,
+        precomputedHasOverlay: Bool? = nil,
+        precomputedMonitors: [MonitorSnapshot]? = nil,
+        precomputedActiveVisible: Set<WindowID>? = nil,
+        knownNotNativeFullscreen: Bool = false
     ) {
         let uptime = ProcessInfo.processInfo.systemUptime
         if !bypassSwitchGrace,
@@ -191,7 +211,8 @@ extension StageManager {
         }
         let forceRecaptureFocusedLeak = forceAllowFocused || shouldForceRecaptureFocusedLeak(
             tracked: tracked,
-            stashedEntry: stashedEntry
+            stashedEntry: stashedEntry,
+            precomputedActiveVisible: precomputedActiveVisible
         )
         guard isBootstrapped,
               !isReStashingLeakedWindows,
@@ -201,16 +222,21 @@ extension StageManager {
               !policy.isWindowSharedAcrossStages(tracked) else {
             return
         }
-        let monitors = topologyProvider.connectedMonitors()
+        let monitors = precomputedMonitors ?? topologyProvider.connectedMonitors()
         let cachedRecord = owningStage.windowRecords[tracked.windowID]
         guard !isWindowOnPinnedDisplay(tracked: tracked, record: cachedRecord, monitors: monitors) else {
             return
         }
-        guard !activeVisibleWindowIDsAcrossDisplays().contains(tracked.windowID) else {
+        let activeVisible = precomputedActiveVisible ?? activeVisibleWindowIDsAcrossDisplays(monitors: monitors)
+        guard !activeVisible.contains(tracked.windowID) else {
             return
         }
-        if hasActiveOrRecentOverlayWindow(forPID: tracked.pid)
-            || (hasRecentUserInitiatedOpen(forPID: tracked.pid) && !pidOwnsAnyActiveVisibleWindow(tracked.pid)) {
+        let hasOverlay = precomputedHasOverlay ?? hasActiveOrRecentOverlayWindow(
+            forPID: tracked.pid,
+            precomputedElevatedEntries: precomputedElevatedEntries
+        )
+        if hasOverlay
+            || (hasRecentUserInitiatedOpen(forPID: tracked.pid) && !pidOwnsAnyActiveVisibleWindow(tracked.pid, precomputedActiveVisible: activeVisible)) {
             // Never call app.hide() or steal focus during a cross-stage screenshot / overlay or
             // user-initiated cross-stage document open handoff; conceal only the inactive Stage's
             // layer-0 window per-window and let deferred re-isolation clean up once settled.
@@ -219,14 +245,20 @@ extension StageManager {
             return
         }
         guard (!tracked.isFocused || forceRecaptureFocusedLeak),
-              isInactiveTrackedWindowLeakedOnScreen(tracked, pendingEntry: stashedEntry) else {
+              isInactiveTrackedWindowLeakedOnScreen(
+                  tracked,
+                  pendingEntry: stashedEntry,
+                  wsSnapshot: wsSnapshot,
+                  precomputedMonitors: precomputedMonitors,
+                  knownNotNativeFullscreen: knownNotNativeFullscreen
+              ) else {
             return
         }
 
         isReStashingLeakedWindows = true
         defer { isReStashingLeakedWindows = false }
 
-        var incomingVisible = activeVisibleWindowIDsAcrossDisplays()
+        var incomingVisible = activeVisible
         incomingVisible.remove(tracked.windowID)
         syncVisibilityContext(incomingWindowIDs: incomingVisible)
 
@@ -511,12 +543,14 @@ extension StageManager {
         candidateWindowIDs: [WindowID],
         eligibleFocusWindowIDs: Set<WindowID>,
         wsSnapshot: [WindowID: WindowServerSnapshotEntry],
-        expectedSeq: UInt64
+        expectedSeq: UInt64,
+        minReopenCooldown: TimeInterval = 0
     ) async -> Bool {
         guard hasLiveWindowServerVisibilityCheck, !candidateWindowIDs.isEmpty else {
             return false
         }
         let nowUptime = uptimeProvider()
+        var hasCooldownDeferredCandidate = false
         var validCandidates: [(windowID: WindowID, pid: pid_t, liveApp: NSRunningApplication?)] = []
         for wid in candidateWindowIDs {
             guard let pendingMat = validateOrPrunePendingPostStashWindow(
@@ -526,11 +560,17 @@ extension StageManager {
             ) else {
                 continue
             }
+            if minReopenCooldown > 0,
+               pendingMat.lastReopenAttemptUptime > 0,
+               (nowUptime - pendingMat.lastReopenAttemptUptime) < minReopenCooldown {
+                hasCooldownDeferredCandidate = true
+                continue
+            }
             let liveApp = (NSApp != nil) ? NSRunningApplication(processIdentifier: pendingMat.pid) : nil
             validCandidates.append((windowID: wid, pid: pendingMat.pid, liveApp: liveApp))
         }
         guard !validCandidates.isEmpty else {
-            return false
+            return hasCooldownDeferredCandidate
         }
 
         var unhiddenPIDs = Set<pid_t>()
@@ -610,7 +650,7 @@ extension StageManager {
                 wsSnapshot: wsSnapshot
             )
         }
-        return needsFollowUp
+        return needsFollowUp || hasCooldownDeferredCandidate
     }
 
     func removePendingPostStashMaterializations(forPID pid: pid_t) {
@@ -734,7 +774,7 @@ extension StageManager {
             eligibleFocusIDs.contains($0) && pendingPostStashMaterializationByWindowID[$0] != nil
         }
         let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && (windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true)
-            ? Self.captureWindowServerSnapshot()
+            ? Self.captureWindowServerSnapshot(forWindowIDs: candidates)
             : [:]
         let needsFollowUp = await rescuePendingPostStashWindows(
             in: targetStage,
@@ -825,16 +865,23 @@ extension StageManager {
                     stageEligibleIDs.contains($0) && pendingPostStashMaterializationByWindowID[$0] != nil
                 }
                 if !stageMaterializationCandidates.isEmpty {
-                    let stageNeedsFollowUp = await rescuePendingPostStashWindows(
-                        in: stage,
-                        candidateWindowIDs: stageMaterializationCandidates,
-                        eligibleFocusWindowIDs: stageEligibleIDs,
-                        wsSnapshot: wsSnapshot,
-                        expectedSeq: expectedSeq
-                    )
-                    if stageNeedsFollowUp {
+                    if isPostSwitchReopenInFlightForCurrentSwitch {
                         needsFollowUpSweep = true
-                        materializedFollowUpDelay = postSwitchVerificationDelay ?? .milliseconds(180)
+                        materializedFollowUpDelay = postSwitchVerificationDelay ?? .milliseconds(250)
+                    } else {
+                        let sweepCooldown = effectivePostStashSweepReopenCooldownSeconds
+                        let stageNeedsFollowUp = await rescuePendingPostStashWindows(
+                            in: stage,
+                            candidateWindowIDs: stageMaterializationCandidates,
+                            eligibleFocusWindowIDs: stageEligibleIDs,
+                            wsSnapshot: wsSnapshot,
+                            expectedSeq: expectedSeq,
+                            minReopenCooldown: sweepCooldown
+                        )
+                        if stageNeedsFollowUp {
+                            needsFollowUpSweep = true
+                            materializedFollowUpDelay = postSwitchVerificationDelay ?? .milliseconds(180)
+                        }
                     }
                 }
             }
@@ -1312,17 +1359,44 @@ extension StageManager {
     }
 
     static func isWindowOnScreenInWindowServer(_ windowID: WindowID) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        guard let info = WindowServerWindowQuery.windowInfo(for: windowID) else {
             return false
         }
-        for info in list {
-            guard let entry = parseWindowServerSnapshotEntry(info),
-                  entry.windowID == windowID else {
-                continue
-            }
-            return entry.isOnscreen && entry.alpha >= 0.05 && entry.frame.width >= 80 && entry.frame.height >= 60
+        return info.layer == 0
+            && info.isOnscreen
+            && info.alpha >= 0.05
+            && info.frame.width >= 80
+            && info.frame.height >= 60
+    }
+
+    nonisolated static func onscreenWindowIDs(
+        from snapshot: [WindowID: WindowServerSnapshotEntry]
+    ) -> Set<WindowID> {
+        Set(snapshot.values.filter { $0.isOnscreen && $0.alpha >= 0.05 }.map(\.windowID))
+    }
+
+    static func captureWindowServerSnapshot(
+        forWindowIDs windowIDs: some Collection<WindowID>
+    ) -> [WindowID: WindowServerSnapshotEntry] {
+        guard !windowIDs.isEmpty else {
+            return [:]
         }
-        return false
+        let infos = WindowServerWindowQuery.windowInfos(for: Array(windowIDs))
+        guard !infos.isEmpty else {
+            return [:]
+        }
+        var result: [WindowID: WindowServerSnapshotEntry] = [:]
+        result.reserveCapacity(infos.count)
+        for (wid, info) in infos where info.layer == 0 {
+            result[wid] = WindowServerSnapshotEntry(
+                windowID: info.windowID,
+                pid: info.pid,
+                frame: info.frame,
+                isOnscreen: info.isOnscreen,
+                alpha: info.alpha
+            )
+        }
+        return result
     }
 
     static func captureWindowServerSnapshot() -> [WindowID: WindowServerSnapshotEntry] {

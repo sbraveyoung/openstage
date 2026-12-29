@@ -356,7 +356,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                         guard let frame = entry.originalFrame, entry.pid > 0 else { return nil }
                         return (windowID: entry.windowID, pid: entry.pid, originalFrame: frame)
                     }
-                    let frameResults = liveParker.restoreFramesBatchSynchronously(batchItems, totalTimeout: .milliseconds(600))
+                    let frameResults = liveParker.restoreFramesBatchSynchronously(batchItems, totalTimeout: .milliseconds(140))
                     for entry in alphaOffscreenEntries {
                         let safeAlpha: Float = entry.originalAlpha > 0.01 ? entry.originalAlpha : 1.0
                         let frameOK = entry.originalFrame == nil ? true : (frameResults[entry.windowID] ?? false)
@@ -383,7 +383,7 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                    liveVisibility.isSynchronousRestoreMode,
                    miniaturizeEntries.count > 1 {
                     let batchItems = miniaturizeEntries.map { (windowID: $0.windowID, fallbackOriginalFrame: $0.originalFrame) }
-                    let unminResults = liveVisibility.unminiaturizeBatchSynchronously(batchItems, totalTimeout: .milliseconds(600))
+                    let unminResults = liveVisibility.unminiaturizeBatchSynchronously(batchItems, totalTimeout: .milliseconds(140))
                     for entry in miniaturizeEntries {
                         let safeAlpha: Float = entry.originalAlpha > 0.01 ? entry.originalAlpha : 1.0
                         if spaceBridge.capabilities.windowAlpha {
@@ -667,7 +667,8 @@ public final class WindowSpaceStash: WindowSpaceStashing, @unchecked Sendable {
                     try? journal.removeRestoredWindows(windowIDs)
                     throw WindowSpaceStashError.allDegradationMethodsFailed(degradationReason)
                 }
-                if let liveVisibility = miniaturizer as? LiveWindowVisibilityController {
+                if let liveVisibility = miniaturizer as? LiveWindowVisibilityController,
+                   liveVisibility.preParkBeforeAppHide {
                     liveVisibility.preParkOutgoingWindowsBatch(
                         records.map { ($0.windowID, $0.originalFrame) }
                     )

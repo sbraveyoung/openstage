@@ -669,6 +669,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
     public var remoteWindowControlConfig: RemoteWindowControlConfigRecord?
     public var displayControlConfig: DisplayControlConfigurationRecord?
     public var focusIntelligenceConfig: FocusIntelligenceConfigurationRecord?
+    public var ritualPacks: RitualPackLibraryRecord?
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAt, appVersion, generalPreferences
@@ -680,6 +681,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         case mouseBindings, shortcutKeyboardFlavorRawValue, menuBarConfig, aiEndpointRegionRawValue
         case updateChannelRawValue, skippedUpdateIdentifier, presetApplyTargetModeRawValue
         case dailyRhythmConfig, remoteWindowControlConfig, displayControlConfig, focusIntelligenceConfig
+        case ritualPacks
     }
 
     public init(from decoder: Decoder) throws {
@@ -717,6 +719,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.remoteWindowControlConfig = try c.decodeIfPresent(RemoteWindowControlConfigRecord.self, forKey: .remoteWindowControlConfig)
         self.displayControlConfig = try c.decodeIfPresent(DisplayControlConfigurationRecord.self, forKey: .displayControlConfig)
         self.focusIntelligenceConfig = try c.decodeIfPresent(FocusIntelligenceConfigurationRecord.self, forKey: .focusIntelligenceConfig)
+        self.ritualPacks = try c.decodeIfPresent(RitualPackLibraryRecord.self, forKey: .ritualPacks)
     }
 
     public init(
@@ -752,7 +755,8 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         dailyRhythmConfig: DailyRhythmConfigurationRecord? = nil,
         remoteWindowControlConfig: RemoteWindowControlConfigRecord? = nil,
         displayControlConfig: DisplayControlConfigurationRecord? = nil,
-        focusIntelligenceConfig: FocusIntelligenceConfigurationRecord? = nil
+        focusIntelligenceConfig: FocusIntelligenceConfigurationRecord? = nil,
+        ritualPacks: RitualPackLibraryRecord? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -787,6 +791,7 @@ public struct SettingsBackupDocument: SchemaMigratable, Equatable {
         self.remoteWindowControlConfig = remoteWindowControlConfig
         self.displayControlConfig = displayControlConfig
         self.focusIntelligenceConfig = focusIntelligenceConfig
+        self.ritualPacks = ritualPacks
     }
 
     public static func migrate(from version: Int, data: Data, decoder: JSONDecoder) throws -> Self {
@@ -836,12 +841,14 @@ public struct SettingsBackupService: Sendable {
         "openstage.lock",
         "ipc.sock",
         "cli.sock",
+        "events.sock",
         "window-stash.journal.json",
         "window-stash.journal.json.lock",
         "stage-store.journal.json",
         "workspace-checkpoint.json",
         "daily-rhythm-runtime.json",
         "daily-rhythm-journal.json",
+        "ritual-packs-journal.json",
         "shutdown-notes.md",
         "night-brain-dump.md"
     ]
@@ -1079,6 +1086,15 @@ public struct SettingsBackupService: Sendable {
         }
         if let focusConfig = document.focusIntelligenceConfig {
             copy.focusIntelligenceConfig = try Self.validateAndSanitizeFocusIntelligence(focusConfig)
+        }
+        if let packsLibrary = document.ritualPacks {
+            let validatedPacks = try packsLibrary.packs.map { try $0.validated() }
+            copy.ritualPacks = RitualPackLibraryRecord(
+                schemaVersion: packsLibrary.schemaVersion,
+                packs: validatedPacks,
+                controlPlaneEnabled: packsLibrary.controlPlaneEnabled,
+                externalUISurfacesEnabled: packsLibrary.externalUISurfacesEnabled
+            )
         }
 
         return copy

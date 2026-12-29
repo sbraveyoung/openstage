@@ -90,16 +90,46 @@ extension StageManager {
         overlaySessionGraceUntilByPID[pid] = until
     }
 
+    struct ElevatedWindowServerEntry: Sendable {
+        let ownerPID: pid_t
+        let ownerNameLowercased: String
+        let layer: Int
+        let bounds: CGRect
+        let alpha: Double
+        let isOnscreen: Bool
+    }
+
+    struct OnScreenWindowServerSnapshot: Sendable {
+        let layerZeroByWindowID: [WindowID: WindowServerSnapshotEntry]
+        let elevatedEntries: [ElevatedWindowServerEntry]
+    }
+
     public func hasActiveOrRecentOverlayWindow(
         forPID pid: pid_t,
         nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        hasActiveOrRecentOverlayWindow(
+            forPID: pid,
+            nowUptime: nowUptime,
+            precomputedElevatedEntries: nil
+        )
+    }
+
+    func hasActiveOrRecentOverlayWindow(
+        forPID pid: pid_t,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        precomputedElevatedEntries: [ElevatedWindowServerEntry]?
     ) -> Bool {
         guard pid > 0 else { return false }
         let isActiveOverlay: Bool
         if let provider = pidHasActiveOverlayWindowProvider {
             isActiveOverlay = provider(pid)
         } else if NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true) {
-            isActiveOverlay = Self.pidHasElevatedTransientOverlayWindow(pid, monitors: topologyProvider.connectedMonitors())
+            isActiveOverlay = Self.pidHasElevatedTransientOverlayWindow(
+                pid,
+                monitors: topologyProvider.connectedMonitors(),
+                precomputedElevatedEntries: precomputedElevatedEntries
+            )
         } else {
             isActiveOverlay = false
         }
@@ -216,9 +246,12 @@ extension StageManager {
         recentUserInitiatedOpenExpiryByPID.removeValue(forKey: pid)
     }
 
-    func pidOwnsAnyActiveVisibleWindow(_ pid: pid_t) -> Bool {
+    func pidOwnsAnyActiveVisibleWindow(
+        _ pid: pid_t,
+        precomputedActiveVisible: Set<WindowID>? = nil
+    ) -> Bool {
         guard pid > 0 else { return false }
-        let activeVisible = activeVisibleWindowIDsAcrossDisplays()
+        let activeVisible = precomputedActiveVisible ?? activeVisibleWindowIDsAcrossDisplays()
         return activeVisible.contains { wid in
             if windowTracker.window(for: wid)?.pid == pid {
                 return true
@@ -229,13 +262,14 @@ extension StageManager {
 
     func shouldForceRecaptureFocusedLeak(
         tracked: TrackedWindow,
-        stashedEntry: StashedWindowRecord?
+        stashedEntry: StashedWindowRecord?,
+        precomputedActiveVisible: Set<WindowID>? = nil
     ) -> Bool {
         if isInactiveFocusStealIsolationActive,
            tracked.pid > 0,
            !wasPIDRecentlyUnhiddenByOpenStage(tracked.pid, within: 1.5),
            !policy.isWindowSharedAcrossStages(tracked),
-           !pidOwnsAnyActiveVisibleWindow(tracked.pid) {
+           !pidOwnsAnyActiveVisibleWindow(tracked.pid, precomputedActiveVisible: precomputedActiveVisible) {
             return true
         }
         guard NSApp != nil, lastSwitchCompletedUptime > 0 else {
@@ -251,7 +285,9 @@ extension StageManager {
     func isInactiveTrackedWindowLeakedOnScreen(
         _ tracked: TrackedWindow,
         pendingEntry: StashedWindowRecord?,
-        wsSnapshot: [WindowID: WindowServerSnapshotEntry]? = nil
+        wsSnapshot: [WindowID: WindowServerSnapshotEntry]? = nil,
+        precomputedMonitors: [MonitorSnapshot]? = nil,
+        knownNotNativeFullscreen: Bool = false
     ) -> Bool {
         let usesLiveHostServices = NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true)
         let wsEntry = wsSnapshot?[tracked.windowID]
@@ -267,10 +303,16 @@ extension StageManager {
         guard (!tracked.isHiddenByApp || wsProvesOnScreen),
               !tracked.isMinimized,
               !tracked.isFullscreen,
-              !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID) else {
+              (knownNotNativeFullscreen || !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID)) else {
             return false
         }
-        let monitors = activeNonMirroredMonitors()
+        let monitors: [MonitorSnapshot]
+        if let precomputedMonitors {
+            let nonMirrored = precomputedMonitors.filter { !$0.isMirrored }
+            monitors = nonMirrored.isEmpty ? precomputedMonitors : nonMirrored
+        } else {
+            monitors = activeNonMirroredMonitors()
+        }
         guard !monitors.isEmpty else { return false }
         let monitorBounds = monitors.map(\.frame)
         let effectiveFrame: CGRect = wsEntry?.frame
@@ -361,54 +403,195 @@ extension StageManager {
         return true
     }
 
-    private static func pidHasElevatedTransientOverlayWindow(_ pid: pid_t, monitors: [MonitorSnapshot]) -> Bool {
-        guard pid > 0,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
+    static func captureOnScreenWindowServerSnapshot() -> OnScreenWindowServerSnapshot {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) else {
+            return OnScreenWindowServerSnapshot(layerZeroByWindowID: [:], elevatedEntries: [])
         }
-        let targetBundlePrefix = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        let monitorBounds = monitors.map { (frame: $0.frame, safeArea: $0.safeAreaFrame) }
-        for info in list {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let layer = info[kCGWindowLayer as String] as? Int else {
+        let count = CFArrayGetCount(list)
+        var layerZero: [WindowID: WindowServerSnapshotEntry] = [:]
+        layerZero.reserveCapacity(count)
+        var elevated: [ElevatedWindowServerEntry] = []
+
+        for index in 0..<count {
+            guard let rawItem = CFArrayGetValueAtIndex(list, index),
+                  CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(rawItem).takeUnretainedValue()) == CFDictionaryGetTypeID() else {
                 continue
             }
-            let matchesOwner: Bool
-            if ownerPID == pid {
-                matchesOwner = true
-            } else if layer >= 20 {
-                let ownerName = (info[kCGWindowOwnerName as String] as? String)?.lowercased() ?? ""
-                if ownerName == "screencaptureui" {
-                    matchesOwner = true
-                } else if let targetBundlePrefix, !targetBundlePrefix.isEmpty,
-                          let ownerBundle = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                            .lowercased(),
-                          ownerBundle.hasPrefix(targetBundlePrefix) {
-                    matchesOwner = true
-                } else {
-                    matchesOwner = false
+            let dict = Unmanaged<CFDictionary>.fromOpaque(rawItem).takeUnretainedValue()
+            guard let layer = cfDictionaryInt(dict, key: kCGWindowLayer) else {
+                continue
+            }
+            if layer == 0 {
+                guard let number = cfDictionaryUInt32(dict, key: kCGWindowNumber) else {
+                    continue
                 }
-            } else {
-                matchesOwner = false
+                let pid = cfDictionaryPID(dict, key: kCGWindowOwnerPID) ?? 0
+                let bounds = cfDictionaryBounds(dict, key: kCGWindowBounds)
+                let isOnscreen = cfDictionaryBool(dict, key: kCGWindowIsOnscreen) ?? false
+                let alpha = cfDictionaryDouble(dict, key: kCGWindowAlpha) ?? 1.0
+                let windowID = WindowID(number)
+                layerZero[windowID] = WindowServerSnapshotEntry(
+                    windowID: windowID,
+                    pid: pid,
+                    frame: bounds,
+                    isOnscreen: isOnscreen,
+                    alpha: alpha
+                )
+            } else if layer >= 3 {
+                let isOnscreen = cfDictionaryBool(dict, key: kCGWindowIsOnscreen) ?? false
+                guard isOnscreen else { continue }
+                let ownerPID = cfDictionaryPID(dict, key: kCGWindowOwnerPID) ?? 0
+                let ownerNameLowercased = cfDictionaryString(dict, key: kCGWindowOwnerName)?.lowercased() ?? ""
+                let bounds = cfDictionaryBounds(dict, key: kCGWindowBounds)
+                let alpha = cfDictionaryDouble(dict, key: kCGWindowAlpha) ?? 1.0
+                elevated.append(
+                    ElevatedWindowServerEntry(
+                        ownerPID: ownerPID,
+                        ownerNameLowercased: ownerNameLowercased,
+                        layer: layer,
+                        bounds: bounds,
+                        alpha: alpha,
+                        isOnscreen: isOnscreen
+                    )
+                )
             }
-            guard matchesOwner else { continue }
-            let isOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
-            var rect = CGRect.zero
-            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
-                _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+        }
+        return OnScreenWindowServerSnapshot(
+            layerZeroByWindowID: layerZero,
+            elevatedEntries: elevated
+        )
+    }
+
+    private static func cfDictionaryInt(_ dict: CFDictionary, key: CFString) -> Int? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFNumberGetTypeID() else {
+            return nil
+        }
+        let num = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+        var value: Int64 = 0
+        guard CFNumberGetValue(num, .sInt64Type, &value) else { return nil }
+        return Int(value)
+    }
+
+    private static func cfDictionaryUInt32(_ dict: CFDictionary, key: CFString) -> UInt32? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFNumberGetTypeID() else {
+            return nil
+        }
+        let num = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+        var value: Int64 = 0
+        guard CFNumberGetValue(num, .sInt64Type, &value),
+              value >= 0,
+              value <= Int64(UInt32.max) else {
+            return nil
+        }
+        return UInt32(value)
+    }
+
+    private static func cfDictionaryPID(_ dict: CFDictionary, key: CFString) -> pid_t? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFNumberGetTypeID() else {
+            return nil
+        }
+        let num = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+        var value: Int32 = 0
+        guard CFNumberGetValue(num, .sInt32Type, &value) else { return nil }
+        return pid_t(value)
+    }
+
+    private static func cfDictionaryDouble(_ dict: CFDictionary, key: CFString) -> Double? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFNumberGetTypeID() else {
+            return nil
+        }
+        let num = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+        var value: Double = 0
+        guard CFNumberGetValue(num, .doubleType, &value) else { return nil }
+        return value
+    }
+
+    private static func cfDictionaryBool(_ dict: CFDictionary, key: CFString) -> Bool? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()) else {
+            return nil
+        }
+        let typeID = CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue())
+        if typeID == CFBooleanGetTypeID() {
+            let flag = Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue()
+            return CFBooleanGetValue(flag)
+        }
+        if typeID == CFNumberGetTypeID() {
+            let num = Unmanaged<CFNumber>.fromOpaque(raw).takeUnretainedValue()
+            var value: Int64 = 0
+            if CFNumberGetValue(num, .sInt64Type, &value) {
+                return value != 0
             }
-            if isElevatedTransientOverlayWindow(
-                layer: layer,
-                bounds: rect,
-                alpha: alpha,
-                isOnscreen: isOnscreen,
+        }
+        return nil
+    }
+
+    private static func cfDictionaryString(_ dict: CFDictionary, key: CFString) -> String? {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFStringGetTypeID() else {
+            return nil
+        }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    private static func cfDictionaryBounds(_ dict: CFDictionary, key: CFString) -> CGRect {
+        guard let raw = CFDictionaryGetValue(dict, Unmanaged.passUnretained(key).toOpaque()),
+              CFGetTypeID(Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()) == CFDictionaryGetTypeID() else {
+            return .zero
+        }
+        let boundsDict = Unmanaged<CFDictionary>.fromOpaque(raw).takeUnretainedValue()
+        var rect = CGRect.zero
+        _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+        return rect
+    }
+
+    private static func pidHasElevatedTransientOverlayWindow(
+        _ pid: pid_t,
+        monitors: [MonitorSnapshot],
+        precomputedElevatedEntries: [ElevatedWindowServerEntry]? = nil
+    ) -> Bool {
+        guard pid > 0 else { return false }
+        let entries = precomputedElevatedEntries ?? captureOnScreenWindowServerSnapshot().elevatedEntries
+        guard !entries.isEmpty else { return false }
+        let monitorBounds = monitors.map { (frame: $0.frame, safeArea: $0.safeAreaFrame) }
+        var didResolveTargetBundle = false
+        var targetBundlePrefix: String?
+        for entry in entries {
+            guard isElevatedTransientOverlayWindow(
+                layer: entry.layer,
+                bounds: entry.bounds,
+                alpha: entry.alpha,
+                isOnscreen: entry.isOnscreen,
                 monitors: monitorBounds
-            ) {
+            ) else {
+                continue
+            }
+            if entry.ownerPID == pid {
                 return true
+            }
+            if entry.layer >= 20 {
+                if entry.ownerNameLowercased == "screencaptureui" {
+                    return true
+                }
+                if !didResolveTargetBundle {
+                    didResolveTargetBundle = true
+                    targetBundlePrefix = LiveRunningApplicationProvider.cachedBundleIdentifier(forPID: pid)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                }
+                if let targetBundlePrefix, !targetBundlePrefix.isEmpty,
+                   let ownerBundle = LiveRunningApplicationProvider.cachedBundleIdentifier(forPID: entry.ownerPID)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased(),
+                   ownerBundle.hasPrefix(targetBundlePrefix) {
+                    return true
+                }
             }
         }
         return false

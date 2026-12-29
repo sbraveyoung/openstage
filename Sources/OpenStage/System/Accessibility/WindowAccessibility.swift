@@ -31,6 +31,10 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         axClient is LiveAXClient
     }
 
+    public func invalidateLayerZeroEntriesCache() {
+        (axClient as? LiveAXClient)?.invalidateLayerZeroEntriesCache()
+    }
+
     public func registerWindows(_ snapshots: [AXWindowSnapshot]) {
         windowToPIDLock.withLock { map in
             for snapshot in snapshots {
@@ -117,6 +121,63 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         )
     }
 
+    public func applyFrameOneShot(
+        _ frame: CGRect,
+        positionOnly: Bool,
+        to windowID: WindowID
+    ) async throws -> AXMutationResult {
+        let pid = try resolvePID(for: windowID)
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else {
+            return AXMutationResult(
+                windowID: windowID,
+                pid: pid,
+                requestedFrame: frame,
+                appliedFrame: nil,
+                succeeded: false,
+                durationNanoseconds: 0,
+                error: .processNotFound(pid)
+            )
+        }
+        registerWindow(windowID, pid: pid)
+        let start = ContinuousClock.now
+        let client = self.axClient
+        let scheduler = self.scheduler
+
+        let applied: CGRect
+        if positionOnly {
+            applied = try await scheduler.schedule(for: pid) {
+                try client.setWindowFrameOneShotUnchecked(
+                    frame,
+                    positionOnly: true,
+                    pid: pid,
+                    windowID: windowID
+                )
+            }
+        } else {
+            applied = try await enhancedUICoordinator.withLease(for: pid, freezeCompositor: false) {
+                try await scheduler.schedule(for: pid) {
+                    try client.setWindowFrameOneShotUnchecked(
+                        frame,
+                        positionOnly: false,
+                        pid: pid,
+                        windowID: windowID
+                    )
+                }
+            }
+        }
+
+        let elapsed = Self.elapsedNanoseconds(since: start)
+        return AXMutationResult(
+            windowID: windowID,
+            pid: pid,
+            requestedFrame: frame,
+            appliedFrame: applied,
+            succeeded: true,
+            durationNanoseconds: elapsed,
+            error: nil
+        )
+    }
+
     public func applyBatchFrames(_ mutations: [WindowFrameMutation]) async throws -> [AXMutationResult] {
         try await applyBatchFrames(mutations, freezeCompositor: true)
     }
@@ -124,6 +185,18 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
     public func applyBatchFrames(
         _ mutations: [WindowFrameMutation],
         freezeCompositor: Bool
+    ) async throws -> [AXMutationResult] {
+        try await applyBatchFrames(
+            mutations,
+            freezeCompositor: freezeCompositor,
+            isIntermediateAnimationFrame: false
+        )
+    }
+
+    public func applyBatchFrames(
+        _ mutations: [WindowFrameMutation],
+        freezeCompositor: Bool,
+        isIntermediateAnimationFrame: Bool
     ) async throws -> [AXMutationResult] {
         guard !mutations.isEmpty else { return [] }
 
@@ -147,10 +220,7 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
         let client = self.axClient
         let scheduler = self.scheduler
 
-        let perIndexResults: [Int: AXMutationResult] = try await enhancedUICoordinator.withBatchLease(
-            for: affectedPIDs,
-            freezeCompositor: freezeCompositor
-        ) {
+        let runBatch: @Sendable () async -> [Int: AXMutationResult] = {
             await withTaskGroup(of: [(Int, AXMutationResult)].self) { group in
                 for (pid, items) in groupedByPID {
                     group.addTask {
@@ -158,9 +228,25 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
                         groupResults.reserveCapacity(items.count)
                         for (index, mutation, _) in items {
                             let start = ContinuousClock.now
+                            let useFastIntermediate = isIntermediateAnimationFrame && mutation.animated
                             do {
                                 let applied = try await scheduler.schedule(for: pid) {
-                                    try client.setWindowFrame(
+                                    if mutation.oneShotUnchecked {
+                                        return try client.setWindowFrameOneShotUnchecked(
+                                            mutation.frame,
+                                            positionOnly: mutation.positionOnly,
+                                            pid: pid,
+                                            windowID: mutation.windowID
+                                        )
+                                    }
+                                    if useFastIntermediate {
+                                        return try client.setWindowFrameFastIntermediate(
+                                            mutation.frame,
+                                            pid: pid,
+                                            windowID: mutation.windowID
+                                        )
+                                    }
+                                    return try client.setWindowFrame(
                                         mutation.frame,
                                         pid: pid,
                                         windowID: mutation.windowID
@@ -220,6 +306,20 @@ public final class WindowAccessibility: WindowFrameApplying, @unchecked Sendable
                     }
                 }
                 return merged
+            }
+        }
+
+        let isPureOneShotPositionBatch = !freezeCompositor
+            && mutations.allSatisfy { $0.oneShotUnchecked && $0.positionOnly }
+        let perIndexResults: [Int: AXMutationResult]
+        if isPureOneShotPositionBatch {
+            perIndexResults = await runBatch()
+        } else {
+            perIndexResults = try await enhancedUICoordinator.withBatchLease(
+                for: affectedPIDs,
+                freezeCompositor: freezeCompositor
+            ) {
+                await runBatch()
             }
         }
 

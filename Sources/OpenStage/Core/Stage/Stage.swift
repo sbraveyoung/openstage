@@ -326,6 +326,7 @@ extension WindowTracker: WindowTrackingProviding {}
 public protocol NativeSpaceCoordinating: Sendable {
     var isSpaceTransitionActive: Bool { get }
     func isWindowInNativeFullScreen(windowID: WindowID) -> Bool
+    func nativeFullScreenWindowIDs(in windowIDs: [WindowID]) -> Set<WindowID>
     func isDisplayInNativeFullScreen(displayIdentifier: String) -> Bool
     func shouldPauseRelayout(forDisplayIdentifier displayIdentifier: String?) -> Bool
     func isWindowEligibleForStageStash(_ window: WindowIdentityRecord) -> Bool
@@ -335,6 +336,14 @@ public protocol NativeSpaceCoordinating: Sendable {
 }
 
 public extension NativeSpaceCoordinating {
+    func nativeFullScreenWindowIDs(in windowIDs: [WindowID]) -> Set<WindowID> {
+        var result = Set<WindowID>()
+        for wid in windowIDs where isWindowInNativeFullScreen(windowID: wid) {
+            result.insert(wid)
+        }
+        return result
+    }
+
     @discardableResult
     func addTransitionStateObserver(_ observer: @escaping @Sendable (Bool) -> Void) -> UUID {
         UUID()

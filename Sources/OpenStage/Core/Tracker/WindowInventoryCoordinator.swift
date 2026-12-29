@@ -38,6 +38,22 @@ public struct RunningApplicationDescriptor: Sendable, Equatable {
 public protocol RunningApplicationProviding: Sendable {
     func runningApplications() -> [RunningApplicationDescriptor]
     func application(for pid: pid_t) -> RunningApplicationDescriptor?
+    func activeRegularApplicationPIDs() -> Set<pid_t>
+    func regularRunningApplications() -> [RunningApplicationDescriptor]
+}
+
+public extension RunningApplicationProviding {
+    func activeRegularApplicationPIDs() -> Set<pid_t> {
+        Set(
+            runningApplications()
+                .filter { $0.isRegularActivationPolicy && $0.isActive }
+                .map(\.pid)
+        )
+    }
+
+    func regularRunningApplications() -> [RunningApplicationDescriptor] {
+        runningApplications().filter(\.isRegularActivationPolicy)
+    }
 }
 
 /// Live `NSWorkspace` implementation of `RunningApplicationProviding`.
@@ -51,6 +67,68 @@ public struct LiveRunningApplicationProvider: RunningApplicationProviding, Senda
     }
 
     private static let staticMetadataCache = OSAllocatedUnfairLock<[pid_t: CachedStaticMetadata]>(initialState: [:])
+
+    public static func evictCachedMetadata(forPID pid: pid_t) {
+        guard pid > 0 else { return }
+        staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
+    }
+
+    public static func cachedBundleIdentifier(forPID pid: pid_t) -> String? {
+        guard pid > 0, (kill(pid, 0) == 0 || errno == EPERM) else {
+            if pid > 0 {
+                staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
+            }
+            return nil
+        }
+        if let cached = staticMetadataCache.withLock({ $0[pid] }) {
+            return cached.bundleIdentifier
+        }
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated else {
+            staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
+            return nil
+        }
+        let fresh = CachedStaticMetadata(
+            bundleIdentifier: app.bundleIdentifier,
+            localizedName: app.localizedName,
+            launchDate: app.launchDate
+        )
+        if !app.isTerminated {
+            staticMetadataCache.withLock { $0[pid] = fresh }
+        } else {
+            staticMetadataCache.withLock { _ = $0.removeValue(forKey: pid) }
+            return nil
+        }
+        return fresh.bundleIdentifier
+    }
+
+    public func activeRegularApplicationPIDs() -> Set<pid_t> {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.activationPolicy == .regular,
+              !Self.isSelfApplication(app) else {
+            return []
+        }
+        return [app.processIdentifier]
+    }
+
+    public func regularRunningApplications() -> [RunningApplicationDescriptor] {
+        let running = NSWorkspace.shared.runningApplications
+        var livePIDs = Set<pid_t>()
+        livePIDs.reserveCapacity(running.count)
+        var descriptors: [RunningApplicationDescriptor] = []
+        for app in running {
+            let pid = app.processIdentifier
+            livePIDs.insert(pid)
+            guard app.activationPolicy == .regular else { continue }
+            guard !Self.isSelfApplication(app) else { continue }
+            descriptors.append(Self.describe(app))
+        }
+        let livePIDSet = livePIDs
+        Self.staticMetadataCache.withLock { cache in
+            cache = cache.filter { livePIDSet.contains($0.key) }
+        }
+        return descriptors
+    }
 
     public func runningApplications() -> [RunningApplicationDescriptor] {
         let running = NSWorkspace.shared.runningApplications
@@ -83,8 +161,7 @@ public struct LiveRunningApplicationProvider: RunningApplicationProviding, Senda
 
     private static func cachedMetadata(for app: NSRunningApplication) -> CachedStaticMetadata {
         let pid = app.processIdentifier
-        if !app.isTerminated,
-           let cached = staticMetadataCache.withLock({ $0[pid] }) {
+        if let cached = staticMetadataCache.withLock({ $0[pid] }) {
             return cached
         }
         let fresh = CachedStaticMetadata(
@@ -429,14 +506,18 @@ public actor WindowInventoryCoordinator {
                 )
                 emit(.windowClosed(window))
             }
-            recomputeFocusedWindow()
-            emit(.snapshotUpdated(currentWindows()))
+            let didChangeFocus = recomputeFocusedWindow()
+            if !stale.isEmpty || didChangeFocus {
+                emit(.snapshotUpdated(currentWindows()))
+            }
             return
         }
 
-        await refreshPIDInternal(app: app, enforceBudget: false)
-        recomputeFocusedWindow()
-        emit(.snapshotUpdated(currentWindows()))
+        let didChangeWindows = await refreshPIDInternal(app: app, enforceBudget: false)
+        let didChangeFocus = recomputeFocusedWindow()
+        if didChangeWindows || didChangeFocus {
+            emit(.snapshotUpdated(currentWindows()))
+        }
     }
 
     public func refreshDisplayAssignments() async {
@@ -793,16 +874,17 @@ public actor WindowInventoryCoordinator {
         return updated
     }
 
+    @discardableResult
     private func refreshPIDInternal(
         app: RunningApplicationDescriptor,
         enforceBudget: Bool,
         precomputedCGMetadata: [UInt32: LiveAXClient.CGWindowMeta]? = nil
-    ) async {
-        guard app.isRegularActivationPolicy else { return }
+    ) async -> Bool {
+        guard app.isRegularActivationPolicy else { return false }
         if enforceBudget {
             if case .exhausted = readBudget.tryConsume(pid: app.pid) {
                 dirtyPIDs.insert(app.pid)
-                return
+                return false
             }
         }
 
@@ -819,9 +901,10 @@ public actor WindowInventoryCoordinator {
             OpenStageLog.accessibility.debug(
                 "AX enumerateWindows failed for PID \(app.pid): \(error.localizedDescription)"
             )
-            return
+            return false
         }
 
+        var didChange = false
         let manageableSnapshots = snapshots.filter { snapshot in
             !LiveAXClient.isSmallTransientDialogOrBubble(
                 subrole: snapshot.subrole,
@@ -845,8 +928,10 @@ public actor WindowInventoryCoordinator {
 
             if previous == nil {
                 emit(.windowAdded(tracked))
+                didChange = true
             } else if previous != tracked {
                 emit(.windowUpdated(tracked))
+                didChange = true
             }
         }
 
@@ -860,9 +945,10 @@ public actor WindowInventoryCoordinator {
                     let updated = Self.copyWindow(existing, isHiddenByApp: true)
                     windowsByID[wid] = updated
                     emit(.windowUpdated(updated))
+                    didChange = true
                 }
             }
-            return
+            return didChange
         }
 
         // Any previously tracked window for this PID not in `snapshots` enters close confirmation.
@@ -878,10 +964,13 @@ public actor WindowInventoryCoordinator {
                 windowsByID[window.windowID] = updated
                 emit(.windowUpdated(updated))
                 scheduleCloseConfirmation(for: updated)
+                didChange = true
             } else {
                 scheduleCloseConfirmation(for: window)
+                didChange = true
             }
         }
+        return didChange
     }
 
     public func markApplicationsUnhidden(pids: Set<pid_t>) {
@@ -961,12 +1050,10 @@ public actor WindowInventoryCoordinator {
         }
     }
 
-    private func recomputeFocusedWindow() {
-        let activePIDs = Set(
-            appProvider.runningApplications()
-                .filter { $0.isRegularActivationPolicy && $0.isActive }
-                .map(\.pid)
-        )
+    @discardableResult
+    private func recomputeFocusedWindow() -> Bool {
+        let activePIDs = appProvider.activeRegularApplicationPIDs()
+        var didChange = false
 
         var focusedCandidates: [TrackedWindow] = []
         for (id, win) in windowsByID {
@@ -977,6 +1064,7 @@ public actor WindowInventoryCoordinator {
                 let updated = Self.copyWindow(win, isFocused: effectiveFocused)
                 windowsByID[id] = updated
                 emit(.windowUpdated(updated))
+                didChange = true
             }
             if effectiveFocused, let current = windowsByID[id] {
                 focusedCandidates.append(current)
@@ -989,6 +1077,7 @@ public actor WindowInventoryCoordinator {
                 let updated = Self.copyWindow(win, isFocused: false)
                 windowsByID[win.windowID] = updated
                 emit(.windowUpdated(updated))
+                didChange = true
             }
         }
 
@@ -996,7 +1085,9 @@ public actor WindowInventoryCoordinator {
         if nextFocused != focusedWindowIDValue {
             focusedWindowIDValue = nextFocused
             emit(.focusedWindowChanged(nextFocused))
+            didChange = true
         }
+        return didChange
     }
 
     private static func copyWindow(

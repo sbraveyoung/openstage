@@ -442,12 +442,15 @@ extension AppContainer {
         ) != .native
     }
 
-    func hasManagedPaneOverflow(for windows: [TrackedWindow]) -> Bool {
+    func hasManagedPaneOverflow(
+        for windows: [TrackedWindow],
+        precomputedEntries: [WindowServerSubwindowEntry]? = nil
+    ) -> Bool {
         guard !suppressAttachedSubwindowRebalance,
               !managedPaneTargetsByWindowID.isEmpty else {
             return false
         }
-        let entries = windowServerSubwindowsProvider()
+        let entries = precomputedEntries ?? windowServerSubwindowsProvider()
         guard !entries.isEmpty else {
             return false
         }
@@ -488,8 +491,11 @@ extension AppContainer {
         return false
     }
 
-    private func isTrackedWindowEligibleForManagedPaneRestore(_ tracked: TrackedWindow) -> Bool {
-        !tracked.isMinimized
+    private func isTrackedWindowEligibleForManagedPaneRestore(
+        _ tracked: TrackedWindow,
+        precomputedNativeFullscreenIDs: Set<WindowID>? = nil
+    ) -> Bool {
+        guard !tracked.isMinimized
             && !tracked.isHiddenByApp
             && !tracked.isFullscreen
             && !isWindowAlphaOffscreenStashed(tracked.windowID)
@@ -497,8 +503,13 @@ extension AppContainer {
             && !isWindowMinimizedByTabStack(tracked.windowID)
             && !retainedMinimizedTabWindowIDs.contains(tracked.windowID)
             && !isWindowParkedOrCoveredByTabStack(tracked.windowID)
-            && !nativeFullscreenQuarantine.isQuarantined(tracked.windowID)
-            && !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID)
+            && !nativeFullscreenQuarantine.isQuarantined(tracked.windowID) else {
+            return false
+        }
+        if let precomputedNativeFullscreenIDs {
+            return !precomputedNativeFullscreenIDs.contains(tracked.windowID)
+        }
+        return !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: tracked.windowID)
     }
 
     private func managedPaneNeedsProvenUnderflowRestore(
@@ -534,19 +545,26 @@ extension AppContainer {
         ) == nil
     }
 
-    func hasManagedPaneUnderflow(for windows: [TrackedWindow]) -> Bool {
+    func hasManagedPaneUnderflow(
+        for windows: [TrackedWindow],
+        precomputedEntries: [WindowServerSubwindowEntry]? = nil,
+        precomputedNativeFullscreenIDs: Set<WindowID>? = nil
+    ) -> Bool {
         guard !suppressAttachedSubwindowRebalance,
               !managedPaneTargetsByWindowID.isEmpty else {
             return false
         }
-        let entries = windowServerSubwindowsProvider()
+        let entries = precomputedEntries ?? windowServerSubwindowsProvider()
         guard !entries.isEmpty else {
             return false
         }
         let displayBounds = monitorManager.connectedMonitors().map(\.frame)
         for w in windows {
             let tracked = windowTracker.window(for: w.windowID) ?? w
-            guard isTrackedWindowEligibleForManagedPaneRestore(tracked),
+            guard isTrackedWindowEligibleForManagedPaneRestore(
+                tracked,
+                precomputedNativeFullscreenIDs: precomputedNativeFullscreenIDs
+            ),
                   let target = managedPaneTargetsByWindowID[w.windowID] else {
                 continue
             }
@@ -574,6 +592,46 @@ extension AppContainer {
             }
         }
         return false
+    }
+
+    func evaluateManagedPaneHealthSnapshot(
+        for windows: [TrackedWindow]
+    ) -> (needsDriftConvergence: Bool, needsFollowUpProbes: Bool) {
+        guard !suppressAttachedSubwindowRebalance,
+              (!managedPaneTargetsByWindowID.isEmpty
+                  || !attachedSubwindowFallbackByWindowID.isEmpty
+                  || !postSubwindowCloseRestoreUntilByWindowID.isEmpty
+                  || !completedAttachedSubwindowRebalances.isEmpty) else {
+            return (false, false)
+        }
+        let entries = windowServerSubwindowsProvider()
+        var candidateIDs: [WindowID] = []
+        if !managedPaneTargetsByWindowID.isEmpty {
+            candidateIDs.reserveCapacity(min(windows.count, managedPaneTargetsByWindowID.count))
+            for w in windows where managedPaneTargetsByWindowID[w.windowID] != nil {
+                let tracked = windowTracker.window(for: w.windowID) ?? w
+                if !tracked.isFullscreen {
+                    candidateIDs.append(w.windowID)
+                }
+            }
+        }
+        let nativeFSIDs = candidateIDs.isEmpty
+            ? Set<WindowID>()
+            : nativeSpaceCoordinator.nativeFullScreenWindowIDs(in: candidateIDs)
+        if shouldScheduleManagedDriftConvergenceForSnapshot(
+            windows,
+            precomputedEntries: entries,
+            precomputedNativeFullscreenIDs: nativeFSIDs
+        ) {
+            return (true, false)
+        }
+        let needsFollowUp = hasManagedPaneOverflow(for: windows, precomputedEntries: entries)
+            || hasManagedPaneUnderflow(
+                for: windows,
+                precomputedEntries: entries,
+                precomputedNativeFullscreenIDs: nativeFSIDs
+            )
+        return (false, needsFollowUp)
     }
 
     func scheduleManagedWindowFollowUpProbes(restartIfRunning: Bool = false) {
@@ -616,9 +674,8 @@ extension AppContainer {
                 )
                 guard !Task.isCancelled, !self.isShutDown else { return }
                 let allTracked = self.windowTracker.windows
-                if !self.hasManagedPaneOverflow(for: allTracked)
-                    && !self.hasManagedPaneUnderflow(for: allTracked)
-                    && !self.shouldScheduleManagedDriftConvergenceForSnapshot(allTracked) {
+                let health = self.evaluateManagedPaneHealthSnapshot(for: allTracked)
+                if !health.needsDriftConvergence && !health.needsFollowUpProbes {
                     break
                 }
             }
@@ -639,6 +696,9 @@ extension AppContainer {
         if let activeID = stageManager.activeStageID {
             activeStageIDs.insert(activeID)
         }
+        let nativeFSIDs = managedPaneTargetsByWindowID.isEmpty
+            ? Set<WindowID>()
+            : nativeSpaceCoordinator.nativeFullScreenWindowIDs(in: Array(managedPaneTargetsByWindowID.keys))
         for (wid, target) in managedPaneTargetsByWindowID {
             guard isTargetCurrentlyActiveNonNative(target),
                   activeStageIDs.contains(target.stageID),
@@ -647,24 +707,37 @@ extension AppContainer {
                   !retainedMinimizedTabWindowIDs.contains(wid),
                   !isWindowParkedOrCoveredByTabStack(wid),
                   !nativeFullscreenQuarantine.isQuarantined(wid),
-                  !nativeSpaceCoordinator.isWindowInNativeFullScreen(windowID: wid) else {
+                  !nativeFSIDs.contains(wid) else {
                 continue
             }
             await windowAccessibility.healInvertedCompanionOverlaysIfNeeded(pid: target.pid, windowID: wid)
         }
         let allTracked = windowTracker.windows
-        if shouldScheduleManagedDriftConvergenceForSnapshot(allTracked) {
+        let health = evaluateManagedPaneHealthSnapshot(for: allTracked)
+        if health.needsDriftConvergence {
             scheduleManagedWindowDriftConvergenceIfNeeded()
-        } else if hasManagedPaneOverflow(for: allTracked) || hasManagedPaneUnderflow(for: allTracked) {
+        } else if health.needsFollowUpProbes {
             scheduleManagedWindowFollowUpProbes()
         }
     }
 
-    func shouldScheduleManagedDriftConvergence(forWindow window: TrackedWindow) -> Bool {
-        shouldScheduleManagedDriftConvergenceForSnapshot([window])
+    func shouldScheduleManagedDriftConvergence(
+        forWindow window: TrackedWindow,
+        precomputedEntries: [WindowServerSubwindowEntry]? = nil,
+        precomputedNativeFullscreenIDs: Set<WindowID>? = nil
+    ) -> Bool {
+        shouldScheduleManagedDriftConvergenceForSnapshot(
+            [window],
+            precomputedEntries: precomputedEntries,
+            precomputedNativeFullscreenIDs: precomputedNativeFullscreenIDs
+        )
     }
 
-    func shouldScheduleManagedDriftConvergenceForSnapshot(_ windows: [TrackedWindow]) -> Bool {
+    func shouldScheduleManagedDriftConvergenceForSnapshot(
+        _ windows: [TrackedWindow],
+        precomputedEntries: [WindowServerSubwindowEntry]? = nil,
+        precomputedNativeFullscreenIDs: Set<WindowID>? = nil
+    ) -> Bool {
         guard !suppressAttachedSubwindowRebalance,
               (!managedPaneTargetsByWindowID.isEmpty
                   || !attachedSubwindowFallbackByWindowID.isEmpty
@@ -672,7 +745,7 @@ extension AppContainer {
                   || !completedAttachedSubwindowRebalances.isEmpty) else {
             return false
         }
-        let entries = windowServerSubwindowsProvider()
+        let entries = precomputedEntries ?? windowServerSubwindowsProvider()
         pruneCompletedAttachedSubwindowRebalances(using: entries)
         if !stageManager.isSwitching {
             for record in attachedSubwindowFallbackByWindowID.values {
@@ -746,7 +819,10 @@ extension AppContainer {
                 }
             } else if !stageManager.isSwitching {
                 let tracked = windowTracker.window(for: w.windowID) ?? w
-                guard isTrackedWindowEligibleForManagedPaneRestore(tracked) else {
+                guard isTrackedWindowEligibleForManagedPaneRestore(
+                    tracked,
+                    precomputedNativeFullscreenIDs: precomputedNativeFullscreenIDs
+                ) else {
                     continue
                 }
                 if let entryFrame,
@@ -887,7 +963,10 @@ extension AppContainer {
         }
     }
 
-    func healManagedTargetsWithAttachedSubwindowsIfNeeded(targets: [ManagedWindowTarget]) async {
+    func healManagedTargetsWithAttachedSubwindowsIfNeeded(
+        targets: [ManagedWindowTarget],
+        suppressAnimation: Bool = false
+    ) async {
         guard !targets.isEmpty,
               !isShutDown,
               !suppressAttachedSubwindowRebalance,
@@ -971,7 +1050,8 @@ extension AppContainer {
             await executeAttachedSubwindowRebalanceOrFallback(
                 target: target,
                 currentParentFrame: liveFrame,
-                initialMatch: match
+                initialMatch: match,
+                suppressAnimation: suppressAnimation
             )
         }
     }
@@ -1078,7 +1158,8 @@ extension AppContainer {
                     resetDriftAttempts: true,
                     manageInFlightGuard: true,
                     requireActiveNonNativeTarget: false,
-                    recordResizeOutcome: true
+                    recordResizeOutcome: true,
+                    suppressAnimation: isInStageSwitchSettleWindow
                 )
                 if fallbackRestoreOutcome.wasPreempted {
                     return
@@ -1226,7 +1307,8 @@ extension AppContainer {
                         resetDriftAttempts: true,
                         manageInFlightGuard: true,
                         requireActiveNonNativeTarget: true,
-                        recordResizeOutcome: false
+                        recordResizeOutcome: false,
+                        suppressAnimation: isInStageSwitchSettleWindow
                     )
                     if closeRestoreOutcome.wasPreempted {
                         return
@@ -1301,7 +1383,8 @@ extension AppContainer {
                         resetDriftAttempts: true,
                         manageInFlightGuard: true,
                         requireActiveNonNativeTarget: true,
-                        recordResizeOutcome: false
+                        recordResizeOutcome: false,
+                        suppressAnimation: isInStageSwitchSettleWindow
                     )
                     if underflowOutcome.wasPreempted {
                         return
@@ -1366,7 +1449,8 @@ extension AppContainer {
                         resetDriftAttempts: false,
                         manageInFlightGuard: true,
                         requireActiveNonNativeTarget: true,
-                        recordResizeOutcome: true
+                        recordResizeOutcome: true,
+                        suppressAnimation: isInStageSwitchSettleWindow
                     )
                     if overflowOutcome.wasPreempted {
                         return
@@ -1465,7 +1549,8 @@ extension AppContainer {
     private func executeAttachedSubwindowRebalanceOrFallback(
         target: ManagedWindowTarget,
         currentParentFrame: CGRect,
-        initialMatch: AttachedRightSubwindowMatch
+        initialMatch: AttachedRightSubwindowMatch,
+        suppressAnimation: Bool = false
     ) async {
         let wid = target.windowID
         let signature = attachedSubwindowSignature(
@@ -1669,7 +1754,8 @@ extension AppContainer {
             resetDriftAttempts: false,
             manageInFlightGuard: false,
             requireActiveNonNativeTarget: false,
-            recordResizeOutcome: false
+            recordResizeOutcome: false,
+            suppressAnimation: suppressAnimation || isInStageSwitchSettleWindow
         )
         if fbOutcome.wasPreempted {
             return

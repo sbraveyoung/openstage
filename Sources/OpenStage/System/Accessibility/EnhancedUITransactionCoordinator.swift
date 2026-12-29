@@ -95,7 +95,9 @@ public final class EnhancedUITransactionCoordinator: EnhancedUILeasing, @uncheck
         try Task.checkCancellation()
 
         // Acquire PID AXEnhancedUserInterface lease BEFORE freezing the global WindowServer
-        // compositor so cross-process AX IPC never runs inside a CGSDisableUpdate window.
+        // compositor so cross-process AX IPC normally never runs inside a CGSDisableUpdate window.
+        // Exception: bounded non-`.privateSpace` switch pre-restore (`restorePreParkedIncomingWindowsBatch`)
+        // calls this with `freezeCompositor: false` inside the outer 0.35s unified freeze (65ms wait cap).
         try await acquirePIDLease(pid: pid)
 
         if freezeCompositor {

@@ -23,6 +23,7 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
         public var freezeHistory: [String] = []
         public var getWindowAlphaCallCount: Int = 0
         public var copyManagedDisplaySpacesCallCount: Int = 0
+        public var copySpacesForWindowsCallCount: Int = 0
 
         public var nextPrivateSpaceID: CGSSpaceID = 9000
         public var privateSpaces: Set<CGSSpaceID> = []
@@ -65,6 +66,14 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
 
     public func snapshot() -> State {
         lock.withLock { $0 }
+    }
+
+    public func resetCallCounts() {
+        lock.withLock { state in
+            state.copySpacesForWindowsCallCount = 0
+            state.copyManagedDisplaySpacesCallCount = 0
+            state.getWindowAlphaCallCount = 0
+        }
     }
 
     public var isAvailable: Bool {
@@ -110,6 +119,7 @@ public final class FakeSkyLightBridge: SkyLightBridging, @unchecked Sendable {
         windowIDs: [WindowID]
     ) -> [CGSSpaceID] {
         lock.withLock { state in
+            state.copySpacesForWindowsCallCount += 1
             guard state.capabilities.windowSpaces else { return [] }
             var result: [CGSSpaceID] = []
             for wid in windowIDs {

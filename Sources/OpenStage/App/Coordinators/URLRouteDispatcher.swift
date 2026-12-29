@@ -177,6 +177,17 @@ extension AppContainer {
                 }
             }
 
+        case let .triggerPack(query):
+            guard extensionsCoordinator.engine.controlPlaneEnabled else {
+                OpenStageLog.app.warning("Ignored openstage://pack/trigger because control plane is disabled.")
+                return
+            }
+            _ = try? extensionsCoordinator.engine.triggerPack(
+                matching: query,
+                context: extensionsCoordinator.currentContext(),
+                source: "url_scheme"
+            )
+
         case .openOnboarding:
             _ = onboardingWindowController.show()
 

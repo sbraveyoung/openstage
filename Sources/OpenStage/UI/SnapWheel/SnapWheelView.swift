@@ -71,6 +71,7 @@ public enum SnapWheelCapsuleKeycaps: Sendable {
 public final class SnapWheelViewModel {
     public internal(set) var configuration: SnapWheelConfiguration
     public internal(set) var selectionState: SnapWheelSelectionState = .deadZone
+    @ObservationIgnored
     public internal(set) var hoveredLocalPoint: CGPoint?
     public internal(set) var targetWindowInfo: SnapDeckTargetWindowInfo?
     public internal(set) var activeDeckSubmenuParent: SnapDeckSubmenuParent?

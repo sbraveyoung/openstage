@@ -69,12 +69,21 @@ private final class FeedbackOverlayResources: @unchecked Sendable {
     private struct State: Sendable {
         var panel: FeedbackPanelBox?
         var dismissTask: Task<Void, Never>?
+        var idleTeardownTask: Task<Void, Never>?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     func setPanel(_ panel: NSPanel?) {
         lock.withLock { $0.panel = panel.map(FeedbackPanelBox.init(panel:)) }
+    }
+
+    func takePanel() -> FeedbackPanelBox? {
+        lock.withLock { state in
+            let prev = state.panel
+            state.panel = nil
+            return prev
+        }
     }
 
     func setDismissTask(_ task: Task<Void, Never>?) {
@@ -86,9 +95,24 @@ private final class FeedbackOverlayResources: @unchecked Sendable {
         old?.cancel()
     }
 
-    func takeAll() -> (panel: FeedbackPanelBox?, dismissTask: Task<Void, Never>?) {
+    func setIdleTeardownTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.idleTeardownTask
+            state.idleTeardownTask = task
+            return prev
+        }
+        if old != task {
+            old?.cancel()
+        }
+    }
+
+    func clearIdleTeardownTaskWithoutCancelling() {
+        lock.withLock { $0.idleTeardownTask = nil }
+    }
+
+    func takeAll() -> (panel: FeedbackPanelBox?, dismissTask: Task<Void, Never>?, idleTeardownTask: Task<Void, Never>?) {
         lock.withLock { state in
-            let captured = (state.panel, state.dismissTask)
+            let captured = (state.panel, state.dismissTask, state.idleTeardownTask)
             state = State()
             return captured
         }
@@ -116,9 +140,17 @@ public final class TileToastController {
     internal var activePanel: LiquidGlassPanel? { panel }
 
     @ObservationIgnored
+    public var idleTeardownDelay: Duration
+    @ObservationIgnored
+    private let releaseBackingStoreOnIdleClose: Bool
+    @ObservationIgnored
     private weak var panel: LiquidGlassPanel?
     @ObservationIgnored
     private var dismissTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var idleTeardownGeneration: UInt64 = 0
     @ObservationIgnored
     private let resources = FeedbackOverlayResources()
     @ObservationIgnored
@@ -128,21 +160,24 @@ public final class TileToastController {
 
     public init(
         orderPanelsOnScreen: Bool = true,
-        forceVisualEffectFallback: Bool = false
+        forceVisualEffectFallback: Bool = false,
+        releaseBackingStoreOnIdleClose: Bool? = nil,
+        idleTeardownDelay: Duration = .seconds(30)
     ) {
         self.orderPanelsOnScreen = orderPanelsOnScreen
         self.forceVisualEffectFallback = forceVisualEffectFallback
+        self.releaseBackingStoreOnIdleClose = releaseBackingStoreOnIdleClose ?? orderPanelsOnScreen
+        self.idleTeardownDelay = idleTeardownDelay
     }
 
     deinit {
         let taken = resources.takeAll()
         taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
         if let boxed = taken.panel {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     FeedbackOverlayResources.closePanelSafely(boxed.panel)
-                    panel = nil
-                    dismissTask = nil
                 }
             } else {
                 Task { @MainActor in
@@ -159,6 +194,7 @@ public final class TileToastController {
         duration: TimeInterval = 1.4,
         onScreen screenFrame: CGRect? = nil
     ) {
+        cancelIdleTeardown()
         let msg = TileToastMessage(title: title, subtitle: subtitle, symbolName: symbolName)
         currentMessage = msg
         viewModel.message = msg
@@ -231,6 +267,22 @@ public final class TileToastController {
     }
 
     public func dismiss() {
+        dismissInternal(scheduleIdleTeardown: true)
+    }
+
+    public func teardown() {
+        dismissInternal(scheduleIdleTeardown: false)
+        let taken = resources.takeAll()
+        taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        if let active = taken.panel?.panel ?? panel {
+            FeedbackOverlayResources.closePanelSafely(active)
+        }
+        panel = nil
+    }
+
+    private func dismissInternal(scheduleIdleTeardown: Bool) {
         dismissTask?.cancel()
         dismissTask = nil
         resources.setDismissTask(nil)
@@ -238,15 +290,47 @@ public final class TileToastController {
         currentMessage = nil
         viewModel.message = nil
         panel?.orderOut(nil)
+        if scheduleIdleTeardown {
+            scheduleIdleTeardownIfNeeded()
+        } else {
+            cancelIdleTeardown()
+        }
     }
 
-    public func teardown() {
-        dismiss()
-        let taken = resources.takeAll()
-        taken.dismissTask?.cancel()
-        if let active = taken.panel?.panel ?? panel {
-            FeedbackOverlayResources.closePanelSafely(active)
+    private func cancelIdleTeardown() {
+        idleTeardownGeneration &+= 1
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        resources.setIdleTeardownTask(nil)
+    }
+
+    private func scheduleIdleTeardownIfNeeded() {
+        cancelIdleTeardown()
+        guard releaseBackingStoreOnIdleClose, panel != nil, !isShowing else { return }
+        let delay = idleTeardownDelay
+        let expectedGeneration = idleTeardownGeneration
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.idleTeardownGeneration == expectedGeneration,
+                  !self.isShowing else {
+                return
+            }
+            self.releaseBackingStore()
         }
+        idleTeardownTask = task
+        resources.setIdleTeardownTask(task)
+    }
+
+    private func releaseBackingStore() {
+        idleTeardownTask = nil
+        resources.clearIdleTeardownTaskWithoutCancelling()
+        guard let active = resources.takePanel()?.panel ?? panel else {
+            panel = nil
+            return
+        }
+        FeedbackOverlayResources.closePanelSafely(active)
         panel = nil
     }
 }
@@ -277,29 +361,42 @@ public final class WindowHighlightOverlayController {
     internal var activePanel: NSPanel? { panel }
 
     @ObservationIgnored
+    public var idleTeardownDelay: Duration
+    @ObservationIgnored
+    private let releaseBackingStoreOnIdleClose: Bool
+    @ObservationIgnored
     private weak var panel: NSPanel?
     @ObservationIgnored
     private var hostingView: NSHostingView<WindowHighlightRingView>?
     @ObservationIgnored
     private var dismissTask: Task<Void, Never>?
     @ObservationIgnored
+    private var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var idleTeardownGeneration: UInt64 = 0
+    @ObservationIgnored
     private let resources = FeedbackOverlayResources()
     @ObservationIgnored
     private let orderPanelsOnScreen: Bool
 
-    public init(orderPanelsOnScreen: Bool = true) {
+    public init(
+        orderPanelsOnScreen: Bool = true,
+        releaseBackingStoreOnIdleClose: Bool? = nil,
+        idleTeardownDelay: Duration = .seconds(30)
+    ) {
         self.orderPanelsOnScreen = orderPanelsOnScreen
+        self.releaseBackingStoreOnIdleClose = releaseBackingStoreOnIdleClose ?? orderPanelsOnScreen
+        self.idleTeardownDelay = idleTeardownDelay
     }
 
     deinit {
         let taken = resources.takeAll()
         taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
         if let boxed = taken.panel {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     FeedbackOverlayResources.closePanelSafely(boxed.panel)
-                    panel = nil
-                    dismissTask = nil
                 }
             } else {
                 Task { @MainActor in
@@ -316,6 +413,7 @@ public final class WindowHighlightOverlayController {
         duration: TimeInterval = 0.55
     ) {
         guard cgFrame.width > 10, cgFrame.height > 10 else { return }
+        cancelIdleTeardown()
         let appKitFrame = SafeAreaCalculator.toAppKitCoordinates(
             cgFrame,
             primaryDisplayHeight: primaryDisplayHeight
@@ -378,21 +476,71 @@ public final class WindowHighlightOverlayController {
     }
 
     public func dismiss() {
+        dismissInternal(scheduleIdleTeardown: true)
+    }
+
+    public func teardown() {
+        dismissInternal(scheduleIdleTeardown: false)
+        let taken = resources.takeAll()
+        taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        if let active = taken.panel?.panel ?? panel {
+            FeedbackOverlayResources.closePanelSafely(active)
+        }
+        hostingView = nil
+        panel = nil
+    }
+
+    private func dismissInternal(scheduleIdleTeardown: Bool) {
         dismissTask?.cancel()
         dismissTask = nil
         resources.setDismissTask(nil)
         isShowing = false
         highlightedFrame = nil
         panel?.orderOut(nil)
+        if scheduleIdleTeardown {
+            scheduleIdleTeardownIfNeeded()
+        } else {
+            cancelIdleTeardown()
+        }
     }
 
-    public func teardown() {
-        dismiss()
-        let taken = resources.takeAll()
-        taken.dismissTask?.cancel()
-        if let active = taken.panel?.panel ?? panel {
-            FeedbackOverlayResources.closePanelSafely(active)
+    private func cancelIdleTeardown() {
+        idleTeardownGeneration &+= 1
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        resources.setIdleTeardownTask(nil)
+    }
+
+    private func scheduleIdleTeardownIfNeeded() {
+        cancelIdleTeardown()
+        guard releaseBackingStoreOnIdleClose, panel != nil, !isShowing else { return }
+        let delay = idleTeardownDelay
+        let expectedGeneration = idleTeardownGeneration
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.idleTeardownGeneration == expectedGeneration,
+                  !self.isShowing else {
+                return
+            }
+            self.releaseBackingStore()
         }
+        idleTeardownTask = task
+        resources.setIdleTeardownTask(task)
+    }
+
+    private func releaseBackingStore() {
+        idleTeardownTask = nil
+        resources.clearIdleTeardownTaskWithoutCancelling()
+        guard let active = resources.takePanel()?.panel ?? panel else {
+            hostingView = nil
+            panel = nil
+            return
+        }
+        FeedbackOverlayResources.closePanelSafely(active)
         hostingView = nil
         panel = nil
     }
@@ -457,9 +605,17 @@ public final class MenuBarHoverTooltipPresenter {
     internal var activeHostingView: NSView? { hostingView }
 
     @ObservationIgnored
+    public var idleTeardownDelay: Duration
+    @ObservationIgnored
+    private let releaseBackingStoreOnIdleClose: Bool
+    @ObservationIgnored
     private weak var panel: LiquidGlassPanel?
     @ObservationIgnored
     private var hostingView: NSHostingView<MenuBarHoverTooltipContentView>?
+    @ObservationIgnored
+    private var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var idleTeardownGeneration: UInt64 = 0
     @ObservationIgnored
     private let resources = FeedbackOverlayResources()
     @ObservationIgnored
@@ -472,21 +628,25 @@ public final class MenuBarHoverTooltipPresenter {
     public init(
         orderPanelsOnScreen: Bool = true,
         forceVisualEffectFallback: Bool = false,
-        language: AppLanguage? = nil
+        language: AppLanguage? = nil,
+        releaseBackingStoreOnIdleClose: Bool? = nil,
+        idleTeardownDelay: Duration = .seconds(30)
     ) {
         self.orderPanelsOnScreen = orderPanelsOnScreen
         self.forceVisualEffectFallback = forceVisualEffectFallback
         self.defaultLanguage = language
+        self.releaseBackingStoreOnIdleClose = releaseBackingStoreOnIdleClose ?? orderPanelsOnScreen
+        self.idleTeardownDelay = idleTeardownDelay
     }
 
     deinit {
         let taken = resources.takeAll()
         taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
         if let boxed = taken.panel {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     FeedbackOverlayResources.closePanelSafely(boxed.panel)
-                    panel = nil
                 }
             } else {
                 Task { @MainActor in
@@ -502,6 +662,7 @@ public final class MenuBarHoverTooltipPresenter {
         language: AppLanguage? = nil,
         screenVisibleFrame: CGRect? = nil
     ) {
+        cancelIdleTeardown()
         currentSnapshot = snapshot
         isShowing = true
 
@@ -565,18 +726,68 @@ public final class MenuBarHoverTooltipPresenter {
     }
 
     public func dismiss() {
-        isShowing = false
-        currentSnapshot = nil
-        panel?.orderOut(nil)
+        dismissInternal(scheduleIdleTeardown: true)
     }
 
     public func teardown() {
-        dismiss()
+        dismissInternal(scheduleIdleTeardown: false)
         let taken = resources.takeAll()
         taken.dismissTask?.cancel()
+        taken.idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         if let active = taken.panel?.panel ?? panel {
             FeedbackOverlayResources.closePanelSafely(active)
         }
+        hostingView = nil
+        panel = nil
+    }
+
+    private func dismissInternal(scheduleIdleTeardown: Bool) {
+        isShowing = false
+        currentSnapshot = nil
+        panel?.orderOut(nil)
+        if scheduleIdleTeardown {
+            scheduleIdleTeardownIfNeeded()
+        } else {
+            cancelIdleTeardown()
+        }
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownGeneration &+= 1
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        resources.setIdleTeardownTask(nil)
+    }
+
+    private func scheduleIdleTeardownIfNeeded() {
+        cancelIdleTeardown()
+        guard releaseBackingStoreOnIdleClose, panel != nil, !isShowing else { return }
+        let delay = idleTeardownDelay
+        let expectedGeneration = idleTeardownGeneration
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.idleTeardownGeneration == expectedGeneration,
+                  !self.isShowing else {
+                return
+            }
+            self.releaseBackingStore()
+        }
+        idleTeardownTask = task
+        resources.setIdleTeardownTask(task)
+    }
+
+    private func releaseBackingStore() {
+        idleTeardownTask = nil
+        resources.clearIdleTeardownTaskWithoutCancelling()
+        guard let active = resources.takePanel()?.panel ?? panel else {
+            hostingView = nil
+            panel = nil
+            return
+        }
+        FeedbackOverlayResources.closePanelSafely(active)
         hostingView = nil
         panel = nil
     }

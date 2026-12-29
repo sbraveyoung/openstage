@@ -31,6 +31,7 @@ final class StageManagerResources: @unchecked Sendable {
         var exposureResumeTask: Task<Void, Never>?
         var trackerEventTask: Task<Void, Never>?
         var postSwitchVerificationTask: Task<Void, Never>?
+        var postSwitchRevealTask: Task<Void, Never>?
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -125,6 +126,15 @@ final class StageManagerResources: @unchecked Sendable {
         old?.cancel()
     }
 
+    func setPostSwitchRevealTask(_ task: Task<Void, Never>?) {
+        let old = lock.withLock { state -> Task<Void, Never>? in
+            let prev = state.postSwitchRevealTask
+            state.postSwitchRevealTask = task
+            return prev
+        }
+        old?.cancel()
+    }
+
     func cleanup() {
         let snapshot = lock.withLock { state -> State in
             let current = state
@@ -137,12 +147,36 @@ final class StageManagerResources: @unchecked Sendable {
         snapshot.exposureResumeTask?.cancel()
         snapshot.trackerEventTask?.cancel()
         snapshot.postSwitchVerificationTask?.cancel()
+        snapshot.postSwitchRevealTask?.cancel()
         if let token = snapshot.exposureObserverToken {
             snapshot.exposureProvider?.provider.removeObserver(token)
         }
         if let token = snapshot.nativeSpaceObserverToken {
             snapshot.nativeSpaceCoordinator?.coordinator.removeTransitionStateObserver(token)
         }
+    }
+}
+
+/// Completion payload handed to the transition curtain controller once `StageManager` finishes switching.
+public struct StageSwitchCurtainCompletionContext: Sendable, Equatable {
+    public let expectedVisibleWindowIDs: Set<WindowID>
+    public let expectedHiddenOrParkedWindowIDs: Set<WindowID>
+    public let hasInFlightReopen: Bool
+    public let usedEdgePark: Bool
+    public let dismissImmediately: Bool
+
+    public init(
+        expectedVisibleWindowIDs: Set<WindowID>,
+        expectedHiddenOrParkedWindowIDs: Set<WindowID> = [],
+        hasInFlightReopen: Bool,
+        usedEdgePark: Bool,
+        dismissImmediately: Bool
+    ) {
+        self.expectedVisibleWindowIDs = expectedVisibleWindowIDs
+        self.expectedHiddenOrParkedWindowIDs = expectedHiddenOrParkedWindowIDs
+        self.hasInFlightReopen = hasInFlightReopen
+        self.usedEdgePark = usedEdgePark
+        self.dismissImmediately = dismissImmediately
     }
 }
 
@@ -189,6 +223,14 @@ public final class StageManager {
     /// Optional predicate consulted during Stage switch to decide whether a Stage's `lastKnownFrame` should be applied on switch-in (defaults to `stage.mode == .native`).
     @ObservationIgnored
     public var shouldRestoreFrameOnSwitch: ((Stage, WindowID) -> Bool)?
+    /// Optional provider returning the preferred onscreen target frame (e.g. active Bento pane frame)
+    /// when revealing corner-parked or pre-parked incoming Stage windows so they skip stale `lastKnownFrame`.
+    @ObservationIgnored
+    public var preferredRevealFrameProvider: (@MainActor (Stage, WindowID) -> CGRect?)?
+    /// Invoked after Stage-switch reveal frames are written (or verified in-place) so the layout coordinator
+    /// can synchronize `lastRequestedFrameByWindowID` / drift expectations and skip redundant retile writes.
+    @ObservationIgnored
+    public var onDidApplySwitchRevealFrames: (@MainActor ([WindowID: CGRect]) -> Void)?
     /// Optional provider returning inactive sibling tab window IDs currently hidden by TabStack so `switchToStage` skips raising them.
     @ObservationIgnored
     public var tabStackInactiveWindowIDsProvider: (@MainActor () -> Set<WindowID>)?
@@ -206,6 +248,12 @@ public final class StageManager {
     /// Optional test seam overriding `NSWorkspace.shared.openApplication` reopen rescue inside `ensureWindowVisible`.
     @ObservationIgnored
     public var openApplicationReopenOverride: (@MainActor (WindowID, pid_t) async -> Void)?
+    /// Optional test seam overriding whether post-switch settle and reopen run asynchronously off the switch critical path.
+    @ObservationIgnored
+    internal var deferPostSwitchReopenToBackgroundOverride: Bool?
+    /// Optional test seam overriding the post-switch sweep reopen cooldown (`nil` uses `postStashSweepReopenCooldownSeconds`).
+    @ObservationIgnored
+    internal var postStashSweepReopenCooldownOverride: TimeInterval?
     /// Injectable monotonic clock seam used for post-stash materialization TTL verification in tests.
     @ObservationIgnored
     public var uptimeProvider: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -218,6 +266,14 @@ public final class StageManager {
     /// Optional callback invoked synchronously when a Stage switch is requested, allowing active animations/timers to cancel immediately.
     @ObservationIgnored
     public var onWillBeginSwitch: (@MainActor () -> Void)?
+    /// Optional async hook invoked right before a real Stage switch mutates window visibility;
+    /// returning `true` indicates a GPU snapshot curtain is covering participating displays so
+    /// `StageManager` can skip `CGSDisableUpdate` compositor freezes.
+    @ObservationIgnored
+    public var onWillPrepareSwitchTransition: (@MainActor (StageID, StageSwitchScope) async -> Bool)?
+    /// Optional completion hook invoked once a Stage switch finishes (or aborts via `defer`).
+    @ObservationIgnored
+    public var onDidCompleteSwitchTransition: (@MainActor (StageSwitchCurtainCompletionContext) -> Void)?
     /// Optional callback invoked synchronously inside the compositor freeze immediately before
     /// `stashWindows`/`restoreWindows` execute for an actual Stage transition (skipped for no-op
     /// `.alreadyActive` and `.deferred` switches), so outgoing tab overlays disappear in the same frame.
@@ -302,6 +358,13 @@ public final class StageManager {
         let switchSequence: UInt64
         let expiresAtUptime: TimeInterval
         var repairAttemptedCount: Int
+    }
+
+    private struct SwitchReopenCandidate {
+        let windowID: WindowID
+        let pid: pid_t
+        let isPrimaryFocused: Bool
+        let liveApp: NSRunningApplication?
     }
 
     private struct RecentClosedAppOrigin {
@@ -655,6 +718,7 @@ public final class StageManager {
 
     static let maxPostStashReopenAttempts = 4
     static let postStashRestoreTTLSeconds: TimeInterval = 30.0
+    static let postStashSweepReopenCooldownSeconds: TimeInterval = 0.45
 
     struct PendingPostStashMaterialization {
         var pid: pid_t
@@ -663,6 +727,17 @@ public final class StageManager {
         var restoreStartedAtUptime: TimeInterval?
         var lastReopenAttemptUptime: TimeInterval
         var reopenAttemptCount: Int
+    }
+
+    @ObservationIgnored
+    var inFlightPostSwitchReopenSequence: UInt64?
+
+    var isPostSwitchReopenInFlightForCurrentSwitch: Bool {
+        inFlightPostSwitchReopenSequence == switchRequestSequence
+    }
+
+    var effectivePostStashSweepReopenCooldownSeconds: TimeInterval {
+        postStashSweepReopenCooldownOverride ?? Self.postStashSweepReopenCooldownSeconds
     }
 
     @ObservationIgnored
@@ -1241,6 +1316,8 @@ public final class StageManager {
                 clearDeferredRequest(for: scope)
             }
             if hasUnmaterializedPostStashWindows(forStageID: targetID, scope: scope) {
+                resources.setPostSwitchRevealTask(nil)
+                inFlightPostSwitchReopenSequence = nil
                 await rescueUnmaterializedActiveStageWindows(forStageID: targetID, scope: scope)
             }
             return .alreadyActive(targetID)
@@ -1262,6 +1339,7 @@ public final class StageManager {
         }
         if !isDuplicateSameScopeTarget {
             switchRequestSequence &+= 1
+            inFlightPostSwitchReopenSequence = nil
             onWillBeginSwitch?()
         }
 
@@ -2199,7 +2277,7 @@ public final class StageManager {
 
     private func executeSerializedSwitch(_ request: StageSwitchRequest) async throws -> StageSwitchResult {
         let targetID = request.targetStageID
-        guard let targetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
+        guard var targetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
             throw StageManagerError.stageNotFound(targetID)
         }
 
@@ -2261,6 +2339,8 @@ public final class StageManager {
 
         clearDeferredRequest(for: request.scope)
         resources.setPostSwitchVerificationTask(nil)
+        resources.setPostSwitchRevealTask(nil)
+        inFlightPostSwitchReopenSequence = nil
         activeSwitchCount += 1
         isSwitching = true
         let expectedSwitchSequence = switchRequestSequence
@@ -2269,9 +2349,6 @@ public final class StageManager {
             isSwitching = activeSwitchCount > 0
         }
 
-        let wsSnapshot: [WindowID: WindowServerSnapshotEntry] = (NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true))
-            ? Self.captureWindowServerSnapshot()
-            : [:]
         var deferredFrameOperations: [StageJournalOperation] = []
         let useBatchStore = (stageStore is StageStore)
 
@@ -2303,10 +2380,63 @@ public final class StageManager {
             }
             outgoingStageIDs = collected
         }
-        let outgoingIndices = outgoingStageIDs.compactMap { oid in stages.firstIndex(where: { $0.id == oid }) }
-        let outgoingIdx = outgoingID.flatMap { oid in stages.firstIndex(where: { $0.id == oid }) }
+        var outgoingIndices = outgoingStageIDs.compactMap { oid in stages.firstIndex(where: { $0.id == oid }) }
+        var outgoingIdx = outgoingID.flatMap { oid in stages.firstIndex(where: { $0.id == oid }) }
         let isSameStageDeferredRestore = outgoingStageIDs.isEmpty && (outgoingID == targetID)
+        let hasActiveTransitionCurtain: Bool
+        if !isSameStageDeferredRestore, let onWillPrepareSwitchTransition {
+            hasActiveTransitionCurtain = await onWillPrepareSwitchTransition(targetID, request.scope)
+        } else {
+            hasActiveTransitionCurtain = false
+        }
+        var didSignalCurtainCompletion = false
+        defer {
+            if hasActiveTransitionCurtain && !didSignalCurtainCompletion {
+                onDidCompleteSwitchTransition?(
+                    StageSwitchCurtainCompletionContext(
+                        expectedVisibleWindowIDs: [],
+                        hasInFlightReopen: false,
+                        usedEdgePark: false,
+                        dismissImmediately: true
+                    )
+                )
+            }
+        }
+        if !isSameStageDeferredRestore && onWillPrepareSwitchTransition != nil {
+            if desktopExposure.isExposureActive {
+                let reason = StageSwitchDeferralReason.desktopExposureActive(desktopExposure.activeState)
+                recordDeferredSwitchRequest(request)
+                eventsSubject.send(.switchDeferred(targetStageID: targetID, reason: reason))
+                return .deferred(reason)
+            }
+            if nativeSpaceCoordinator.isSpaceTransitionActive {
+                let reason = StageSwitchDeferralReason.nativeSpaceTransition
+                recordDeferredSwitchRequest(request)
+                eventsSubject.send(.switchDeferred(targetStageID: targetID, reason: reason))
+                return .deferred(reason)
+            }
+            guard let refreshedTargetIdx = stages.firstIndex(where: { $0.id == targetID }) else {
+                throw StageManagerError.stageNotFound(targetID)
+            }
+            targetIdx = refreshedTargetIdx
+            outgoingIndices = outgoingStageIDs.compactMap { oid in stages.firstIndex(where: { $0.id == oid }) }
+            outgoingIdx = outgoingID.flatMap { oid in stages.firstIndex(where: { $0.id == oid }) }
+        }
         let timestamp = now()
+
+        let wsSnapshot: [WindowID: WindowServerSnapshotEntry]
+        if NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true) {
+            var switchQueryWIDs = Set<WindowID>(stages[targetIdx].windows)
+            for outIdx in outgoingIndices {
+                switchQueryWIDs.formUnion(stages[outIdx].windows)
+            }
+            if let focused = windowTracker.focusedWindowID {
+                switchQueryWIDs.insert(focused)
+            }
+            wsSnapshot = Self.captureWindowServerSnapshot(forWindowIDs: switchQueryWIDs)
+        } else {
+            wsSnapshot = [:]
+        }
 
         if !isSameStageDeferredRestore,
            let liveFocused = windowTracker.focusedWindowID {
@@ -2670,55 +2800,60 @@ public final class StageManager {
         }
         let unhideCandidateWIDs = eligibleVisibleSet.subtracting(purelyInactiveTabWIDs)
 
-        liveVisibilityController?.restorePreParkedIncomingWindowsBatch(unhideCandidateWIDs)
+        let preRestoreMonitors = topologyProvider.connectedMonitors()
+        let preRestoreBounds = preRestoreMonitors.map(\.frame)
+        let preRestoreBoundsOrNil: [CGRect]? = preRestoreBounds.isEmpty ? nil : preRestoreBounds
+        let preRestoreParker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
+        var preferredRevealCGFrames: [WindowID: CGRect] = [:]
+        var revealFrameOverrides: [WindowID: PersistedRect] = [:]
+        if let preferredRevealFrameProvider {
+            for wid in unhideCandidateWIDs {
+                guard let candidate = preferredRevealFrameProvider(incomingStage, wid),
+                      !candidate.isNull,
+                      !candidate.isInfinite,
+                      candidate.origin.x.isFinite,
+                      candidate.origin.y.isFinite,
+                      candidate.width >= 1,
+                      candidate.height >= 1 else {
+                    continue
+                }
+                let isParked = preRestoreParker?.isFrameCornerParked(candidate, in: preRestoreBoundsOrNil)
+                    ?? LiveWindowFrameParker.isFrameCornerParked(candidate, in: preRestoreBounds)
+                if !isParked {
+                    preferredRevealCGFrames[wid] = candidate
+                    revealFrameOverrides[wid] = PersistedRect(candidate)
+                }
+            }
+        }
+
+        // Red Line 3: On non-`.privateSpace` degradation, hold ONE unbroken compositor freeze from
+        // pre-park restore -> overlay hide -> unhide -> activate -> stash -> restore -> store commit ->
+        // readiness poll -> Phase 1–4 reveal & raise so no intermediate frame can flash on screen.
+        // Keep bare `freezeCompositor()` on `.privateSpace` so single balanced `["disable", "reenable"]` stays intact.
+        let usesNonPrivateSpaceUnifiedFreeze = !hasActiveTransitionCurtain && (windowStash.activeDegradationMode != .privateSpace)
+        var unifiedFreezeToken: UInt64? = usesNonPrivateSpaceUnifiedFreeze
+            ? spaceBridge.freezeCompositorToken(maxDuration: 0.35)
+            : nil
+        defer {
+            if let token = unifiedFreezeToken {
+                _ = spaceBridge.thawCompositor(token: token)
+                unifiedFreezeToken = nil
+            }
+        }
+
+        if !revealFrameOverrides.isEmpty {
+            liveVisibilityController?.setIncomingRevealFrameOverrides(revealFrameOverrides)
+        }
+        liveVisibilityController?.restorePreParkedIncomingWindowsBatch(
+            unhideCandidateWIDs,
+            targetFrameOverrides: revealFrameOverrides,
+            totalTimeout: liveVisibilityController?.preferEdgeParkOverAppHide == true
+                ? .milliseconds(120)
+                : .milliseconds(65)
+        )
 
         var incomingPIDs = Set<pid_t>()
         var wasHiddenIncomingPIDs = Set<pid_t>()
-        for wid in unhideCandidateWIDs {
-            let pid = windowTracker.window(for: wid)?.pid
-                ?? incomingStage.windowRecords[wid]?.pid
-                ?? wsSnapshot[wid]?.pid
-                ?? WindowAccessibility.liveWindowServerPIDLookup(wid)
-            if let pid, pid > 0 {
-                let isManagedHidden = pendingStashedIDs.contains(wid)
-                    || pendingPostStashMaterializationByWindowID[wid] != nil
-                    || (liveVisibilityController?.isPIDHiddenByOpenStage(pid) == true)
-                    || (isPIDHiddenByOpenStageOverride?(pid) == true)
-                if isManagedHidden {
-                    openStageHiddenPIDs.insert(pid)
-                }
-                guard isManagedHidden && !selfHidingSuppressedPIDs.contains(pid) else {
-                    continue
-                }
-                incomingPIDs.insert(pid)
-                if NSApp != nil,
-                   let app = NSRunningApplication(processIdentifier: pid),
-                   !app.isTerminated,
-                   app.isHidden {
-                    wasHiddenIncomingPIDs.insert(pid)
-                    recordOpenStageUnhide(pid: pid)
-                    _ = app.unhide()
-                }
-            }
-        }
-
-        // Pre-activate the incoming stage's primary app before stashing outgoing apps so macOS
-        // relinquishes frontmost ownership from outgoing apps (e.g., WeChat) and `app.hide()` succeeds.
-        if NSApp != nil, !outgoingStashRequests.isEmpty {
-            let (_, preOrderedEligible, preFocused) = resolvedRestorationOrderAndFocus(
-                for: incomingStage,
-                scopedDisplayKey: scopedDisplayKey,
-                eligibleVisibleSet: unhideCandidateWIDs.isEmpty ? eligibleVisibleSet : unhideCandidateWIDs
-            )
-            if let preCandidateWID = preFocused ?? preOrderedEligible.last,
-               let prePID = resolvedWindowPID(for: preCandidateWID, in: incomingStage, wsSnapshot: wsSnapshot),
-               !selfHidingSuppressedPIDs.contains(prePID),
-               let preApp = NSRunningApplication(processIdentifier: prePID),
-               !preApp.isTerminated {
-                NSApp?.yieldActivation(to: preApp)
-                _ = preApp.activate()
-            }
-        }
 
         let signpostToken = Signpost.begin(.stageSwitch, name: "StageSwitch")
         defer { Signpost.end(signpostToken) }
@@ -2736,9 +2871,7 @@ public final class StageManager {
 
         var didNotifyWillCommitVisibility = false
         do {
-            // Red Line 3: Guarded compositor freeze spanning overlay hide -> stash -> restore -> store commit.
-            // Thawed before async AX unhide/reopen/raise settling so WindowServer updates never stall.
-            let freezeAcquired = spaceBridge.freezeCompositor()
+            let freezeAcquired = (usesNonPrivateSpaceUnifiedFreeze || hasActiveTransitionCurtain) ? false : spaceBridge.freezeCompositor()
             defer {
                 if freezeAcquired {
                     _ = spaceBridge.thawCompositor()
@@ -2750,9 +2883,91 @@ public final class StageManager {
                 onWillCommitSwitchVisibility?()
             }
 
+            for wid in unhideCandidateWIDs {
+                let pid = windowTracker.window(for: wid)?.pid
+                    ?? incomingStage.windowRecords[wid]?.pid
+                    ?? wsSnapshot[wid]?.pid
+                    ?? WindowAccessibility.liveWindowServerPIDLookup(wid)
+                if let pid, pid > 0 {
+                    let isManagedHidden = pendingStashedIDs.contains(wid)
+                        || pendingPostStashMaterializationByWindowID[wid] != nil
+                        || (liveVisibilityController?.isPIDHiddenByOpenStage(pid) == true)
+                        || (isPIDHiddenByOpenStageOverride?(pid) == true)
+                    if isManagedHidden {
+                        openStageHiddenPIDs.insert(pid)
+                    }
+                    guard isManagedHidden && !selfHidingSuppressedPIDs.contains(pid) else {
+                        continue
+                    }
+                    incomingPIDs.insert(pid)
+                    if NSApp != nil,
+                       let app = NSRunningApplication(processIdentifier: pid),
+                       !app.isTerminated,
+                       app.isHidden {
+                        wasHiddenIncomingPIDs.insert(pid)
+                        recordOpenStageUnhide(pid: pid)
+                        _ = app.unhide()
+                    }
+                }
+            }
+
+            // Reveal-Before-Hide micro-wait: let unhidden incoming apps begin mapping before hiding outgoing apps.
+            if NSApp != nil,
+               (windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true,
+               !wasHiddenIncomingPIDs.isEmpty,
+               !outgoingStashRequests.isEmpty,
+               liveVisibilityController?.preferEdgeParkOverAppHide != true {
+                var expectedRevealWIDsByPID: [pid_t: Set<WindowID>] = [:]
+                for wid in unhideCandidateWIDs {
+                    if let pid = resolvedWindowPID(for: wid, in: incomingStage, wsSnapshot: wsSnapshot), pid > 0 {
+                        expectedRevealWIDsByPID[pid, default: []].insert(wid)
+                    }
+                }
+                for attempt in 0..<2 {
+                    guard switchRequestSequence == expectedSwitchSequence else { break }
+                    let snapshot = Self.captureWindowServerSnapshot(forWindowIDs: unhideCandidateWIDs)
+                    let readyPIDs = Self.readyPIDsFromOnscreenWindowIDs(
+                        candidatePIDs: Array(wasHiddenIncomingPIDs),
+                        expectedWIDsByPID: expectedRevealWIDsByPID,
+                        onscreenWindowIDs: Self.onscreenWindowIDs(from: snapshot)
+                    )
+                    if readyPIDs.isSuperset(of: wasHiddenIncomingPIDs) {
+                        break
+                    }
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(15))
+                    }
+                }
+            }
+
+            // Pre-activate the incoming stage's primary app before stashing outgoing apps so macOS
+            // relinquishes frontmost ownership from outgoing apps (e.g., WeChat) and `app.hide()` succeeds.
+            if NSApp != nil, !outgoingStashRequests.isEmpty {
+                let (_, preOrderedEligible, preFocused) = resolvedRestorationOrderAndFocus(
+                    for: incomingStage,
+                    scopedDisplayKey: scopedDisplayKey,
+                    eligibleVisibleSet: unhideCandidateWIDs.isEmpty ? eligibleVisibleSet : unhideCandidateWIDs
+                )
+                if let preCandidateWID = preFocused ?? preOrderedEligible.last,
+                   let prePID = resolvedWindowPID(for: preCandidateWID, in: incomingStage, wsSnapshot: wsSnapshot),
+                   !selfHidingSuppressedPIDs.contains(prePID),
+                   let preApp = NSRunningApplication(processIdentifier: prePID),
+                   !preApp.isTerminated {
+                    NSApp?.yieldActivation(to: preApp)
+                    _ = preApp.activate()
+                }
+            }
+
             if !outgoingStashRequests.isEmpty {
                 let preExistingUserHiddenPIDs = computePreExistingUserHiddenPIDs(for: outgoingStashRequests)
-                let stashResult = try windowStash.stashWindows(outgoingStashRequests)
+                let stashResult: StashExecutionResult
+                if hasActiveTransitionCurtain {
+                    stashResult = try WindowSpaceBridge.withCompositorFreezeSuppressed {
+                        try windowStash.stashWindows(outgoingStashRequests)
+                    }
+                } else {
+                    stashResult = try windowStash.stashWindows(outgoingStashRequests)
+                }
                 recordPostStashMaterializations(from: stashResult.records, preExistingUserHiddenPIDs: preExistingUserHiddenPIDs)
                 newlyStashedWindowIDs = stashResult.records.map(\.windowID)
                 stashMethodUsed = stashResult.methodUsed
@@ -2773,12 +2988,24 @@ public final class StageManager {
                    !purelyInactiveTabWIDs.isEmpty,
                    onHandOffHiddenInactiveTabs != nil {
                     var handedOffParkedFrames: [WindowID: PersistedRect] = [:]
-                    let handoff = try spaceStash.restoreWindows(
-                        incomingRestoreIDs,
-                        fallbackTargetSpaceID: targetUserSpaceID,
-                        keepHiddenInactiveTabWindowIDs: purelyInactiveTabWIDs,
-                        onHandOffParkedOriginalFrames: { handedOffParkedFrames = $0 }
-                    )
+                    let handoff: (result: RestoreExecutionResult, handedOffHiddenWindowIDs: Set<WindowID>, handedOffHiddenPIDs: Set<pid_t>)
+                    if hasActiveTransitionCurtain {
+                        handoff = try WindowSpaceBridge.withCompositorFreezeSuppressed {
+                            try spaceStash.restoreWindows(
+                                incomingRestoreIDs,
+                                fallbackTargetSpaceID: targetUserSpaceID,
+                                keepHiddenInactiveTabWindowIDs: purelyInactiveTabWIDs,
+                                onHandOffParkedOriginalFrames: { handedOffParkedFrames = $0 }
+                            )
+                        }
+                    } else {
+                        handoff = try spaceStash.restoreWindows(
+                            incomingRestoreIDs,
+                            fallbackTargetSpaceID: targetUserSpaceID,
+                            keepHiddenInactiveTabWindowIDs: purelyInactiveTabWIDs,
+                            onHandOffParkedOriginalFrames: { handedOffParkedFrames = $0 }
+                        )
+                    }
                     newlyRestoredWindowIDs = handoff.result.restoredWindowIDs
                     restoredCount = handoff.result.restoredWindowIDs.count
                     if !handedOffParkedFrames.isEmpty {
@@ -2788,10 +3015,20 @@ public final class StageManager {
                         onHandOffHiddenInactiveTabs?(handoff.handedOffHiddenWindowIDs, handoff.handedOffHiddenPIDs)
                     }
                 } else {
-                    let restoreResult = try windowStash.restoreWindows(
-                        incomingRestoreIDs,
-                        fallbackTargetSpaceID: targetUserSpaceID
-                    )
+                    let restoreResult: RestoreExecutionResult
+                    if hasActiveTransitionCurtain {
+                        restoreResult = try WindowSpaceBridge.withCompositorFreezeSuppressed {
+                            try windowStash.restoreWindows(
+                                incomingRestoreIDs,
+                                fallbackTargetSpaceID: targetUserSpaceID
+                            )
+                        }
+                    } else {
+                        restoreResult = try windowStash.restoreWindows(
+                            incomingRestoreIDs,
+                            fallbackTargetSpaceID: targetUserSpaceID
+                        )
+                    }
                     newlyRestoredWindowIDs = restoreResult.restoredWindowIDs
                     restoredCount = restoreResult.restoredWindowIDs.count
                 }
@@ -3010,6 +3247,13 @@ public final class StageManager {
             (windowTracker as? WindowTracker)?.markApplicationsUnhidden(pids: incomingPIDs)
         }
 
+        var focusPID: pid_t? = resolvedFocused.flatMap { wid in
+            windowTracker.window(for: wid)?.pid
+                ?? incomingStage.windowRecords[wid]?.pid
+                ?? wsSnapshot[wid]?.pid
+                ?? WindowAccessibility.liveWindowServerPIDLookup(wid)
+        }
+
         if NSApp != nil && !wasHiddenIncomingPIDs.isEmpty {
             var expectedWIDsByPID: [pid_t: Set<WindowID>] = [:]
             for wid in unhideCandidateWIDs {
@@ -3020,7 +3264,17 @@ public final class StageManager {
             }
             var readyPIDs = Set<pid_t>()
             let useLiveWSReadiness = liveAccessibility?.usesLiveAXClient == true
-            for _ in 0..<6 {
+            let isCompositorFrozen = unifiedFreezeToken != nil
+            let maxReadinessAttempts = StageSwitchRevealPlanner.maxReadinessPollAttempts(
+                isCompositorFrozen: isCompositorFrozen,
+                usesLiveWindowServerReadiness: useLiveWSReadiness
+            )
+            let shouldEnumerateAX = StageSwitchRevealPlanner.shouldRunAXReadinessEnumeration(
+                isCompositorFrozen: isCompositorFrozen,
+                usesLiveWindowServerReadiness: useLiveWSReadiness
+            )
+            let readinessSleepDuration: Duration = isCompositorFrozen ? .milliseconds(15) : .milliseconds(20)
+            for attempt in 0..<maxReadinessAttempts {
                 if switchRequestSequence != expectedSwitchSequence {
                     break
                 }
@@ -3046,18 +3300,18 @@ public final class StageManager {
                 }
                 var pidsNeedingEnum = candidatePIDs
                 if useLiveWSReadiness && !unhiddenCandidatePIDs.isEmpty {
-                    let onscreenSnapshot = Self.captureWindowServerSnapshot()
+                    let wsSnapshotForReadiness = Self.captureWindowServerSnapshot(forWindowIDs: unhideCandidateWIDs)
                     let wsReady = Self.readyPIDsFromOnscreenWindowIDs(
                         candidatePIDs: unhiddenCandidatePIDs,
                         expectedWIDsByPID: expectedWIDsByPID,
-                        onscreenWindowIDs: Set(onscreenSnapshot.keys)
+                        onscreenWindowIDs: Self.onscreenWindowIDs(from: wsSnapshotForReadiness)
                     )
                     if !wsReady.isEmpty {
                         readyPIDs.formUnion(wsReady)
                         pidsNeedingEnum = candidatePIDs.filter { !readyPIDs.contains($0) }
                     }
                 }
-                if let liveAccessibility, !pidsNeedingEnum.isEmpty {
+                if shouldEnumerateAX, let liveAccessibility, !pidsNeedingEnum.isEmpty {
                     let expectedByPIDSnapshot = expectedWIDsByPID
                     let newlyReady = await withTaskGroup(of: (pid_t, Bool).self) { group in
                         for pid in pidsNeedingEnum {
@@ -3091,14 +3345,48 @@ public final class StageManager {
                 let remainingUnready = wasHiddenIncomingPIDs.contains {
                     !readyPIDs.contains($0) && !selfHidingSuppressedPIDs.contains($0)
                 }
-                if (!anyStillHidden && !remainingUnready) || switchRequestSequence != expectedSwitchSequence {
+                if (!anyStillHidden && !remainingUnready)
+                    || Self.shouldExitReadinessPollEarly(
+                        focusPID: focusPID,
+                        wasHiddenIncomingPIDs: wasHiddenIncomingPIDs,
+                        readyPIDs: readyPIDs,
+                        attemptIndex: attempt
+                    )
+                    || switchRequestSequence != expectedSwitchSequence {
                     break
                 }
-                try? await Task.sleep(for: .milliseconds(20))
+                try? await Task.sleep(for: readinessSleepDuration)
             }
         }
 
         let switchEpochNow = ProcessInfo.processInfo.systemUptime
+        struct FrameRestoreAction {
+            let wid: WindowID
+            let targetFrame: CGRect
+            let isRescue: Bool
+            let healSavedRecord: Bool
+            let savedFrame: CGRect?
+            let shouldRestorePerStageFrame: Bool
+            let positionOnly: Bool
+        }
+        enum FrameRestoreDecision {
+            case none
+            case registerPendingOnly(savedFrame: CGRect, shouldRestorePerStageFrame: Bool)
+            case apply(
+                targetFrame: CGRect,
+                isRescue: Bool,
+                healSavedRecord: Bool,
+                savedFrame: CGRect?,
+                shouldRestorePerStageFrame: Bool
+            )
+        }
+
+        var primaryAction: FrameRestoreAction?
+        var secondaryActions: [FrameRestoreAction] = []
+        var restoreBookkeeping: ((FrameRestoreAction, AXMutationResult?) -> Void)?
+        var liveOneShotBookkeeping: ((FrameRestoreAction, AXMutationResult?) -> Void)?
+        var appliedRevealFrames: [WindowID: CGRect] = [:]
+
         if switchRequestSequence == expectedSwitchSequence {
             let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
             let monitors = topologyProvider.connectedMonitors()
@@ -3110,17 +3398,130 @@ public final class StageManager {
             let postUnhideWSSnapshot: [WindowID: WindowServerSnapshotEntry] = (
                 NSApp != nil
                     && liveAccessibility?.usesLiveAXClient == true
-                    && (!newlyRestoredWindowIDs.isEmpty || !wasHiddenIncomingPIDs.isEmpty)
-            ) ? Self.captureWindowServerSnapshot() : [:]
+                    && !eligibleVisibleSet.isEmpty
+            ) ? Self.captureWindowServerSnapshot(forWindowIDs: eligibleVisibleSet) : [:]
 
-            for wid in eligibleVisibleSet where !targetInactiveTabIDs.contains(wid) {
-                if switchRequestSequence != expectedSwitchSequence {
-                    break
+            let registerPendingRestoration: (WindowID, CGRect, Bool) -> Void = { wid, savedFrame, shouldRestorePerStageFrame in
+                guard self.switchRequestSequence == expectedSwitchSequence else { return }
+                if shouldRestorePerStageFrame {
+                    self.pendingSwitchFrameRestorationByWindowID[wid] = PendingSwitchFrameRestoration(
+                        stageID: incomingStage.id,
+                        expectedFrame: savedFrame,
+                        switchSequence: expectedSwitchSequence,
+                        expiresAtUptime: switchEpochNow + 4.0,
+                        repairAttemptedCount: 0
+                    )
+                } else {
+                    self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
                 }
+            }
+
+            let isResultSettled: (CGRect?, CGRect) -> Bool = { applied, savedFrame in
+                guard let applied,
+                      Self.framesWithinTolerance(applied, savedFrame, tolerance: 4.0) else {
+                    return false
+                }
+                if let parker {
+                    if parker.isFrameCornerParked(applied, in: boundsOrNil) {
+                        return false
+                    }
+                    if !monitorBounds.isEmpty,
+                       parker.isFrameClampedToBottomRightCorner(applied, in: monitorBounds),
+                       !parker.isFrameClampedToBottomRightCorner(savedFrame, in: monitorBounds) {
+                        return false
+                    }
+                }
+                return true
+            }
+
+            let applyBookkeeping: (FrameRestoreAction, AXMutationResult?) -> Void = { action, result in
+                if action.isRescue {
+                    if let result, result.succeeded {
+                        let applied = result.appliedFrame ?? action.targetFrame
+                        (self.windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: action.wid, emitSnapshotEvent: false)
+                        if action.healSavedRecord,
+                           !(parker?.isFrameCornerParked(applied, in: boundsOrNil)
+                               ?? LiveWindowFrameParker.isFrameCornerParked(applied, in: monitorBounds)) {
+                            self.updateWindowFrameRecord(action.wid, inStageID: incomingStage.id, frame: PersistedRect(applied))
+                        }
+                    }
+                    if self.switchRequestSequence == expectedSwitchSequence {
+                        self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: action.wid)
+                    }
+                    return
+                }
+                guard let savedFrame = action.savedFrame else {
+                    if self.switchRequestSequence == expectedSwitchSequence {
+                        self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: action.wid)
+                    }
+                    return
+                }
+                if let result, result.succeeded {
+                    let applied = result.appliedFrame ?? action.targetFrame
+                    (self.windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: action.wid, emitSnapshotEvent: false)
+                    let appliedIsParked = parker?.isFrameCornerParked(applied, in: boundsOrNil)
+                        ?? LiveWindowFrameParker.isFrameCornerParked(applied, in: monitorBounds)
+                    if !appliedIsParked {
+                        appliedRevealFrames[action.wid] = applied
+                        if action.healSavedRecord {
+                            self.updateWindowFrameRecord(action.wid, inStageID: incomingStage.id, frame: PersistedRect(applied))
+                        }
+                    }
+                    if isResultSettled(applied, savedFrame) {
+                        if self.switchRequestSequence == expectedSwitchSequence {
+                            self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: action.wid)
+                        }
+                    } else {
+                        registerPendingRestoration(action.wid, savedFrame, action.shouldRestorePerStageFrame)
+                    }
+                } else {
+                    registerPendingRestoration(action.wid, savedFrame, action.shouldRestorePerStageFrame)
+                }
+            }
+            restoreBookkeeping = applyBookkeeping
+            liveOneShotBookkeeping = { action, result in
+                if action.isRescue {
+                    applyBookkeeping(action, result)
+                    return
+                }
+                if let result, result.succeeded {
+                    let applied = result.appliedFrame ?? action.targetFrame
+                    (self.windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: action.wid, emitSnapshotEvent: false)
+                    let appliedIsParked = parker?.isFrameCornerParked(applied, in: boundsOrNil)
+                        ?? LiveWindowFrameParker.isFrameCornerParked(applied, in: monitorBounds)
+                    if !appliedIsParked {
+                        appliedRevealFrames[action.wid] = applied
+                        if action.healSavedRecord {
+                            self.updateWindowFrameRecord(action.wid, inStageID: incomingStage.id, frame: PersistedRect(applied))
+                        }
+                    }
+                }
+                if action.shouldRestorePerStageFrame, let savedFrame = action.savedFrame {
+                    registerPendingRestoration(action.wid, savedFrame, true)
+                } else if self.switchRequestSequence == expectedSwitchSequence {
+                    self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: action.wid)
+                }
+            }
+
+            for wid in eligibleVisibleSet.sorted(by: { $0.rawValue < $1.rawValue }) where !targetInactiveTabIDs.contains(wid) {
                 if spaceBridge.capabilities.windowAlpha {
                     _ = spaceBridge.setWindowAlpha(1.0, for: wid)
                 }
                 let rawSavedFrame = incomingStage.windowRecords[wid]?.lastKnownFrame?.cgRect
+                let preferredRevealFrame: CGRect? = preferredRevealCGFrames[wid] ?? {
+                    guard let candidate = preferredRevealFrameProvider?(incomingStage, wid),
+                          !candidate.isNull,
+                          !candidate.isInfinite,
+                          candidate.origin.x.isFinite,
+                          candidate.origin.y.isFinite,
+                          candidate.width >= 1,
+                          candidate.height >= 1 else {
+                        return nil
+                    }
+                    let isParked = parker?.isFrameCornerParked(candidate, in: boundsOrNil)
+                        ?? LiveWindowFrameParker.isFrameCornerParked(candidate, in: monitorBounds)
+                    return isParked ? nil : candidate
+                }()
                 let liveServerFrame: CGRect? = (postUnhideWSSnapshot[wid]?.isOnscreen == true ? postUnhideWSSnapshot[wid]?.frame : nil)
                     ?? (wsSnapshot[wid]?.isOnscreen == true ? wsSnapshot[wid]?.frame : nil)
                     ?? ((liveAccessibility?.usesLiveAXClient == true) ? LiveWindowFrameParker.liveWindowServerFrameLookup(wid) : nil)
@@ -3135,164 +3536,348 @@ public final class StageManager {
                     return parker?.isFrameCornerParked(rawSavedFrame, in: boundsOrNil)
                         ?? LiveWindowFrameParker.isFrameCornerParked(rawSavedFrame, in: monitorBounds)
                 }()
+
+                let decision: FrameRestoreDecision
                 if savedIsInvalidOrParked {
-                    if isLiveCornerParked,
+                    if isLiveCornerParked, let preferredRevealFrame {
+                        decision = .apply(
+                            targetFrame: preferredRevealFrame,
+                            isRescue: false,
+                            healSavedRecord: false,
+                            savedFrame: preferredRevealFrame,
+                            shouldRestorePerStageFrame: shouldRestoreFrameOnSwitch?(incomingStage, wid)
+                                ?? (incomingStage.mode == .native)
+                        )
+                    } else if isLiveCornerParked,
                        let liveFrame,
                        let rescue = resolveOnscreenRescueTarget(
                            liveFrame: liveFrame,
                            savedFrame: rawSavedFrame,
                            parker: parker,
                            monitors: monitors
-                       ),
-                       let result = try? await windowAccessibility.applyFrame(rescue.frame, to: wid, animated: false),
-                       result.succeeded {
-                        let applied = result.appliedFrame ?? rescue.frame
-                        (windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: wid, emitSnapshotEvent: false)
-                        if rescue.healSavedRecord,
-                           !(parker?.isFrameCornerParked(applied, in: boundsOrNil)
-                               ?? LiveWindowFrameParker.isFrameCornerParked(applied, in: monitorBounds)) {
-                            updateWindowFrameRecord(wid, inStageID: incomingStage.id, frame: PersistedRect(applied))
-                        }
-                    }
-                    pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
-                    continue
-                }
-                guard let savedFrame = rawSavedFrame else {
-                    pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
-                    continue
-                }
-                let isCornerParked = isLiveCornerParked
-                let isSharedAcrossStages = outgoingWindowSet.contains(wid)
-                    || stages.lazy.filter { $0.windows.contains(wid) }.count >= 2
-                let shouldRestorePerStageFrame = shouldRestoreFrameOnSwitch?(incomingStage, wid)
-                    ?? (incomingStage.mode == .native)
-                let wasJustRestored = newlyRestoredWindowIDs.contains(wid) || pendingStashedIDs.contains(wid)
-                let isClampedBottomRight: Bool = {
-                    guard let parker, let liveFrame, !monitorBounds.isEmpty else { return false }
-                    return parker.isFrameClampedToBottomRightCorner(liveFrame, in: monitorBounds)
-                        && !parker.isFrameClampedToBottomRightCorner(savedFrame, in: monitorBounds)
-                }()
-
-                let registerPendingRestoration: () -> Void = {
-                    if shouldRestorePerStageFrame {
-                        self.pendingSwitchFrameRestorationByWindowID[wid] = PendingSwitchFrameRestoration(
-                            stageID: incomingStage.id,
-                            expectedFrame: savedFrame,
-                            switchSequence: expectedSwitchSequence,
-                            expiresAtUptime: switchEpochNow + 4.0,
-                            repairAttemptedCount: 0
+                       ) {
+                        decision = .apply(
+                            targetFrame: rescue.frame,
+                            isRescue: true,
+                            healSavedRecord: rescue.healSavedRecord,
+                            savedFrame: nil,
+                            shouldRestorePerStageFrame: false
                         )
                     } else {
-                        self.pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                        decision = .none
                     }
-                }
+                } else if let savedFrame = rawSavedFrame {
+                    let effectiveTargetFrame = preferredRevealFrame ?? savedFrame
+                    let isCornerParked = isLiveCornerParked
+                    let isSharedAcrossStages = outgoingWindowSet.contains(wid)
+                        || stages.lazy.filter { $0.windows.contains(wid) }.count >= 2
+                    let shouldRestorePerStageFrame = shouldRestoreFrameOnSwitch?(incomingStage, wid)
+                        ?? (incomingStage.mode == .native)
+                    let wasJustRestored = newlyRestoredWindowIDs.contains(wid) || pendingStashedIDs.contains(wid)
+                    let isClampedBottomRight: Bool = {
+                        guard let parker, let liveFrame, !monitorBounds.isEmpty else { return false }
+                        return parker.isFrameClampedToBottomRightCorner(liveFrame, in: monitorBounds)
+                            && !parker.isFrameClampedToBottomRightCorner(effectiveTargetFrame, in: monitorBounds)
+                    }()
 
-                let isResultSettled: (CGRect?) -> Bool = { applied in
-                    guard let applied,
-                          Self.framesWithinTolerance(applied, savedFrame, tolerance: 4.0) else {
-                        return false
-                    }
-                    if let parker {
-                        if parker.isFrameCornerParked(applied, in: boundsOrNil) {
-                            return false
-                        }
-                        if !monitorBounds.isEmpty,
-                           parker.isFrameClampedToBottomRightCorner(applied, in: monitorBounds),
-                           !parker.isFrameClampedToBottomRightCorner(savedFrame, in: monitorBounds) {
-                            return false
-                        }
-                    }
-                    return true
-                }
-
-                if isCornerParked || isClampedBottomRight {
-                    if let result = try? await windowAccessibility.applyFrame(savedFrame, to: wid, animated: false),
-                       result.succeeded {
-                        let applied = result.appliedFrame ?? savedFrame
-                        (windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: wid, emitSnapshotEvent: false)
-                        if isResultSettled(applied) {
-                            pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                    if let preferredRevealFrame {
+                        let alreadyAtPreferred = liveFrame.map {
+                            Self.framesWithinTolerance($0, preferredRevealFrame, tolerance: 2.0)
+                        } ?? false
+                        if isCornerParked || isClampedBottomRight || !alreadyAtPreferred {
+                            decision = .apply(
+                                targetFrame: preferredRevealFrame,
+                                isRescue: false,
+                                healSavedRecord: true,
+                                savedFrame: preferredRevealFrame,
+                                shouldRestorePerStageFrame: true
+                            )
                         } else {
-                            registerPendingRestoration()
-                        }
-                    } else {
-                        registerPendingRestoration()
-                    }
-                } else if (isSharedAcrossStages || (wasJustRestored && (liveFrame != nil || shouldRestorePerStageFrame))) && shouldRestorePerStageFrame {
-                    let alreadyAtSavedFrame = liveFrame.map {
-                        Self.framesWithinTolerance($0, savedFrame, tolerance: 2.0)
-                    } ?? false
-                    if !alreadyAtSavedFrame {
-                        if let result = try? await windowAccessibility.applyFrame(savedFrame, to: wid, animated: false),
-                           result.succeeded {
-                            let applied = result.appliedFrame ?? savedFrame
-                            (windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: wid, emitSnapshotEvent: false)
-                            if isResultSettled(applied) {
-                                pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
-                            } else {
-                                registerPendingRestoration()
+                            let observedFrame = liveFrame ?? preferredRevealFrame
+                            (windowTracker as? WindowTracker)?.recordAppliedFrame(observedFrame, for: wid, emitSnapshotEvent: false)
+                            appliedRevealFrames[wid] = observedFrame
+                            if !Self.framesWithinTolerance(savedFrame, preferredRevealFrame, tolerance: 2.0) {
+                                updateWindowFrameRecord(wid, inStageID: incomingStage.id, frame: PersistedRect(preferredRevealFrame))
                             }
-                        } else {
-                            registerPendingRestoration()
+                            decision = .none
                         }
-                    } else if wasJustRestored && liveServerFrame == nil && (liveAccessibility?.usesLiveAXClient == true) {
-                        registerPendingRestoration()
+                    } else if isCornerParked || isClampedBottomRight {
+                        decision = .apply(
+                            targetFrame: effectiveTargetFrame,
+                            isRescue: false,
+                            healSavedRecord: false,
+                            savedFrame: effectiveTargetFrame,
+                            shouldRestorePerStageFrame: shouldRestorePerStageFrame
+                        )
+                    } else if (isSharedAcrossStages || (wasJustRestored && (liveFrame != nil || shouldRestorePerStageFrame))) && shouldRestorePerStageFrame {
+                        let alreadyAtSavedFrame = liveFrame.map {
+                            Self.framesWithinTolerance($0, savedFrame, tolerance: 2.0)
+                        } ?? false
+                        if !alreadyAtSavedFrame {
+                            decision = .apply(
+                                targetFrame: savedFrame,
+                                isRescue: false,
+                                healSavedRecord: false,
+                                savedFrame: savedFrame,
+                                shouldRestorePerStageFrame: shouldRestorePerStageFrame
+                            )
+                        } else if wasJustRestored && liveServerFrame == nil && (liveAccessibility?.usesLiveAXClient == true) {
+                            decision = .registerPendingOnly(
+                                savedFrame: savedFrame,
+                                shouldRestorePerStageFrame: shouldRestorePerStageFrame
+                            )
+                        } else {
+                            decision = .none
+                        }
+                    } else if wasJustRestored && shouldRestorePerStageFrame {
+                        decision = .registerPendingOnly(
+                            savedFrame: savedFrame,
+                            shouldRestorePerStageFrame: shouldRestorePerStageFrame
+                        )
                     } else {
-                        pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                        decision = .none
                     }
-                } else if wasJustRestored && shouldRestorePerStageFrame {
-                    registerPendingRestoration()
                 } else {
+                    decision = .none
+                }
+
+                switch decision {
+                case .none:
                     pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                case let .registerPendingOnly(savedFrame, shouldRestorePerStageFrame):
+                    registerPendingRestoration(wid, savedFrame, shouldRestorePerStageFrame)
+                case let .apply(targetFrame, isRescue, healSavedRecord, savedFrame, shouldRestorePerStageFrame):
+                    let positionOnly = StageSwitchRevealPlanner.frameWriteMode(
+                        liveFrame: liveFrame,
+                        targetFrame: targetFrame
+                    ) == .positionOnly
+                    let action = FrameRestoreAction(
+                        wid: wid,
+                        targetFrame: targetFrame,
+                        isRescue: isRescue,
+                        healSavedRecord: healSavedRecord,
+                        savedFrame: savedFrame,
+                        shouldRestorePerStageFrame: shouldRestorePerStageFrame,
+                        positionOnly: positionOnly
+                    )
+                    if wid == resolvedFocused {
+                        primaryAction = action
+                    } else {
+                        secondaryActions.append(action)
+                    }
                 }
             }
         }
 
-        let focusPID: pid_t? = resolvedFocused.flatMap { wid in
-            windowTracker.window(for: wid)?.pid
-                ?? incomingStage.windowRecords[wid]?.pid
-                ?? wsSnapshot[wid]?.pid
-                ?? WindowAccessibility.liveWindowServerPIDLookup(wid)
+        if focusPID == nil, let resolvedFocused {
+            focusPID = windowTracker.window(for: resolvedFocused)?.pid
+                ?? incomingStage.windowRecords[resolvedFocused]?.pid
+                ?? wsSnapshot[resolvedFocused]?.pid
+                ?? WindowAccessibility.liveWindowServerPIDLookup(resolvedFocused)
         }
-        if switchRequestSequence == expectedSwitchSequence,
-           let focusPID, focusPID > 0, NSApp != nil,
-           let focusApp = NSRunningApplication(processIdentifier: focusPID),
-           !focusApp.isTerminated,
-           (!focusApp.isHidden || openStageHiddenPIDs.contains(focusPID)) && !selfHidingSuppressedPIDs.contains(focusPID) {
-            NSApp?.yieldActivation(to: focusApp)
-            _ = focusApp.activate()
-            await liveAccessibility?.setApplicationFrontmost(pid: focusPID)
-            liveVisibilityController?.retryDeclinedHidesAfterIncomingActivation()
-        }
-
         var inactiveTabWindowIDs = tabStackInactiveWindowIDsProvider?() ?? []
         if let stageInactiveTabWindowIDs = tabStackInactiveWindowIDsForStageProvider?(targetID) {
             inactiveTabWindowIDs.formUnion(stageInactiveTabWindowIDs)
         }
-        for wid in orderedEligible {
-            if switchRequestSequence != expectedSwitchSequence {
-                break
-            }
-            if inactiveTabWindowIDs.contains(wid) && wid != resolvedFocused {
-                continue
-            }
-            let widPID = windowTracker.window(for: wid)?.pid ?? incomingStage.windowRecords[wid]?.pid
-            if let widPID, selfHidingSuppressedPIDs.contains(widPID) {
-                continue
-            }
-            try? await windowAccessibility.raiseWindow(wid)
-        }
+
+        let usesLiveAXClient = liveAccessibility?.usesLiveAXClient == true
+        let needsNonPrivateSpaceRevealFreeze = (stashMethodUsed != nil && stashMethodUsed != .privateSpace)
+            || (stashMethodUsed == nil && !wasHiddenIncomingPIDs.isEmpty)
+        let shouldAcquireRevealFreeze = !hasActiveTransitionCurtain
+            && unifiedFreezeToken == nil
+            && switchRequestSequence == expectedSwitchSequence
+            && (primaryAction != nil
+                || !secondaryActions.isEmpty
+                || (resolvedFocused != nil && needsNonPrivateSpaceRevealFreeze))
         var didFocusPrimary = false
-        if switchRequestSequence == expectedSwitchSequence, let resolvedFocused {
-            let canFocus = focusPID.map { !selfHidingSuppressedPIDs.contains($0) } ?? true
-            if canFocus {
-                do {
-                    try await windowAccessibility.focusWindow(resolvedFocused)
-                    didFocusPrimary = true
-                } catch {
-                    didFocusPrimary = false
+        var focusedDirectlyInFreeze = false
+        do {
+            let revealFreezeToken = shouldAcquireRevealFreeze
+                ? spaceBridge.freezeCompositorToken(maxDuration: 0.10)
+                : nil
+            defer {
+                if let revealFreezeToken {
+                    _ = spaceBridge.thawCompositor(token: revealFreezeToken)
                 }
             }
+
+            // Phase 1: primaryAction frame restoration
+            if let primary = primaryAction,
+               let restoreBookkeeping,
+               let liveOneShotBookkeeping,
+               switchRequestSequence == expectedSwitchSequence {
+                if usesLiveAXClient, let liveAccessibility, !primary.isRescue {
+                    let result = try? await liveAccessibility.applyFrameOneShot(
+                        primary.targetFrame,
+                        positionOnly: primary.positionOnly,
+                        to: primary.wid
+                    )
+                    liveOneShotBookkeeping(primary, result)
+                } else {
+                    let result = try? await windowAccessibility.applyFrame(
+                        primary.targetFrame,
+                        to: primary.wid,
+                        animated: false
+                    )
+                    restoreBookkeeping(primary, result)
+                }
+            }
+
+            // Phase 2: secondaryActions frame restoration (complete all frame writes inside the freeze before focusing)
+            if switchRequestSequence == expectedSwitchSequence,
+               let restoreBookkeeping,
+               let liveOneShotBookkeeping {
+                if secondaryActions.count == 1 {
+                    let secondary = secondaryActions[0]
+                    if usesLiveAXClient, let liveAccessibility, !secondary.isRescue {
+                        let result = try? await liveAccessibility.applyFrameOneShot(
+                            secondary.targetFrame,
+                            positionOnly: secondary.positionOnly,
+                            to: secondary.wid
+                        )
+                        liveOneShotBookkeeping(secondary, result)
+                    } else {
+                        let result = try? await windowAccessibility.applyFrame(
+                            secondary.targetFrame,
+                            to: secondary.wid,
+                            animated: false
+                        )
+                        restoreBookkeeping(secondary, result)
+                    }
+                } else if secondaryActions.count > 1 {
+                    let mutations: [WindowFrameMutation] = secondaryActions.map { action in
+                        let pid = windowTracker.window(for: action.wid)?.pid
+                            ?? incomingStage.windowRecords[action.wid]?.pid
+                            ?? wsSnapshot[action.wid]?.pid
+                        let useOneShot = usesLiveAXClient && !action.isRescue
+                        return WindowFrameMutation(
+                            windowID: action.wid,
+                            pid: pid,
+                            frame: action.targetFrame,
+                            animated: false,
+                            oneShotUnchecked: useOneShot,
+                            positionOnly: useOneShot ? action.positionOnly : false
+                        )
+                    }
+                    let batchResults = (try? await windowAccessibility.applyBatchFrames(
+                        mutations,
+                        freezeCompositor: false
+                    )) ?? []
+                    var resultsByWindowID: [WindowID: AXMutationResult] = [:]
+                    resultsByWindowID.reserveCapacity(batchResults.count)
+                    for result in batchResults {
+                        resultsByWindowID[result.windowID] = result
+                    }
+                    for secondary in secondaryActions {
+                        let result = resultsByWindowID[secondary.wid]
+                        if usesLiveAXClient {
+                            liveOneShotBookkeeping(secondary, result)
+                        } else {
+                            restoreBookkeeping(secondary, result)
+                        }
+                    }
+                }
+            }
+
+            // Phase 3: fast WindowServer frontmost activation (<1ms, zero AX IPC, zero synthetic clicks)
+            if switchRequestSequence == expectedSwitchSequence,
+               let focusPID, focusPID > 0, NSApp != nil,
+               let focusApp = NSRunningApplication(processIdentifier: focusPID),
+               !focusApp.isTerminated,
+               (!focusApp.isHidden || openStageHiddenPIDs.contains(focusPID)) && !selfHidingSuppressedPIDs.contains(focusPID) {
+                var focusedDirectly = false
+                if usesLiveAXClient, let resolvedFocused {
+                    focusedDirectly = LiveWindowServerFocus.shared.focusWindow(pid: focusPID, windowID: resolvedFocused)
+                    if focusedDirectly {
+                        liveAccessibility?.invalidateLayerZeroEntriesCache()
+                        focusedDirectlyInFreeze = true
+                    }
+                }
+                if !focusedDirectly {
+                    NSApp?.yieldActivation(to: focusApp)
+                    _ = focusApp.activate()
+                    await liveAccessibility?.setApplicationFrontmost(pid: focusPID)
+                }
+                liveVisibilityController?.retryDeclinedHidesAfterIncomingActivation()
+            }
+        }
+
+        // Thaw the unified compositor freeze BEFORE serial cross-process AX raise/focus IPC so
+        // un-hiding Electron apps cannot stall the compositor until the 350ms watchdog fires.
+        if let token = unifiedFreezeToken {
+            _ = spaceBridge.thawCompositor(token: token)
+            unifiedFreezeToken = nil
+        }
+
+        // Phase 4 (unfrozen): raise non-primary visible windows back-to-front, then focus primary only when needed.
+        if switchRequestSequence == expectedSwitchSequence {
+            var raisedAnyOtherAfterFreeze = false
+            var countedVisibleWIDsForFocusPID = Set<WindowID>()
+            for wid in orderedEligible {
+                if switchRequestSequence != expectedSwitchSequence {
+                    break
+                }
+                if inactiveTabWindowIDs.contains(wid) && wid != resolvedFocused {
+                    continue
+                }
+                let widPID = windowTracker.window(for: wid)?.pid
+                    ?? incomingStage.windowRecords[wid]?.pid
+                    ?? wsSnapshot[wid]?.pid
+                if let widPID, selfHidingSuppressedPIDs.contains(widPID) {
+                    continue
+                }
+                if let focusPID, widPID == focusPID {
+                    countedVisibleWIDsForFocusPID.insert(wid)
+                }
+                if focusedDirectlyInFreeze && wid == resolvedFocused {
+                    continue
+                }
+                try? await windowAccessibility.raiseWindow(wid)
+                raisedAnyOtherAfterFreeze = true
+            }
+            if let focusPID, countedVisibleWIDsForFocusPID.count <= 1 {
+                // Also account for same-PID visible windows on other displays (e.g. pinned display)
+                // or unmanaged floating windows so multi-window apps still receive AX key-window promotion.
+                let activeVisibleAcrossDisplays = activeVisibleWindowIDsAcrossDisplays()
+                for tracked in windowTracker.windows
+                where tracked.pid == focusPID
+                    && !tracked.isMinimized
+                    && !tracked.isHiddenByApp
+                    && activeVisibleAcrossDisplays.contains(tracked.windowID)
+                    && (!inactiveTabWindowIDs.contains(tracked.windowID) || tracked.windowID == resolvedFocused) {
+                    countedVisibleWIDsForFocusPID.insert(tracked.windowID)
+                    if countedVisibleWIDsForFocusPID.count > 1 {
+                        break
+                    }
+                }
+            }
+            if switchRequestSequence == expectedSwitchSequence, let resolvedFocused {
+                let needsAXKeyWindowPromotion = !focusedDirectlyInFreeze
+                    || raisedAnyOtherAfterFreeze
+                    || countedVisibleWIDsForFocusPID.count > 1
+                if !needsAXKeyWindowPromotion {
+                    if let focusPID, let liveAccessibility {
+                        await liveAccessibility.healInvertedCompanionOverlaysIfNeeded(
+                            pid: focusPID,
+                            windowID: resolvedFocused
+                        )
+                    }
+                    didFocusPrimary = true
+                } else {
+                    let canFocus = focusPID.map { !selfHidingSuppressedPIDs.contains($0) } ?? true
+                    if canFocus {
+                        do {
+                            try await windowAccessibility.focusWindow(resolvedFocused)
+                            didFocusPrimary = true
+                        } catch {
+                            didFocusPrimary = false
+                        }
+                    }
+                }
+            }
+        }
+        if !appliedRevealFrames.isEmpty, switchRequestSequence == expectedSwitchSequence {
+            onDidApplySwitchRevealFrames?(appliedRevealFrames)
         }
 
         // Only reopen stashed/OpenStage-hidden apps that failed initial AX focus or remained off-screen
@@ -3318,13 +3903,6 @@ public final class StageManager {
             }
 
             let needsVisibilityCheck = hasLiveWindowServerVisibilityCheck
-            struct SwitchReopenCandidate {
-                let windowID: WindowID
-                let pid: pid_t
-                let isPrimaryFocused: Bool
-                let liveApp: NSRunningApplication?
-            }
-
             var preCheckSettleCandidates: [SwitchReopenCandidate] = []
             var reopenQueue: [SwitchReopenCandidate] = []
 
@@ -3384,157 +3962,54 @@ public final class StageManager {
                 }
             }
 
-            if switchRequestSequence == expectedSwitchSequence && !preCheckSettleCandidates.isEmpty {
-                try? await Task.sleep(for: .milliseconds(45))
-                if switchRequestSequence == expectedSwitchSequence {
-                    for candidate in preCheckSettleCandidates {
-                        if isWindowConfirmedOnScreen(candidate.windowID) {
-                            pendingPostStashMaterializationByWindowID.removeValue(forKey: candidate.windowID)
-                        } else {
-                            reopenQueue.append(candidate)
-                        }
-                    }
-                }
-            }
-
-            if switchRequestSequence == expectedSwitchSequence && !reopenQueue.isEmpty {
-                var reopenSentByPID: [pid_t: Bool] = [:]
-                for candidate in reopenQueue {
-                    guard switchRequestSequence == expectedSwitchSequence else { break }
-                    let reopenSent: Bool
-                    if let alreadySent = reopenSentByPID[candidate.pid] {
-                        reopenSent = alreadySent
-                    } else {
-                        let sent = await reopenApplicationForOffscreenWindow(candidate.windowID, pid: candidate.pid)
-                        reopenSentByPID[candidate.pid] = sent
-                        reopenSent = sent
-                    }
-                    if reopenSent, var pendingMat = pendingPostStashMaterializationByWindowID[candidate.windowID] {
-                        pendingMat.reopenAttemptCount += 1
-                        pendingMat.lastReopenAttemptUptime = uptimeProvider()
-                        pendingPostStashMaterializationByWindowID[candidate.windowID] = pendingMat
-                    }
-                }
-
-                if switchRequestSequence == expectedSwitchSequence && needsVisibilityCheck {
-                    let anyStillOffscreen = reopenQueue.contains { !isWindowConfirmedOnScreen($0.windowID) }
-                    if anyStillOffscreen {
-                        for _ in 0..<6 {
-                            try? await Task.sleep(for: .milliseconds(45))
-                            guard switchRequestSequence == expectedSwitchSequence else { break }
-                            if reopenQueue.allSatisfy({ isWindowConfirmedOnScreen($0.windowID) }) {
-                                break
+            if !preCheckSettleCandidates.isEmpty || !reopenQueue.isEmpty {
+                let shouldDefer = StageSwitchRevealPlanner.shouldDeferReopenToBackground(
+                    usesLiveAXClient: usesLiveAXClient,
+                    hasOnScreenOverride: isWindowOnScreenInWindowServerOverride != nil,
+                    hasReopenOverride: openApplicationReopenOverride != nil,
+                    overrideFlag: deferPostSwitchReopenToBackgroundOverride
+                )
+                if shouldDefer {
+                    let capturedPreCheck = preCheckSettleCandidates
+                    let capturedReopenQueue = reopenQueue
+                    let capturedNewlyRestored = Set(newlyRestoredWindowIDs)
+                    inFlightPostSwitchReopenSequence = expectedSwitchSequence
+                    let revealTask = Task { @MainActor [weak self] in
+                        defer {
+                            if let self, self.inFlightPostSwitchReopenSequence == expectedSwitchSequence {
+                                self.inFlightPostSwitchReopenSequence = nil
                             }
                         }
-                    }
-                }
-
-                if switchRequestSequence == expectedSwitchSequence {
-                    let primaryPID = reopenQueue.first(where: \.isPrimaryFocused)?.pid
-                    var handledPIDs = Set<pid_t>()
-                    for candidate in reopenQueue where handledPIDs.insert(candidate.pid).inserted {
-                        if let liveApp = candidate.liveApp {
-                            if liveApp.isHidden {
-                                _ = liveApp.unhide()
-                            }
-                            if candidate.pid == primaryPID {
-                                NSApp?.yieldActivation(to: liveApp)
-                                _ = liveApp.activate()
-                                await liveAccessibility?.setApplicationFrontmost(pid: candidate.pid)
-                                liveVisibilityController?.retryDeclinedHidesAfterIncomingActivation()
-                            }
+                        guard let self,
+                              !Task.isCancelled,
+                              self.switchRequestSequence == expectedSwitchSequence else {
+                            return
                         }
-                        let shouldRefreshPID = !needsVisibilityCheck
-                            || reopenQueue.contains(where: {
-                                $0.pid == candidate.pid && isWindowConfirmedOnScreen($0.windowID)
-                            })
-                        if shouldRefreshPID {
-                            await (windowTracker as? WindowTracker)?.refresh(pid: candidate.pid)
-                        }
-                    }
-
-                    var didReopenNonPrimary = false
-                    var focusedPrimaryLast = false
-
-                    for candidate in reopenQueue {
-                        guard switchRequestSequence == expectedSwitchSequence else { break }
-                        let wid = candidate.windowID
-                        let becameOnScreen = !needsVisibilityCheck || isWindowConfirmedOnScreen(wid)
-                        if becameOnScreen {
-                            pendingPostStashMaterializationByWindowID.removeValue(forKey: wid)
-                        } else if let pendingMat = pendingPostStashMaterializationByWindowID[wid],
-                                  pendingMat.reopenAttemptCount >= Self.maxPostStashReopenAttempts {
-                            pendingPostStashMaterializationByWindowID.removeValue(forKey: wid)
-                        }
-
-                        if pendingSwitchFrameRestorationByWindowID[wid] != nil || newlyRestoredWindowIDs.contains(wid) {
-                            let shouldRestoreTargetFrame = shouldRestoreFrameOnSwitch?(incomingStage, wid)
-                                ?? (incomingStage.mode == .native)
-                            if shouldRestoreTargetFrame,
-                               let savedTargetFrame = incomingStage.windowRecords[wid]?.lastKnownFrame?.cgRect,
-                               savedTargetFrame.width >= 1,
-                               savedTargetFrame.height >= 1 {
-                                let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
-                                let monitorBounds = topologyProvider.connectedMonitors().map(\.frame)
-                                let boundsOrNil: [CGRect]? = monitorBounds.isEmpty ? nil : monitorBounds
-                                let isSavedParked = parker?.isFrameCornerParked(savedTargetFrame, in: boundsOrNil)
-                                    ?? LiveWindowFrameParker.isFrameCornerParked(savedTargetFrame, in: monitorBounds)
-                                if !isSavedParked,
-                                   let result = try? await windowAccessibility.applyFrame(savedTargetFrame, to: wid, animated: false),
-                                   result.succeeded {
-                                    let applied = result.appliedFrame ?? savedTargetFrame
-                                    (windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: wid, emitSnapshotEvent: false)
-                                    if Self.framesWithinTolerance(applied, savedTargetFrame, tolerance: 4.0),
-                                       !isFrameParkedOrClamped(applied, savedFrame: savedTargetFrame, parker: parker, monitorBounds: monitorBounds) {
-                                        pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
-                                    }
-                                }
-                            }
-                        }
-
-                        if candidate.isPrimaryFocused {
-                            var focusedAfterReopen = false
-                            do {
-                                try await windowAccessibility.raiseWindow(wid)
-                                try await windowAccessibility.focusWindow(wid)
-                                focusedAfterReopen = true
-                                focusedPrimaryLast = true
-                            } catch {
-                                focusedAfterReopen = false
-                            }
-                            if !focusedAfterReopen, switchRequestSequence == expectedSwitchSequence {
-                                let siblingCandidates = eligibleVisibleSet.filter { otherWID in
-                                    guard otherWID != wid else { return false }
-                                    let sibPID = windowTracker.window(for: otherWID)?.pid ?? incomingStage.windowRecords[otherWID]?.pid
-                                    return sibPID == candidate.pid
-                                }
-                                if let bestSibling = siblingCandidates.max(by: { lhs, rhs in
-                                    let lArea = (windowTracker.window(for: lhs)?.frame ?? incomingStage.windowRecords[lhs]?.lastKnownFrame?.cgRect ?? .zero)
-                                    let rArea = (windowTracker.window(for: rhs)?.frame ?? incomingStage.windowRecords[rhs]?.lastKnownFrame?.cgRect ?? .zero)
-                                    return (lArea.width * lArea.height) < (rArea.width * rArea.height)
-                                }) {
-                                    try? await windowAccessibility.raiseWindow(bestSibling)
-                                    try? await windowAccessibility.focusWindow(bestSibling)
-                                    focusedPrimaryLast = true
-                                }
-                            }
-                        } else {
-                            didReopenNonPrimary = true
-                            focusedPrimaryLast = false
-                            try? await windowAccessibility.raiseWindow(wid)
-                        }
-                    }
-
-                    if switchRequestSequence == expectedSwitchSequence,
-                       didReopenNonPrimary,
-                       !focusedPrimaryLast {
-                        await reassertPrimaryWindowFocusAfterNonPrimaryReopen(
-                            primaryWindowID: resolvedFocused,
-                            in: incomingStage,
-                            eligibleWindowIDs: unhideCandidateWIDs,
-                            wsSnapshot: wsSnapshot
+                        await self.executePostSwitchSettleAndReopen(
+                            preCheckSettleCandidates: capturedPreCheck,
+                            initialReopenQueue: capturedReopenQueue,
+                            incomingStage: incomingStage,
+                            eligibleVisibleSet: eligibleVisibleSet,
+                            unhideCandidateWIDs: unhideCandidateWIDs,
+                            newlyRestoredWindowIDs: capturedNewlyRestored,
+                            resolvedFocused: resolvedFocused,
+                            wsSnapshot: wsSnapshot,
+                            expectedSwitchSequence: expectedSwitchSequence
                         )
                     }
+                    resources.setPostSwitchRevealTask(revealTask)
+                } else {
+                    await executePostSwitchSettleAndReopen(
+                        preCheckSettleCandidates: preCheckSettleCandidates,
+                        initialReopenQueue: reopenQueue,
+                        incomingStage: incomingStage,
+                        eligibleVisibleSet: eligibleVisibleSet,
+                        unhideCandidateWIDs: unhideCandidateWIDs,
+                        newlyRestoredWindowIDs: Set(newlyRestoredWindowIDs),
+                        resolvedFocused: resolvedFocused,
+                        wsSnapshot: wsSnapshot,
+                        expectedSwitchSequence: expectedSwitchSequence
+                    )
                 }
             }
         }
@@ -3568,7 +4043,218 @@ public final class StageManager {
         eventsSubject.send(.stageSwitched(summary))
         eventsSubject.send(.stagesUpdated(stages))
         switchSubject.send(summary)
+        if hasActiveTransitionCurtain {
+            let expectedVisibleWIDs = Set(unhideCandidateWIDs.filter { wid in
+                guard windowTracker.window(for: wid)?.isMinimized != true,
+                      windowTracker.window(for: wid)?.isFullscreen != true else {
+                    return false
+                }
+                if let pid = resolvedWindowPID(for: wid, in: incomingStage, wsSnapshot: wsSnapshot),
+                   selfHidingSuppressedPIDs.contains(pid) {
+                    return false
+                }
+                return true
+            })
+            let expectedHiddenOrParkedWIDs = Set(newlyStashedWindowIDs).subtracting(eligibleVisibleSet)
+            didSignalCurtainCompletion = true
+            onDidCompleteSwitchTransition?(
+                StageSwitchCurtainCompletionContext(
+                    expectedVisibleWindowIDs: expectedVisibleWIDs,
+                    expectedHiddenOrParkedWindowIDs: expectedHiddenOrParkedWIDs,
+                    hasInFlightReopen: isPostSwitchReopenInFlightForCurrentSwitch,
+                    usedEdgePark: liveVisibilityController?.preferEdgeParkOverAppHide == true,
+                    dismissImmediately: false
+                )
+            )
+        }
         return .switched(summary)
+    }
+
+    private func executePostSwitchSettleAndReopen(
+        preCheckSettleCandidates: [SwitchReopenCandidate],
+        initialReopenQueue: [SwitchReopenCandidate],
+        incomingStage: Stage,
+        eligibleVisibleSet: Set<WindowID>,
+        unhideCandidateWIDs: Set<WindowID>,
+        newlyRestoredWindowIDs: Set<WindowID>,
+        resolvedFocused: WindowID?,
+        wsSnapshot: [WindowID: WindowServerSnapshotEntry],
+        expectedSwitchSequence: UInt64
+    ) async {
+        guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+        let needsVisibilityCheck = hasLiveWindowServerVisibilityCheck
+        let liveAccessibility = windowAccessibility as? WindowAccessibility
+        let liveVisibilityController = (windowStash as? WindowSpaceStash)?.visibilityContextUpdater as? LiveWindowVisibilityController
+        var reopenQueue = initialReopenQueue
+
+        if !preCheckSettleCandidates.isEmpty {
+            let usesLiveAXClient = liveAccessibility?.usesLiveAXClient == true
+            let settleDelayMs = (usesLiveAXClient && openApplicationReopenOverride == nil) ? 15 : 45
+            try? await Task.sleep(for: .milliseconds(settleDelayMs))
+            guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            for candidate in preCheckSettleCandidates {
+                if isWindowConfirmedOnScreen(candidate.windowID) {
+                    pendingPostStashMaterializationByWindowID.removeValue(forKey: candidate.windowID)
+                } else {
+                    reopenQueue.append(candidate)
+                }
+            }
+        }
+
+        guard !reopenQueue.isEmpty,
+              !Task.isCancelled,
+              switchRequestSequence == expectedSwitchSequence else {
+            return
+        }
+
+        var reopenSentByPID: [pid_t: Bool] = [:]
+        for candidate in reopenQueue {
+            guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            let reopenSent: Bool
+            if let alreadySent = reopenSentByPID[candidate.pid] {
+                reopenSent = alreadySent
+            } else {
+                let sent = await reopenApplicationForOffscreenWindow(candidate.windowID, pid: candidate.pid)
+                reopenSentByPID[candidate.pid] = sent
+                reopenSent = sent
+            }
+            guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            if reopenSent, var pendingMat = pendingPostStashMaterializationByWindowID[candidate.windowID] {
+                pendingMat.reopenAttemptCount += 1
+                pendingMat.lastReopenAttemptUptime = uptimeProvider()
+                pendingPostStashMaterializationByWindowID[candidate.windowID] = pendingMat
+            }
+        }
+
+        if needsVisibilityCheck {
+            let anyStillOffscreen = reopenQueue.contains { !isWindowConfirmedOnScreen($0.windowID) }
+            if anyStillOffscreen {
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .milliseconds(45))
+                    guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                    if reopenQueue.allSatisfy({ isWindowConfirmedOnScreen($0.windowID) }) {
+                        break
+                    }
+                }
+            }
+        }
+
+        guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+        let primaryPID = reopenQueue.first(where: \.isPrimaryFocused)?.pid
+        var handledPIDs = Set<pid_t>()
+        for candidate in reopenQueue where handledPIDs.insert(candidate.pid).inserted {
+            guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            if let liveApp = candidate.liveApp {
+                if liveApp.isHidden {
+                    _ = liveApp.unhide()
+                }
+                if candidate.pid == primaryPID {
+                    NSApp?.yieldActivation(to: liveApp)
+                    _ = liveApp.activate()
+                    await liveAccessibility?.setApplicationFrontmost(pid: candidate.pid)
+                    guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                    liveVisibilityController?.retryDeclinedHidesAfterIncomingActivation()
+                }
+            }
+            let shouldRefreshPID = !needsVisibilityCheck
+                || reopenQueue.contains(where: {
+                    $0.pid == candidate.pid && isWindowConfirmedOnScreen($0.windowID)
+                })
+            if shouldRefreshPID {
+                await (windowTracker as? WindowTracker)?.refresh(pid: candidate.pid)
+                guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            }
+        }
+
+        var didReopenNonPrimary = false
+        var focusedPrimaryLast = false
+
+        for candidate in reopenQueue {
+            guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+            let wid = candidate.windowID
+            let becameOnScreen = !needsVisibilityCheck || isWindowConfirmedOnScreen(wid)
+            if becameOnScreen {
+                pendingPostStashMaterializationByWindowID.removeValue(forKey: wid)
+            } else if let pendingMat = pendingPostStashMaterializationByWindowID[wid],
+                      pendingMat.reopenAttemptCount >= Self.maxPostStashReopenAttempts {
+                pendingPostStashMaterializationByWindowID.removeValue(forKey: wid)
+            }
+
+            if pendingSwitchFrameRestorationByWindowID[wid] != nil || newlyRestoredWindowIDs.contains(wid) {
+                let shouldRestoreTargetFrame = shouldRestoreFrameOnSwitch?(incomingStage, wid)
+                    ?? (incomingStage.mode == .native)
+                if shouldRestoreTargetFrame,
+                   let savedTargetFrame = preferredRevealFrameProvider?(incomingStage, wid)
+                       ?? incomingStage.windowRecords[wid]?.lastKnownFrame?.cgRect,
+                   savedTargetFrame.width >= 1,
+                   savedTargetFrame.height >= 1 {
+                    let parker = (windowStash as? WindowSpaceStash)?.frameParker as? LiveWindowFrameParker
+                    let monitorBounds = topologyProvider.connectedMonitors().map(\.frame)
+                    let boundsOrNil: [CGRect]? = monitorBounds.isEmpty ? nil : monitorBounds
+                    let isSavedParked = parker?.isFrameCornerParked(savedTargetFrame, in: boundsOrNil)
+                        ?? LiveWindowFrameParker.isFrameCornerParked(savedTargetFrame, in: monitorBounds)
+                    if !isSavedParked,
+                       let result = try? await windowAccessibility.applyFrame(savedTargetFrame, to: wid, animated: false),
+                       result.succeeded {
+                        guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                        let applied = result.appliedFrame ?? savedTargetFrame
+                        (windowTracker as? WindowTracker)?.recordAppliedFrame(applied, for: wid, emitSnapshotEvent: false)
+                        if Self.framesWithinTolerance(applied, savedTargetFrame, tolerance: 4.0),
+                           !isFrameParkedOrClamped(applied, savedFrame: savedTargetFrame, parker: parker, monitorBounds: monitorBounds) {
+                            pendingSwitchFrameRestorationByWindowID.removeValue(forKey: wid)
+                        }
+                    }
+                    guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                }
+            }
+
+            if candidate.isPrimaryFocused {
+                var focusedAfterReopen = false
+                do {
+                    try await windowAccessibility.raiseWindow(wid)
+                    guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                    try await windowAccessibility.focusWindow(wid)
+                    focusedAfterReopen = true
+                    focusedPrimaryLast = true
+                } catch {
+                    focusedAfterReopen = false
+                }
+                guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                if !focusedAfterReopen {
+                    let siblingCandidates = eligibleVisibleSet.filter { otherWID in
+                        guard otherWID != wid else { return false }
+                        let sibPID = windowTracker.window(for: otherWID)?.pid ?? incomingStage.windowRecords[otherWID]?.pid
+                        return sibPID == candidate.pid
+                    }
+                    if let bestSibling = siblingCandidates.max(by: { lhs, rhs in
+                        let lArea = (windowTracker.window(for: lhs)?.frame ?? incomingStage.windowRecords[lhs]?.lastKnownFrame?.cgRect ?? .zero)
+                        let rArea = (windowTracker.window(for: rhs)?.frame ?? incomingStage.windowRecords[rhs]?.lastKnownFrame?.cgRect ?? .zero)
+                        return (lArea.width * lArea.height) < (rArea.width * rArea.height)
+                    }) {
+                        try? await windowAccessibility.raiseWindow(bestSibling)
+                        guard !Task.isCancelled, switchRequestSequence == expectedSwitchSequence else { return }
+                        try? await windowAccessibility.focusWindow(bestSibling)
+                        focusedPrimaryLast = true
+                    }
+                }
+            } else {
+                didReopenNonPrimary = true
+                focusedPrimaryLast = false
+                try? await windowAccessibility.raiseWindow(wid)
+            }
+        }
+
+        if !Task.isCancelled,
+           switchRequestSequence == expectedSwitchSequence,
+           didReopenNonPrimary,
+           !focusedPrimaryLast {
+            await reassertPrimaryWindowFocusAfterNonPrimaryReopen(
+                primaryWindowID: resolvedFocused,
+                in: incomingStage,
+                eligibleWindowIDs: unhideCandidateWIDs,
+                wsSnapshot: wsSnapshot
+            )
+        }
     }
 
     // MARK: - WindowTracker & Exposure Reconciliation
@@ -3725,8 +4411,8 @@ public final class StageManager {
         }
     }
 
-    func activeVisibleWindowIDsAcrossDisplays() -> Set<WindowID> {
-        let connectedMonitors = topologyProvider.connectedMonitors()
+    func activeVisibleWindowIDsAcrossDisplays(monitors: [MonitorSnapshot]? = nil) -> Set<WindowID> {
+        let connectedMonitors = monitors ?? topologyProvider.connectedMonitors()
         var visible = Set<WindowID>()
         for (displayKey, stageID) in activeStageIDByDisplay {
             guard let stage = stage(for: stageID) else { continue }
@@ -3734,8 +4420,8 @@ public final class StageManager {
                 let tracked = windowTracker.window(for: wid)
                 let record = stage.windowRecords[wid]
                 let resolvedKey: String? = isWindowProtectedByCrossDisplayTransfer(wid)
-                    ? (record?.displayKey ?? resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage))
-                    : resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage)
+                    ? (record?.displayKey ?? resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage, monitors: connectedMonitors))
+                    : resolvedWindowDisplayKey(tracked: tracked, record: record, stage: stage, monitors: connectedMonitors)
                 if resolvedKey == displayKey {
                     visible.insert(wid)
                 }
@@ -3745,7 +4431,7 @@ public final class StageManager {
             for wid in active.windows {
                 let tracked = windowTracker.window(for: wid)
                 let record = active.windowRecords[wid]
-                if let displayKey = resolvedWindowDisplayKey(tracked: tracked, record: record, stage: active) {
+                if let displayKey = resolvedWindowDisplayKey(tracked: tracked, record: record, stage: active, monitors: connectedMonitors) {
                     if activeStageIDByDisplay[displayKey] == nil {
                         visible.insert(wid)
                     }
@@ -3867,11 +4553,24 @@ public final class StageManager {
         )
         let stashedIDs = Set(pendingEntriesByID.keys)
         var leakedInactivePairs: [(tracked: TrackedWindow, stage: Stage, stashedEntry: StashedWindowRecord?, forceAllowFocused: Bool, bypassSwitchGrace: Bool)] = []
-        let peerProcessInfos = collectPeerProcessLaunchInfos(candidateWindows: trackedWindows, nowDate: timestamp)
+        let manageableWindows = trackedWindows.filter { policy.shouldManageWindow($0) }
+        let didCheckNativeFS = !nativeSpaceCoordinator.isSpaceTransitionActive
+        let nativeFSIDs: Set<WindowID>
+        if !didCheckNativeFS {
+            nativeFSIDs = []
+        } else {
+            let nonAXFullscreenIDs = manageableWindows.filter { !$0.isFullscreen }.map(\.windowID)
+            nativeFSIDs = nonAXFullscreenIDs.isEmpty
+                ? []
+                : nativeSpaceCoordinator.nativeFullScreenWindowIDs(in: nonAXFullscreenIDs)
+        }
+        var cachedPeerProcessInfos: [(pid: pid_t, bundleID: String, launchDate: Date)]?
+        let connectedMonitors = topologyProvider.connectedMonitors()
+        var cachedActiveVisible = activeVisibleWindowIDsAcrossDisplays(monitors: connectedMonitors)
         var didMutate = false
 
-        for tracked in trackedWindows where policy.shouldManageWindow(tracked) {
-            if shouldDetachAsNativeFullscreen(tracked) {
+        for tracked in manageableWindows {
+            if tracked.isFullscreen || nativeFSIDs.contains(tracked.windowID) {
                 let containingIDs = stagesContaining(windowID: tracked.windowID).map(\.id)
                 if !containingIDs.isEmpty {
                     let wasAllStages = showInAllStagesWindowIDs.contains(tracked.windowID)
@@ -3954,7 +4653,8 @@ public final class StageManager {
                 }
                 let canForceFocusedLeakRecapture = shouldForceRecaptureFocusedLeak(
                     tracked: tracked,
-                    stashedEntry: pendingEntriesByID[tracked.windowID]
+                    stashedEntry: pendingEntriesByID[tracked.windowID],
+                    precomputedActiveVisible: cachedActiveVisible
                 )
                 if !ownerIsVisible && ((!tracked.isFocused && focusedWindowID != tracked.windowID) || canForceFocusedLeakRecapture) {
                     leakedInactivePairs.append((tracked, stages[ownerIdx], pendingEntriesByID[tracked.windowID], false, false))
@@ -4011,9 +4711,29 @@ public final class StageManager {
                 let recentClosedTargetID = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil && siblingTargetID == nil)
                     ? recentClosedOriginStageID(for: tracked, focusedWindowID: focusedWindowID)
                     : nil
-                let historicalResolution = (bypassTarget == nil && routedTarget == nil && validRememberedTarget == nil && validDetachedTarget == nil && siblingTargetID == nil && recentClosedTargetID == nil)
-                    ? historicalUnsolicitedRelaunchStageID(for: tracked, peerProcessInfos: peerProcessInfos, nowDate: timestamp)
-                    : nil
+                let historicalResolution: (stageID: StageID, signal: String, isBatchCluster: Bool)?
+                if bypassTarget == nil
+                    && routedTarget == nil
+                    && validRememberedTarget == nil
+                    && validDetachedTarget == nil
+                    && siblingTargetID == nil
+                    && recentClosedTargetID == nil {
+                    let peers: [(pid: pid_t, bundleID: String, launchDate: Date)]
+                    if let existing = cachedPeerProcessInfos {
+                        peers = existing
+                    } else {
+                        let collected = collectPeerProcessLaunchInfos(candidateWindows: trackedWindows, nowDate: timestamp)
+                        cachedPeerProcessInfos = collected
+                        peers = collected
+                    }
+                    historicalResolution = historicalUnsolicitedRelaunchStageID(
+                        for: tracked,
+                        peerProcessInfos: peers,
+                        nowDate: timestamp
+                    )
+                } else {
+                    historicalResolution = nil
+                }
                 let historicalTargetID = historicalResolution?.stageID
                 let priorHistoricalBeforeAssign = normalizedOriginBundleID(tracked.bundleIdentifier).flatMap { historicalStageByBundleID[$0] }
                 if let targetID = bypassTarget
@@ -4110,13 +4830,39 @@ public final class StageManager {
         if didMutate {
             eventsSubject.send(.stagesUpdated(stages))
         }
+        guard !leakedInactivePairs.isEmpty else { return }
+        if didMutate {
+            cachedActiveVisible = activeVisibleWindowIDsAcrossDisplays(monitors: connectedMonitors)
+        }
+        let usesLiveHostServices = NSApp != nil && ((windowAccessibility as? WindowAccessibility)?.usesLiveAXClient == true)
+        let onScreenSnapshot: OnScreenWindowServerSnapshot? = usesLiveHostServices
+            ? Self.captureOnScreenWindowServerSnapshot()
+            : nil
+        var overlayByPID: [pid_t: Bool] = [:]
         for leaked in leakedInactivePairs {
+            let hasOverlay: Bool
+            if let cached = overlayByPID[leaked.tracked.pid] {
+                hasOverlay = cached
+            } else {
+                let val = hasActiveOrRecentOverlayWindow(
+                    forPID: leaked.tracked.pid,
+                    precomputedElevatedEntries: onScreenSnapshot?.elevatedEntries
+                )
+                overlayByPID[leaked.tracked.pid] = val
+                hasOverlay = val
+            }
             stashLeakedInactiveWindowIfNeeded(
                 leaked.tracked,
                 owningStage: leaked.stage,
                 stashedEntry: leaked.stashedEntry,
                 forceAllowFocused: leaked.forceAllowFocused,
-                bypassSwitchGrace: leaked.bypassSwitchGrace
+                bypassSwitchGrace: leaked.bypassSwitchGrace,
+                wsSnapshot: onScreenSnapshot?.layerZeroByWindowID,
+                precomputedElevatedEntries: onScreenSnapshot?.elevatedEntries,
+                precomputedHasOverlay: hasOverlay,
+                precomputedMonitors: connectedMonitors,
+                precomputedActiveVisible: cachedActiveVisible,
+                knownNotNativeFullscreen: didCheckNativeFS
             )
         }
     }
@@ -5365,19 +6111,21 @@ public final class StageManager {
     func resolvedWindowDisplayKey(
         tracked: TrackedWindow?,
         record: WindowIdentityRecord?,
-        stage: Stage?
+        stage: Stage?,
+        monitors: [MonitorSnapshot]? = nil
     ) -> String? {
         if let key = tracked?.displayStableKey, !key.isEmpty {
             return key
         }
+        let resolvedMonitors = monitors ?? topologyProvider.connectedMonitors()
         if let did = tracked?.displayID,
-           let matched = topologyProvider.connectedMonitors().first(where: { $0.displayID == did }) {
+           let matched = resolvedMonitors.first(where: { $0.displayID == did }) {
             return matched.stableKey
         }
         if let key = record?.displayKey, !key.isEmpty {
             return key
         }
-        return stage?.primaryDisplayKey ?? primaryDisplayStableKey()
+        return stage?.primaryDisplayKey ?? (resolvedMonitors.first(where: { $0.isMain }) ?? resolvedMonitors.first)?.stableKey
     }
 
     func primaryDisplayStableKey() -> String? {
@@ -5539,6 +6287,24 @@ public final class StageManager {
             }
         }
         return ready
+    }
+
+    /// Exits the multi-app post-unhide readiness poll once the primary focus target is ready
+    /// (after giving secondary apps at least one poll pass), preventing slow background apps
+    /// from stalling incoming stage focus.
+    internal nonisolated static func shouldExitReadinessPollEarly(
+        focusPID: pid_t?,
+        wasHiddenIncomingPIDs: Set<pid_t>,
+        readyPIDs: Set<pid_t>,
+        attemptIndex: Int
+    ) -> Bool {
+        guard attemptIndex >= 1, wasHiddenIncomingPIDs.count > 1 else {
+            return false
+        }
+        guard let focusPID else {
+            return true
+        }
+        return !wasHiddenIncomingPIDs.contains(focusPID) || readyPIDs.contains(focusPID)
     }
 
 }

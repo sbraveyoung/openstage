@@ -218,6 +218,32 @@ public struct WindowThumbnailConfiguration: Sendable, Equatable {
     }
 }
 
+/// Memory pressure severity handled by `WindowThumbnailProvider`.
+public enum MemoryPressureLevel: Sendable {
+    case warning
+    case critical
+}
+
+/// Snapshot of current thumbnail cache entry counts and estimated bitmap byte usage.
+public struct ThumbnailCacheStatistics: Sendable, Equatable {
+    public let entryCount: Int
+    public let estimatedBytes: Int
+    public let staleEntryCount: Int
+    public let staleEstimatedBytes: Int
+
+    public init(
+        entryCount: Int,
+        estimatedBytes: Int,
+        staleEntryCount: Int,
+        staleEstimatedBytes: Int
+    ) {
+        self.entryCount = entryCount
+        self.estimatedBytes = estimatedBytes
+        self.staleEntryCount = staleEntryCount
+        self.staleEstimatedBytes = staleEstimatedBytes
+    }
+}
+
 /// High-level thumbnail provider contract consumed by Switcher, StagesBar, and UI controllers.
 public protocol WindowThumbnailProviding: Sendable {
     func captureThumbnail(windowID: WindowID, maxSize: CGSize) async -> CGImage?
@@ -287,6 +313,7 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
 
     private struct CacheEntry {
         let image: CGImage
+        let byteCount: Int
         let capturedAt: Date
         var lastAccessedAt: Date
         var accessSequence: UInt64
@@ -294,8 +321,17 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
 
     private struct StaleFallbackEntry {
         let image: CGImage
+        let byteCount: Int
         let capturedAt: Date
         var accessSequence: UInt64
+    }
+
+    private final class DispatchSourceMemoryPressureBox: @unchecked Sendable {
+        let source: any DispatchSourceMemoryPressure
+
+        init(source: any DispatchSourceMemoryPressure) {
+            self.source = source
+        }
     }
 
     private struct InFlightEntry {
@@ -308,9 +344,14 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
     private let permissionCheck: @Sendable () -> Bool
     private let configuration: WindowThumbnailConfiguration
     private let now: @Sendable () -> Date
+    private let maxCacheBytes: Int
+    private let maxStaleCacheBytes: Int
+    private let memoryPressureSourceBox = OSAllocatedUnfairLock<DispatchSourceMemoryPressureBox?>(initialState: nil)
 
     private var cache: [ThumbnailCacheKey: CacheEntry] = [:]
+    private var cacheEstimatedBytes: Int = 0
     private var staleFallbackByWindowID: [WindowID: StaleFallbackEntry] = [:]
+    private var staleEstimatedBytes: Int = 0
     private var inFlight: [ThumbnailCacheKey: InFlightEntry] = [:]
     private var accessCounter: UInt64 = 0
     private var globalGeneration: UInt64 = 0
@@ -322,12 +363,73 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         captureProvider: any ScreenCaptureProviding = LiveScreenCaptureProvider(),
         permissionCheck: @escaping @Sendable () -> Bool = { CGPreflightScreenCaptureAccess() },
         configuration: WindowThumbnailConfiguration = WindowThumbnailConfiguration(),
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        maxCacheBytes: Int = 24 * 1024 * 1024,
+        enableMemoryPressureMonitoring: Bool = true
     ) {
         self.captureProvider = captureProvider
         self.permissionCheck = permissionCheck
         self.configuration = configuration
         self.now = now
+        let resolvedMaxBytes = max(1, maxCacheBytes)
+        self.maxCacheBytes = resolvedMaxBytes
+        self.maxStaleCacheBytes = max(1, resolvedMaxBytes / 2)
+
+        if enableMemoryPressureMonitoring {
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical],
+                queue: .global(qos: .utility)
+            )
+            let sourceBox = DispatchSourceMemoryPressureBox(source: source)
+            source.setEventHandler { [weak self, weak sourceBox] in
+                guard let source = sourceBox?.source else { return }
+                let level: MemoryPressureLevel = source.data.contains(.critical) ? .critical : .warning
+                Task { [weak self] in
+                    await self?.handleMemoryPressure(level: level)
+                }
+            }
+            memoryPressureSourceBox.withLock { $0 = sourceBox }
+            source.resume()
+        }
+    }
+
+    deinit {
+        let sourceBox = memoryPressureSourceBox.withLock { box -> DispatchSourceMemoryPressureBox? in
+            let old = box
+            box = nil
+            return old
+        }
+        sourceBox?.source.cancel()
+    }
+
+    private static func estimatedByteCount(of image: CGImage) -> Int {
+        max(1, image.bytesPerRow * image.height)
+    }
+
+    public func cacheStatistics() -> ThumbnailCacheStatistics {
+        ThumbnailCacheStatistics(
+            entryCount: cache.count,
+            estimatedBytes: cacheEstimatedBytes,
+            staleEntryCount: staleFallbackByWindowID.count,
+            staleEstimatedBytes: staleEstimatedBytes
+        )
+    }
+
+    public func handleMemoryPressure(level: MemoryPressureLevel = .warning) {
+        switch level {
+        case .warning:
+            clearStaleFallbacks()
+            let targetBytes = max(1, maxCacheBytes / 4)
+            while cacheEstimatedBytes > targetBytes {
+                guard let oldestKey = cache.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key else {
+                    break
+                }
+                removeCacheEntry(for: oldestKey)
+            }
+        case .critical:
+            clearStaleFallbacks()
+            clearCache()
+        }
     }
 
     public var cachedEntryCount: Int {
@@ -374,11 +476,14 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         if let fresh = validCachedImage(for: key, at: currentDate) {
             return fresh
         }
-        if let fallback = staleFallbackByWindowID[windowID] {
+        if var fallback = staleFallbackByWindowID[windowID] {
             if currentDate.timeIntervalSince(fallback.capturedAt) <= configuration.staleTTL {
+                accessCounter &+= 1
+                fallback.accessSequence = accessCounter
+                staleFallbackByWindowID[windowID] = fallback
                 return fallback.image
             }
-            staleFallbackByWindowID.removeValue(forKey: windowID)
+            removeStaleFallbackEntry(for: windowID)
         }
         return nil
     }
@@ -393,11 +498,15 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         let timestamp = now()
         let key = ThumbnailCacheKey(windowID: windowID, maxSize: maxSize)
         accessCounter &+= 1
-        cache[key] = CacheEntry(
-            image: image,
-            capturedAt: timestamp,
-            lastAccessedAt: timestamp,
-            accessSequence: accessCounter
+        setCacheEntry(
+            CacheEntry(
+                image: image,
+                byteCount: Self.estimatedByteCount(of: image),
+                capturedAt: timestamp,
+                lastAccessedAt: timestamp,
+                accessSequence: accessCounter
+            ),
+            for: key
         )
         recordStaleFallback(image, for: windowID, capturedAt: timestamp, at: timestamp)
         evictLRUIfNeeded()
@@ -500,11 +609,11 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
 
     public func invalidate(windowID: WindowID) async {
         windowGenerations[windowID, default: 0] &+= 1
-        staleFallbackByWindowID.removeValue(forKey: windowID)
+        removeStaleFallbackEntry(for: windowID)
 
         let keysToRemove = cache.keys.filter { $0.windowID == windowID }
         for key in keysToRemove {
-            cache.removeValue(forKey: key)
+            removeCacheEntry(for: key)
         }
 
         let inFlightKeys = inFlight.keys.filter { $0.windowID == windowID }
@@ -526,8 +635,8 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
 
     public func invalidateAll() async {
         globalGeneration &+= 1
-        cache.removeAll()
-        staleFallbackByWindowID.removeAll()
+        clearCache()
+        clearStaleFallbacks()
         let active = inFlight
         inFlight.removeAll()
         for entry in active.values {
@@ -639,13 +748,13 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         }
         if currentDate.timeIntervalSince(entry.capturedAt) > configuration.cacheTTL {
             recordStaleFallback(entry.image, for: key.windowID, capturedAt: entry.capturedAt, at: currentDate)
-            cache.removeValue(forKey: key)
+            removeCacheEntry(for: key)
             return nil
         }
         accessCounter &+= 1
         entry.lastAccessedAt = currentDate
         entry.accessSequence = accessCounter
-        cache[key] = entry
+        setCacheEntry(entry, for: key)
         return entry.image
     }
 
@@ -673,11 +782,15 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
             case let .success(image):
                 let timestamp = now()
                 accessCounter &+= 1
-                cache[key] = CacheEntry(
-                    image: image,
-                    capturedAt: timestamp,
-                    lastAccessedAt: timestamp,
-                    accessSequence: accessCounter
+                setCacheEntry(
+                    CacheEntry(
+                        image: image,
+                        byteCount: Self.estimatedByteCount(of: image),
+                        capturedAt: timestamp,
+                        lastAccessedAt: timestamp,
+                        accessSequence: accessCounter
+                    ),
+                    for: key
                 )
                 recordStaleFallback(image, for: key.windowID, capturedAt: timestamp, at: timestamp)
                 evictLRUIfNeeded()
@@ -719,6 +832,42 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         }
     }
 
+    private func setCacheEntry(_ entry: CacheEntry, for key: ThumbnailCacheKey) {
+        if let existing = cache[key] {
+            cacheEstimatedBytes = max(0, cacheEstimatedBytes - existing.byteCount)
+        }
+        cache[key] = entry
+        cacheEstimatedBytes += entry.byteCount
+    }
+
+    private func removeCacheEntry(for key: ThumbnailCacheKey) {
+        guard let removed = cache.removeValue(forKey: key) else { return }
+        cacheEstimatedBytes = max(0, cacheEstimatedBytes - removed.byteCount)
+    }
+
+    private func clearCache() {
+        cache.removeAll()
+        cacheEstimatedBytes = 0
+    }
+
+    private func setStaleFallbackEntry(_ entry: StaleFallbackEntry, for windowID: WindowID) {
+        if let existing = staleFallbackByWindowID[windowID] {
+            staleEstimatedBytes = max(0, staleEstimatedBytes - existing.byteCount)
+        }
+        staleFallbackByWindowID[windowID] = entry
+        staleEstimatedBytes += entry.byteCount
+    }
+
+    private func removeStaleFallbackEntry(for windowID: WindowID) {
+        guard let removed = staleFallbackByWindowID.removeValue(forKey: windowID) else { return }
+        staleEstimatedBytes = max(0, staleEstimatedBytes - removed.byteCount)
+    }
+
+    private func clearStaleFallbacks() {
+        staleFallbackByWindowID.removeAll()
+        staleEstimatedBytes = 0
+    }
+
     private func recordStaleFallback(
         _ image: CGImage,
         for windowID: WindowID,
@@ -726,10 +875,14 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
         at currentDate: Date
     ) {
         accessCounter &+= 1
-        staleFallbackByWindowID[windowID] = StaleFallbackEntry(
-            image: image,
-            capturedAt: capturedAt,
-            accessSequence: accessCounter
+        setStaleFallbackEntry(
+            StaleFallbackEntry(
+                image: image,
+                byteCount: Self.estimatedByteCount(of: image),
+                capturedAt: capturedAt,
+                accessSequence: accessCounter
+            ),
+            for: windowID
         )
         pruneAndBoundStaleFallbacks(at: currentDate)
     }
@@ -739,22 +892,24 @@ public actor WindowThumbnailProvider: WindowThumbnailProviding {
             currentDate.timeIntervalSince(entry.capturedAt) > configuration.staleTTL ? wid : nil
         }
         for wid in expiredKeys {
-            staleFallbackByWindowID.removeValue(forKey: wid)
+            removeStaleFallbackEntry(for: wid)
         }
-        while staleFallbackByWindowID.count > configuration.maxCacheEntries {
+        while staleFallbackByWindowID.count > configuration.maxCacheEntries
+            || (staleEstimatedBytes > maxStaleCacheBytes && staleFallbackByWindowID.count > 1) {
             guard let oldestKey = staleFallbackByWindowID.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key else {
                 break
             }
-            staleFallbackByWindowID.removeValue(forKey: oldestKey)
+            removeStaleFallbackEntry(for: oldestKey)
         }
     }
 
     private func evictLRUIfNeeded() {
-        while cache.count > configuration.maxCacheEntries {
+        while cache.count > configuration.maxCacheEntries
+            || (cacheEstimatedBytes > maxCacheBytes && cache.count > 1) {
             guard let oldestKey = cache.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key else {
                 break
             }
-            cache.removeValue(forKey: oldestKey)
+            removeCacheEntry(for: oldestKey)
         }
     }
 }

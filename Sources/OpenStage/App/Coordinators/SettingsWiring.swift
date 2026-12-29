@@ -273,6 +273,7 @@ extension AppContainer {
         dailyRhythmOverlayController.onOpenSafeRecovery = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.smartContextTriggerCoordinator.performSafeRecovery()
+                self?.extensionsCoordinator.performSafeRecovery()
                 await self?.dailyRhythmManager.performSafeRecovery()
                 await self?.singleWindowRemoteManager.performSafeRecovery()
                 self?.displayControlCoordinator.performSafeRecovery()
@@ -378,6 +379,7 @@ extension AppContainer {
         }
         focusIntelligenceCoordinator.wire(to: self)
         smartContextTriggerCoordinator.wire(to: self)
+        extensionsCoordinator.wire(to: self)
         menuBarManager.onToggleDeepWorkShield = { [weak self] in
             guard let self else { return }
             Task { @MainActor [weak self] in
@@ -524,6 +526,14 @@ extension AppContainer {
         settingsCallbacks.onStagesBarFlashOnSwitchChanged = { [weak self] enabled in
             if !enabled {
                 self?.resources.setStagesBarFlashTask(nil)
+            }
+        }
+        settingsCallbacks.onStageWindowHideStrategyChanged = { [weak self] strategy in
+            self?.liveWindowVisibilityController.setPreferEdgeParkOverAppHide(strategy == .edgePark)
+        }
+        settingsCallbacks.onStageSwitchTransitionCurtainChanged = { [weak self] enabled in
+            if !enabled {
+                self?.stageTransitionCurtainController.dismissImmediately()
             }
         }
         settingsCallbacks.onTabStackOverviewPreferencesChanged = { [weak self] in
@@ -1165,6 +1175,7 @@ extension AppContainer {
                 }
 
             case let .stageSwitched(summary):
+                self.armStageSwitchSettleWindow()
                 self.hasPendingOverviewDockedTabFocus = false
                 self.autoRetileTask?.cancel()
                 self.autoRetileTask = nil
@@ -1452,9 +1463,10 @@ extension AppContainer {
             }
             if !isActiveWindowManagementDragInProgress() {
                 let candidatePool = windowTracker.windows.isEmpty ? [window] : windowTracker.windows
-                if shouldScheduleManagedDriftConvergenceForSnapshot(candidatePool) {
+                let health = evaluateManagedPaneHealthSnapshot(for: candidatePool)
+                if health.needsDriftConvergence {
                     scheduleManagedWindowDriftConvergenceIfNeeded()
-                } else if hasManagedPaneOverflow(for: candidatePool) {
+                } else if health.needsFollowUpProbes {
                     scheduleManagedWindowFollowUpProbes()
                 }
             }
@@ -1601,10 +1613,11 @@ extension AppContainer {
             refreshTabOverlaysIfTitlesChanged(for: [window])
             reconcileObservedConstrainedFramesIfNeeded(for: [window])
             handleTabStackDockUnminimizeIfNeeded(for: [window])
-            if !isActiveWindowManagementDragInProgress() {
-                if shouldScheduleManagedDriftConvergence(forWindow: window) {
+            if !isActiveWindowManagementDragInProgress() && !isInStageSwitchSettleWindow {
+                let health = evaluateManagedPaneHealthSnapshot(for: [window])
+                if health.needsDriftConvergence {
                     scheduleManagedWindowDriftConvergenceIfNeeded()
-                } else if hasManagedPaneOverflow(for: [window]) || hasManagedPaneUnderflow(for: [window]) {
+                } else if health.needsFollowUpProbes {
                     scheduleManagedWindowFollowUpProbes()
                 }
             }
@@ -1641,10 +1654,11 @@ extension AppContainer {
             refreshTabOverlaysIfTitlesChanged(for: windows)
             reconcileObservedConstrainedFramesIfNeeded(for: windows)
             handleTabStackDockUnminimizeIfNeeded(for: windows)
-            if !isActiveWindowManagementDragInProgress() {
-                if shouldScheduleManagedDriftConvergenceForSnapshot(windows) {
+            if !isActiveWindowManagementDragInProgress(), !isInStageSwitchSettleWindow {
+                let health = evaluateManagedPaneHealthSnapshot(for: windows)
+                if health.needsDriftConvergence {
                     scheduleManagedWindowDriftConvergenceIfNeeded()
-                } else if hasManagedPaneOverflow(for: windows) || hasManagedPaneUnderflow(for: windows) {
+                } else if health.needsFollowUpProbes {
                     scheduleManagedWindowFollowUpProbes()
                 }
             }
@@ -1822,6 +1836,7 @@ extension AppContainer {
                     self.postAnimationRaiseEpoch &+= 1
                     self.hasUnfinishedPostAnimationFocusActivation = false
                     self.tileAnimator.cancelAll()
+                    self.stageTransitionCurtainController.dismissImmediately()
                     self.snapOverlayController.dismiss()
                     self.bspInsertionOverlayController.dismiss()
                     self.bspResizeGhostOverlayController.dismiss()
@@ -1845,6 +1860,7 @@ extension AppContainer {
                     self.postAnimationRaiseEpoch &+= 1
                     self.hasUnfinishedPostAnimationFocusActivation = false
                     self.tileAnimator.cancelAll()
+                    self.stageTransitionCurtainController.dismissImmediately()
                     self.snapOverlayController.dismiss()
                     self.bspInsertionOverlayController.dismiss()
                     self.bspResizeGhostOverlayController.dismiss()

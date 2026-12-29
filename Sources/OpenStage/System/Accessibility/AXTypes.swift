@@ -135,12 +135,23 @@ public struct WindowFrameMutation: Sendable, Equatable {
     public let pid: pid_t?
     public let frame: CGRect
     public let animated: Bool
+    public let oneShotUnchecked: Bool
+    public let positionOnly: Bool
 
-    public init(windowID: WindowID, pid: pid_t? = nil, frame: CGRect, animated: Bool = false) {
+    public init(
+        windowID: WindowID,
+        pid: pid_t? = nil,
+        frame: CGRect,
+        animated: Bool = false,
+        oneShotUnchecked: Bool = false,
+        positionOnly: Bool = false
+    ) {
         self.windowID = windowID
         self.pid = pid
         self.frame = frame
         self.animated = animated
+        self.oneShotUnchecked = oneShotUnchecked
+        self.positionOnly = positionOnly
     }
 }
 
@@ -184,8 +195,10 @@ public struct AXObserverNotificationEvent: Sendable, Equatable {
 /// Boundary protocol bridging `OpenStageLayout` / `OpenStageCore` to `OpenStageSystem` AX frame writes.
 public protocol WindowFrameApplying: Sendable {
     func applyFrame(_ frame: CGRect, to windowID: WindowID, animated: Bool) async throws -> AXMutationResult
+    func applyFrameOneShot(_ frame: CGRect, positionOnly: Bool, to windowID: WindowID) async throws -> AXMutationResult
     func applyBatchFrames(_ mutations: [WindowFrameMutation]) async throws -> [AXMutationResult]
     func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool) async throws -> [AXMutationResult]
+    func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool, isIntermediateAnimationFrame: Bool) async throws -> [AXMutationResult]
     func acquireAnimationSessionLeases(for mutations: [WindowFrameMutation], excludingPIDs: Set<pid_t>) async -> Set<pid_t>
     func releaseAnimationSessionLeases(for pids: Set<pid_t>) async
     func raiseWindow(_ windowID: WindowID) async throws
@@ -194,8 +207,20 @@ public protocol WindowFrameApplying: Sendable {
 }
 
 public extension WindowFrameApplying {
+    func applyFrameOneShot(
+        _ frame: CGRect,
+        positionOnly: Bool,
+        to windowID: WindowID
+    ) async throws -> AXMutationResult {
+        try await applyFrame(frame, to: windowID, animated: false)
+    }
+
     func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool) async throws -> [AXMutationResult] {
         try await applyBatchFrames(mutations)
+    }
+
+    func applyBatchFrames(_ mutations: [WindowFrameMutation], freezeCompositor: Bool, isIntermediateAnimationFrame: Bool) async throws -> [AXMutationResult] {
+        try await applyBatchFrames(mutations, freezeCompositor: freezeCompositor)
     }
 
     func acquireAnimationSessionLeases(for mutations: [WindowFrameMutation], excludingPIDs: Set<pid_t>) async -> Set<pid_t> {

@@ -157,6 +157,8 @@ public struct SettingsView: View {
             AppsSettingsPanel(viewModel: viewModel)
         case .dailyRhythm:
             DailyRhythmSettingsPanel(viewModel: viewModel)
+        case .extensions:
+            ExtensionsSettingsPanel(viewModel: viewModel)
         case .monitors:
             MonitorsSettingsPanel(viewModel: viewModel)
         case .shortcuts:

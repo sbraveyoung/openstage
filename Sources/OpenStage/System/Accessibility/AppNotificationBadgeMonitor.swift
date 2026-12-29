@@ -1,7 +1,152 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import os
+
+@MainActor
+private final class WorkspaceAppBadgeCache {
+    static let shared = WorkspaceAppBadgeCache()
+
+    private struct CachedAppBadgeIdentity: Sendable {
+        let lowerTitle: String?
+        let bundleID: String?
+        let isProhibited: Bool
+    }
+
+    private var dockPID: pid_t?
+    private var entriesByPID: [pid_t: CachedAppBadgeIdentity] = [:]
+    private var didSeed: Bool = false
+    private var launchObserver: (any NSObjectProtocol)?
+    private var activateObserver: (any NSObjectProtocol)?
+    private var terminateObserver: (any NSObjectProtocol)?
+
+    private init() {}
+
+    func snapshot() -> DockBadgeRuntimeSnapshot {
+        seedIfNeeded()
+        let resolvedDockPID: pid_t?
+        if let cachedDockPID = dockPID, Self.isProcessAlive(cachedDockPID) {
+            resolvedDockPID = cachedDockPID
+        } else {
+            let refreshedDockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
+                .first(where: { !$0.isTerminated })?.processIdentifier
+            dockPID = refreshedDockPID
+            resolvedDockPID = refreshedDockPID
+        }
+
+        var map: [String: String] = [:]
+        map.reserveCapacity(entriesByPID.count)
+        for identity in entriesByPID.values where !identity.isProhibited {
+            if let name = identity.lowerTitle,
+               let bid = identity.bundleID,
+               map[name] == nil {
+                map[name] = bid
+            }
+        }
+        return DockBadgeRuntimeSnapshot(dockPID: resolvedDockPID, runningAppsByLowerTitle: map)
+    }
+
+    private func seedIfNeeded() {
+        guard !didSeed else { return }
+        didSeed = true
+        let runningApps = NSWorkspace.shared.runningApplications
+        entriesByPID.reserveCapacity(runningApps.count)
+        for app in runningApps where !app.isTerminated {
+            let pid = app.processIdentifier
+            guard pid > 0 else { continue }
+            let trimmedName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerTitle = (trimmedName?.isEmpty == false) ? trimmedName : nil
+            let rawBundleID = app.bundleIdentifier
+            let bundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
+            let isProhibited = (app.activationPolicy == .prohibited)
+            record(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
+        }
+
+        let center = NSWorkspace.shared.notificationCenter
+        launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            guard pid > 0 else { return }
+            let trimmedName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerTitle = (trimmedName?.isEmpty == false) ? trimmedName : nil
+            let rawBundleID = app.bundleIdentifier
+            let bundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
+            let isProhibited = (app.activationPolicy == .prohibited)
+            MainActor.assumeIsolated {
+                self?.record(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
+            }
+        }
+        activateObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            guard pid > 0 else { return }
+            let needsRefresh = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return false }
+                guard let existing = self.entriesByPID[pid] else { return true }
+                return existing.isProhibited || existing.lowerTitle == nil || existing.bundleID == nil
+            }
+            guard needsRefresh else { return }
+            let trimmedName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let lowerTitle = (trimmedName?.isEmpty == false) ? trimmedName : nil
+            let rawBundleID = app.bundleIdentifier
+            let bundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
+            let isProhibited = (app.activationPolicy == .prohibited)
+            MainActor.assumeIsolated {
+                self?.record(pid: pid, lowerTitle: lowerTitle, bundleID: bundleID, isProhibited: isProhibited)
+            }
+        }
+        terminateObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            guard pid > 0 else { return }
+            MainActor.assumeIsolated {
+                self?.remove(pid: pid)
+            }
+        }
+    }
+
+    private func record(pid: pid_t, lowerTitle: String?, bundleID: String?, isProhibited: Bool) {
+        entriesByPID[pid] = CachedAppBadgeIdentity(
+            lowerTitle: lowerTitle,
+            bundleID: bundleID,
+            isProhibited: isProhibited
+        )
+        if bundleID?.lowercased() == "com.apple.dock" {
+            dockPID = pid
+        }
+    }
+
+    private func remove(pid: pid_t) {
+        entriesByPID.removeValue(forKey: pid)
+        if dockPID == pid {
+            dockPID = nil
+        }
+    }
+
+    private static func isProcessAlive(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+}
 
 /// Main-actor captured Dock & running app snapshot so background badge polling avoids AppKit calls off-main.
 public struct DockBadgeRuntimeSnapshot: Sendable {
@@ -13,49 +158,9 @@ public struct DockBadgeRuntimeSnapshot: Sendable {
         self.runningAppsByLowerTitle = runningAppsByLowerTitle
     }
 
-    private struct CachedAppBadgeIdentity: Sendable {
-        let lowerTitle: String?
-        let bundleID: String?
-    }
-
-    @MainActor
-    private static var staticAppIdentityByPID: [pid_t: CachedAppBadgeIdentity] = [:]
-
     @MainActor
     public static func captureFromWorkspace() -> DockBadgeRuntimeSnapshot {
-        let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
-            .first(where: { !$0.isTerminated })?.processIdentifier
-        let runningApps = NSWorkspace.shared.runningApplications
-        var livePIDs = Set<pid_t>()
-        livePIDs.reserveCapacity(runningApps.count)
-        var map: [String: String] = [:]
-        for app in runningApps where !app.isTerminated {
-            let pid = app.processIdentifier
-            livePIDs.insert(pid)
-            guard app.activationPolicy != .prohibited else { continue }
-            let identity: CachedAppBadgeIdentity
-            if let cached = staticAppIdentityByPID[pid] {
-                identity = cached
-            } else {
-                let lowerTitle = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let bundleID = app.bundleIdentifier
-                let fresh = CachedAppBadgeIdentity(
-                    lowerTitle: (lowerTitle?.isEmpty == false) ? lowerTitle : nil,
-                    bundleID: (bundleID?.isEmpty == false) ? bundleID : nil
-                )
-                staticAppIdentityByPID[pid] = fresh
-                identity = fresh
-            }
-            if let name = identity.lowerTitle,
-               let bid = identity.bundleID,
-               map[name] == nil {
-                map[name] = bid
-            }
-        }
-        if staticAppIdentityByPID.count > livePIDs.count {
-            staticAppIdentityByPID = staticAppIdentityByPID.filter { livePIDs.contains($0.key) }
-        }
-        return DockBadgeRuntimeSnapshot(dockPID: dockPID, runningAppsByLowerTitle: map)
+        WorkspaceAppBadgeCache.shared.snapshot()
     }
 }
 
@@ -74,12 +179,51 @@ public extension AppNotificationBadgeProviding {
 
 /// Live macOS Dock Accessibility reader extracting unread notification badge counts/labels off the main thread.
 public final class LiveDockNotificationBadgeProvider: AppNotificationBadgeProviding, @unchecked Sendable {
+    internal struct BadgedDockItemMetadata: Sendable, Equatable {
+        let isRunning: Bool
+        let url: URL?
+        let title: String?
+    }
+
+    private struct CachedDockList: @unchecked Sendable {
+        let dockPID: pid_t
+        let listElement: AXUIElement
+    }
+
+    private struct CFArrayBox: @unchecked Sendable {
+        let array: CFArray
+    }
+
     private static let statusLabelAttributeName = "AXStatusLabel"
     private static let applicationRunningAttributeName = "AXIsApplicationRunning"
+    private static let badgedItemAttributeNamesBox = CFArrayBox(
+        array: [
+            applicationRunningAttributeName as CFString,
+            kAXURLAttribute as CFString,
+            kAXTitleAttribute as CFString
+        ] as CFArray
+    )
+    private static var badgedItemAttributeNames: CFArray { badgedItemAttributeNamesBox.array }
 
     private let bundleIDCache = OSAllocatedUnfairLock<[URL: String]>(initialState: [:])
+    private let cachedDockList = OSAllocatedUnfairLock<CachedDockList?>(initialState: nil)
 
     public init() {}
+
+    internal static func extractBadgedDockItemMetadata(fromValues values: [Any]?) -> BadgedDockItemMetadata {
+        guard let values else {
+            return BadgedDockItemMetadata(isRunning: true, url: nil, title: nil)
+        }
+        let isRunning: Bool
+        if !values.isEmpty, let runningNumber = values[0] as? NSNumber {
+            isRunning = runningNumber.boolValue
+        } else {
+            isRunning = true
+        }
+        let url = values.count > 1 ? (values[1] as? URL) : nil
+        let title = values.count > 2 ? (values[2] as? String) : nil
+        return BadgedDockItemMetadata(isRunning: isRunning, url: url, title: title)
+    }
 
     public func fetchBadgesByBundleID() -> [String: String] {
         fetchBadgesByBundleID(snapshot: nil)
@@ -91,31 +235,11 @@ public final class LiveDockNotificationBadgeProvider: AppNotificationBadgeProvid
             ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
                 .first(where: { !$0.isTerminated })?.processIdentifier
         guard let dockPID = resolvedDockPID, dockPID > 0 else {
+            cachedDockList.withLock { $0 = nil }
             return [:]
         }
 
-        let dockElement = AXUIElementCreateApplication(dockPID)
-        _ = AXUIElementSetMessagingTimeout(dockElement, 0.25)
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(dockElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let dockChildren = childrenRef as? [AXUIElement] else {
-            return [:]
-        }
-
-        var listElement: AXUIElement?
-        for child in dockChildren {
-            var roleRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
-               (roleRef as? String) == (kAXListRole as String) {
-                listElement = child
-                break
-            }
-        }
-        guard let listElement else { return [:] }
-
-        var itemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(listElement, kAXChildrenAttribute as CFString, &itemsRef) == .success,
-              let dockItems = itemsRef as? [AXUIElement] else {
+        guard let dockItems = fetchDockItems(forDockPID: dockPID) else {
             return [:]
         }
 
@@ -134,24 +258,93 @@ public final class LiveDockNotificationBadgeProvider: AppNotificationBadgeProvid
                 continue
             }
 
-            // Skip stale/non-running Dock tiles if macOS ever surfaces a status label while quit.
-            var runningRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(item, Self.applicationRunningAttributeName as CFString, &runningRef) == .success,
-               let isRunning = (runningRef as? NSNumber)?.boolValue,
-               !isRunning {
-                continue
+            var valuesRef: CFArray?
+            let bundleID: String?
+            if AXUIElementCopyMultipleAttributeValues(item, Self.badgedItemAttributeNames, [], &valuesRef) == .success {
+                let metadata = Self.extractBadgedDockItemMetadata(fromValues: valuesRef as? [Any])
+                // Skip stale/non-running Dock tiles if macOS ever surfaces a status label while quit.
+                guard metadata.isRunning else {
+                    continue
+                }
+                bundleID = resolveBundleIdentifier(
+                    url: metadata.url,
+                    title: metadata.title,
+                    runningAppsByLowerTitle: &runningAppsByLowerTitle,
+                    allowLiveWorkspaceLookup: allowLiveWorkspaceLookup
+                )
+            } else {
+                var runningRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(item, Self.applicationRunningAttributeName as CFString, &runningRef) == .success,
+                   let isRunning = (runningRef as? NSNumber)?.boolValue,
+                   !isRunning {
+                    continue
+                }
+                bundleID = resolveBundleIdentifier(
+                    forDockItem: item,
+                    runningAppsByLowerTitle: &runningAppsByLowerTitle,
+                    allowLiveWorkspaceLookup: allowLiveWorkspaceLookup
+                )
             }
 
-            if let bundleID = resolveBundleIdentifier(
-                forDockItem: item,
-                runningAppsByLowerTitle: &runningAppsByLowerTitle,
-                allowLiveWorkspaceLookup: allowLiveWorkspaceLookup
-            ) {
+            if let bundleID {
                 result[bundleID.lowercased()] = badge
             }
         }
 
         return result
+    }
+
+    private func fetchDockItems(forDockPID dockPID: pid_t) -> [AXUIElement]? {
+        if let cached = cachedDockList.withLock({ $0 }), cached.dockPID == dockPID {
+            var itemsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(cached.listElement, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+               let items = itemsRef as? [AXUIElement],
+               !items.isEmpty {
+                return items
+            }
+            cachedDockList.withLock { current in
+                if current?.dockPID == dockPID {
+                    current = nil
+                }
+            }
+        }
+
+        let dockElement = AXUIElementCreateApplication(dockPID)
+        _ = AXUIElementSetMessagingTimeout(dockElement, 0.25)
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(dockElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let dockChildren = childrenRef as? [AXUIElement] else {
+            cachedDockList.withLock { $0 = nil }
+            return nil
+        }
+
+        var listElement: AXUIElement?
+        for child in dockChildren {
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success,
+               (roleRef as? String) == (kAXListRole as String) {
+                listElement = child
+                break
+            }
+        }
+        guard let listElement else {
+            cachedDockList.withLock { $0 = nil }
+            return nil
+        }
+
+        _ = AXUIElementSetMessagingTimeout(listElement, 0.25)
+        var itemsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(listElement, kAXChildrenAttribute as CFString, &itemsRef) == .success,
+              let dockItems = itemsRef as? [AXUIElement] else {
+            cachedDockList.withLock { $0 = nil }
+            return nil
+        }
+
+        let cachedEntry = CachedDockList(dockPID: dockPID, listElement: listElement)
+        cachedDockList.withLock {
+            $0 = cachedEntry
+        }
+        return dockItems
     }
 
     private func resolveBundleIdentifier(
@@ -161,20 +354,9 @@ public final class LiveDockNotificationBadgeProvider: AppNotificationBadgeProvid
     ) -> String? {
         var urlRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(item, kAXURLAttribute as CFString, &urlRef) == .success,
-           let url = urlRef as? URL {
-            if let cached = bundleIDCache.withLock({ $0[url] }) {
-                return cached.isEmpty ? nil : cached
-            }
-            let resolved = Bundle(url: url)?.bundleIdentifier ?? ""
-            bundleIDCache.withLock { cache in
-                if cache.count > 256 {
-                    cache.removeAll(keepingCapacity: true)
-                }
-                cache[url] = resolved
-            }
-            if !resolved.isEmpty {
-                return resolved
-            }
+           let url = urlRef as? URL,
+           let resolved = resolveBundleIdentifier(forURL: url) {
+            return resolved
         }
 
         var titleRef: CFTypeRef?
@@ -182,6 +364,49 @@ public final class LiveDockNotificationBadgeProvider: AppNotificationBadgeProvid
               let title = titleRef as? String else {
             return nil
         }
+        return resolveBundleIdentifier(
+            forTitle: title,
+            runningAppsByLowerTitle: &runningAppsByLowerTitle,
+            allowLiveWorkspaceLookup: allowLiveWorkspaceLookup
+        )
+    }
+
+    private func resolveBundleIdentifier(
+        url: URL?,
+        title: String?,
+        runningAppsByLowerTitle: inout [String: String]?,
+        allowLiveWorkspaceLookup: Bool
+    ) -> String? {
+        if let url, let resolved = resolveBundleIdentifier(forURL: url) {
+            return resolved
+        }
+        guard let title else { return nil }
+        return resolveBundleIdentifier(
+            forTitle: title,
+            runningAppsByLowerTitle: &runningAppsByLowerTitle,
+            allowLiveWorkspaceLookup: allowLiveWorkspaceLookup
+        )
+    }
+
+    private func resolveBundleIdentifier(forURL url: URL) -> String? {
+        if let cached = bundleIDCache.withLock({ $0[url] }) {
+            return cached.isEmpty ? nil : cached
+        }
+        let resolved = Bundle(url: url)?.bundleIdentifier ?? ""
+        bundleIDCache.withLock { cache in
+            if cache.count > 256 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[url] = resolved
+        }
+        return resolved.isEmpty ? nil : resolved
+    }
+
+    private func resolveBundleIdentifier(
+        forTitle title: String,
+        runningAppsByLowerTitle: inout [String: String]?,
+        allowLiveWorkspaceLookup: Bool
+    ) -> String? {
         let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedTitle.isEmpty else { return nil }
 

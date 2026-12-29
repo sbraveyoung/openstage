@@ -877,7 +877,12 @@ struct M4Feature22to24Tests {
         _ = try await appHarness.container.stageManager.switchToStage(activeS2.id, reason: .userAction)
         #expect(appHarness.container.liveWindowVisibilityController.originalFrameProvider?(w1) == PersistedRect(s2WinFrame))
         _ = try await appHarness.container.stageManager.switchToStage(activeS1.id, reason: .userAction)
-        #expect(appHarness.container.liveWindowVisibilityController.originalFrameProvider?(w1) == PersistedRect(s1WinFrame))
+        let currentS1 = try #require(appHarness.container.stageManager.stage(for: activeS1.id))
+        let expectedS1PaneFrame = try #require(
+            appHarness.container.preferredRevealFrameForStageSwitch(stage: currentS1, windowID: w1)
+        )
+        #expect(expectedS1PaneFrame != s2WinFrame)
+        #expect(appHarness.container.liveWindowVisibilityController.originalFrameProvider?(w1) == PersistedRect(expectedS1PaneFrame))
 
         // Remove w1 via StagesBarController -> cleans bentoPaneStatesByStageDisplay and retiles active Stage 1.
         let removedByStagesBar = await appHarness.container.stagesBarController.removeWindow(w1, fromStage: activeS1.id)

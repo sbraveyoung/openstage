@@ -13,6 +13,7 @@ import Observation
 public final class SettingsViewModel {
     public var selectedPanel: SettingsPanelID
     public var selectedAppsTab: AppsSettingsTab = .routing
+    public var selectedExtensionsTab: ExtensionsSettingsTab = .modules
     public var isWindowPinnedOnTop: Bool = false
     public var isSettingsWindowPresented: Bool = false
     public var searchText: String = ""
@@ -125,6 +126,67 @@ public final class SettingsViewModel {
     public private(set) var isTestingAIConnection: Bool = false
     public private(set) var aiConnectionTestMessage: String?
     public private(set) var aiConnectionTestSucceeded: Bool = false
+
+    // MARK: - Extensions, Ritual Packs & Open Control Plane
+    @ObservationIgnored
+    public var ritualPackEngine: RitualPackEngine?
+    @ObservationIgnored
+    public var eventBus: OpenStageEventBus?
+    public var ritualPacksRevision: UInt64 = 0
+    public var recentControlEvents: [OpenStageEvent] = []
+    public var eventSubscriberCount: Int = 0
+    public var isControlPlaneListening: Bool = false
+    public var isGeneratingAIPack: Bool = false
+    public var aiGeneratedPackDraft: RitualPackRecord?
+    public var aiPackGeneratorUsedAI: Bool = false
+    public var aiPackGeneratorError: String?
+    public var cliSocketPathDisplay: String = ""
+    public var eventsSocketPathDisplay: String = ""
+
+    @ObservationIgnored
+    public var onTriggerRitualPack: ((String) -> Void)?
+    @ObservationIgnored
+    public var onImportRitualPackURL: ((URL) -> Void)?
+    @ObservationIgnored
+    public var onExportRitualPack: ((UUID?) -> Void)?
+    @ObservationIgnored
+    public var onGenerateRitualPackWithAI: ((String) async -> Void)?
+    @ObservationIgnored
+    public var onTestExternalSurface: ((String) -> Void)?
+    @ObservationIgnored
+    public var onDismissExternalSurfaces: (() -> Void)?
+    @ObservationIgnored
+    public var onControlPlanePolicyChanged: ((Bool, Bool) -> Void)?
+    @ObservationIgnored
+    public var onClearControlEvents: (() -> Void)?
+
+    public func mcpConfigSnippetJSON(executablePath: String? = nil) -> String {
+        let resolvedBinary = executablePath
+            ?? Bundle.main.executableURL?.path
+            ?? "/Applications/OpenStage.app/Contents/MacOS/OpenStage"
+        let obj: [String: Any] = [
+            "mcpServers": [
+                "openstage": [
+                    "command": resolvedBinary,
+                    "args": ["--mcp"]
+                ]
+            ]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return "{}"
+    }
+
+    public func syncRitualPacksState() {
+        ritualPacksRevision &+= 1
+        if let bus = eventBus {
+            recentControlEvents = Array(bus.recentEvents().suffix(20).reversed())
+            eventSubscriberCount = bus.activeSubscriberCount
+            isControlPlaneListening = bus.isListening
+        }
+    }
 
     // MARK: - AI Staging 2.0 & Smart Context Triggers
     public var contextTriggerConfig: ContextTriggerConfigurationRecord = .default
@@ -641,6 +703,18 @@ public final class SettingsViewModel {
     public func setStagesBarFlashOnSwitch(_ enabled: Bool) {
         preferencesStore.stagesBarFlashOnSwitch = enabled
         callbacks.onStagesBarFlashOnSwitchChanged?(enabled)
+        storeRevision &+= 1
+    }
+
+    public func setStageWindowHideStrategy(_ strategy: StageWindowHideStrategy) {
+        preferencesStore.stageWindowHideStrategy = strategy
+        callbacks.onStageWindowHideStrategyChanged?(strategy)
+        storeRevision &+= 1
+    }
+
+    public func setStageSwitchTransitionCurtainEnabled(_ enabled: Bool) {
+        preferencesStore.stageSwitchTransitionCurtainEnabled = enabled
+        callbacks.onStageSwitchTransitionCurtainChanged?(enabled)
         storeRevision &+= 1
     }
 

@@ -26,6 +26,10 @@ struct OpenStageMain {
             let exitCode = OpenStageCLIEntryHandler.run(arguments: arguments)
             Foundation.exit(exitCode)
         }
+        if arguments.contains("--mcp") {
+            let exitCode = OpenStageMCPEntryHandler.run(arguments: arguments)
+            Foundation.exit(exitCode)
+        }
 
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)

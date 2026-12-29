@@ -14,6 +14,13 @@ public protocol AXClientProviding: Sendable {
     func readWindowSnapshot(pid: pid_t, windowID: WindowID) throws -> AXWindowSnapshot?
     func readFocusedWindowID(pid: pid_t) throws -> WindowID?
     func setWindowFrame(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect
+    func setWindowFrameOneShotUnchecked(
+        _ frame: CGRect,
+        positionOnly: Bool,
+        pid: pid_t,
+        windowID: WindowID
+    ) throws -> CGRect
+    func setWindowFrameFastIntermediate(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect
     func setWindowPositionFast(
         _ origin: CGPoint,
         fallbackFrame: CGRect,
@@ -39,6 +46,17 @@ public protocol AXClientProviding: Sendable {
 }
 
 public extension AXClientProviding {
+    func setWindowFrameOneShotUnchecked(
+        _ frame: CGRect,
+        positionOnly: Bool,
+        pid: pid_t,
+        windowID: WindowID
+    ) throws -> CGRect {
+        try setWindowFrame(frame, pid: pid, windowID: windowID)
+    }
+    func setWindowFrameFastIntermediate(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect {
+        try setWindowFrame(frame, pid: pid, windowID: windowID)
+    }
     func setWindowPositionFast(
         _ origin: CGPoint,
         fallbackFrame: CGRect,
@@ -63,6 +81,10 @@ public extension AXClientProviding {
 
 private struct AXElementBox: @unchecked Sendable {
     let element: AXUIElement
+}
+
+private struct CFArrayBox: @unchecked Sendable {
+    let array: CFArray
 }
 
 private struct CFRunLoopBox: @unchecked Sendable {
@@ -220,18 +242,39 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         var provider: (@Sendable (WindowID) -> Set<WindowID>)?
     }
 
+    private struct MutabilityCacheEntry: Sendable {
+        let pid: pid_t
+        let isResizable: Bool
+        let isMovable: Bool
+    }
+
+    private struct LayerZeroCacheEntry: Sendable {
+        let uptime: TimeInterval
+        let entries: [WindowServerSubwindowEntry]
+    }
+
+    private static let frameAttributeNamesBox = CFArrayBox(
+        array: [kAXPositionAttribute as CFString, kAXSizeAttribute as CFString] as CFArray
+    )
+    private static var frameAttributeNames: CFArray { frameAttributeNamesBox.array }
+
     public let messagingTimeoutSeconds: Float
+    private let windowServerFocus: any WindowServerFocusing
     private let now: @Sendable () -> Date
     private let lock = OSAllocatedUnfairLock(initialState: [pid_t: PerPIDState]())
+    private let mutabilityCache = OSAllocatedUnfairLock<[WindowID: MutabilityCacheEntry]>(initialState: [:])
+    private let layerZeroEntriesCache = OSAllocatedUnfairLock<LayerZeroCacheEntry?>(initialState: nil)
     private let stashedIDsProviderLock = OSAllocatedUnfairLock(initialState: StashedIDsProviderState())
     private let excludedManagedIDsProviderLock = OSAllocatedUnfairLock(initialState: ExcludedManagedIDsProviderState())
 
     public init(
         messagingTimeoutSeconds: Float = 0.75,
         stashedWindowIDsProvider: (@Sendable () -> Set<WindowID>)? = nil,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        windowServerFocus: any WindowServerFocusing = LiveWindowServerFocus.shared
     ) {
         self.messagingTimeoutSeconds = max(0.05, messagingTimeoutSeconds)
+        self.windowServerFocus = windowServerFocus
         self.now = now
         if let stashedWindowIDsProvider {
             self.stashedIDsProviderLock.withLock { $0.provider = stashedWindowIDsProvider }
@@ -256,6 +299,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             map.removeAll()
             return all
         }
+        mutabilityCache.withLock { $0.removeAll() }
         for state in states {
             if let obs = state.observer {
                 for box in state.observedTitleWindows.values {
@@ -308,6 +352,11 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         }
 
         guard let windowElements = rawWindows as? [AXUIElement] else {
+            updateWindowCache(pid: pid, entries: [])
+            return []
+        }
+
+        if windowElements.isEmpty {
             updateWindowCache(pid: pid, entries: [])
             return []
         }
@@ -643,6 +692,69 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return applied
     }
 
+    internal static func writeOneShotAttributes(
+        positionOnly: Bool,
+        setPosition: () throws -> Void,
+        setSize: () throws -> Void
+    ) rethrows {
+        if positionOnly {
+            try setPosition()
+            return
+        }
+        // Size -> Position -> Size prevents right/bottom-edge clamping when moving an oversized window
+        // (or restoring a corner-parked window) into a smaller pane without adding pre-read/readback IPC.
+        try setSize()
+        try setPosition()
+        try setSize()
+    }
+
+    public func setWindowFrameOneShotUnchecked(
+        _ frame: CGRect,
+        positionOnly: Bool,
+        pid: pid_t,
+        windowID: WindowID
+    ) throws -> CGRect {
+        guard !Self.isSelfPID(pid) else { return frame }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        var supportsSize = !positionOnly
+        try Self.writeOneShotAttributes(
+            positionOnly: positionOnly,
+            setPosition: {
+                try setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrameOneShot.position")
+            },
+            setSize: {
+                guard supportsSize else { return }
+                do {
+                    try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrameOneShot.size")
+                } catch AXClientError.attributeUnsupported {
+                    // Fixed-size windows keep their intrinsic dimensions.
+                    supportsSize = false
+                }
+            }
+        )
+        return frame
+    }
+
+    public func setWindowFrameFastIntermediate(_ frame: CGRect, pid: pid_t, windowID: WindowID) throws -> CGRect {
+        guard !Self.isSelfPID(pid) else { return frame }
+        guard isProcessTrusted() else {
+            throw AXClientError.accessibilityNotTrusted
+        }
+
+        let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
+        try setCGPointAttribute(frame.origin, on: windowElement, pid: pid, context: "setWindowFrameFastIntermediate.position")
+        do {
+            try setCGSizeAttribute(frame.size, on: windowElement, pid: pid, context: "setWindowFrameFastIntermediate.size")
+        } catch AXClientError.attributeUnsupported {
+            // Fixed-size windows keep their intrinsic dimensions.
+        }
+        return frame
+    }
+
     public func setWindowPositionFast(
         _ origin: CGPoint,
         fallbackFrame: CGRect,
@@ -681,14 +793,20 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         return ppid > 0 ? ppid : nil
     }
 
-    private func captureFrontToBackLayerZeroEntries() -> [WindowServerSubwindowEntry] {
+    private func captureFrontToBackLayerZeroEntries(bypassCache: Bool = false) -> [WindowServerSubwindowEntry] {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if !bypassCache,
+           let cached = layerZeroEntriesCache.withLock({ $0 }),
+           nowUptime - cached.uptime <= 0.035 {
+            return cached.entries
+        }
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
             return []
         }
-        return list.compactMap { info -> WindowServerSubwindowEntry? in
+        let entries = list.compactMap { info -> WindowServerSubwindowEntry? in
             let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
             guard layer == 0,
                   let num = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
@@ -709,13 +827,22 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
                 isOnScreen: true
             )
         }
+        layerZeroEntriesCache.withLock {
+            $0 = LayerZeroCacheEntry(uptime: nowUptime, entries: entries)
+        }
+        return entries
+    }
+
+    public func invalidateLayerZeroEntriesCache() {
+        layerZeroEntriesCache.withLock { $0 = nil }
     }
 
     private func evaluateCompanionZOrder(
         forParentWindowID windowID: WindowID,
-        pid: pid_t
+        pid: pid_t,
+        bypassCache: Bool = false
     ) -> (entries: [WindowServerSubwindowEntry], parentIndex: Int?, companions: [WindowServerSubwindowEntry], evaluation: ParentRaiseZOrderEvaluation) {
-        let entries = captureFrontToBackLayerZeroEntries()
+        let entries = captureFrontToBackLayerZeroEntries(bypassCache: bypassCache)
         guard let parentIdx = entries.firstIndex(where: { $0.windowID == windowID && $0.ownerPID == pid }) else {
             return (
                 entries,
@@ -771,6 +898,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         }
         let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
         let err = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+        invalidateLayerZeroEntriesCache()
         if err != .success && err != .actionUnsupported {
             throw Self.mapAXError(err, context: "raiseWindow(\(windowID.rawValue))", pid: pid)
         }
@@ -787,6 +915,33 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         let zContext = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid)
         let zEval = zContext.evaluation
 
+        // Direct WindowServer frontmost activation avoids synthetic mouse-click injection
+        // (`SLPSPostEventRecordTo`); best-effort AX key-window promotion updates multi-window apps cleanly.
+        if !zEval.shouldSkipParentRaise && windowServerFocus.focusWindow(pid: pid, windowID: windowID) {
+            if let windowElement = try? resolveWindowElement(pid: pid, windowID: windowID) {
+                let appElement = makeApplicationElement(pid: pid)
+                _ = AXUIElementSetAttributeValue(
+                    windowElement,
+                    kAXMinimizedAttribute as CFString,
+                    kCFBooleanFalse
+                )
+                _ = AXUIElementSetAttributeValue(windowElement, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, windowElement)
+                _ = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+            }
+            invalidateLayerZeroEntriesCache()
+            for comp in zEval.companionsToReRaiseBackToFront {
+                raiseWindowIfResolvable(pid: comp.ownerPID, windowID: comp.windowID)
+            }
+            if !zContext.companions.isEmpty {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { return }
+                    try? self.healInvertedCompanionOverlaysIfNeeded(pid: pid, windowID: windowID)
+                }
+            }
+            return
+        }
+
         let appElement = makeApplicationElement(pid: pid)
         let windowElement = try resolveWindowElement(pid: pid, windowID: windowID)
 
@@ -802,6 +957,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         // overlays (`WeChatAppEx`) and docked subwindows ordered above the main window.
         if !zEval.shouldSkipParentRaise {
             let raiseErr = AXUIElementPerformAction(windowElement, kAXRaiseAction as CFString)
+            invalidateLayerZeroEntriesCache()
             if raiseErr != .success && raiseErr != .actionUnsupported {
                 throw Self.mapAXError(raiseErr, context: "focusWindow.raise(\(windowID.rawValue))", pid: pid)
             }
@@ -822,6 +978,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         Self.activateOwningApplication(pid: pid, onActivated: postActivationCompanionHeal)
 
         let frontErr = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        invalidateLayerZeroEntriesCache()
         if frontErr != .success && frontErr != .attributeUnsupported {
             throw Self.mapAXError(frontErr, context: "focusWindow.frontmost(\(pid))", pid: pid)
         }
@@ -836,7 +993,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     public func healInvertedCompanionOverlaysIfNeeded(pid: pid_t, windowID: WindowID) throws {
         guard !Self.isSelfPID(pid) else { return }
         guard isProcessTrusted() else { return }
-        let context = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid)
+        let context = evaluateCompanionZOrder(forParentWindowID: windowID, pid: pid, bypassCache: true)
         guard let parentIdx = context.parentIndex, !context.companions.isEmpty else {
             return
         }
@@ -1069,6 +1226,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         let removedState: PerPIDState? = lock.withLock { map in
             map.removeValue(forKey: pid)
         }
+        invalidateWindowMutabilityCache(forPID: pid)
 
         guard let removedBox = removedState?.observer else { return }
 
@@ -1466,10 +1624,19 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
         let frame = CGRect(origin: origin, size: size)
         let isFocused = (focusedWindowID == windowID) || isFocusedAttr
 
-        var sizeSettable = DarwinBoolean(false)
-        AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettable)
-        var posSettable = DarwinBoolean(false)
-        AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &posSettable)
+        let queryMutability: () -> (isResizable: Bool, isMovable: Bool) = {
+            var sizeSettable = DarwinBoolean(false)
+            AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &sizeSettable)
+            var posSettable = DarwinBoolean(false)
+            AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &posSettable)
+            return (sizeSettable.boolValue, posSettable.boolValue)
+        }
+        let mutability: (isResizable: Bool, isMovable: Bool)
+        if windowID.rawValue != 0 {
+            mutability = resolveWindowMutability(pid: pid, windowID: windowID, query: queryMutability)
+        } else {
+            mutability = queryMutability()
+        }
 
         return AXWindowSnapshot(
             windowID: windowID,
@@ -1483,10 +1650,93 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             isMain: isMain,
             isFocused: isFocused,
             isFullscreen: isFullscreen,
-            isResizable: sizeSettable.boolValue,
-            isMovable: posSettable.boolValue,
+            isResizable: mutability.isResizable,
+            isMovable: mutability.isMovable,
             documentURL: documentURL
         )
+    }
+
+    internal static func extractFrame(fromMultipleAttributeValues values: CFArray?) -> CGRect? {
+        guard let values, CFArrayGetCount(values) >= 2,
+              let rawPos = CFArrayGetValueAtIndex(values, 0),
+              let rawSize = CFArrayGetValueAtIndex(values, 1) else {
+            return nil
+        }
+        let posObj = Unmanaged<CFTypeRef>.fromOpaque(rawPos).takeUnretainedValue()
+        let sizeObj = Unmanaged<CFTypeRef>.fromOpaque(rawSize).takeUnretainedValue()
+        guard CFGetTypeID(posObj) == AXValueGetTypeID(),
+              CFGetTypeID(sizeObj) == AXValueGetTypeID() else {
+            return nil
+        }
+        let posValue = unsafeDowncast(posObj, to: AXValue.self)
+        let sizeValue = unsafeDowncast(sizeObj, to: AXValue.self)
+        guard AXValueGetType(posValue) == .cgPoint,
+              AXValueGetType(sizeValue) == .cgSize else {
+            return nil
+        }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posValue, .cgPoint, &point),
+              AXValueGetValue(sizeValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: point, size: size)
+    }
+
+    internal func resolveWindowMutability(
+        pid: pid_t,
+        windowID: WindowID,
+        query: () -> (isResizable: Bool, isMovable: Bool)
+    ) -> (isResizable: Bool, isMovable: Bool) {
+        if let cached = mutabilityCache.withLock({ $0[windowID] }), cached.pid == pid {
+            return (cached.isResizable, cached.isMovable)
+        }
+        let resolved = query()
+        mutabilityCache.withLock { cache in
+            if cache[windowID] == nil {
+                while cache.count >= 512, let victim = cache.keys.first {
+                    cache.removeValue(forKey: victim)
+                }
+            }
+            cache[windowID] = MutabilityCacheEntry(
+                pid: pid,
+                isResizable: resolved.isResizable,
+                isMovable: resolved.isMovable
+            )
+        }
+        return resolved
+    }
+
+    internal func invalidateWindowMutabilityCache(forPID pid: pid_t) {
+        mutabilityCache.withLock { cache in
+            guard !cache.isEmpty else { return }
+            var staleIDs: [WindowID] = []
+            for (windowID, entry) in cache where entry.pid == pid {
+                staleIDs.append(windowID)
+            }
+            for windowID in staleIDs {
+                cache.removeValue(forKey: windowID)
+            }
+        }
+    }
+
+    internal func invalidateWindowMutabilityCache(forWindowID windowID: WindowID) {
+        mutabilityCache.withLock { cache in
+            _ = cache.removeValue(forKey: windowID)
+        }
+    }
+
+    private func pruneWindowMutabilityCache(forPID pid: pid_t, keeping activeWindowIDs: Set<WindowID>) {
+        mutabilityCache.withLock { cache in
+            guard !cache.isEmpty else { return }
+            var staleIDs: [WindowID] = []
+            for (windowID, entry) in cache where entry.pid == pid && !activeWindowIDs.contains(windowID) {
+                staleIDs.append(windowID)
+            }
+            for windowID in staleIDs {
+                cache.removeValue(forKey: windowID)
+            }
+        }
     }
 
     public static func normalizeDocumentAttributeValue(_ value: Any?) -> String? {
@@ -1518,6 +1768,11 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     }
 
     private func readFrame(for element: AXUIElement) -> CGRect {
+        var valuesRef: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(element, Self.frameAttributeNames, [], &valuesRef) == .success,
+           let frame = Self.extractFrame(fromMultipleAttributeValues: valuesRef) {
+            return frame
+        }
         let origin = readCGPointAttribute(element, attribute: kAXPositionAttribute as CFString) ?? .zero
         let size = readCGSizeAttribute(element, attribute: kAXSizeAttribute as CFString) ?? .zero
         return CGRect(origin: origin, size: size)
@@ -1631,11 +1886,13 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
     }
 
     private func updateWindowCache(pid: pid_t, entries: [(WindowID, AXElementBox)]) {
+        let activeWindowIDs = Set(entries.map(\.0))
         lock.withLock { map in
             var state = map[pid] ?? PerPIDState()
             state.windowsByID = Dictionary(entries, uniquingKeysWith: { _, latest in latest })
             map[pid] = state
         }
+        pruneWindowMutabilityCache(forPID: pid, keeping: activeWindowIDs)
         syncPerWindowTitleNotifications(pid: pid)
     }
 
@@ -1701,7 +1958,7 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
 
     private func resolveAndEvictDestroyedElement(pid: pid_t, destroyedElement: AXUIElement) -> WindowID? {
         let destroyedBox = AXElementBox(element: destroyedElement)
-        return lock.withLock { map in
+        let removedWindowID: WindowID? = lock.withLock { map in
             guard var state = map[pid] else { return nil }
             for (windowID, box) in state.windowsByID {
                 if CFEqual(box.element, destroyedBox.element) {
@@ -1713,6 +1970,10 @@ public final class LiveAXClient: AXClientProviding, @unchecked Sendable {
             }
             return nil
         }
+        if let removedWindowID {
+            invalidateWindowMutabilityCache(forWindowID: removedWindowID)
+        }
+        return removedWindowID
     }
 
     private static func framesApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat) -> Bool {

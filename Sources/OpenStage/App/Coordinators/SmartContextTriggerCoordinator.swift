@@ -826,6 +826,10 @@ extension SmartContextTriggerCoordinator {
                 ultradianContinuousMinutes: Int((self.continuousWorkSeconds / 60.0).rounded(.down))
             )
             container.syncDailyRhythmPresentation()
+            container.extensionsCoordinator.notifyMeetingShieldChanged(
+                isActive: self.isMeetingShieldActive,
+                bundleID: self.activeMeetingBundleID
+            )
         }
 
         container.settingsViewModel.onContextTriggerConfigChanged = { [weak self] updated in

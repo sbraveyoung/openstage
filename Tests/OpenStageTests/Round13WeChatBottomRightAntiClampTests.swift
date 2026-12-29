@@ -414,14 +414,13 @@ struct Round13WeChatBottomRightAntiClampTests {
 
         controllerA.retryDeclinedHidesAfterIncomingActivation()
         #expect(driverA.status(for: Self.weChatPID) == .hidden)
-        #expect(axA.setFrameHistory.count == 1)
-        #expect(LiveWindowFrameParker.isFrameCornerParked(axA.setFrameHistory[0].applied, in: [Self.displayBounds]) == true)
+        #expect(axA.setFrameHistory.isEmpty)
         #expect(controllerA.isWindowHiddenParkedOrMinimized(Self.weChatWID) == true)
         #expect(controllerA.unminiaturize(windowID: Self.weChatWID) == true)
-        let restoredA = await waitUntil { axA.setFrameHistory.last?.applied == Self.centeredWeChatFrame }
-        #expect(restoredA)
+        #expect(driverA.status(for: Self.weChatPID) == .visible)
+        #expect(axA.setFrameHistory.isEmpty)
 
-        // Part B: Multi-step backoff succeeds on 3rd hide attempt after single FR-005 pre-park with zero extra park calls.
+        // Part B: Multi-step backoff succeeds on 3rd hide attempt with zero pre-park calls (default preParkBeforeAppHide == false).
         let axB = Round13AXClientSpy()
         axB.setWindows([AXWindowSnapshot(windowID: Self.weChatWID, pid: Self.weChatPID, frame: Self.centeredWeChatFrame)], for: Self.weChatPID)
         let driverB = Round13VisibilityDriverSpy()
@@ -448,11 +447,10 @@ struct Round13WeChatBottomRightAntiClampTests {
         _ = controllerB.miniaturize(windowID: Self.weChatWID, fallbackOriginalFrame: PersistedRect(Self.centeredWeChatFrame))
         let hidOnBackoff = await waitUntil { driverB.status(for: Self.weChatPID) == .hidden }
         #expect(hidOnBackoff)
-        #expect(axB.setFrameHistory.count == 1)
-        #expect(LiveWindowFrameParker.isFrameCornerParked(axB.setFrameHistory[0].applied, in: [Self.displayBounds]) == true)
+        #expect(axB.setFrameHistory.isEmpty)
         #expect(controllerB.unminiaturize(windowID: Self.weChatWID) == true)
-        let restoredB = await waitUntil { axB.setFrameHistory.last?.applied == Self.centeredWeChatFrame }
-        #expect(restoredB)
+        #expect(driverB.status(for: Self.weChatPID) == .visible)
+        #expect(axB.setFrameHistory.isEmpty)
 
         // Part C: All hide retries decline AND AX clamps corner-park -> rolls back to centered and does not store parked/clamped frame.
         let axC = Round13AXClientSpy()

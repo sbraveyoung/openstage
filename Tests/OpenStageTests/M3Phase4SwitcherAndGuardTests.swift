@@ -947,7 +947,7 @@ struct M3Phase4SwitcherAndGuardTests {
     @Test("F21: Rebinding Switcher to ⌃Tab / ⌥Tab immediately restores system ⌘Tab, supports +Shift reverse, and prevents Carbon+EventTap double-fire")
     func dynamicRebindingRestoresSystemCmdTabAndPreventsDoubleFire() throws {
         #expect(ShortcutAction.allCases.count == 68)
-        #expect(SettingsPanelID.allCases.count == 13)
+        #expect(SettingsPanelID.allCases.count == 14)
 
         let dispatcher = RecordingActionDispatcher()
         let carbon = FakeCarbonHotKeyRegister()

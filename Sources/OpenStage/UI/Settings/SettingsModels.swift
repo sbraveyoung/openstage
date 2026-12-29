@@ -21,7 +21,7 @@ public enum SettingsSidebarGroup: String, CaseIterable, Sendable, Identifiable {
         case .controls:
             return [.snapWheel, .switcher, .shortcuts]
         case .automation:
-            return [.aiStaging, .apps, .dailyRhythm]
+            return [.aiStaging, .apps, .dailyRhythm, .extensions]
         case .system:
             return [.monitors, .updateSupport]
         }
@@ -58,7 +58,15 @@ public enum AppsSettingsTab: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-/// All 12 Settings panels aligned across 4 groups (`Core`, `Controls`, `Automation`, `System`).
+/// 2 tabs inside the `Extensions & Control` Settings panel.
+public enum ExtensionsSettingsTab: String, CaseIterable, Codable, Sendable, Identifiable {
+    case modules
+    case controlPlane
+
+    public var id: String { rawValue }
+}
+
+/// All 14 Settings panels aligned across 4 groups (`Core`, `Controls`, `Automation`, `System`).
 public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiable {
     case general
     case stages
@@ -70,6 +78,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
     case aiStaging
     case apps
     case dailyRhythm
+    case extensions
     case monitors
     case shortcuts
     case updateSupport
@@ -88,6 +97,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .aiStaging: return "settings.nav.ai_staging"
         case .apps: return "settings.nav.apps"
         case .dailyRhythm: return "settings.nav.daily_rhythm"
+        case .extensions: return "settings.nav.extensions"
         case .monitors: return "settings.nav.monitors"
         case .shortcuts: return "settings.nav.shortcuts"
         case .updateSupport: return "settings.nav.update_support"
@@ -106,6 +116,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .aiStaging: return "settings.ai_staging.subtitle"
         case .apps: return "settings.apps.subtitle"
         case .dailyRhythm: return "settings.daily_rhythm.subtitle"
+        case .extensions: return "settings.extensions.subtitle"
         case .monitors: return "settings.monitors.subtitle"
         case .shortcuts: return "settings.shortcuts.subtitle"
         case .updateSupport: return "settings.update_support.subtitle"
@@ -124,6 +135,7 @@ public enum SettingsPanelID: String, CaseIterable, Codable, Sendable, Identifiab
         case .aiStaging: return "sparkles"
         case .apps: return "bolt.circle"
         case .dailyRhythm: return "moon.stars.fill"
+        case .extensions: return "puzzlepiece.extension"
         case .monitors: return "display.2"
         case .shortcuts: return "keyboard"
         case .updateSupport: return "info.circle"
@@ -265,6 +277,8 @@ public final class SettingsCallbacks {
     public var onStagesBarConfigurationChanged: ((StagesBarConfiguration) -> Void)?
     public var onStagesBarPreviewStyleChanged: ((StagesBarPreviewStyle) -> Void)?
     public var onStagesBarFlashOnSwitchChanged: ((Bool) -> Void)?
+    public var onStageWindowHideStrategyChanged: ((StageWindowHideStrategy) -> Void)?
+    public var onStageSwitchTransitionCurtainChanged: ((Bool) -> Void)?
     public var onTabStackOverviewPreferencesChanged: (() -> Void)?
     public var onTabStackOverviewHotkeyChanged: ((ShortcutKeyCombo?) -> Void)?
     public var onOpenTabStackOverview: (() -> Void)?

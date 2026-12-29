@@ -533,6 +533,26 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
     public var onDisconnectRemoteWindow: (@MainActor () -> Void)?
     @ObservationIgnored
     public var onOpenRemoteWindowSettings: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var externalStatusPillText: String? {
+        didSet {
+            if externalStatusPillText != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var hasActiveExternalOrPackSurface: Bool = false {
+        didSet {
+            if hasActiveExternalOrPackSurface != oldValue {
+                refresh()
+            }
+        }
+    }
+    @ObservationIgnored
+    public var onOpenExtensionsSettings: (@MainActor () -> Void)?
+    @ObservationIgnored
+    public var onDismissActiveSurface: (@MainActor () -> Void)?
 
     public var availableUpdateCandidate: ReleaseCandidate? {
         didSet {
@@ -763,7 +783,7 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
         let showLogo: Bool
         let logoTrailing: Bool
-        let targetTitle: String
+        var targetTitle: String
         if let config = displayConfiguration {
             showLogo = config.enabledModules.contains(.logo)
             let firstEnabled = config.orderedModules.first { config.enabledModules.contains($0) }
@@ -813,6 +833,11 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
             case .compactChip:
                 targetTitle = " [\(activeIdx + 1)/\(totalStages)] \(snapshot.activeStageName)"
             }
+        }
+
+        if let pill = externalStatusPillText, !pill.isEmpty {
+            let trimmed = String(pill.prefix(24))
+            targetTitle = targetTitle.isEmpty ? " \(trimmed)" : "\(targetTitle) · \(trimmed)"
         }
 
         let baseToolTip = String(
@@ -1168,6 +1193,26 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
             menu.addItem(dwItem)
         }
 
+        if hasActiveExternalOrPackSurface && onDismissActiveSurface != nil {
+            let clearItem = NSMenuItem(
+                title: L10n.string("menubar.extensions.clear_overlay", fallback: "Clear Active Overlay"),
+                action: #selector(handleDismissActiveSurfaceMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            menu.addItem(clearItem)
+        }
+
+        if onOpenExtensionsSettings != nil {
+            let extItem = NSMenuItem(
+                title: L10n.string("menubar.extensions.open_settings", fallback: "Modules & Control…"),
+                action: #selector(handleOpenExtensionsSettingsMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            extItem.target = self
+            menu.addItem(extItem)
+        }
+
         let settingsItem = NSMenuItem(
             title: L10n.string("menubar.open_settings", fallback: "Settings…"),
             action: #selector(handleOpenSettingsMenuItem(_:)),
@@ -1453,6 +1498,14 @@ public final class MenuBarManager: NSObject, NSMenuDelegate {
 
     @objc private func handleDisconnectRemoteWindowMenuItem(_ sender: NSMenuItem) {
         onDisconnectRemoteWindow?()
+    }
+
+    @objc private func handleOpenExtensionsSettingsMenuItem(_ sender: NSMenuItem) {
+        onOpenExtensionsSettings?()
+    }
+
+    @objc private func handleDismissActiveSurfaceMenuItem(_ sender: NSMenuItem) {
+        onDismissActiveSurface?()
     }
 
     public func triggerCheckForUpdates() {

@@ -1,13 +1,36 @@
 import AppKit
 import SwiftUI
+import os
 
 /// Manages the OpenStage Settings window hosting all 12 panels (`SettingsPanelID`),
 /// respecting headless test flags (`orderPanelsOnScreen`, `forceVisualEffectFallback`).
 @MainActor
 public final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private struct IdleTeardownBox: Sendable {
+        var task: Task<Void, Never>?
+    }
+
     public let viewModel: SettingsViewModel
     public let orderPanelsOnScreen: Bool
     public let forceVisualEffectFallback: Bool
+    public var idleTeardownDelay: Duration
+
+    private let releaseBackingStoreOnIdleClose: Bool
+    private let idleTeardownBox = OSAllocatedUnfairLock<IdleTeardownBox>(initialState: IdleTeardownBox())
+    private var idleTeardownTask: Task<Void, Never>? {
+        didSet {
+            let value = idleTeardownTask
+            let previous = idleTeardownBox.withLock { state -> Task<Void, Never>? in
+                let old = state.task
+                state.task = value
+                return old
+            }
+            if previous != value {
+                previous?.cancel()
+            }
+        }
+    }
+    private var idleTeardownGeneration: UInt64 = 0
 
     public private(set) var window: NSWindow?
     public private(set) var isPresented: Bool = false
@@ -21,11 +44,15 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public init(
         viewModel: SettingsViewModel,
         orderPanelsOnScreen: Bool = true,
-        forceVisualEffectFallback: Bool = false
+        forceVisualEffectFallback: Bool = false,
+        releaseBackingStoreOnIdleClose: Bool? = nil,
+        idleTeardownDelay: Duration = .seconds(30)
     ) {
         self.viewModel = viewModel
         self.orderPanelsOnScreen = orderPanelsOnScreen
         self.forceVisualEffectFallback = forceVisualEffectFallback
+        self.releaseBackingStoreOnIdleClose = releaseBackingStoreOnIdleClose ?? orderPanelsOnScreen
+        self.idleTeardownDelay = idleTeardownDelay
         super.init()
         self.isPinnedOnTop = viewModel.isWindowPinnedOnTop
         let previousOnLanguageChanged = viewModel.onLanguageChanged
@@ -33,6 +60,15 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             previousOnLanguageChanged?(language)
             self?.refreshWindowTitle(language: language)
         }
+    }
+
+    deinit {
+        let pending = idleTeardownBox.withLock { state -> Task<Void, Never>? in
+            let task = state.task
+            state.task = nil
+            return task
+        }
+        pending?.cancel()
     }
 
     public func setPinnedOnTop(_ pinned: Bool) {
@@ -88,6 +124,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     @discardableResult
     public func show(panel: SettingsPanelID? = nil) -> NSWindow {
+        cancelIdleTeardown()
         if let panel {
             viewModel.selectedPanel = panel
         }
@@ -155,26 +192,13 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     public func close() {
-        isPresented = false
-        viewModel.isSettingsWindowPresented = false
-        onPresentationChanged?(false)
-        viewModel.cancelAllShortcutRecording()
-        if let existing = window {
-            existing.makeFirstResponder(nil)
-            if orderPanelsOnScreen {
-                existing.orderOut(nil)
-            }
-            existing.close()
-        }
+        closeInternal(scheduleIdleTeardown: true)
     }
 
     public func teardown() {
-        close()
-        if let existing = window {
-            existing.delegate = nil
-            existing.contentView = nil
-            window = nil
-        }
+        closeInternal(scheduleIdleTeardown: false)
+        cancelIdleTeardown()
+        releaseWindowBackingStore()
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -183,5 +207,64 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         onPresentationChanged?(false)
         viewModel.cancelAllShortcutRecording()
         window?.makeFirstResponder(nil)
+        scheduleIdleTeardownIfNeeded()
+    }
+
+    private func closeInternal(scheduleIdleTeardown: Bool) {
+        isPresented = false
+        viewModel.isSettingsWindowPresented = false
+        onPresentationChanged?(false)
+        viewModel.cancelAllShortcutRecording()
+        if scheduleIdleTeardown {
+            cancelIdleTeardown()
+        }
+        if let existing = window {
+            existing.makeFirstResponder(nil)
+            if orderPanelsOnScreen {
+                existing.orderOut(nil)
+            }
+            existing.close()
+        }
+        if scheduleIdleTeardown {
+            if idleTeardownTask == nil {
+                scheduleIdleTeardownIfNeeded()
+            }
+        } else {
+            cancelIdleTeardown()
+        }
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownGeneration &+= 1
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
+    private func scheduleIdleTeardownIfNeeded() {
+        cancelIdleTeardown()
+        guard releaseBackingStoreOnIdleClose, window != nil, !isPresented else { return }
+        let delay = idleTeardownDelay
+        let expectedGeneration = idleTeardownGeneration
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.idleTeardownGeneration == expectedGeneration,
+                  !self.isPresented else {
+                return
+            }
+            self.releaseWindowBackingStore()
+            self.idleTeardownTask = nil
+        }
+    }
+
+    private func releaseWindowBackingStore() {
+        guard let existing = window else { return }
+        existing.delegate = nil
+        while !existing.titlebarAccessoryViewControllers.isEmpty {
+            existing.removeTitlebarAccessoryViewController(at: 0)
+        }
+        existing.contentView = nil
+        window = nil
     }
 }

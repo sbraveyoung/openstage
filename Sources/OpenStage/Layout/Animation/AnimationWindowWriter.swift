@@ -186,7 +186,8 @@ public actor AnimationWindowWriter {
             do {
                 let results = try await windowApplier.applyBatchFrames(
                     batch.mutations,
-                    freezeCompositor: false
+                    freezeCompositor: false,
+                    isIntermediateAnimationFrame: !batch.isFinalBatch
                 )
                 statsValue.batchesProcessed &+= 1
                 statsValue.framesApplied &+= UInt64(results.filter(\.succeeded).count)

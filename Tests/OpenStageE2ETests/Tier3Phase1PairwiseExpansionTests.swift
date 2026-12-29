@@ -123,7 +123,7 @@ struct Tier3Phase1PairwiseExpansionTests {
             #expect(applied == true, "SingleInstanceCoordinator failed to route \(url.absoluteString)")
         }
 
-        #expect(deliveredURLs.withLock { $0.count } == 16)
+        #expect(deliveredURLs.withLock { $0.count } == 17)
 
         let exportURL = try #require(URL(string: "openstage://backup/export"))
         #expect(try secondary.acquireOrForward(launchURL: exportURL) == .secondaryHandledByExistingInstance)

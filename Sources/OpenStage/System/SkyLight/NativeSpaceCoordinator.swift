@@ -138,6 +138,8 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         let effectiveCellSize: CGSize
     }
 
+    private static let managedDisplaysCacheTTL: TimeInterval = 0.25
+
     private struct State {
         var explicitTransitionDepth: Int = 0
         var lastSpaceChangeAt: Date?
@@ -147,6 +149,9 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         var transitionObservers: [UUID: @Sendable (Bool) -> Void] = [:]
         var cooldownTimer: DispatchSourceTimer?
         var cooldownGeneration: UInt64 = 0
+        var cachedManagedDisplays: [ManagedDisplaySpacesSnapshot]? = nil
+        var cachedManagedDisplaysUptime: TimeInterval = -.infinity
+        var managedDisplaysCacheGeneration: UInt64 = 0
     }
 
     public let spaceBridge: WindowSpaceBridge
@@ -198,6 +203,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     }
 
     public func beginNativeSpaceTransition() {
+        invalidateManagedDisplaySpacesCache()
         let observers = stateLock.withLock { state -> [@Sendable (Bool) -> Void] in
             state.explicitTransitionDepth += 1
             state.lastSpaceChangeAt = now()
@@ -212,6 +218,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     }
 
     public func endNativeSpaceTransition() {
+        invalidateManagedDisplaySpacesCache()
         let (observers, isNowActive, shouldScheduleCooldown) = stateLock.withLock {
             state -> ([@Sendable (Bool) -> Void], Bool, Bool) in
             if state.explicitTransitionDepth > 0 {
@@ -238,6 +245,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     }
 
     public func handleActiveSpaceDidChange() {
+        invalidateManagedDisplaySpacesCache()
         let displays = spaceBridge.managedDisplaySpaces()
         if !displays.isEmpty {
             let liveSpaceIDs = Set(displays.flatMap { $0.spaces.map(\.spaceID) })
@@ -337,8 +345,41 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         }
     }
 
+    private func cachedOrLiveManagedDisplaySpaces() -> [ManagedDisplaySpacesSnapshot] {
+        guard spaceBridge.bridge is SkyLightBridge else {
+            return spaceBridge.managedDisplaySpaces()
+        }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let cacheLookup = stateLock.withLock { state -> ([ManagedDisplaySpacesSnapshot]?, UInt64) in
+            if let cached = state.cachedManagedDisplays,
+               uptime - state.cachedManagedDisplaysUptime < Self.managedDisplaysCacheTTL {
+                return (cached, state.managedDisplaysCacheGeneration)
+            }
+            return (nil, state.managedDisplaysCacheGeneration)
+        }
+        if let cached = cacheLookup.0 {
+            return cached
+        }
+        let live = spaceBridge.managedDisplaySpaces()
+        let capturedUptime = ProcessInfo.processInfo.systemUptime
+        stateLock.withLock { state in
+            guard state.managedDisplaysCacheGeneration == cacheLookup.1 else { return }
+            state.cachedManagedDisplays = live
+            state.cachedManagedDisplaysUptime = capturedUptime
+        }
+        return live
+    }
+
+    private func invalidateManagedDisplaySpacesCache() {
+        stateLock.withLock { state in
+            state.managedDisplaysCacheGeneration &+= 1
+            state.cachedManagedDisplays = nil
+            state.cachedManagedDisplaysUptime = -.infinity
+        }
+    }
+
     public func isNativeFullScreenSpace(_ spaceID: CGSSpaceID) -> Bool {
-        let displays = spaceBridge.managedDisplaySpaces()
+        let displays = cachedOrLiveManagedDisplaySpaces()
         for display in displays {
             if let match = display.spaces.first(where: { $0.spaceID == spaceID }) {
                 return match.isFullscreen
@@ -353,7 +394,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         let windowSpaceIDs = Set(spaceBridge.spacesForWindows([windowID], mask: .userAndManaged))
         guard !windowSpaceIDs.isEmpty else { return false }
 
-        let displays = spaceBridge.managedDisplaySpaces()
+        let displays = cachedOrLiveManagedDisplaySpaces()
         for display in displays {
             for space in display.spaces where windowSpaceIDs.contains(space.spaceID) && space.isFullscreen {
                 return true
@@ -367,8 +408,61 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
         return false
     }
 
+    public func nativeFullScreenWindowIDs(in windowIDs: [WindowID]) -> Set<WindowID> {
+        guard !windowIDs.isEmpty else { return [] }
+        let uniqueIDs = Array(Set(windowIDs)).sorted { $0.rawValue < $1.rawValue }
+        let displays = cachedOrLiveManagedDisplaySpaces()
+        var knownSpaceTypes: [CGSSpaceID: SkyLightSpaceType] = [:]
+        for display in displays {
+            for space in display.spaces {
+                knownSpaceTypes[space.spaceID] = space.isFullscreen ? .fullscreen : space.type
+            }
+        }
+
+        let allSpaces = spaceBridge.spacesForWindows(uniqueIDs, mask: .userAndManaged)
+        let uniqueSpaceIDs = Set(allSpaces)
+        let cid: CGSConnectionID? = uniqueSpaceIDs.contains(where: { knownSpaceTypes[$0] == nil })
+            ? spaceBridge.bridge.mainConnectionID()
+            : nil
+        var fullscreenSpaceIDs = Set<CGSSpaceID>()
+        for sid in uniqueSpaceIDs {
+            if let knownType = knownSpaceTypes[sid] {
+                if knownType == .fullscreen {
+                    fullscreenSpaceIDs.insert(sid)
+                }
+            } else if let cid, spaceBridge.bridge.spaceGetType(connectionID: cid, spaceID: sid) == .fullscreen {
+                fullscreenSpaceIDs.insert(sid)
+            }
+        }
+
+        guard !fullscreenSpaceIDs.isEmpty else { return [] }
+        if uniqueIDs.count == 1 {
+            return [uniqueIDs[0]]
+        }
+
+        func resolve(_ slice: ArraySlice<WindowID>, knownContaining: Bool) -> Set<WindowID> {
+            if slice.isEmpty {
+                return []
+            }
+            if !knownContaining {
+                let sids = spaceBridge.spacesForWindows(Array(slice), mask: .userAndManaged)
+                guard sids.contains(where: { fullscreenSpaceIDs.contains($0) }) else {
+                    return []
+                }
+            }
+            if slice.count == 1 {
+                return [slice[slice.startIndex]]
+            }
+            let mid = slice.startIndex + slice.count / 2
+            return resolve(slice[slice.startIndex..<mid], knownContaining: false)
+                .union(resolve(slice[mid..<slice.endIndex], knownContaining: false))
+        }
+
+        return resolve(uniqueIDs[...], knownContaining: true)
+    }
+
     public func isDisplayInNativeFullScreen(displayIdentifier: String) -> Bool {
-        let displays = spaceBridge.managedDisplaySpaces()
+        let displays = cachedOrLiveManagedDisplaySpaces()
         guard let display = displays.first(where: { $0.displayIdentifier == displayIdentifier }),
               let currentSpaceID = display.currentSpaceID else {
             return false
@@ -377,7 +471,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     }
 
     public func isAnyDisplayInNativeFullScreen() -> Bool {
-        let displays = spaceBridge.managedDisplaySpaces()
+        let displays = cachedOrLiveManagedDisplaySpaces()
         for display in displays {
             if let currentSpaceID = display.currentSpaceID,
                display.spaces.first(where: { $0.spaceID == currentSpaceID })?.isFullscreen == true {
@@ -388,7 +482,7 @@ public final class NativeSpaceCoordinator: @unchecked Sendable {
     }
 
     public func activeSpaceID(forDisplayUUID displayIdentifier: String) -> CGSSpaceID? {
-        spaceBridge.managedDisplaySpaces()
+        cachedOrLiveManagedDisplaySpaces()
             .first(where: { $0.displayIdentifier == displayIdentifier })?
             .currentSpaceID
     }

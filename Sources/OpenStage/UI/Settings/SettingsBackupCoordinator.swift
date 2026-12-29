@@ -39,12 +39,15 @@ public final class SettingsBackupCoordinator {
     public let displayControlStore: (any DisplayControlStoring)?
     public let focusIntelligenceStore: (any FocusIntelligenceStoring)?
     public let focusTimeTracker: StageFocusTimeTracker?
+    public let ritualPackStore: (any RitualPackStoring)?
+    public let ritualPackEngine: RitualPackEngine?
     public let displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)?
     public let onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)?
     public let onDailyRhythmPostCommit: (@MainActor (DailyRhythmConfigurationRecord) -> Void)?
     public let onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)?
     public let onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)?
     public let onFocusIntelligencePostCommit: (@MainActor () -> Void)?
+    public let onRitualPacksPostCommit: (@MainActor () -> Void)?
     public let callbacks: SettingsCallbacks?
 
     public init(
@@ -72,12 +75,15 @@ public final class SettingsBackupCoordinator {
         displayControlStore: (any DisplayControlStoring)? = nil,
         focusIntelligenceStore: (any FocusIntelligenceStoring)? = nil,
         focusTimeTracker: StageFocusTimeTracker? = nil,
+        ritualPackStore: (any RitualPackStoring)? = nil,
+        ritualPackEngine: RitualPackEngine? = nil,
         displayControlConfigProvider: (@MainActor () -> DisplayControlConfigurationRecord?)? = nil,
         onDailyRhythmConfigApplied: (@MainActor (DailyRhythmConfigurationRecord, Bool) throws -> Void)? = nil,
         onDailyRhythmPostCommit: (@MainActor (DailyRhythmConfigurationRecord) -> Void)? = nil,
         onDisplayControlConfigApplied: (@MainActor (DisplayControlConfigurationRecord, Bool) throws -> Void)? = nil,
         onFocusIntelligenceConfigApplied: (@MainActor (FocusIntelligenceConfigurationRecord, Bool) throws -> Void)? = nil,
         onFocusIntelligencePostCommit: (@MainActor () -> Void)? = nil,
+        onRitualPacksPostCommit: (@MainActor () -> Void)? = nil,
         callbacks: SettingsCallbacks? = nil
     ) {
         self.backupService = backupService
@@ -104,12 +110,15 @@ public final class SettingsBackupCoordinator {
         self.displayControlStore = displayControlStore
         self.focusIntelligenceStore = focusIntelligenceStore
         self.focusTimeTracker = focusTimeTracker
+        self.ritualPackStore = ritualPackStore
+        self.ritualPackEngine = ritualPackEngine
         self.displayControlConfigProvider = displayControlConfigProvider
         self.onDailyRhythmConfigApplied = onDailyRhythmConfigApplied
         self.onDailyRhythmPostCommit = onDailyRhythmPostCommit
         self.onDisplayControlConfigApplied = onDisplayControlConfigApplied
         self.onFocusIntelligenceConfigApplied = onFocusIntelligenceConfigApplied
         self.onFocusIntelligencePostCommit = onFocusIntelligencePostCommit
+        self.onRitualPacksPostCommit = onRitualPacksPostCommit
         self.callbacks = callbacks
     }
 
@@ -156,6 +165,7 @@ public final class SettingsBackupCoordinator {
         let remoteControlRecord = singleWindowRemoteManager?.configuration ?? remoteWindowControlStore?.loadConfiguration().value
         let displayControlRecord = displayControlConfigProvider?() ?? displayControlStore?.loadConfiguration().configuration
         let focusIntelligenceRecord = focusTimeTracker?.configuration ?? focusIntelligenceStore?.loadConfiguration().value
+        let ritualPacksRecord = ritualPackEngine?.currentLibraryRecord() ?? ritualPackStore?.loadLibrary().value
 
         return SettingsBackupDocument(
             schemaVersion: SettingsBackupDocument.currentSchemaVersion,
@@ -210,7 +220,8 @@ public final class SettingsBackupCoordinator {
             dailyRhythmConfig: dailyRhythmRecord,
             remoteWindowControlConfig: remoteControlRecord,
             displayControlConfig: displayControlRecord,
-            focusIntelligenceConfig: focusIntelligenceRecord
+            focusIntelligenceConfig: focusIntelligenceRecord,
+            ritualPacks: ritualPacksRecord
         )
     }
 
@@ -611,9 +622,21 @@ public final class SettingsBackupCoordinator {
             didApplyFocusConfig = true
         }
 
+        // 15. Ritual Packs & Open Control Plane policy (persist store first so I/O failures trigger rollback)
+        var didApplyRitualPacks = false
+        if let packsLibrary = document.ritualPacks {
+            if let ritualPackStore {
+                try ritualPackStore.saveLibrary(packsLibrary)
+                ritualPackEngine?.applyLibrary(packsLibrary, persist: false, notifyPresentation: false)
+            } else if let ritualPackEngine {
+                ritualPackEngine.applyLibrary(packsLibrary, persist: true, notifyPresentation: false)
+            }
+            didApplyRitualPacks = true
+        }
+
         guard notifyCallbacks else { return }
 
-        // Post-commit live reconciliation for Features 004-006 (only fires after ALL 14 stores succeeded!)
+        // Post-commit live reconciliation for Features 004-007 (only fires after ALL 15 stores succeeded!)
         if didApplyDailyRhythm {
             if let onDailyRhythmPostCommit {
                 onDailyRhythmPostCommit(priorDailyRhythmConfig)
@@ -632,6 +655,9 @@ public final class SettingsBackupCoordinator {
         }
         if didApplyFocusConfig {
             onFocusIntelligencePostCommit?()
+        }
+        if didApplyRitualPacks {
+            onRitualPacksPostCommit?()
         }
 
         // Notify live UI / engine listeners
@@ -730,6 +756,12 @@ public final class SettingsBackupCoordinator {
         } else if let focusIntelligenceStore {
             try focusIntelligenceStore.saveConfiguration(.default)
         }
+        if let ritualPackStore {
+            try ritualPackStore.saveLibrary(.default)
+            ritualPackEngine?.applyLibrary(.default, persist: false, notifyPresentation: false)
+        } else if let ritualPackEngine {
+            ritualPackEngine.applyLibrary(.default, persist: true, notifyPresentation: false)
+        }
 
         // Post-commit live reconciliation for Features 004-006 after reset writes succeed
         if let onDailyRhythmPostCommit {
@@ -745,6 +777,7 @@ public final class SettingsBackupCoordinator {
             previousConfig: priorRemoteConfig
         )
         onFocusIntelligencePostCommit?()
+        onRitualPacksPostCommit?()
         callbacks?.onMenuBarVisibilityChanged?(preferencesStore.showMenuBarIcon)
         callbacks?.onMenuBarConfigurationChanged?(preferencesStore.menuBarConfiguration)
         callbacks?.onAIEndpointRegionChanged?(preferencesStore.aiEndpointRegion)

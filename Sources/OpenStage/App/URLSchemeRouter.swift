@@ -13,6 +13,7 @@ public enum SettingsPanelRoute: String, CaseIterable, Codable, Sendable {
     case aiStaging
     case apps
     case dailyRhythm
+    case extensions
     case excludeApps
     case appRouting
     case windowRules
@@ -38,6 +39,7 @@ public enum SettingsPanelRoute: String, CaseIterable, Codable, Sendable {
         case "aistaging": return .aiStaging
         case "apps": return .apps
         case "dailyrhythm", "rhythm", "curfew", "sleep": return .dailyRhythm
+        case "extensions", "plugins", "modules", "packs", "mcp": return .extensions
         case "excludeapps", "exceptions": return .excludeApps
         case "approuting", "routing": return .appRouting
         case "windowrules", "rules": return .windowRules
@@ -118,6 +120,7 @@ public enum OpenStageRoute: Equatable, Sendable {
     case showSnapWheel
     case openAIStaging(prompt: String?)
     case runUserAction(id: UUID?, name: String?)
+    case triggerPack(query: String)
     case openOnboarding
     case openPermissions(kind: TCCPermissionKind?)
     case rescueWindows
@@ -203,6 +206,14 @@ public struct URLSchemeRouter: Sendable {
             return try parseAIStaging(pathSegments: pathSegments, query: query)
         case "action":
             return try parseUserAction(pathSegments: pathSegments, query: query)
+        case "pack":
+            guard pathSegments.count == 1, pathSegments[0].lowercased() == "trigger" else {
+                throw URLRouteError.unknownSubcommand(host: rawHost, path: components.path)
+            }
+            guard let target = query["slug"] ?? query["id"] ?? query["name"], !target.isEmpty else {
+                throw URLRouteError.missingRequiredParameter("slug|id|name")
+            }
+            return .triggerPack(query: target)
         case "onboarding":
             guard pathSegments.isEmpty else {
                 throw URLRouteError.unknownSubcommand(host: rawHost, path: components.path)

@@ -124,6 +124,24 @@ public enum OpenStageCurfewInterlock {
         }
         return nil
     }
+
+    /// Returns a rejection reason if triggering a non-sleep ritual pack violates formal Sleep Curfew.
+    public static func ritualPackTriggerBlockReason(in container: AppContainer) -> String? {
+        if isFormalSleepCurfewActive(in: container) {
+            let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
+            return "Curfew active: operation blocked (\(blockLabel) curfew blocks ritual packs)."
+        }
+        return nil
+    }
+
+    /// Returns a rejection reason if presenting an external UI surface violates formal Sleep Curfew.
+    public static func externalUISurfaceBlockReason(in container: AppContainer) -> String? {
+        if isFormalSleepCurfewActive(in: container) {
+            let blockLabel = container.dailyRhythmManager.activeBlock?.name ?? "Sleep"
+            return "Curfew active: operation blocked (\(blockLabel) curfew blocks external UI overlays)."
+        }
+        return nil
+    }
 }
 
 // MARK: - CLI Wire Models & Errors
@@ -234,23 +252,47 @@ public enum OpenStageCLICommand: Sendable, Equatable {
     case displayBrightness(percent: Int, displayKey: String?)
     case remoteStatus(json: Bool)
     case remoteDisconnect
+    case packList(json: Bool)
+    case packEnable(target: String)
+    case packDisable(target: String)
+    case packTrigger(target: String)
+    case packImport(path: String)
+    case packExport(target: String, outPath: String?)
+    case uiNotify(title: String, body: String, symbol: String, durationSeconds: Int?, source: String)
+    case uiRim(text: String, durationSeconds: Int, tone: RitualRimTone)
+    case uiPacer(title: String, phasesSpec: String, cycles: Int, audio: Bool, placement: RitualPacerPlacement)
+    case uiPill(text: String?, symbol: String?, clear: Bool)
+    case uiDismiss
+    case eventsWatch(prefixes: [String], maxEvents: Int?)
     case invalid(message: String)
 
     public static let usageText: String = """
     Usage: OpenStage --cli <command> [options]
 
     Commands:
-      --help                                        Show this help text
-      status [--json]                               Show active Stage, Daily Rhythm, and Phone Remote status
-      stage list [--json]                           List all Stages
-      stage switch <name-or-1-based-index>          Switch active Stage
-      preset apply <name-or-uuid>                   Apply a layout preset to the active Stage
-      rhythm status [--json]                        Show Daily Rhythm phase and curfew status
-      rhythm deep-work start [minutes]              Start Deep Work shield session
-      rhythm deep-work stop                         Stop active Deep Work session
-      display brightness <0-100> [--display <key>]  Set display brightness (DDC/CI or software dim)
-      remote status [--json]                        Show Phone Remote status
-      remote disconnect                             Revoke and disconnect active Phone Remote session
+      --help                                            Show this help text
+      status [--json]                                   Show active Stage, Daily Rhythm, and Phone Remote status
+      stage list [--json]                               List all Stages
+      stage switch <name-or-1-based-index>              Switch active Stage
+      preset apply <name-or-uuid>                       Apply a layout preset to the active Stage
+      rhythm status [--json]                            Show Daily Rhythm phase and curfew status
+      rhythm deep-work start [minutes]                  Start Deep Work shield session
+      rhythm deep-work stop                             Stop active Deep Work session
+      display brightness <0-100> [--display <key>]      Set display brightness (DDC/CI or software dim)
+      remote status [--json]                            Show Phone Remote status
+      remote disconnect                                 Revoke and disconnect active Phone Remote session
+      pack list [--json]                                List built-in and custom Ritual Packs
+      pack enable <id-or-slug>                          Enable a Ritual Pack
+      pack disable <id-or-slug>                         Disable a Ritual Pack
+      pack trigger <id-or-slug>                         Trigger a Ritual Pack immediately
+      pack import <path>                                Import a .openstagepack.json file
+      pack export <id-or-slug> [--out <path>]           Export a Ritual Pack to JSON
+      ui notify --title <t> [--body <b>] [--symbol <s>] [--duration <sec>] [--source <src>]
+      ui rim --text <t> [--duration <sec>] [--tone <accent|warm|calm|warning>]
+      ui pacer --title <t> --phases <label:sec,...> [--cycles <n>] [--audio] [--placement <cursor|center>]
+      ui pill --text <t> [--symbol <s>] | --clear
+      ui dismiss                                        Clear active pack or external overlay
+      events watch [--filter <p1,p2>] [--max <n>]       Stream live NDJSON events from events.sock
 
     Exit codes:
       0  Success
@@ -384,9 +426,229 @@ public enum OpenStageCLICommand: Sendable, Equatable {
                 return .invalid(message: "Unknown remote subcommand '\(args[1])'. Expected 'status' or 'disconnect'.")
             }
 
+        case "pack":
+            return parsePackCommand(Array(args.dropFirst()))
+
+        case "ui":
+            return parseUICommand(Array(args.dropFirst()))
+
+        case "events":
+            return parseEventsCommand(Array(args.dropFirst()))
+
         default:
             return .invalid(message: "Unknown command '\(first)'. Run 'OpenStage --cli --help' for usage.")
         }
+    }
+
+    private static func parsePackCommand(_ sub: [String]) -> OpenStageCLICommand {
+        guard let verb = sub.first else {
+            return .invalid(message: "Usage: OpenStage --cli pack <list [--json] | enable | disable | trigger | import | export>")
+        }
+        let rest = Array(sub.dropFirst())
+        switch verb {
+        case "list":
+            guard let json = parseOptionalJSONFlag(rest) else {
+                return .invalid(message: "Usage: OpenStage --cli pack list [--json]")
+            }
+            return .packList(json: json)
+        case "enable":
+            let target = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else { return .invalid(message: "Usage: OpenStage --cli pack enable <id-or-slug>") }
+            return .packEnable(target: target)
+        case "disable":
+            let target = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else { return .invalid(message: "Usage: OpenStage --cli pack disable <id-or-slug>") }
+            return .packDisable(target: target)
+        case "trigger":
+            let target = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty else { return .invalid(message: "Usage: OpenStage --cli pack trigger <id-or-slug>") }
+            return .packTrigger(target: target)
+        case "import":
+            let path = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { return .invalid(message: "Usage: OpenStage --cli pack import <path>") }
+            return .packImport(path: path)
+        case "export":
+            guard let target = rest.first, !target.hasPrefix("-") else {
+                return .invalid(message: "Usage: OpenStage --cli pack export <id-or-slug> [--out <path>]")
+            }
+            var outPath: String?
+            var idx = 1
+            while idx < rest.count {
+                if rest[idx] == "--out", idx + 1 < rest.count {
+                    outPath = rest[idx + 1]
+                    idx += 2
+                } else {
+                    return .invalid(message: "Unexpected argument '\(rest[idx])' in pack export.")
+                }
+            }
+            return .packExport(target: target, outPath: outPath)
+        default:
+            return .invalid(message: "Unknown pack subcommand '\(verb)'.")
+        }
+    }
+
+    private static func parseUICommand(_ sub: [String]) -> OpenStageCLICommand {
+        guard let verb = sub.first else {
+            return .invalid(message: "Usage: OpenStage --cli ui <notify | rim | pacer | pill | dismiss>")
+        }
+        let rest = Array(sub.dropFirst())
+        switch verb {
+        case "dismiss":
+            return .uiDismiss
+        case "notify":
+            var title = ""
+            var body = ""
+            var symbol = "bell.badge.fill"
+            var duration: Int? = 12
+            var source = "cli"
+            var idx = 0
+            while idx < rest.count {
+                switch rest[idx] {
+                case "--title":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --title.") }
+                    title = rest[idx + 1]; idx += 2
+                case "--body":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --body.") }
+                    body = rest[idx + 1]; idx += 2
+                case "--symbol":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --symbol.") }
+                    symbol = rest[idx + 1]; idx += 2
+                case "--duration":
+                    guard idx + 1 < rest.count, let val = Int(rest[idx + 1]) else {
+                        return .invalid(message: "Invalid integer for --duration.")
+                    }
+                    duration = val; idx += 2
+                case "--source":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --source.") }
+                    source = rest[idx + 1]; idx += 2
+                default:
+                    return .invalid(message: "Unexpected flag '\(rest[idx])' for ui notify.")
+                }
+            }
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .invalid(message: "ui notify requires --title <text>.")
+            }
+            return .uiNotify(title: title, body: body, symbol: symbol, durationSeconds: duration, source: source)
+        case "rim":
+            var text = ""
+            var duration = 8
+            var tone: RitualRimTone = .accent
+            var idx = 0
+            while idx < rest.count {
+                switch rest[idx] {
+                case "--text":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --text.") }
+                    text = rest[idx + 1]; idx += 2
+                case "--duration":
+                    guard idx + 1 < rest.count, let val = Int(rest[idx + 1]) else {
+                        return .invalid(message: "Invalid integer for --duration.")
+                    }
+                    duration = val; idx += 2
+                case "--tone":
+                    guard idx + 1 < rest.count, let parsed = RitualRimTone(rawValue: rest[idx + 1].lowercased()) else {
+                        return .invalid(message: "Invalid tone; expected accent, warm, calm, or warning.")
+                    }
+                    tone = parsed; idx += 2
+                default:
+                    return .invalid(message: "Unexpected flag '\(rest[idx])' for ui rim.")
+                }
+            }
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .invalid(message: "ui rim requires --text <text>.")
+            }
+            return .uiRim(text: text, durationSeconds: duration, tone: tone)
+        case "pacer":
+            var title = ""
+            var phasesSpec = ""
+            var cycles = 4
+            var audio = false
+            var placement: RitualPacerPlacement = .screenCenter
+            var idx = 0
+            while idx < rest.count {
+                switch rest[idx] {
+                case "--title":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --title.") }
+                    title = rest[idx + 1]; idx += 2
+                case "--phases":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --phases.") }
+                    phasesSpec = rest[idx + 1]; idx += 2
+                case "--cycles":
+                    guard idx + 1 < rest.count, let val = Int(rest[idx + 1]), val > 0 else {
+                        return .invalid(message: "Invalid positive integer for --cycles.")
+                    }
+                    cycles = val; idx += 2
+                case "--audio":
+                    audio = true; idx += 1
+                case "--placement":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --placement.") }
+                    switch rest[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                    case "cursor", "followcursor", "follow-cursor", "follow_cursor":
+                        placement = .followCursor
+                    case "center", "screencenter", "screen-center", "screen_center":
+                        placement = .screenCenter
+                    default:
+                        return .invalid(message: "Invalid placement '\(rest[idx + 1])'; expected cursor or center.")
+                    }
+                    idx += 2
+                default:
+                    return .invalid(message: "Unexpected flag '\(rest[idx])' for ui pacer.")
+                }
+            }
+            guard !title.isEmpty, !phasesSpec.isEmpty else {
+                return .invalid(message: "ui pacer requires --title <t> and --phases <label:sec,...>.")
+            }
+            return .uiPacer(title: title, phasesSpec: phasesSpec, cycles: cycles, audio: audio, placement: placement)
+        case "pill":
+            var text: String?
+            var symbol: String?
+            var clear = false
+            var idx = 0
+            while idx < rest.count {
+                switch rest[idx] {
+                case "--clear":
+                    clear = true; idx += 1
+                case "--text":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --text.") }
+                    text = rest[idx + 1]; idx += 2
+                case "--symbol":
+                    guard idx + 1 < rest.count else { return .invalid(message: "Missing value for --symbol.") }
+                    symbol = rest[idx + 1]; idx += 2
+                default:
+                    return .invalid(message: "Unexpected flag '\(rest[idx])' for ui pill.")
+                }
+            }
+            if !clear && (text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                return .invalid(message: "ui pill requires --text <text> or --clear.")
+            }
+            return .uiPill(text: text, symbol: symbol, clear: clear)
+        default:
+            return .invalid(message: "Unknown ui subcommand '\(verb)'.")
+        }
+    }
+
+    private static func parseEventsCommand(_ sub: [String]) -> OpenStageCLICommand {
+        guard sub.first == "watch" else {
+            return .invalid(message: "Usage: OpenStage --cli events watch [--filter <p1,p2>] [--max <n>]")
+        }
+        var prefixes: [String] = []
+        var maxEvents: Int?
+        var idx = 1
+        while idx < sub.count {
+            switch sub[idx] {
+            case "--filter":
+                guard idx + 1 < sub.count else { return .invalid(message: "Missing value for --filter.") }
+                prefixes = sub[idx + 1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                idx += 2
+            case "--max":
+                guard idx + 1 < sub.count, let val = Int(sub[idx + 1]), val > 0 else {
+                    return .invalid(message: "Invalid positive integer for --max.")
+                }
+                maxEvents = val; idx += 2
+            default:
+                return .invalid(message: "Unexpected argument '\(sub[idx])' in events watch.")
+            }
+        }
+        return .eventsWatch(prefixes: prefixes, maxEvents: maxEvents)
     }
 
     private static func parseOptionalJSONFlag(_ trailing: [String]) -> Bool? {
@@ -441,6 +703,345 @@ public enum OpenStageCLIDispatcher {
 
         case .remoteDisconnect:
             return await handleRemoteDisconnect(container: container)
+
+        case let .packList(asJSON):
+            return handlePackList(container: container, asJSON: asJSON)
+
+        case let .packEnable(target):
+            return handlePackSetEnabled(target: target, enabled: true, container: container)
+
+        case let .packDisable(target):
+            return handlePackSetEnabled(target: target, enabled: false, container: container)
+
+        case let .packTrigger(target):
+            return handlePackTrigger(target: target, container: container)
+
+        case let .packImport(path):
+            return handlePackImport(path: path, container: container)
+
+        case let .packExport(target, outPath):
+            return handlePackExport(target: target, outPath: outPath, container: container)
+
+        case let .uiNotify(title, body, symbol, durationSeconds, source):
+            return handleUINotify(title: title, body: body, symbol: symbol, durationSeconds: durationSeconds, source: source, container: container)
+
+        case let .uiRim(text, durationSeconds, tone):
+            return handleUIRim(text: text, durationSeconds: durationSeconds, tone: tone, container: container)
+
+        case let .uiPacer(title, phasesSpec, cycles, audio, placement):
+            return handleUIPacer(title: title, phasesSpec: phasesSpec, cycles: cycles, audio: audio, placement: placement, container: container)
+
+        case let .uiPill(text, symbol, clear):
+            return handleUIPill(text: text, symbol: symbol, clear: clear, container: container)
+
+        case .uiDismiss:
+            if let blocked = requireControlPlaneEnabled(in: container) {
+                return blocked
+            }
+            guard container.extensionsCoordinator.engine.externalUISurfacesEnabled else {
+                return .failure(exitCode: .runtimeError, errorCode: "external_surfaces_disabled", message: "External UI surfaces are disabled in Settings.")
+            }
+            container.extensionsCoordinator.engine.dismissActiveSurface(source: "cli")
+            return .success(message: "Cleared active overlay.")
+
+        case .eventsWatch:
+            return .failure(
+                exitCode: .usageError,
+                errorCode: "stream_direct_only",
+                message: "events watch connects directly to events.sock via OpenStage --cli events watch."
+            )
+        }
+    }
+
+    private static func requireControlPlaneEnabled(in container: AppContainer) -> OpenStageCLIResponse? {
+        guard container.extensionsCoordinator.engine.controlPlaneEnabled else {
+            return .failure(
+                exitCode: .runtimeError,
+                errorCode: "control_plane_disabled",
+                message: "External control plane is disabled in Settings."
+            )
+        }
+        return nil
+    }
+
+    private struct PackListItemJSONPayload: Encodable {
+        let id: String
+        let slug: String
+        let name: String
+        let category: String
+        let presentation: String
+        let enabled: Bool
+        let isBuiltIn: Bool
+        let todayCount: Int
+    }
+
+    private static func handlePackList(container: AppContainer, asJSON: Bool) -> OpenStageCLIResponse {
+        let engine = container.extensionsCoordinator.engine
+        let lines = engine.packs.map { pack in
+            let state = pack.enabled ? "on" : "off"
+            let count = engine.todayCompletionCount(for: pack.id)
+            return "\(pack.enabled ? "*" : " ") \(pack.slug) — \(pack.name) [\(state), \(pack.presentation.rawValue), today:\(count)]"
+        }
+        let summary = lines.joined(separator: "\n")
+        guard asJSON else {
+            return .success(message: summary)
+        }
+        let items = engine.packs.map { pack in
+            PackListItemJSONPayload(
+                id: pack.id.uuidString,
+                slug: pack.slug,
+                name: pack.name,
+                category: pack.category.rawValue,
+                presentation: pack.presentation.rawValue,
+                enabled: pack.enabled,
+                isBuiltIn: pack.isBuiltIn,
+                todayCount: engine.todayCompletionCount(for: pack.id)
+            )
+        }
+        return .success(message: summary, jsonPayload: encodeJSON(items))
+    }
+
+    private static func handlePackSetEnabled(target: String, enabled: Bool, container: AppContainer) -> OpenStageCLIResponse {
+        let engine = container.extensionsCoordinator.engine
+        guard engine.controlPlaneEnabled else {
+            return .failure(exitCode: .runtimeError, errorCode: "control_plane_disabled", message: "External control plane is disabled in Settings.")
+        }
+        if let blocked = OpenStageCurfewInterlock.ritualPackTriggerBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            let updated = try engine.setPackEnabled(enabled, matching: target)
+            return .success(message: "\(updated.slug) \(enabled ? "enabled" : "disabled").")
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "pack_error", message: error.localizedDescription)
+        }
+    }
+
+    private static func handlePackTrigger(target: String, container: AppContainer) -> OpenStageCLIResponse {
+        let engine = container.extensionsCoordinator.engine
+        guard engine.controlPlaneEnabled else {
+            return .failure(exitCode: .runtimeError, errorCode: "control_plane_disabled", message: "External control plane is disabled in Settings.")
+        }
+        if let blocked = OpenStageCurfewInterlock.ritualPackTriggerBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            let triggered = try engine.triggerPack(
+                matching: target,
+                context: container.extensionsCoordinator.currentContext(),
+                source: "cli"
+            )
+            return .success(message: "Triggered '\(triggered.name)'.")
+        } catch let error as RitualPackEngineError {
+            if case let .curfewBlocked(reason) = error {
+                return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: reason)
+            }
+            return .failure(exitCode: .runtimeError, errorCode: "pack_error", message: error.localizedDescription)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "pack_error", message: error.localizedDescription)
+        }
+    }
+
+    private static func handlePackImport(path: String, container: AppContainer) -> OpenStageCLIResponse {
+        let engine = container.extensionsCoordinator.engine
+        guard engine.controlPlaneEnabled else {
+            return .failure(exitCode: .runtimeError, errorCode: "control_plane_disabled", message: "External control plane is disabled in Settings.")
+        }
+        if let blocked = OpenStageCurfewInterlock.ritualPackTriggerBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            let expanded = NSString(string: path).expandingTildeInPath
+            let data = try Data(contentsOf: URL(fileURLWithPath: expanded))
+            let imported = try engine.importPacksJSON(data)
+            return .success(message: "Imported \(imported.count) module(s): \(imported.map(\.slug).joined(separator: ", ")).")
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "pack_import_failed", message: error.localizedDescription)
+        }
+    }
+
+    private static func handlePackExport(target: String, outPath: String?, container: AppContainer) -> OpenStageCLIResponse {
+        if outPath != nil, let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
+        let engine = container.extensionsCoordinator.engine
+        guard let matched = engine.pack(matching: target) else {
+            return .failure(exitCode: .runtimeError, errorCode: "pack_not_found", message: "Ritual pack not found: '\(target)'.")
+        }
+        do {
+            let data = try engine.exportPacksJSON(packID: matched.id)
+            if let outPath {
+                let expanded = NSString(string: outPath).expandingTildeInPath
+                try data.write(to: URL(fileURLWithPath: expanded), options: .atomic)
+                return .success(message: "Exported '\(matched.slug)' to \(expanded).")
+            }
+            let text = String(data: data, encoding: .utf8) ?? "{}"
+            return .success(message: text, jsonPayload: text)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "pack_export_failed", message: error.localizedDescription)
+        }
+    }
+
+    private static func handleUINotify(
+        title: String,
+        body: String,
+        symbol: String,
+        durationSeconds: Int?,
+        source: String,
+        container: AppContainer
+    ) -> OpenStageCLIResponse {
+        if let blocked = OpenStageCurfewInterlock.externalUISurfaceBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            try container.extensionsCoordinator.engine.presentExternalCard(
+                title: title,
+                body: body,
+                symbolName: symbol,
+                durationSeconds: durationSeconds,
+                source: source,
+                context: container.extensionsCoordinator.currentContext()
+            )
+            return .success(message: "Displayed notification card '\(title)'.")
+        } catch let error as RitualPackEngineError {
+            if case let .curfewBlocked(reason) = error {
+                return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: reason)
+            }
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        }
+    }
+
+    private static func handleUIRim(
+        text: String,
+        durationSeconds: Int,
+        tone: RitualRimTone,
+        container: AppContainer
+    ) -> OpenStageCLIResponse {
+        if let blocked = OpenStageCurfewInterlock.externalUISurfaceBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            try container.extensionsCoordinator.engine.presentExternalRim(
+                text: text,
+                tone: tone,
+                durationSeconds: durationSeconds,
+                source: "cli",
+                context: container.extensionsCoordinator.currentContext()
+            )
+            return .success(message: "Displayed rim glow '\(text)'.")
+        } catch let error as RitualPackEngineError {
+            if case let .curfewBlocked(reason) = error {
+                return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: reason)
+            }
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        }
+    }
+
+    private static func handleUIPacer(
+        title: String,
+        phasesSpec: String,
+        cycles: Int,
+        audio: Bool,
+        placement: RitualPacerPlacement,
+        container: AppContainer
+    ) -> OpenStageCLIResponse {
+        if let blocked = OpenStageCurfewInterlock.externalUISurfaceBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        let phases: [PacerPhaseStepRecord] = phasesSpec
+            .split(separator: ",")
+            .compactMap { part -> PacerPhaseStepRecord? in
+                let pieces = part.split(separator: ":", maxSplits: 1)
+                guard pieces.count == 2,
+                      let sec = Int(pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+                      sec > 0 else {
+                    return nil
+                }
+                let label = String(pieces[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !label.isEmpty else { return nil }
+                let lower = label.lowercased()
+                let kind: PacerPhaseKind
+                if label.contains("收") || lower.contains("contract") || lower.contains("squeeze") {
+                    kind = .contract
+                } else if label.contains("屏") || lower.contains("hold") {
+                    kind = .hold
+                } else if label.contains("吸") || lower.contains("inhale") {
+                    kind = .inhale
+                } else if label.contains("呼") || lower.contains("exhale") {
+                    kind = .exhale
+                } else if label.contains("伸") || label.contains("动") || lower.contains("move") || lower.contains("stretch") {
+                    kind = .move
+                } else {
+                    kind = .relax
+                }
+                return PacerPhaseStepRecord(label: label, kind: kind, durationSeconds: sec)
+            }
+        guard !phases.isEmpty else {
+            return .failure(
+                exitCode: .usageError,
+                errorCode: "invalid_phases",
+                message: "Expected --phases formatted like '收缩:5,放松:5'."
+            )
+        }
+        do {
+            try container.extensionsCoordinator.engine.presentExternalPacer(
+                title: title,
+                phases: phases,
+                cycles: cycles,
+                enableAudioCue: audio,
+                placement: placement,
+                source: "cli",
+                context: container.extensionsCoordinator.currentContext()
+            )
+            return .success(message: "Started pacer '\(title)'.")
+        } catch let error as RitualPackEngineError {
+            if case let .curfewBlocked(reason) = error {
+                return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: reason)
+            }
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        }
+    }
+
+    private static func handleUIPill(
+        text: String?,
+        symbol: String?,
+        clear: Bool,
+        container: AppContainer
+    ) -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
+        guard container.extensionsCoordinator.engine.externalUISurfacesEnabled else {
+            return .failure(exitCode: .runtimeError, errorCode: "external_surfaces_disabled", message: "External UI surfaces are disabled in Settings.")
+        }
+        if clear {
+            container.extensionsCoordinator.engine.clearExternalPill()
+            return .success(message: "Cleared MenuBar status pill.")
+        }
+        if let blocked = OpenStageCurfewInterlock.externalUISurfaceBlockReason(in: container) {
+            return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
+        }
+        do {
+            try container.extensionsCoordinator.engine.setExternalPill(
+                text: text ?? "",
+                symbolName: symbol,
+                source: "cli",
+                context: container.extensionsCoordinator.currentContext()
+            )
+            return .success(message: "Updated MenuBar status pill.")
+        } catch let error as RitualPackEngineError {
+            if case let .curfewBlocked(reason) = error {
+                return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: reason)
+            }
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
+        } catch {
+            return .failure(exitCode: .runtimeError, errorCode: "ui_error", message: error.localizedDescription)
         }
     }
 
@@ -467,6 +1068,7 @@ public enum OpenStageCLIDispatcher {
         let activeStageIndex: Int?
         let activeStageMode: String?
         let stageCount: Int
+        let eventsSocketPath: String
         let rhythm: RhythmPayload
         let remote: RemotePayload
     }
@@ -533,6 +1135,7 @@ public enum OpenStageCLIDispatcher {
             activeStageIndex: activeIndex,
             activeStageMode: activeStage?.mode.rawValue,
             stageCount: stages.count,
+            eventsSocketPath: container.extensionsCoordinator.eventBus.socketURL.path,
             rhythm: .init(
                 phase: rhythm.currentPhase.rawValue,
                 activeBlockName: rhythm.activeBlock?.name,
@@ -579,6 +1182,9 @@ public enum OpenStageCLIDispatcher {
     }
 
     private static func handleStageSwitch(target: String, container: AppContainer) async -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         guard let stage = resolveStage(matching: target, in: container) else {
             return .failure(
                 exitCode: .runtimeError,
@@ -613,6 +1219,9 @@ public enum OpenStageCLIDispatcher {
     }
 
     private static func handlePresetApply(target: String, container: AppContainer) async -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         let targetStage = resolvePresetTargetStage(in: container)
         if let blocked = OpenStageCurfewInterlock.presetApplyBlockReason(
             targetStageID: targetStage?.id,
@@ -671,6 +1280,9 @@ public enum OpenStageCLIDispatcher {
     }
 
     private static func handleDeepWorkStart(minutes: Int?, container: AppContainer) async -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         if let blocked = OpenStageCurfewInterlock.deepWorkMutationBlockReason(in: container) {
             return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
         }
@@ -687,6 +1299,9 @@ public enum OpenStageCLIDispatcher {
     }
 
     private static func handleDeepWorkStop(container: AppContainer) async -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         if let blocked = OpenStageCurfewInterlock.deepWorkMutationBlockReason(in: container) {
             return .failure(exitCode: .curfewBlocked, errorCode: "curfew_active", message: blocked)
         }
@@ -700,6 +1315,9 @@ public enum OpenStageCLIDispatcher {
         requestedDisplayKey: String?,
         container: AppContainer
     ) -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         let monitors = container.monitorManager.connectedMonitors()
         let resolvedKey: String?
         if let query = requestedDisplayKey {
@@ -764,6 +1382,9 @@ public enum OpenStageCLIDispatcher {
     }
 
     private static func handleRemoteDisconnect(container: AppContainer) async -> OpenStageCLIResponse {
+        if let blocked = requireControlPlaneEnabled(in: container) {
+            return blocked
+        }
         container.menuBarManager.remoteWindowActiveAppName = nil
         await container.singleWindowRemoteManager.disconnectAndRevoke()
         return .success(message: "Disconnected and revoked active phone remote session.")
@@ -845,6 +1466,7 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
 
     public let socketURL: URL
     private let acceptQueue = DispatchQueue(label: "com.openstage.cli.accept", qos: .userInitiated)
+    private let clientConcurrencyLimit = DispatchSemaphore(value: 16)
     private let stateLock = OSAllocatedUnfairLock<ListenerState>(initialState: ListenerState())
 
     private struct ListenerState {
@@ -878,14 +1500,13 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        if parentDir.lastPathComponent == perUserFallbackName {
-            var dirStat = Darwin.stat()
-            guard Darwin.lstat(parentDir.path, &dirStat) == 0,
-                  (dirStat.st_mode & S_IFMT) == S_IFDIR,
-                  dirStat.st_uid == Darwin.geteuid() else {
-                throw OpenStageCLIError.socketBindFailed(errno: EACCES)
-            }
+        var dirStat = Darwin.stat()
+        if Darwin.lstat(parentDir.path, &dirStat) == 0,
+           (dirStat.st_mode & S_IFMT) == S_IFDIR,
+           dirStat.st_uid == Darwin.geteuid() {
             _ = Darwin.chmod(parentDir.path, 0o700)
+        } else if parentDir.lastPathComponent == perUserFallbackName {
+            throw OpenStageCLIError.socketBindFailed(errno: EACCES)
         }
         _ = Darwin.unlink(socketURL.path)
 
@@ -969,11 +1590,16 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
                 break
             }
 
+            guard clientConcurrencyLimit.wait(timeout: .now()) == .success else {
+                _ = Darwin.close(clientFD)
+                continue
+            }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let self else {
                     _ = Darwin.close(clientFD)
                     return
                 }
+                defer { self.clientConcurrencyLimit.signal() }
                 self.handleClient(clientFD, onRequest: onRequest)
             }
         }
@@ -1035,7 +1661,7 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
         }
         let box = ResponseBox()
         let sem = DispatchSemaphore(value: 0)
-        Task {
+        let requestTask = Task {
             box.value = await onRequest(request)
             sem.signal()
         }
@@ -1044,6 +1670,7 @@ public final class OpenStageCLISocketServer: @unchecked Sendable {
         if sem.wait(timeout: .now() + 1.8) == .success, let resolved = box.value {
             response = resolved
         } else {
+            requestTask.cancel()
             response = OpenStageCLIResponse.failure(
                 exitCode: .runtimeError,
                 errorCode: "timeout",
@@ -1262,6 +1889,36 @@ public enum OpenStageCLIEntryHandler {
         case let .invalid(message):
             stderr(message)
             return OpenStageCLIExitCode.usageError.rawValue
+        case let .eventsWatch(prefixes, maxEvents):
+            let eventsURL: URL = {
+                if let explicit = extracted.eventsSocketURL {
+                    return explicit
+                }
+                if !extracted.didOverrideCLISocket {
+                    return defaultPaths.eventsSocketURL
+                }
+                let cliClient = OpenStageCLIClient(socketURL: extracted.socketURL)
+                if let statusResp = try? cliClient.send(OpenStageCLIRequest(arguments: ["status", "--json"])),
+                   statusResp.ok,
+                   let payload = statusResp.jsonPayload,
+                   let data = payload.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let resolved = obj["eventsSocketPath"] as? String,
+                   !resolved.isEmpty {
+                    return URL(fileURLWithPath: resolved, isDirectory: false)
+                }
+                return extracted.socketURL
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("events.sock", isDirectory: false)
+            }()
+            let streamClient = OpenStageEventStreamClient(socketURL: eventsURL)
+            do {
+                try streamClient.stream(prefixes: prefixes, maxEvents: maxEvents, onLine: stdout)
+                return OpenStageCLIExitCode.success.rawValue
+            } catch {
+                stderr("OpenStage events socket is unreachable (\(error.localizedDescription)).")
+                return OpenStageCLIExitCode.runtimeError.rawValue
+            }
         default:
             break
         }
@@ -1288,7 +1945,7 @@ public enum OpenStageCLIEntryHandler {
     internal static func extractCLIArgumentsAndSocketOverride(
         from rawArguments: [String],
         defaultPaths: AppSupportPaths
-    ) -> (commandArguments: [String], socketURL: URL, parseError: String?) {
+    ) -> (commandArguments: [String], socketURL: URL, eventsSocketURL: URL?, didOverrideCLISocket: Bool, parseError: String?) {
         var tokens: [String]
         if let cliIndex = rawArguments.firstIndex(of: "--cli") {
             tokens = Array(rawArguments.dropFirst(cliIndex + 1))
@@ -1297,33 +1954,55 @@ public enum OpenStageCLIEntryHandler {
         }
 
         var socketURL = defaultPaths.cliSocketURL
+        var eventsSocketURL: URL?
+        var didOverrideCLISocket = false
         var commandTokens: [String] = []
         var idx = 0
         while idx < tokens.count {
             let token = tokens[idx]
             if token == "--socket" {
                 guard idx + 1 < tokens.count else {
-                    return ([], socketURL, "Missing path after '--socket'.")
+                    return ([], socketURL, nil, false, "Missing path after '--socket'.")
                 }
                 let candidate = tokens[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
-                    return ([], socketURL, "Invalid or empty socket path after '--socket'.")
+                    return ([], socketURL, nil, false, "Invalid or empty socket path after '--socket'.")
                 }
                 socketURL = URL(fileURLWithPath: candidate, isDirectory: false)
+                didOverrideCLISocket = true
                 idx += 2
             } else if token.hasPrefix("--socket=") {
                 let rawValue = String(token.dropFirst("--socket=".count))
                 let candidate = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
-                    return ([], socketURL, "Invalid or empty socket path in '\(token)'.")
+                    return ([], socketURL, nil, false, "Invalid or empty socket path in '\(token)'.")
                 }
                 socketURL = URL(fileURLWithPath: candidate, isDirectory: false)
+                didOverrideCLISocket = true
+                idx += 1
+            } else if token == "--events-socket" {
+                guard idx + 1 < tokens.count else {
+                    return ([], socketURL, nil, didOverrideCLISocket, "Missing path after '--events-socket'.")
+                }
+                let candidate = tokens[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
+                    return ([], socketURL, nil, didOverrideCLISocket, "Invalid or empty socket path after '--events-socket'.")
+                }
+                eventsSocketURL = URL(fileURLWithPath: candidate, isDirectory: false)
+                idx += 2
+            } else if token.hasPrefix("--events-socket=") {
+                let rawValue = String(token.dropFirst("--events-socket=".count))
+                let candidate = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, !candidate.hasPrefix("-") else {
+                    return ([], socketURL, nil, didOverrideCLISocket, "Invalid or empty socket path in '\(token)'.")
+                }
+                eventsSocketURL = URL(fileURLWithPath: candidate, isDirectory: false)
                 idx += 1
             } else {
                 commandTokens.append(token)
                 idx += 1
             }
         }
-        return (commandTokens, socketURL, nil)
+        return (commandTokens, socketURL, eventsSocketURL, didOverrideCLISocket, nil)
     }
 }

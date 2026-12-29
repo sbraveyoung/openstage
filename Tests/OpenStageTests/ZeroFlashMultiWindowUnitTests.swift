@@ -584,7 +584,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let controller = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         controller.prepareTransition(incomingWindowIDs: [], windowPIDs: [wid: pid])
 
@@ -625,7 +626,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let controller = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         controller.prepareTransition(incomingWindowIDs: [], windowPIDs: [wid: pid])
 
@@ -656,7 +658,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let controller = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         controller.prepareTransition(incomingWindowIDs: [], windowPIDs: [wid: pid])
 
@@ -1292,7 +1295,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let controller = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         controller.prepareTransition(incomingWindowIDs: [], windowPIDs: [wid: pid])
         #expect(controller.miniaturize(windowID: wid, fallbackOriginalFrame: PersistedRect(original)))
@@ -1339,7 +1343,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let controller = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         let bridge = WindowSpaceBridge(bridge: FakeSkyLightBridge())
         let stash = WindowSpaceStash(
@@ -1905,7 +1910,8 @@ struct ZeroFlashMultiWindowUnitTests {
         let visibility = LiveWindowVisibilityController(
             axClient: axClient,
             appVisibilityDriver: driver,
-            frameParker: parker
+            frameParker: parker,
+            preParkBeforeAppHide: true
         )
         let stash = WindowSpaceStash(
             spaceBridge: bridge,
