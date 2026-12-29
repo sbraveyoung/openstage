@@ -851,6 +851,9 @@ struct ZeroFlashMultiWindowUnitTests {
     private final class FakeNativeWindowTabController: NativeWindowTabControlling, @unchecked Sendable {
         private struct State: Sendable {
             var tabCounts: [WindowID: Int?] = [:]
+            var scriptedTabCounts: [WindowID: [Int?]] = [:]
+            var inspectCounts: [WindowID: Int] = [:]
+            var onInspect: (@Sendable (WindowID, Int, Int?, Int) -> Void)?
             var detachCalls: [(pid: pid_t, windowID: WindowID)] = []
             var detachHandler: (@Sendable (pid_t, WindowID) -> Bool)?
         }
@@ -858,7 +861,21 @@ struct ZeroFlashMultiWindowUnitTests {
         private let lock = OSAllocatedUnfairLock(initialState: State())
 
         func setTabCount(_ count: Int?, for windowID: WindowID) {
-            lock.withLock { $0.tabCounts[windowID] = count }
+            lock.withLock {
+                $0.scriptedTabCounts.removeValue(forKey: windowID)
+                $0.tabCounts[windowID] = count
+            }
+        }
+
+        func setScriptedTabCounts(_ sequence: [Int?], for windowID: WindowID) {
+            lock.withLock {
+                $0.scriptedTabCounts[windowID] = sequence
+                $0.inspectCounts[windowID] = 0
+            }
+        }
+
+        func setOnInspect(_ handler: @escaping @Sendable (WindowID, Int, Int?, Int) -> Void) {
+            lock.withLock { $0.onInspect = handler }
         }
 
         func setDetachHandler(_ handler: @escaping @Sendable (pid_t, WindowID) -> Bool) {
@@ -874,7 +891,24 @@ struct ZeroFlashMultiWindowUnitTests {
         }
 
         func inspectNativeTabCount(pid _: pid_t, windowID: WindowID) async -> Int? {
-            lock.withLock { $0.tabCounts[windowID] ?? nil }
+            let result = lock.withLock { state -> (Int, Int?, Int, (@Sendable (WindowID, Int, Int?, Int) -> Void)?) in
+                let callNumber = (state.inspectCounts[windowID] ?? 0) + 1
+                state.inspectCounts[windowID] = callNumber
+                let value: Int?
+                if var sequence = state.scriptedTabCounts[windowID], !sequence.isEmpty {
+                    if sequence.count == 1 {
+                        value = sequence[0]
+                    } else {
+                        value = sequence.removeFirst()
+                        state.scriptedTabCounts[windowID] = sequence
+                    }
+                } else {
+                    value = state.tabCounts[windowID] ?? nil
+                }
+                return (callNumber, value, state.detachCalls.count, state.onInspect)
+            }
+            result.3?(windowID, result.0, result.1, result.2)
+            return result.1
         }
 
         func detachActiveNativeTabViaIdentifier(pid: pid_t, windowID: WindowID) async -> Bool {
@@ -949,7 +983,7 @@ struct ZeroFlashMultiWindowUnitTests {
         let wDetached = WindowID(77012)
         let wFinder = WindowID(77021)
 
-        fakeTabs.setTabCount(1, for: wOld)
+        fakeTabs.setScriptedTabCounts([1, 2], for: wOld)
 
         harness.runningAppProvider.setApplications([
             RunningApplicationDescriptor(pid: pidNovel, bundleIdentifier: "com.acme.novelreader", localizedName: "NovelReader", isRegularActivationPolicy: true, isActive: false),
@@ -985,13 +1019,8 @@ struct ZeroFlashMultiWindowUnitTests {
             return true
         }
 
-        // Start async open that absorbs a new tab into wOld (same title "OldBook" -> detected purely by nativeTabCount 1 -> 2!).
-        let openTask = Task { @MainActor in
-            await container.handleApplicationActivated(pid: pidNovel)
-        }
-        try? await Task.sleep(for: .milliseconds(25))
-        fakeTabs.setTabCount(2, for: wOld)
-        await openTask.value
+        // Start open that absorbs a new tab into wOld (same title "OldBook" -> detected purely by nativeTabCount 1 -> 2!).
+        await container.handleApplicationActivated(pid: pidNovel)
 
         #expect(fakeTabs.detachCalls.contains(pidNovel))
         #expect(container.stageManager.stageContaining(windowID: wDetached)?.id == stageA.id)
@@ -1014,7 +1043,7 @@ struct ZeroFlashMultiWindowUnitTests {
         let wOld = WindowID(78011)
         let wFinder = WindowID(78021)
 
-        fakeTabs.setTabCount(1, for: wOld)
+        fakeTabs.setScriptedTabCounts([1, 2], for: wOld)
         fakeTabs.setDetachHandler { _, _ in false }
 
         harness.runningAppProvider.setApplications([
@@ -1041,12 +1070,7 @@ struct ZeroFlashMultiWindowUnitTests {
         container.lastFinderActiveUptime = ProcessInfo.processInfo.systemUptime
         container.stageManager.recordRecentUserInitiatedOpen(pid: pidNovel, duration: 3.5)
 
-        let openTask = Task { @MainActor in
-            await container.handleApplicationActivated(pid: pidNovel)
-        }
-        try? await Task.sleep(for: .milliseconds(25))
-        fakeTabs.setTabCount(2, for: wOld)
-        await openTask.value
+        await container.handleApplicationActivated(pid: pidNovel)
 
         #expect(fakeTabs.detachCalls.contains(pidNovel))
         #expect(container.stageManager.stageContaining(windowID: wOld)?.id == stageA.id)
@@ -1191,7 +1215,13 @@ struct ZeroFlashMultiWindowUnitTests {
         let wDetached = WindowID(81012)
         let wFinder = WindowID(81021)
 
-        fakeTabs.setTabCount(nil, for: wOld)
+        fakeTabs.setScriptedTabCounts([nil, 2, 2, 3], for: wOld)
+        let observedDetachCountBeforeGrowth = OSAllocatedUnfairLock<Int?>(initialState: nil)
+        fakeTabs.setOnInspect { wid, callNumber, _, detachCountSoFar in
+            if wid == wOld && callNumber == 4 {
+                observedDetachCountBeforeGrowth.withLock { $0 = detachCountSoFar }
+            }
+        }
 
         harness.runningAppProvider.setApplications([
             RunningApplicationDescriptor(pid: pidNovel, bundleIdentifier: "com.acme.novelreader", localizedName: "NovelReader", isRegularActivationPolicy: true, isActive: false),
@@ -1231,17 +1261,13 @@ struct ZeroFlashMultiWindowUnitTests {
             return true
         }
 
-        let openTask = Task { @MainActor in
-            await container.handleApplicationActivated(pid: pidNovel)
-        }
-        // Poll 1: transient nil resolved to pre-existing 2 tabs -> must record baseline, NOT detach.
-        try? await Task.sleep(for: .milliseconds(25))
-        fakeTabs.setTabCount(2, for: wOld)
-        try? await Task.sleep(for: .milliseconds(120))
-        #expect(fakeTabs.detachTargets.isEmpty)
-        // Subsequent real growth 2 -> 3 triggers targeted detach on (pidNovel, wOld) and resolves wDetached.
-        fakeTabs.setTabCount(3, for: wOld)
-        await openTask.value
+        // Scripted sequence [nil, 2, 2, 3]:
+        // - call 1 (nil) -> leaves baseline nil
+        // - call 2 (2) -> records baseline 2 without detaching
+        // - call 3 (2) -> steady count, still zero detaches
+        // - call 4 (3) -> growth 2 -> 3 triggers targeted detach on (pidNovel, wOld) and resolves wDetached
+        await container.handleApplicationActivated(pid: pidNovel)
+        #expect(observedDetachCountBeforeGrowth.withLock { $0 } == 0)
 
         #expect(fakeTabs.detachTargets.contains(where: { $0.pid == pidNovel && $0.windowID == wOld }))
         #expect(container.stageManager.stageContaining(windowID: wDetached)?.id == stageA.id)
