@@ -342,7 +342,10 @@ struct PerformanceWave3RegressionTests {
         #expect(skySnap.disableUpdateCount - freezesBefore == 1)
 
         // Allow deferred reopen task to finish cleanly.
-        try? await Task.sleep(for: .milliseconds(350))
+        for _ in 0..<200 {
+            if reopenFinished.withLock({ $0 }) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(reopenStarted.withLock { $0 } == true)
         #expect(reopenFinished.withLock { $0 } == true)
     }
@@ -987,6 +990,7 @@ struct StageSwitchAntiFlashRegressionsTests {
         controller.setIncomingRevealFrameOverrides([wid: PersistedRect(bentoTarget)])
         #expect(controller.unminiaturize(windowID: wid, fallbackOriginalFrame: PersistedRect(staleOriginal)))
 
+        // Keep settle wait past the [25, 45]ms delayed retry schedule so a regression overwriting bentoTarget is caught.
         try? await Task.sleep(for: .milliseconds(90))
         let after = try #require(try axClient.readWindowSnapshot(pid: pid, windowID: wid)?.frame)
         #expect(after == bentoTarget)

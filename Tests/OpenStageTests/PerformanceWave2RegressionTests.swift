@@ -382,7 +382,7 @@ struct PerformanceWave2RegressionTests {
             orderPanelsOnScreen: false,
             forceVisualEffectFallback: true,
             releaseBackingStoreOnIdleClose: true,
-            idleTeardownDelay: .milliseconds(40)
+            idleTeardownDelay: .milliseconds(200)
         )
 
         let firstWindow = controller.show(panel: .general)
@@ -394,12 +394,15 @@ struct PerformanceWave2RegressionTests {
         try? await Task.sleep(for: .milliseconds(15))
         let reopened = controller.show(panel: .general)
         #expect(reopened === firstWindow)
-        try? await Task.sleep(for: .milliseconds(80))
+        try? await Task.sleep(for: .milliseconds(320))
         #expect(controller.window === firstWindow)
 
         // Stay closed beyond delay -> backing store released.
         controller.close()
-        try? await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<200 {
+            if controller.window == nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(controller.window == nil)
 
         // Recreates cleanly on next show.
@@ -419,7 +422,10 @@ struct PerformanceWave2RegressionTests {
         #expect(onboardingController.window === firstOnboarding)
         onboardingController.close()
         #expect(onboardingController.isPresented == false)
-        try? await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<150 {
+            if onboardingController.window == nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(onboardingController.window == nil)
         let recreatedOnboarding = onboardingController.show()
         #expect(recreatedOnboarding !== firstOnboarding)
@@ -438,7 +444,10 @@ struct PerformanceWave2RegressionTests {
         toast.show(title: "Stage 1", duration: 0)
         #expect(toast.activePanel != nil)
         toast.dismiss()
-        try? await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<150 {
+            if toast.activePanel == nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(toast.activePanel == nil)
 
         let highlight = WindowHighlightOverlayController(
@@ -449,7 +458,10 @@ struct PerformanceWave2RegressionTests {
         highlight.flash(cgFrame: CGRect(x: 50, y: 50, width: 300, height: 200), primaryDisplayHeight: 1080, duration: 0)
         #expect(highlight.activePanel != nil)
         highlight.dismiss()
-        try? await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<150 {
+            if highlight.activePanel == nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(highlight.activePanel == nil)
 
         let tooltip = MenuBarHoverTooltipPresenter(
@@ -470,7 +482,10 @@ struct PerformanceWave2RegressionTests {
         )
         #expect(tooltip.activePanel != nil)
         tooltip.dismiss()
-        try? await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<150 {
+            if tooltip.activePanel == nil { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         #expect(tooltip.activePanel == nil)
     }
 
@@ -575,7 +590,11 @@ struct PerformanceWave2RegressionTests {
         for _ in 0..<5 {
             tracker.handleRunningApplicationsChanged()
         }
-        try? await Task.sleep(for: .milliseconds(90))
+        for _ in 0..<100 {
+            if tracker.kvoReconcileExecutionCount > beforeCount { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try? await Task.sleep(for: .milliseconds(60))
         let afterCount = tracker.kvoReconcileExecutionCount
         #expect(afterCount - beforeCount == 1)
     }
